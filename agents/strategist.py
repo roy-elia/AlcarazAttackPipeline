@@ -62,6 +62,11 @@ async def run_strategist(state: PipelineState) -> dict:
         if settings.llm_provider == "ollama"
         else ""
     )
+    # NOTE: SourceVideoAsset carries no per-moment timestamps or source duration,
+    # so the strategist cannot truly locate the best moments in the source video.
+    # v1 plans a fixed contiguous timeline over the opening seconds. Genuinely
+    # smart clip selection needs a timestamped transcript or shot detection from
+    # the scraper (tracked as a follow-up).
     clip_planning_instructions = (
         "Create exactly 20 VideoEditClip entries. Each clip must be exactly "
         "1.5 seconds long, contiguous, and cover this 30.0 second timeline: "
@@ -87,11 +92,13 @@ async def run_strategist(state: PipelineState) -> dict:
                 "You are Agent 2, The Creative Strategist, for a short-form "
                 "tennis editing pipeline. Return only a valid CreativeBrief. "
                 "Do not invent player statistics, match history, scores, or "
-                "quotes. If factual claims cannot be verified from supplied "
-                "inputs, omit them from fact_checks. Build a high-retention "
-                "edit plan with a precise 3-second visual hook, 30-45 seconds "
-                "of total clip duration, and clip blocks paced every 1.5 to "
-                f"2.0 seconds.{schema_instructions}",
+                "quotes; ground the hook and every overlay in the supplied "
+                "transcript. If factual claims cannot be verified from supplied "
+                "inputs, omit them from fact_checks. Lead with the single most "
+                "dramatic moment in the transcript as a precise 3-second hook, "
+                "then keep 30-45 seconds of clip blocks paced every 1.5 to 2.0 "
+                "seconds, each overlay naming the visible beat in a few punchy "
+                f"words.{schema_instructions}",
             ),
             (
                 "human",
@@ -102,7 +109,8 @@ async def run_strategist(state: PipelineState) -> dict:
                 "1. Set source to exactly the provided SourceVideoAsset.\n"
                 "2. Identify a compelling visual hook for the first 3 seconds.\n"
                 f"3. {clip_planning_instructions}\n"
-                "4. Prefer punchy overlay_text that describes the visual beat.\n"
+                "4. Write punchy overlay_text drawn from the transcript that "
+                "names each visible beat.\n"
                 "5. Do not include unverified or rejected fact checks.",
             ),
         ]

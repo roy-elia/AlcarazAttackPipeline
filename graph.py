@@ -240,10 +240,12 @@ async def optimize_node(state: PipelineState) -> dict:
                 f"Target platform: {state.target_platform.value}\n"
                 f"CreativeBrief JSON:\n{state.active_brief.model_dump_json()}\n"
                 f"RenderedAsset JSON:\n{state.render_output.model_dump_json()}\n\n"
-                "YouTube Shorts rules: title must lead with player name and "
-                "specific action or tournament context.\n"
-                "TikTok rules: caption must include a low-friction side-pick "
-                "debate question to encourage comments.",
+                "YouTube Shorts rules: title must lead with the player name and "
+                "a specific action or tournament context, and open a curiosity "
+                "gap without clickbait.\n"
+                "TikTok rules: caption must open with a low-friction side-pick "
+                "debate question to drive comments; include 3-5 tightly relevant "
+                "hashtags mixing one broad (#tennis) and specific (#alcaraz) tags.",
             ),
         ]
     )
