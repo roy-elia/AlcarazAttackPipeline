@@ -5,3 +5,7 @@ dist
 
 # Ignore the output video from Git but not videos you import into src/.
 out
+
+# Dev-only render fixture for AlcarazEdit previews. Regenerate with:
+#   npx remotion render src/index.ts DevTestSource public/sample.mp4
+public/sample.mp4

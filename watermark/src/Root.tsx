@@ -7,6 +7,19 @@ import {
 } from "./AlcarazAttackCinematic";
 import { AlcarazAttackTextMark } from "./AlcarazAttackTextMark";
 import { AlcarazMadeBy, MADEBY_DURATION } from "./AlcarazMadeBy";
+import {
+  AlcarazEdit,
+  ALCARAZ_EDIT_FPS,
+  ALCARAZ_EDIT_HEIGHT,
+  ALCARAZ_EDIT_WIDTH,
+  calculateAlcarazEditMetadata,
+  DEFAULT_ALCARAZ_EDIT_PROPS,
+} from "./AlcarazEdit";
+import {
+  DevTestSource,
+  DEV_SOURCE_DURATION,
+  DEV_SOURCE_FPS,
+} from "./DevTestSource";
 
 /** Still PNGs export with a transparent PNG image format. */
 const stillTransparentMetadata: CalculateMetadataFunction<
@@ -96,6 +109,18 @@ const PreviewDark: React.FC = () => {
 export const RemotionRoot: React.FC = () => {
   return (
     <>
+      {/* The pipeline's final edit: source supercut + overlays + watermark */}
+      <Composition
+        id="AlcarazEdit"
+        component={AlcarazEdit}
+        durationInFrames={1}
+        fps={ALCARAZ_EDIT_FPS}
+        width={ALCARAZ_EDIT_WIDTH}
+        height={ALCARAZ_EDIT_HEIGHT}
+        defaultProps={DEFAULT_ALCARAZ_EDIT_PROPS}
+        calculateMetadata={calculateAlcarazEditMetadata}
+      />
+
       {/* Transparent master (ProRes 4444 / WebM alpha) */}
       <Composition
         id="AlcarazAttackCinematic"
@@ -223,6 +248,16 @@ export const RemotionRoot: React.FC = () => {
         fps={30}
         width={1920}
         height={1080}
+      />
+
+      {/* Dev-only: render this to public/sample.mp4 as a labeled stand-in source */}
+      <Composition
+        id="DevTestSource"
+        component={DevTestSource}
+        durationInFrames={DEV_SOURCE_DURATION}
+        fps={DEV_SOURCE_FPS}
+        width={1280}
+        height={720}
       />
     </>
   );

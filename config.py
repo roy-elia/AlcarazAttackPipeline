@@ -107,7 +107,7 @@ class Settings(BaseSettings):
         description="API key for the selected cloud rendering provider.",
     )
     render_provider: RenderProvider = Field(
-        default=RenderProvider.SHOTSTACK,
+        default=RenderProvider.REMOTION,
         description="Default rendering provider used by the renderer service.",
     )
     render_base_url: HttpUrl = Field(
@@ -117,6 +117,28 @@ class Settings(BaseSettings):
     render_submit_path: str = Field(
         default="/render",
         description="Endpoint path for submitting render jobs.",
+    )
+    render_output_dir: Path = Field(
+        default=Path("runs"),
+        description="Root directory the Remotion renderer writes MP4s into; also the "
+        "containment root validated before local approval and publishing.",
+    )
+    remotion_project_dir: Path = Field(
+        default=Path("watermark"),
+        description="Directory of the Remotion project used for self-hosted rendering.",
+    )
+    remotion_composition_id: str = Field(
+        default="AlcarazEdit",
+        description="Remotion composition id rendered for the final edit.",
+    )
+    remotion_render_timeout_seconds: float = Field(
+        default=600.0,
+        gt=0,
+        description="Maximum wall-clock seconds for a single Remotion render invocation.",
+    )
+    remotion_node_bin: str = Field(
+        default="node",
+        description="Node.js executable used to run the Remotion render script.",
     )
 
     telegram_bot_token: str | None = Field(

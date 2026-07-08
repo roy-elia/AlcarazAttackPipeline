@@ -71,10 +71,11 @@ class ScrapingProvider(str, Enum):
 
 
 class RenderProvider(str, Enum):
-    """Supported cloud video rendering providers."""
+    """Supported video rendering providers."""
 
     VEED = "veed"
     SHOTSTACK = "shotstack"
+    REMOTION = "remotion"
 
 
 class ApprovalDecision(str, Enum):
@@ -327,6 +328,10 @@ class RenderedAsset(StrictSchema):
     cdn_url: HttpUrl | None = Field(
         default=None,
         description="CDN URL for the rendered MP4, once rendering succeeds.",
+    )
+    output_path: str | None = Field(
+        default=None,
+        description="Absolute local filesystem path to the rendered MP4 for self-hosted renders.",
     )
     error_message: str | None = Field(
         default=None,
