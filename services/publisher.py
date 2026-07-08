@@ -1,11 +1,15 @@
-"""Asynchronous publishing wrappers for YouTube Shorts and TikTok."""
+"""Asynchronous publishing wrappers for YouTube Shorts and TikTok.
+
+Both publishers upload a locally rendered MP4 produced by the self-hosted
+Remotion renderer. There is no CDN: the file is validated for containment
+within the configured render output directory, then streamed to the platform.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import ipaddress
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
@@ -17,6 +21,7 @@ from models import OptimizedMetadata, Platform, RenderedAsset
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 TIKTOK_CAPTION_LIMIT = 2200
+TIKTOK_MAX_SINGLE_CHUNK_BYTES = 64 * 1024 * 1024
 
 
 def _is_retryable_exception(exc: BaseException) -> bool:
@@ -62,8 +67,8 @@ class YouTubeShortsPublisher:
         if self._owns_client:
             await self._client.aclose()
 
-    async def publish_short(self, video_url: str, metadata: OptimizedMetadata) -> str:
-        """Publish a rendered video as a YouTube Short and return its permalink."""
+    async def publish_short(self, video_path: str, metadata: OptimizedMetadata) -> str:
+        """Publish a locally rendered video as a YouTube Short; return its permalink."""
 
         if metadata.platform != Platform.YOUTUBE_SHORTS:
             raise ValueError("YouTubeShortsPublisher requires youtube_shorts metadata")
@@ -73,14 +78,15 @@ class YouTubeShortsPublisher:
             await asyncio.sleep(1)
             return f"https://youtube.com/shorts/mock-{uuid4().hex[:12]}"
 
-        validate_publish_source_url(video_url, self.settings)
+        source_path = validate_local_video_source(video_path, self.settings)
         upload_url = await self._create_resumable_upload_session(
             title=title,
             description=description,
             metadata=metadata,
+            total_size=source_path.stat().st_size,
         )
         video_id = await self._upload_video_chunks(
-            source_video_url=video_url,
+            source_path=source_path,
             upload_url=upload_url,
         )
         return f"https://youtube.com/shorts/{video_id}"
@@ -111,6 +117,7 @@ class YouTubeShortsPublisher:
         title: str,
         description: str,
         metadata: OptimizedMetadata,
+        total_size: int,
     ) -> str:
         """Create the YouTube videos.insert resumable upload session."""
 
@@ -126,6 +133,7 @@ class YouTubeShortsPublisher:
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json; charset=UTF-8",
                 "X-Upload-Content-Type": "video/mp4",
+                "X-Upload-Content-Length": str(total_size),
             },
             json={
                 "snippet": {
@@ -148,53 +156,34 @@ class YouTubeShortsPublisher:
             raise ValueError("YouTube resumable upload response missing Location header")
         return upload_url
 
-    async def _upload_video_chunks(self, source_video_url: str, upload_url: str) -> str:
-        """Download the rendered MP4 and upload it to YouTube in resumable chunks."""
+    async def _upload_video_chunks(self, source_path: Path, upload_url: str) -> str:
+        """Stream the local MP4 to YouTube in resumable chunks."""
 
-        video_bytes = await self._download_video(source_video_url)
-        if not video_bytes:
-            raise ValueError("rendered video download returned no bytes")
+        total_size = source_path.stat().st_size
+        if total_size == 0:
+            raise ValueError("rendered video file is empty")
 
-        response_payload: dict[str, Any] | None = None
-        total_size = len(video_bytes)
         chunk_size = self.settings.youtube_chunk_size_bytes
+        response_payload: dict[str, Any] | None = None
 
-        for start in range(0, total_size, chunk_size):
-            end = min(start + chunk_size, total_size) - 1
-            chunk = video_bytes[start : end + 1]
-            response_payload = await self._put_youtube_chunk(
-                upload_url=upload_url,
-                chunk=chunk,
-                content_range=f"bytes {start}-{end}/{total_size}",
-            )
+        with source_path.open("rb") as handle:
+            start = 0
+            while start < total_size:
+                chunk = await asyncio.to_thread(handle.read, chunk_size)
+                if not chunk:
+                    break
+                end = start + len(chunk) - 1
+                response_payload = await self._put_youtube_chunk(
+                    upload_url=upload_url,
+                    chunk=chunk,
+                    content_range=f"bytes {start}-{end}/{total_size}",
+                )
+                start = end + 1
 
         video_id = (response_payload or {}).get("id")
         if not video_id:
             raise ValueError("YouTube upload completed without returning a video id")
         return str(video_id)
-
-    @retry(
-        retry=retry_if_exception(_is_retryable_exception),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        stop=stop_after_attempt(3),
-        reraise=True,
-    )
-    async def _download_video(self, source_video_url: str) -> bytes:
-        """Download the rendered MP4 from its CDN URL."""
-
-        async with self._client.stream("GET", source_video_url) as response:
-            _raise_for_retryable_status(response)
-            response.raise_for_status()
-            content_length = response.headers.get("Content-Length")
-            if content_length and int(content_length) > self.settings.publisher_max_video_bytes:
-                raise ValueError("rendered video exceeds configured maximum download size")
-
-            video_bytes = bytearray()
-            async for chunk in response.aiter_bytes():
-                video_bytes.extend(chunk)
-                if len(video_bytes) > self.settings.publisher_max_video_bytes:
-                    raise ValueError("rendered video exceeds configured maximum download size")
-            return bytes(video_bytes)
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),
@@ -259,8 +248,8 @@ class TikTokPublisher:
         if self._owns_client:
             await self._client.aclose()
 
-    async def publish_video(self, video_url: str, metadata: OptimizedMetadata) -> str:
-        """Publish a rendered video to TikTok and return its permalink."""
+    async def publish_video(self, video_path: str, metadata: OptimizedMetadata) -> str:
+        """Publish a locally rendered video to TikTok via FILE_UPLOAD."""
 
         if metadata.platform != Platform.TIKTOK:
             raise ValueError("TikTokPublisher requires tiktok metadata")
@@ -273,12 +262,29 @@ class TikTokPublisher:
             await asyncio.sleep(1)
             return f"https://www.tiktok.com/@mock/video/mock-{uuid4().hex[:12]}"
 
-        validate_publish_source_url(video_url, self.settings)
-        payload = await self._initialize_tiktok_publish(
-            video_url=video_url,
-            caption=caption,
+        if not self.settings.tiktok_publish_enabled:
+            raise ValueError(
+                "live TikTok publishing is disabled; set TIKTOK_PUBLISH_ENABLED=true "
+                "once the FILE_UPLOAD flow is verified with real credentials"
+            )
+
+        source_path = validate_local_video_source(video_path, self.settings)
+        video_size = source_path.stat().st_size
+        if video_size > TIKTOK_MAX_SINGLE_CHUNK_BYTES:
+            raise ValueError("rendered video exceeds the TikTok single-chunk upload limit")
+
+        payload = await self._initialize_tiktok_upload(caption=caption, video_size=video_size)
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        upload_url = data.get("upload_url")
+        if not upload_url:
+            raise ValueError("TikTok init response missing upload_url")
+
+        await self._upload_tiktok_file(
+            source_path,
+            upload_url=str(upload_url),
+            video_size=video_size,
         )
-        return self._parse_tiktok_permalink(payload)
+        return self._parse_tiktok_publish_id(data)
 
     def _build_caption(self, metadata: OptimizedMetadata) -> str:
         caption_parts = [metadata.caption, *metadata.hashtags]
@@ -290,12 +296,12 @@ class TikTokPublisher:
         stop=stop_after_attempt(3),
         reraise=True,
     )
-    async def _initialize_tiktok_publish(
+    async def _initialize_tiktok_upload(
         self,
-        video_url: str,
         caption: str,
+        video_size: int,
     ) -> dict[str, Any]:
-        """Initialize a TikTok publish request using a remotely hosted MP4 URL."""
+        """Initialize a TikTok publish request for a locally uploaded MP4."""
 
         token = self._require_access_token()
         response = await self._client.post(
@@ -313,11 +319,10 @@ class TikTokPublisher:
                     "disable_stitch": False,
                 },
                 "source_info": {
-                    "source": "PULL_FROM_URL",
-                    "video_url": video_url,
-                },
-                "interaction": {
-                    "allow_comment": True,
+                    "source": "FILE_UPLOAD",
+                    "video_size": video_size,
+                    "chunk_size": video_size,
+                    "total_chunk_count": 1,
                 },
             },
         )
@@ -325,14 +330,36 @@ class TikTokPublisher:
         response.raise_for_status()
         return response.json()
 
-    def _parse_tiktok_permalink(self, payload: dict[str, Any]) -> str:
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-        permalink = (
-            data.get("share_url")
-            or data.get("permalink")
-            or data.get("video_url")
-            or data.get("publish_url")
+    @retry(
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=1, max=30),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def _upload_tiktok_file(
+        self,
+        source_path: Path,
+        upload_url: str,
+        video_size: int,
+    ) -> None:
+        """PUT the whole MP4 to the pre-signed TikTok upload URL (single chunk)."""
+
+        content = await asyncio.to_thread(source_path.read_bytes)
+        # upload_url is pre-signed; it must NOT carry the bearer Authorization header.
+        response = await self._client.put(
+            upload_url,
+            content=content,
+            headers={
+                "Content-Type": "video/mp4",
+                "Content-Length": str(video_size),
+                "Content-Range": f"bytes 0-{video_size - 1}/{video_size}",
+            },
         )
+        _raise_for_retryable_status(response)
+        response.raise_for_status()
+
+    def _parse_tiktok_publish_id(self, data: dict[str, Any]) -> str:
+        permalink = data.get("share_url") or data.get("permalink")
         if permalink:
             return str(permalink)
 
@@ -340,7 +367,7 @@ class TikTokPublisher:
         if publish_id:
             return f"https://www.tiktok.com/uploaded/{publish_id}"
 
-        raise ValueError("TikTok publish response missing permalink or publish_id")
+        raise ValueError("TikTok publish response missing publish_id")
 
     def _tiktok_url(self, path: str) -> str:
         base_url = str(self.settings.tiktok_api_base_url).rstrip("/")
@@ -382,24 +409,24 @@ class PublishingService:
         metadata: OptimizedMetadata,
         platforms: list[Platform],
     ) -> dict[Platform, str]:
-        """Publish one rendered asset concurrently to the requested platforms."""
+        """Publish one locally rendered asset concurrently to the requested platforms."""
 
-        if asset.cdn_url is None:
-            raise ValueError("RenderedAsset.cdn_url is required for publishing")
+        if asset.output_path is None:
+            raise ValueError("RenderedAsset.output_path is required for publishing")
         if asset.error_message:
             raise ValueError("cannot publish a RenderedAsset with an error_message")
         if not platforms:
             return {}
 
-        video_url = str(asset.cdn_url)
+        video_path = asset.output_path
         if not self.settings.use_mock_publisher:
-            validate_publish_source_url(video_url, self.settings)
+            validate_local_video_source(video_path, self.settings)
 
         unique_platforms = list(dict.fromkeys(platforms))
         tasks = [
             self._publish_to_platform(
                 platform=platform,
-                video_url=video_url,
+                video_path=video_path,
                 metadata=metadata,
             )
             for platform in unique_platforms
@@ -410,7 +437,7 @@ class PublishingService:
     async def _publish_to_platform(
         self,
         platform: Platform,
-        video_url: str,
+        video_path: str,
         metadata: OptimizedMetadata,
     ) -> tuple[Platform, str]:
         platform_metadata = metadata.model_copy(update={"platform": platform})
@@ -420,65 +447,40 @@ class PublishingService:
                 settings=self.settings,
                 client=self._client,
             )
-            return platform, await publisher.publish_short(video_url, platform_metadata)
+            return platform, await publisher.publish_short(video_path, platform_metadata)
 
         if platform == Platform.TIKTOK:
             publisher = TikTokPublisher(
                 settings=self.settings,
                 client=self._client,
             )
-            return platform, await publisher.publish_video(video_url, platform_metadata)
+            return platform, await publisher.publish_video(video_path, platform_metadata)
 
         raise ValueError(f"unsupported publishing platform: {platform}")
 
 
-def validate_publish_source_url(video_url: str, settings: Settings) -> None:
-    """Validate a rendered video URL before a live publishing service fetches it."""
+def validate_local_video_source(output_path: str, settings: Settings) -> Path:
+    """Validate a locally rendered video file before approval or publishing.
 
-    parsed = urlparse(video_url)
-    if parsed.scheme != "https":
-        raise ValueError("live publishing requires an https rendered video URL")
-    if parsed.username or parsed.password:
-        raise ValueError("rendered video URL must not contain userinfo")
+    Containment (resolve + is_relative_to the render output dir) rejects path
+    traversal and symlink escapes: a symlink inside the runs directory pointing
+    at an outside file resolves to a path outside the root and is refused.
+    """
 
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise ValueError("rendered video URL must include a hostname")
-    if _host_is_private_address(host):
-        raise ValueError("rendered video URL must not target a private or reserved address")
-    if not _host_is_allowed(host, settings.publisher_allowed_video_hosts):
-        raise ValueError("rendered video host is not in PUBLISHER_ALLOWED_VIDEO_HOSTS")
+    root = settings.render_output_dir.resolve()
+    resolved = Path(output_path).resolve()
 
+    if not resolved.is_relative_to(root):
+        raise ValueError("rendered video path escapes the configured render output directory")
+    if not resolved.is_file():
+        raise ValueError("rendered video path is not an existing regular file")
 
-def _host_is_private_address(host: str) -> bool:
-    try:
-        address = ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
-        return False
-    return any(
-        (
-            address.is_private,
-            address.is_loopback,
-            address.is_link_local,
-            address.is_reserved,
-            address.is_multicast,
-            address.is_unspecified,
-        )
-    )
+    size = resolved.stat().st_size
+    if size == 0:
+        raise ValueError("rendered video file is empty")
+    if size > settings.publisher_max_video_bytes:
+        raise ValueError("rendered video exceeds the configured maximum size")
+    if resolved.suffix.lower() != ".mp4":
+        raise ValueError("rendered video must be an .mp4 file")
 
-
-def _host_is_allowed(host: str, allowed_hosts: frozenset[str]) -> bool:
-    for allowed_host in allowed_hosts:
-        normalized = allowed_host.lower().strip()
-        if not normalized:
-            continue
-        if normalized.startswith("*."):
-            suffix = normalized[1:]
-            if host.endswith(suffix) and host != normalized[2:]:
-                return True
-        elif normalized.startswith("."):
-            if host.endswith(normalized) and host != normalized[1:]:
-                return True
-        elif host == normalized:
-            return True
-    return False
+    return resolved

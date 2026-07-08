@@ -13,9 +13,9 @@ from services.publisher import PublishingService, TikTokPublisher, YouTubeShorts
 async def test_publishing_service_mock_mode_returns_platform_urls() -> None:
     settings = Settings(mock_mode=True, _env_file=None)
     asset = RenderedAsset(
-        provider=RenderProvider.SHOTSTACK,
+        provider=RenderProvider.REMOTION,
         render_id="render-1",
-        cdn_url="https://cdn.example.com/render.mp4",
+        output_path="runs/render-1/render-1.mp4",
     )
     metadata = OptimizedMetadata(
         platform=Platform.YOUTUBE_SHORTS,
@@ -63,7 +63,7 @@ async def test_tiktok_publisher_rejects_caption_over_limit() -> None:
 
     with pytest.raises(ValueError, match="2,200"):
         await publisher.publish_video(
-            video_url="https://cdn.example.com/render.mp4",
+            video_path="runs/render-1/render-1.mp4",
             metadata=metadata,
         )
 

@@ -44,15 +44,16 @@ def test_mock_telegram_cannot_feed_live_publisher() -> None:
         Settings(
             mock_mode=True,
             mock_publisher=False,
-            publisher_allowed_video_hosts={"cdn.example.com"},
             _env_file=None,
         )
 
 
-def test_live_publisher_requires_allowed_hosts() -> None:
-    with pytest.raises(ValueError, match="PUBLISHER_ALLOWED_VIDEO_HOSTS"):
-        Settings(
-            mock_mode=False,
-            telegram_allowed_user_ids={12345},
-            _env_file=None,
-        )
+def test_live_publisher_validates_without_host_allowlist() -> None:
+    settings = Settings(
+        mock_mode=False,
+        telegram_allowed_user_ids={12345},
+        _env_file=None,
+    )
+
+    assert settings.use_mock_publisher is False
+    assert settings.use_mock_telegram is False

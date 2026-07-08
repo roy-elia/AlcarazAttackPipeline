@@ -168,20 +168,22 @@ class Settings(BaseSettings):
         gt=0,
         description="Maximum time to wait for human approval before timing out.",
     )
+    telegram_max_video_bytes: int = Field(
+        default=50 * 1024 * 1024,
+        ge=1,
+        description="Maximum rendered video size sent to Telegram for review; larger "
+        "renders fall back to a text approval message.",
+    )
 
     request_timeout_seconds: float = Field(
         default=30.0,
         gt=0,
         description="Default HTTP client timeout for outbound API calls.",
     )
-    publisher_allowed_video_hosts: Annotated[frozenset[str], NoDecode] = Field(
-        default_factory=frozenset,
-        description="Allowed hostnames for rendered video URLs used by live publishers.",
-    )
     publisher_max_video_bytes: int = Field(
         default=500 * 1024 * 1024,
         ge=1_000_000,
-        description="Maximum rendered video download size accepted by live publishers.",
+        description="Maximum rendered video size accepted for approval and publishing.",
     )
 
     youtube_access_token: str | None = Field(
@@ -209,6 +211,11 @@ class Settings(BaseSettings):
     tiktok_publish_path: str = Field(
         default="/v2/post/publish/video/init/",
         description="Endpoint path for TikTok video publish initialization.",
+    )
+    tiktok_publish_enabled: bool = Field(
+        default=False,
+        description="Gate live TikTok publishing until the FILE_UPLOAD flow is verified "
+        "with real credentials; when false a live TikTok target fails fast.",
     )
 
     @property
@@ -262,21 +269,6 @@ class Settings(BaseSettings):
             )
         return value
 
-    @field_validator("publisher_allowed_video_hosts", mode="before")
-    @classmethod
-    def parse_publisher_allowed_video_hosts(cls, value: object) -> object:
-        """Accept comma-separated hostnames from environment variables."""
-
-        if value is None or value == "":
-            return frozenset()
-        if isinstance(value, str):
-            return frozenset(
-                part.strip().lower()
-                for part in value.split(",")
-                if part.strip()
-            )
-        return value
-
     @model_validator(mode="after")
     def validate_live_runtime_safety(self) -> "Settings":
         """Reject mock/live combinations that can bypass the human gate."""
@@ -290,11 +282,6 @@ class Settings(BaseSettings):
         if not self.use_mock_telegram and not self.telegram_allowed_user_ids:
             raise ValueError(
                 "TELEGRAM_ALLOWED_USER_IDS is required when Telegram approval is live"
-            )
-
-        if not self.use_mock_publisher and not self.publisher_allowed_video_hosts:
-            raise ValueError(
-                "PUBLISHER_ALLOWED_VIDEO_HOSTS is required when publishing is live"
             )
 
         return self

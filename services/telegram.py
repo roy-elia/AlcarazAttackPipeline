@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import httpx
-from pydantic import HttpUrl
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import Settings, get_settings
+from services.publisher import validate_local_video_source
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+TELEGRAM_CAPTION_LIMIT = 1024
 
 
 class RetryableTelegramError(RuntimeError):
@@ -76,7 +79,7 @@ class HumanApprovalService:
         if self._owns_client:
             await self._client.aclose()
 
-    async def send_for_approval(self, video_url: HttpUrl, brief_summary: str) -> bool:
+    async def send_for_approval(self, video_path: str, brief_summary: str) -> bool:
         """Send a Telegram approval request and wait for an inline-button decision."""
 
         if self.settings.use_mock_telegram:
@@ -84,8 +87,8 @@ class HumanApprovalService:
             return True
 
         approval_id = uuid4().hex
-        await self._send_approval_message(
-            video_url=video_url,
+        await self._send_approval_video(
+            video_path=video_path,
             brief_summary=brief_summary,
             approval_id=approval_id,
         )
@@ -97,41 +100,77 @@ class HumanApprovalService:
         stop=stop_after_attempt(3),
         reraise=True,
     )
-    async def _send_approval_message(
+    async def _send_approval_video(
         self,
-        video_url: HttpUrl,
+        video_path: str,
         brief_summary: str,
         approval_id: str,
     ) -> dict[str, Any]:
-        """Send the outbound Telegram message with inline approval controls."""
+        """Upload the rendered video for review with inline approval controls."""
+
+        resolved = validate_local_video_source(video_path, self.settings)
+        if resolved.stat().st_size > self.settings.telegram_max_video_bytes:
+            return await self._send_approval_text_fallback(
+                resolved, brief_summary, approval_id
+            )
 
         chat_id = self._require_chat_id()
-        text = self._build_approval_text(video_url, brief_summary)
+        caption = self._build_approval_caption(brief_summary)
+        with resolved.open("rb") as handle:
+            response = await self._post_telegram(
+                self._telegram_method_url("sendVideo"),
+                data={
+                    "chat_id": chat_id,
+                    "caption": caption,
+                    "supports_streaming": "true",
+                    "reply_markup": json.dumps(self._reply_markup(approval_id)),
+                },
+                files={"video": (resolved.name, handle, "video/mp4")},
+            )
+        _raise_for_retryable_status(response)
+        _raise_for_telegram_status(response)
+        return self._telegram_result(response.json())
+
+    @retry(
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=1, max=30),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def _send_approval_text_fallback(
+        self,
+        video_path: Path,
+        brief_summary: str,
+        approval_id: str,
+    ) -> dict[str, Any]:
+        """Fall back to a text approval when the render is too large to upload."""
+
+        chat_id = self._require_chat_id()
+        text = self._build_approval_text(brief_summary, video_path.name)
         response = await self._post_telegram(
             self._telegram_method_url("sendMessage"),
             json={
                 "chat_id": chat_id,
                 "text": text,
-                "disable_web_page_preview": False,
-                "reply_markup": {
-                    "inline_keyboard": [
-                        [
-                            {
-                                "text": "Approve",
-                                "callback_data": f"approve:{approval_id}",
-                            },
-                            {
-                                "text": "Reject",
-                                "callback_data": f"reject:{approval_id}",
-                            },
-                        ]
-                    ]
-                },
+                "reply_markup": self._reply_markup(approval_id),
             },
         )
         _raise_for_retryable_status(response)
         _raise_for_telegram_status(response)
         return self._telegram_result(response.json())
+
+    @staticmethod
+    def _reply_markup(approval_id: str) -> dict[str, Any]:
+        """Inline Approve/Reject keyboard keyed by the approval id."""
+
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "Approve", "callback_data": f"approve:{approval_id}"},
+                    {"text": "Reject", "callback_data": f"reject:{approval_id}"},
+                ]
+            ]
+        }
 
     async def _wait_for_callback_decision(self, approval_id: str) -> bool:
         """Long-poll Telegram updates until the matching callback query arrives."""
@@ -301,12 +340,17 @@ class HumanApprovalService:
         return parsed_user_id in self.settings.telegram_allowed_user_ids
 
     @staticmethod
-    def _build_approval_text(video_url: HttpUrl, brief_summary: str) -> str:
+    def _build_approval_caption(brief_summary: str) -> str:
+        trimmed_summary = brief_summary[: TELEGRAM_CAPTION_LIMIT - 40]
+        return f"Review this rendered short-form edit.\n\n{trimmed_summary}"
+
+    @staticmethod
+    def _build_approval_text(brief_summary: str, video_name: str) -> str:
         trimmed_summary = brief_summary[:3300]
         return (
-            "Review this rendered short-form edit.\n\n"
+            "Review this rendered short-form edit (too large to preview here).\n\n"
             f"{trimmed_summary}\n\n"
-            f"Video: {video_url}"
+            f"Rendered file: {video_name}"
         )
 
     @staticmethod

@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from langgraph.types import Command
-from pydantic import HttpUrl, TypeAdapter
 
 from graph import build_graph
 from services.telegram import HumanApprovalService
@@ -56,12 +55,12 @@ async def main() -> None:
         app = build_graph(checkpointer=checkpointer)
         interrupt_payload = await _pending_interrupt_payload(app, config)
 
-        video_url = TypeAdapter(HttpUrl).validate_python(interrupt_payload["url"])
+        output_path = str(interrupt_payload["output_path"])
         brief_summary = str(interrupt_payload.get("brief_summary") or "")
 
         async with HumanApprovalService() as approval_service:
             approved = await approval_service.send_for_approval(
-                video_url=video_url,
+                video_path=output_path,
                 brief_summary=brief_summary,
             )
 
@@ -134,8 +133,13 @@ async def _pending_interrupt_payload(app: Any, config: dict[str, Any]) -> dict[s
     payload = getattr(interrupt, "value", interrupt)
     if not isinstance(payload, dict):
         raise ValueError("approval interrupt payload must be a dictionary")
-    if "url" not in payload:
-        raise ValueError("approval interrupt payload is missing url")
+    if "output_path" not in payload:
+        if "url" in payload:
+            raise ValueError(
+                "stale approval interrupt from a pre-migration render (has 'url', not "
+                "'output_path'); complete or discard that thread and re-run the pipeline"
+            )
+        raise ValueError("approval interrupt payload is missing output_path")
     return payload
 
 

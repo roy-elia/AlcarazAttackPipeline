@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -88,11 +89,14 @@ class VideoRenderService:
         render_id = f"mock-render-{uuid4().hex[:12]}"
         if self.settings.use_mock_renderer:
             await asyncio.sleep(1)
-            mock_path = self.settings.render_output_dir / render_id / f"{render_id}.mp4"
+            mock_dir = self.settings.render_output_dir / render_id
+            mock_dir.mkdir(parents=True, exist_ok=True)
+            mock_path = (mock_dir / f"{render_id}.mp4").resolve()
+            self._write_mock_output(mock_path)
             return RenderedAsset(
                 provider=self.settings.render_provider,
                 render_id=render_id,
-                output_path=str(mock_path.resolve()),
+                output_path=str(mock_path),
             )
 
         render_id = f"remotion-{uuid4().hex[:12]}"
@@ -181,6 +185,20 @@ class VideoRenderService:
                 for clip in brief.clips
             ],
         }
+
+    def _write_mock_output(self, output_path: Path) -> None:
+        """Populate a mock render with a small real placeholder video.
+
+        A real file lets the approval and publishing paths run end-to-end during
+        the canary rungs where only some services are live (e.g. real Telegram
+        review over mocked rendering).
+        """
+
+        fixture = self.settings.remotion_project_dir / "fixtures" / "mock_render.mp4"
+        if fixture.exists():
+            shutil.copyfile(fixture, output_path)
+        else:
+            output_path.write_bytes(b"\x00")
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),

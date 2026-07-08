@@ -1,45 +1,76 @@
-"""Security tests for live publishing source URL validation."""
+"""Security tests for local rendered-video validation before publishing."""
 
 from __future__ import annotations
+
+import os
 
 import pytest
 
 from config import Settings
-from services.publisher import validate_publish_source_url
+from services.publisher import validate_local_video_source
 
 
-def _live_publisher_settings() -> Settings:
+def _settings(tmp_path, max_bytes: int = 500 * 1024 * 1024) -> Settings:
     return Settings(
-        mock_mode=False,
-        mock_telegram=False,
-        mock_publisher=False,
-        telegram_allowed_user_ids={12345},
-        publisher_allowed_video_hosts={"cdn.example.com", "*.trusted-cdn.com"},
+        render_output_dir=tmp_path,
+        publisher_max_video_bytes=max_bytes,
         _env_file=None,
     )
 
 
-def test_validate_publish_source_url_accepts_allowlisted_https_host() -> None:
-    validate_publish_source_url(
-        "https://cdn.example.com/render.mp4",
-        _live_publisher_settings(),
-    )
-    validate_publish_source_url(
-        "https://assets.trusted-cdn.com/render.mp4",
-        _live_publisher_settings(),
-    )
+def _write_mp4(path, size: int = 4096):
+    path.write_bytes(b"\x00" * size)
+    return path
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "http://cdn.example.com/render.mp4",
-        "https://127.0.0.1/render.mp4",
-        "https://169.254.169.254/latest/meta-data",
-        "https://evil.example.net/render.mp4",
-        "https://user:pass@cdn.example.com/render.mp4",
-    ],
-)
-def test_validate_publish_source_url_rejects_unsafe_urls(url: str) -> None:
+def test_accepts_valid_mp4_inside_root(tmp_path) -> None:
+    video = _write_mp4(tmp_path / "render.mp4")
+    resolved = validate_local_video_source(str(video), _settings(tmp_path))
+    assert resolved == video.resolve()
+
+
+def test_rejects_path_traversal_outside_root(tmp_path) -> None:
     with pytest.raises(ValueError):
-        validate_publish_source_url(url, _live_publisher_settings())
+        validate_local_video_source(
+            str(tmp_path / ".." / "escape.mp4"), _settings(tmp_path)
+        )
+
+
+def test_rejects_absolute_path_outside_root(tmp_path) -> None:
+    with pytest.raises(ValueError):
+        validate_local_video_source("/etc/hosts", _settings(tmp_path))
+
+
+def test_rejects_symlink_escaping_root(tmp_path) -> None:
+    secret = _write_mp4(tmp_path.parent / "secret.mp4")
+    link = tmp_path / "link.mp4"
+    os.symlink(secret, link)
+    try:
+        with pytest.raises(ValueError):
+            validate_local_video_source(str(link), _settings(tmp_path))
+    finally:
+        secret.unlink()
+
+
+def test_rejects_missing_file(tmp_path) -> None:
+    with pytest.raises(ValueError):
+        validate_local_video_source(str(tmp_path / "nope.mp4"), _settings(tmp_path))
+
+
+def test_rejects_empty_file(tmp_path) -> None:
+    empty = tmp_path / "empty.mp4"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError):
+        validate_local_video_source(str(empty), _settings(tmp_path))
+
+
+def test_rejects_oversize_file(tmp_path) -> None:
+    big = _write_mp4(tmp_path / "big.mp4", size=1_100_000)
+    with pytest.raises(ValueError):
+        validate_local_video_source(str(big), _settings(tmp_path, max_bytes=1_000_000))
+
+
+def test_rejects_non_mp4_suffix(tmp_path) -> None:
+    other = _write_mp4(tmp_path / "render.mov")
+    with pytest.raises(ValueError):
+        validate_local_video_source(str(other), _settings(tmp_path))

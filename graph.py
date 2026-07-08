@@ -130,7 +130,7 @@ async def render_node(state: PipelineState) -> dict:
         update,
         {
             "render_id": rendered_asset.render_id,
-            "cdn_url": str(rendered_asset.cdn_url) if rendered_asset.cdn_url else None,
+            "output_path": rendered_asset.output_path,
             "provider": rendered_asset.provider.value,
             "error_message": rendered_asset.error_message,
         },
@@ -144,12 +144,12 @@ def human_approval_node(state: PipelineState) -> dict:
     state = PipelineState.model_validate(state)
     if state.render_output is None:
         raise ValueError("human_approval_node requires state.render_output")
-    if state.render_output.cdn_url is None:
-        raise ValueError("human_approval_node requires render_output.cdn_url")
+    if state.render_output.output_path is None:
+        raise ValueError("human_approval_node requires render_output.output_path")
 
     approval_response = interrupt(
         {
-            "url": str(state.render_output.cdn_url),
+            "output_path": state.render_output.output_path,
             "render_id": state.render_output.render_id,
             "target_platform": state.target_platform.value,
             "brief_summary": _brief_summary(state),
@@ -288,12 +288,12 @@ async def publish_node(state: PipelineState) -> dict:
         }
         _audit_transition("publish_skipped", state, update)
         return update
-    if state.render_output is None or state.render_output.cdn_url is None:
+    if state.render_output is None or state.render_output.output_path is None:
         update = {
             "current_stage": PipelineStage.FAILED.value,
             "logs": [
                 *state.logs,
-                "Publish failed: missing rendered asset URL.",
+                "Publish failed: missing rendered asset file.",
             ],
         }
         _audit_transition("pipeline_failed", state, update)

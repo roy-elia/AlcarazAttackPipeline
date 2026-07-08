@@ -84,12 +84,17 @@ async def test_graph_interrupts_and_resumes_with_mocks(
         async def __aexit__(self, *_exc_info: object) -> None:
             return None
 
-        async def render_video(self, brief: CreativeBrief) -> RenderedAsset:
+        async def render_video(
+            self,
+            brief: CreativeBrief,
+            *,
+            run_dir: object = None,
+        ) -> RenderedAsset:
             assert brief == creative_brief
             return RenderedAsset(
-                provider=RenderProvider.SHOTSTACK,
+                provider=RenderProvider.REMOTION,
                 render_id="render-1",
-                cdn_url="https://cdn.example.com/render.mp4",
+                output_path="runs/render-1/render-1.mp4",
             )
 
     class FakePublishingService:
@@ -108,8 +113,7 @@ async def test_graph_interrupts_and_resumes_with_mocks(
             metadata: OptimizedMetadata,
             platforms: list[Platform],
         ) -> dict[Platform, str]:
-            assert asset.cdn_url is not None
-            assert str(asset.cdn_url) == "https://cdn.example.com/render.mp4"
+            assert asset.output_path == "runs/render-1/render-1.mp4"
             assert metadata.title == "Alcaraz return winner"
             assert platforms == [Platform.TIKTOK]
             return {Platform.TIKTOK: "https://www.tiktok.com/@mock/video/final"}
@@ -146,7 +150,7 @@ async def test_graph_interrupts_and_resumes_with_mocks(
     interrupted = await app.ainvoke(initial_state.model_dump(mode="json"), config=config)
     assert "__interrupt__" in interrupted
     interrupt_payload = interrupted["__interrupt__"][0].value
-    assert interrupt_payload["url"] == "https://cdn.example.com/render.mp4"
+    assert interrupt_payload["output_path"] == "runs/render-1/render-1.mp4"
     assert interrupt_payload["render_id"] == "render-1"
 
     resumed = await app.ainvoke(Command(resume={"approved": True}), config=config)
