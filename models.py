@@ -52,7 +52,6 @@ class PipelineStage(str, Enum):
     AWAITING_APPROVAL = "awaiting_approval"
     APPROVED = "approved"
     REJECTED = "rejected"
-    OPTIMIZING = "optimizing"
     PUBLISHED = "published"
     FAILED = "failed"
 
@@ -435,7 +434,6 @@ class PipelineState(StrictSchema):
             PipelineStage.RENDERING,
             PipelineStage.AWAITING_APPROVAL,
             PipelineStage.APPROVED,
-            PipelineStage.OPTIMIZING,
             PipelineStage.PUBLISHED,
         } and not self.scouted_videos:
             raise ValueError(f"{self.current_stage.value} state requires scouted_videos")
@@ -445,7 +443,6 @@ class PipelineState(StrictSchema):
             PipelineStage.RENDERING,
             PipelineStage.AWAITING_APPROVAL,
             PipelineStage.APPROVED,
-            PipelineStage.OPTIMIZING,
             PipelineStage.PUBLISHED,
         } and self.active_brief is None:
             raise ValueError(f"{self.current_stage.value} state requires active_brief")
@@ -453,13 +450,11 @@ class PipelineState(StrictSchema):
         if self.current_stage in {
             PipelineStage.AWAITING_APPROVAL,
             PipelineStage.APPROVED,
-            PipelineStage.OPTIMIZING,
             PipelineStage.PUBLISHED,
         } and self.render_output is None:
             raise ValueError(f"{self.current_stage.value} state requires render_output")
 
         if self.current_stage in {
-            PipelineStage.OPTIMIZING,
             PipelineStage.PUBLISHED,
         } and self.approval_status != ApprovalDecision.APPROVED:
             raise ValueError(f"{self.current_stage.value} state requires approval_status=approved")

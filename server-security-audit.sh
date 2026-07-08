@@ -364,7 +364,6 @@ if have docker; then
   sock=/var/run/docker.sock
   if [ -S "$sock" ]; then
     sperm="$(stat -c '%a' "$sock" 2>/dev/null)"
-    [ "${sperm: -1}" != 0 ] && [ "${sperm: -1}" != 0 ] 2>/dev/null
     case "$sperm" in *[2367]) finding INFO "docker.sock perms $sperm — anyone in the docker group has root-equivalent access" ;; esac
   fi
   if docker ps >/dev/null 2>&1; then

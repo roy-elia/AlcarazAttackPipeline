@@ -198,9 +198,11 @@ async def optimize_node(state: PipelineState) -> dict:
             ),
             hashtags=["#tennis", "#alcaraz"],
         )
+        merged_metadata = {**state.optimized_metadata, state.target_platform: metadata}
         update = {
             "optimized_metadata": {
-                state.target_platform.value: metadata.model_dump(mode="json")
+                platform.value: item.model_dump(mode="json")
+                for platform, item in merged_metadata.items()
             },
             "current_stage": PipelineStage.AWAITING_APPROVAL.value,
             "logs": [
