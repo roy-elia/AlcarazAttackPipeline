@@ -8,6 +8,7 @@ within the configured render output directory, then streamed to the platform.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -16,7 +17,14 @@ import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import Settings, get_settings
-from models import OptimizedMetadata, Platform, RenderedAsset
+from models import (
+    OptimizedMetadata,
+    Platform,
+    RenderedAsset,
+    TikTokCreatorOptions,
+)
+from services.media_integrity import require_matching_sha256
+from services.url_security import validate_public_source_url
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
@@ -41,6 +49,12 @@ def _raise_for_retryable_status(response: httpx.Response) -> None:
             request=response.request,
             response=response,
         )
+
+
+def _utf16_code_unit_length(value: str) -> int:
+    """Count UTF-16 code units as required by TikTok's caption boundary."""
+
+    return len(value.encode("utf-16-le")) // 2
 
 
 class YouTubeShortsPublisher:
@@ -85,10 +99,16 @@ class YouTubeShortsPublisher:
             metadata=metadata,
             total_size=source_path.stat().st_size,
         )
+        await validate_public_source_url(
+            upload_url,
+            resolve_dns=self.settings.provider_upload_dns_validation_enabled,
+            allowed_host_suffixes=self.settings.youtube_upload_host_suffixes,
+        )
         video_id = await self._upload_video_chunks(
             source_path=source_path,
             upload_url=upload_url,
         )
+        await self._wait_for_youtube_processing(video_id)
         return f"https://youtube.com/shorts/{video_id}"
 
     def _ensure_shorts_marker(self, metadata: OptimizedMetadata) -> tuple[str, str]:
@@ -143,7 +163,7 @@ class YouTubeShortsPublisher:
                     "categoryId": "17",
                 },
                 "status": {
-                    "privacyStatus": "public",
+                    "privacyStatus": self.settings.youtube_privacy_status,
                     "selfDeclaredMadeForKids": False,
                 },
             },
@@ -169,21 +189,64 @@ class YouTubeShortsPublisher:
         with source_path.open("rb") as handle:
             start = 0
             while start < total_size:
+                await asyncio.to_thread(handle.seek, start)
                 chunk = await asyncio.to_thread(handle.read, chunk_size)
                 if not chunk:
                     break
                 end = start + len(chunk) - 1
-                response_payload = await self._put_youtube_chunk(
+                next_offset, response_payload = await self._put_youtube_chunk(
                     upload_url=upload_url,
                     chunk=chunk,
                     content_range=f"bytes {start}-{end}/{total_size}",
+                    end=end,
+                    total_size=total_size,
                 )
-                start = end + 1
+                if next_offset <= start or next_offset > total_size:
+                    raise RuntimeError("YouTube resumable session returned an invalid offset")
+                start = next_offset
 
         video_id = (response_payload or {}).get("id")
         if not video_id:
+            _offset, response_payload = await self._query_youtube_upload_status(
+                upload_url,
+                total_size,
+            )
+            video_id = (response_payload or {}).get("id")
+        if not video_id:
             raise ValueError("YouTube upload completed without returning a video id")
         return str(video_id)
+
+    async def _put_youtube_chunk(
+        self,
+        upload_url: str,
+        chunk: bytes,
+        content_range: str,
+        end: int,
+        total_size: int,
+    ) -> tuple[int, dict[str, Any]]:
+        """Upload one chunk, reconciling ambiguous responses before any replay."""
+
+        try:
+            response = await self._client.put(
+                upload_url,
+                content=chunk,
+                headers={
+                    "Authorization": f"Bearer {self._require_access_token()}",
+                    "Content-Type": "video/mp4",
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": content_range,
+                },
+            )
+        except (httpx.TimeoutException, httpx.TransportError):
+            return await self._query_youtube_upload_status(upload_url, total_size)
+
+        if response.status_code in RETRYABLE_HTTP_STATUS_CODES:
+            return await self._query_youtube_upload_status(upload_url, total_size)
+
+        if response.status_code == 308:
+            return self._youtube_next_offset(response, default=end + 1), {}
+        response.raise_for_status()
+        return total_size, response.json()
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),
@@ -191,28 +254,66 @@ class YouTubeShortsPublisher:
         stop=stop_after_attempt(3),
         reraise=True,
     )
-    async def _put_youtube_chunk(
+    async def _query_youtube_upload_status(
         self,
         upload_url: str,
-        chunk: bytes,
-        content_range: str,
-    ) -> dict[str, Any]:
-        """Upload one chunk to the YouTube resumable session."""
+        total_size: int,
+    ) -> tuple[int, dict[str, Any]]:
+        """Query persisted bytes in a resumable session without uploading content."""
 
         response = await self._client.put(
             upload_url,
-            content=chunk,
+            content=b"",
             headers={
-                "Content-Length": str(len(chunk)),
-                "Content-Range": content_range,
+                "Authorization": f"Bearer {self._require_access_token()}",
+                "Content-Length": "0",
+                "Content-Range": f"bytes */{total_size}",
             },
         )
         _raise_for_retryable_status(response)
-
         if response.status_code == 308:
-            return {}
+            return self._youtube_next_offset(response, default=0), {}
         response.raise_for_status()
-        return response.json()
+        return total_size, response.json()
+
+    async def _wait_for_youtube_processing(self, video_id: str) -> None:
+        """Wait until YouTube reports processing success or a terminal failure."""
+
+        deadline = time.monotonic() + self.settings.youtube_processing_timeout_seconds
+        while time.monotonic() < deadline:
+            response = await self._client.get(
+                f"{str(self.settings.youtube_api_base_url).rstrip('/')}/videos",
+                params={"part": "status,processingDetails", "id": video_id},
+                headers={"Authorization": f"Bearer {self._require_access_token()}"},
+            )
+            _raise_for_retryable_status(response)
+            response.raise_for_status()
+            payload = response.json()
+            items = payload.get("items") if isinstance(payload, dict) else None
+            if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+                raise ValueError("YouTube status response did not contain the uploaded video")
+            details = items[0].get("processingDetails")
+            status = (
+                str(details.get("processingStatus") or "").casefold()
+                if isinstance(details, dict)
+                else ""
+            )
+            if status == "succeeded":
+                return
+            if status in {"failed", "terminated"}:
+                raise RuntimeError(f"YouTube processing ended with status {status}")
+            await asyncio.sleep(self.settings.youtube_processing_poll_interval_seconds)
+        raise TimeoutError("YouTube video processing did not complete in time")
+
+    @staticmethod
+    def _youtube_next_offset(response: httpx.Response, *, default: int) -> int:
+        persisted_range = response.headers.get("Range", "")
+        if "-" not in persisted_range:
+            return default
+        try:
+            return int(persisted_range.rsplit("-", 1)[1]) + 1
+        except ValueError:
+            return default
 
     def _youtube_url(self, path: str) -> str:
         base_url = str(self.settings.youtube_upload_base_url).rstrip("/")
@@ -248,14 +349,20 @@ class TikTokPublisher:
         if self._owns_client:
             await self._client.aclose()
 
-    async def publish_video(self, video_path: str, metadata: OptimizedMetadata) -> str:
+    async def publish_video(
+        self,
+        video_path: str,
+        metadata: OptimizedMetadata,
+        *,
+        approved_creator_options: TikTokCreatorOptions | None = None,
+    ) -> str:
         """Publish a locally rendered video to TikTok via FILE_UPLOAD."""
 
         if metadata.platform != Platform.TIKTOK:
             raise ValueError("TikTokPublisher requires tiktok metadata")
 
         caption = self._build_caption(metadata)
-        if len(caption) > TIKTOK_CAPTION_LIMIT:
+        if _utf16_code_unit_length(caption) > TIKTOK_CAPTION_LIMIT:
             raise ValueError("TikTok caption exceeds the 2,200 character limit")
 
         if self.settings.use_mock_publisher:
@@ -267,68 +374,153 @@ class TikTokPublisher:
                 "live TikTok publishing is disabled; set TIKTOK_PUBLISH_ENABLED=true "
                 "once the FILE_UPLOAD flow is verified with real credentials"
             )
+        if approved_creator_options is None:
+            raise ValueError("live TikTok publishing requires approved creator options")
+
+        latest_creator_options = await self.fetch_creator_options()
+        if latest_creator_options != approved_creator_options:
+            raise ValueError(
+                "TikTok creator options changed after approval; review is required again"
+            )
 
         source_path = validate_local_video_source(video_path, self.settings)
         video_size = source_path.stat().st_size
         if video_size > TIKTOK_MAX_SINGLE_CHUNK_BYTES:
             raise ValueError("rendered video exceeds the TikTok single-chunk upload limit")
 
-        payload = await self._initialize_tiktok_upload(caption=caption, video_size=video_size)
+        payload = await self._initialize_tiktok_upload(
+            caption=caption,
+            video_size=video_size,
+            post_info=self._approved_post_info(latest_creator_options),
+        )
         data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         upload_url = data.get("upload_url")
         if not upload_url:
             raise ValueError("TikTok init response missing upload_url")
 
+        await validate_public_source_url(
+            str(upload_url),
+            resolve_dns=self.settings.provider_upload_dns_validation_enabled,
+            allowed_host_suffixes=self.settings.tiktok_upload_host_suffixes,
+        )
         await self._upload_tiktok_file(
             source_path,
             upload_url=str(upload_url),
             video_size=video_size,
         )
-        return self._parse_tiktok_publish_id(data)
+        publish_id = self._parse_tiktok_publish_id(data)
+        return await self._wait_for_tiktok_permalink(publish_id)
+
+    async def fetch_creator_options(self) -> TikTokCreatorOptions:
+        """Fetch current account permissions that must be shown before consent."""
+
+        if self.settings.use_mock_publisher:
+            return TikTokCreatorOptions(
+                creator_username="mock",
+                creator_nickname="Mock TikTok Account",
+                privacy_level_options=[
+                    "PUBLIC_TO_EVERYONE",
+                    "MUTUAL_FOLLOW_FRIENDS",
+                    "SELF_ONLY",
+                ],
+                comment_disabled=False,
+                duet_disabled=False,
+                stitch_disabled=False,
+                max_video_post_duration_sec=600,
+            )
+        payload = await self._fetch_tiktok_creator_info()
+        data = self._tiktok_data(payload, context="creator info")
+        return TikTokCreatorOptions.model_validate(data)
 
     def _build_caption(self, metadata: OptimizedMetadata) -> str:
         caption_parts = [metadata.caption, *metadata.hashtags]
         return " ".join(part for part in caption_parts if part).strip()
 
-    @retry(
-        retry=retry_if_exception(_is_retryable_exception),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        stop=stop_after_attempt(3),
-        reraise=True,
-    )
     async def _initialize_tiktok_upload(
         self,
         caption: str,
         video_size: int,
+        post_info: dict[str, Any],
     ) -> dict[str, Any]:
         """Initialize a TikTok publish request for a locally uploaded MP4."""
 
         token = self._require_access_token()
+        request_payload = {
+            "post_info": {"title": caption, **post_info},
+            "source_info": {
+                "source": "FILE_UPLOAD",
+                "video_size": video_size,
+                "chunk_size": video_size,
+                "total_chunk_count": 1,
+            },
+        }
+        response: httpx.Response | None = None
+        for attempt in range(3):
+            response = await self._client.post(
+                self._tiktok_url(self.settings.tiktok_publish_path),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=UTF-8",
+                },
+                json=request_payload,
+            )
+            if response.status_code != 429 or attempt == 2:
+                break
+            retry_after = response.headers.get("Retry-After", "1")
+            try:
+                delay = min(30.0, max(1.0, float(retry_after)))
+            except ValueError:
+                delay = float(2**attempt)
+            await asyncio.sleep(delay)
+        if response is None:
+            raise RuntimeError("TikTok upload initialization returned no response")
+        response.raise_for_status()
+        payload = response.json()
+        self._tiktok_data(payload, context="publish initialization")
+        return payload
+
+    @retry(
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=2, max=20),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def _fetch_tiktok_creator_info(self) -> dict[str, Any]:
+        token = self._require_access_token()
         response = await self._client.post(
-            self._tiktok_url(self.settings.tiktok_publish_path),
+            self._tiktok_url(self.settings.tiktok_creator_info_path),
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json; charset=UTF-8",
-            },
-            json={
-                "post_info": {
-                    "title": caption,
-                    "privacy_level": "PUBLIC_TO_EVERYONE",
-                    "disable_duet": False,
-                    "disable_comment": False,
-                    "disable_stitch": False,
-                },
-                "source_info": {
-                    "source": "FILE_UPLOAD",
-                    "video_size": video_size,
-                    "chunk_size": video_size,
-                    "total_chunk_count": 1,
-                },
             },
         )
         _raise_for_retryable_status(response)
         response.raise_for_status()
         return response.json()
+
+    def _approved_post_info(
+        self,
+        creator_options: TikTokCreatorOptions,
+    ) -> dict[str, Any]:
+        privacy_level = self.settings.tiktok_privacy_level
+        if privacy_level not in creator_options.privacy_level_options:
+            raise ValueError(
+                "configured TikTok privacy level is not available for this account"
+            )
+        return {
+            "privacy_level": privacy_level.value,
+            "disable_comment": (
+                creator_options.comment_disabled
+                or not self.settings.tiktok_allow_comment
+            ),
+            "disable_duet": (
+                creator_options.duet_disabled or not self.settings.tiktok_allow_duet
+            ),
+            "disable_stitch": (
+                creator_options.stitch_disabled
+                or not self.settings.tiktok_allow_stitch
+            ),
+        }
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),
@@ -359,15 +551,94 @@ class TikTokPublisher:
         response.raise_for_status()
 
     def _parse_tiktok_publish_id(self, data: dict[str, Any]) -> str:
-        permalink = data.get("share_url") or data.get("permalink")
-        if permalink:
-            return str(permalink)
-
         publish_id = data.get("publish_id") or data.get("publishId")
         if publish_id:
-            return f"https://www.tiktok.com/uploaded/{publish_id}"
+            return str(publish_id)
 
         raise ValueError("TikTok publish response missing publish_id")
+
+    async def _wait_for_tiktok_permalink(self, publish_id: str) -> str:
+        """Wait for processing/moderation and resolve the platform's real share URL."""
+
+        deadline = time.monotonic() + self.settings.tiktok_publish_status_timeout_seconds
+        while time.monotonic() < deadline:
+            payload = await self._fetch_tiktok_status(publish_id)
+            data = self._tiktok_data(payload, context="publish status")
+            status = str(data.get("status") or "").upper()
+            if status == "FAILED":
+                reason = str(data.get("fail_reason") or "unknown")[:120]
+                raise RuntimeError(f"TikTok publication failed: {reason}")
+
+            post_ids = data.get("publicaly_available_post_id")
+            if not isinstance(post_ids, list):
+                post_ids = data.get("publicly_available_post_id")
+            if isinstance(post_ids, list) and post_ids:
+                return await self._query_tiktok_share_url(str(post_ids[0]))
+
+            await asyncio.sleep(self.settings.tiktok_publish_poll_interval_seconds)
+
+        raise TimeoutError("TikTok publication did not become publicly available in time")
+
+    @retry(
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=2, max=20),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def _fetch_tiktok_status(self, publish_id: str) -> dict[str, Any]:
+        token = self._require_access_token()
+        response = await self._client.post(
+            self._tiktok_url(self.settings.tiktok_publish_status_path),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            json={"publish_id": publish_id},
+        )
+        _raise_for_retryable_status(response)
+        response.raise_for_status()
+        return response.json()
+
+    @retry(
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=1, max=10),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def _query_tiktok_share_url(self, post_id: str) -> str:
+        token = self._require_access_token()
+        response = await self._client.post(
+            self._tiktok_url(self.settings.tiktok_video_query_path),
+            params={"fields": "id,share_url"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            json={"filters": {"video_ids": [post_id]}},
+        )
+        _raise_for_retryable_status(response)
+        response.raise_for_status()
+        payload = response.json()
+        data = self._tiktok_data(payload, context="video query")
+        videos = data.get("videos") if isinstance(data, dict) else None
+        if not isinstance(videos, list) or not videos or not isinstance(videos[0], dict):
+            raise ValueError("TikTok video query returned no confirmed post")
+        share_url = videos[0].get("share_url")
+        if not isinstance(share_url, str) or not share_url.startswith("https://"):
+            raise ValueError("TikTok video query returned no valid share URL")
+        return share_url
+
+    @staticmethod
+    def _tiktok_data(payload: dict[str, Any], *, context: str) -> dict[str, Any]:
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict):
+            code = str(error.get("code") or "ok")
+            if code.casefold() != "ok":
+                raise RuntimeError(f"TikTok {context} failed with code {code[:80]}")
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise ValueError(f"TikTok {context} response did not contain data")
+        return data
 
     def _tiktok_url(self, path: str) -> str:
         base_url = str(self.settings.tiktok_api_base_url).rstrip("/")
@@ -408,6 +679,8 @@ class PublishingService:
         asset: RenderedAsset,
         metadata: OptimizedMetadata,
         platforms: list[Platform],
+        *,
+        tiktok_creator_options: TikTokCreatorOptions | None = None,
     ) -> dict[Platform, str]:
         """Publish one locally rendered asset concurrently to the requested platforms."""
 
@@ -420,7 +693,8 @@ class PublishingService:
 
         video_path = asset.output_path
         if not self.settings.use_mock_publisher:
-            validate_local_video_source(video_path, self.settings)
+            source_path = validate_local_video_source(video_path, self.settings)
+            require_matching_sha256(source_path, asset.content_sha256)
 
         unique_platforms = list(dict.fromkeys(platforms))
         tasks = [
@@ -428,6 +702,7 @@ class PublishingService:
                 platform=platform,
                 video_path=video_path,
                 metadata=metadata,
+                tiktok_creator_options=tiktok_creator_options,
             )
             for platform in unique_platforms
         ]
@@ -439,6 +714,7 @@ class PublishingService:
         platform: Platform,
         video_path: str,
         metadata: OptimizedMetadata,
+        tiktok_creator_options: TikTokCreatorOptions | None,
     ) -> tuple[Platform, str]:
         platform_metadata = metadata.model_copy(update={"platform": platform})
 
@@ -454,7 +730,11 @@ class PublishingService:
                 settings=self.settings,
                 client=self._client,
             )
-            return platform, await publisher.publish_video(video_path, platform_metadata)
+            return platform, await publisher.publish_video(
+                video_path,
+                platform_metadata,
+                approved_creator_options=tiktok_creator_options,
+            )
 
         raise ValueError(f"unsupported publishing platform: {platform}")
 
@@ -467,7 +747,10 @@ def validate_local_video_source(output_path: str, settings: Settings) -> Path:
     at an outside file resolves to a path outside the root and is refused.
     """
 
-    root = settings.render_output_dir.resolve()
+    raw_root = settings.render_output_dir.expanduser()
+    if raw_root.is_symlink():
+        raise ValueError("render output directory must not be a symlink")
+    root = raw_root.resolve()
     resolved = Path(output_path).resolve()
 
     if not resolved.is_relative_to(root):

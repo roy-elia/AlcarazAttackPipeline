@@ -24,14 +24,7 @@ def _brief() -> CreativeBrief:
     return CreativeBrief(
         source=source,
         hook_text="Alcaraz return winner",
-        clips=[
-            VideoEditClip(
-                start_time=float(index * 2),
-                end_time=float((index + 1) * 2),
-                overlay_text=f"Beat {index + 1}",
-            )
-            for index in range(15)
-        ],
+        clips=[VideoEditClip(start_time=0, end_time=30, overlay_text=None)],
         fact_checks=[],
     )
 
@@ -45,7 +38,19 @@ async def test_mock_renderer_writes_validatable_file(tmp_path) -> None:
 
     assert asset.error_message is None
     assert asset.output_path is not None
+    assert asset.content_sha256 is not None
     # The mock output must survive the same validation live approval/publishing use.
     resolved = validate_local_video_source(asset.output_path, settings)
     assert resolved.exists()
     assert resolved.stat().st_size > 0
+
+
+def test_render_props_do_not_include_watermark_handle(tmp_path) -> None:
+    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    renderer = VideoRenderService(settings=settings)
+
+    props = renderer._map_brief_to_props(_brief(), "source.mp4")
+
+    assert props["sourceSrc"] == "source.mp4"
+    assert props["hookText"] == ""
+    assert "handle" not in props

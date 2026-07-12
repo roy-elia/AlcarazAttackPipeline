@@ -1,0 +1,130 @@
+"""Route-aware dependency checks that run before any paid discovery request."""
+
+from __future__ import annotations
+
+import shutil
+
+import httpx
+
+from config import Settings, get_settings
+from models import PipelineState, Platform
+from services.rights_ledger import RightsLedger
+
+
+class PreflightService:
+    """Validate only the services selected by the current mock/live route."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self._client = client or httpx.AsyncClient(timeout=5.0)
+        self._owns_client = client is None
+
+    async def __aenter__(self) -> "PreflightService":
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def validate(self, state: PipelineState) -> list[str]:
+        """Fail before discovery when a selected live dependency is unavailable."""
+
+        if state.source_platform == state.destination_platform:
+            raise ValueError("source and destination platforms must be different")
+
+        checks: list[str] = []
+        if not self.settings.use_mock_scraper:
+            if not self.settings.scraper_api_key:
+                raise ValueError("live discovery requires SCRAPER_API_KEY")
+            checks.append("live scraper credentials present")
+
+        if not self.settings.use_mock_strategist or not self.settings.use_mock_optimizer:
+            await self._validate_llm()
+            checks.append(f"{self.settings.llm_provider} text model available")
+
+        if not self.settings.use_mock_renderer:
+            self._validate_local_renderer()
+            checks.append("local media and Remotion executables available")
+            if self.settings.source_vision_enabled:
+                await self._validate_ollama_model(self.settings.source_vision_model)
+                checks.append("local tennis vision model available")
+
+        if not self.settings.use_mock_telegram:
+            if not self.settings.telegram_bot_token or not self.settings.telegram_chat_id:
+                raise ValueError("live approval requires Telegram bot token and chat id")
+            if not self.settings.telegram_allowed_user_ids:
+                raise ValueError("live approval requires an allowed Telegram reviewer")
+            checks.append("Telegram approval configuration present")
+
+        if not self.settings.use_mock_publisher:
+            self._validate_publisher(state)
+            checks.append(f"live {state.destination_platform.value} publishing configured")
+
+        return checks or ["all selected services are mocked"]
+
+    async def _validate_llm(self) -> None:
+        if self.settings.llm_provider == "openai":
+            if not self.settings.openai_api_key:
+                raise ValueError("live OpenAI text generation requires OPENAI_API_KEY")
+            return
+        await self._validate_ollama_model(self.settings.ollama_model)
+
+    async def _validate_ollama_model(self, model_name: str) -> None:
+        url = f"{str(self.settings.ollama_base_url).rstrip('/')}/api/tags"
+        try:
+            response = await self._client.get(url)
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ValueError("local Ollama server is unavailable") from exc
+        models = payload.get("models") if isinstance(payload, dict) else None
+        available = {
+            str(item.get("name") or item.get("model"))
+            for item in models or []
+            if isinstance(item, dict)
+        }
+        if model_name not in available:
+            raise ValueError(f"required local Ollama model is not installed: {model_name}")
+
+    def _validate_local_renderer(self) -> None:
+        for executable in (
+            self.settings.remotion_node_bin,
+            self.settings.ffmpeg_bin,
+            self.settings.ffprobe_bin,
+        ):
+            if shutil.which(executable) is None:
+                raise ValueError(f"required local executable is unavailable: {executable}")
+        project_dir = self.settings.remotion_project_dir.resolve()
+        required_paths = (
+            project_dir / "package.json",
+            project_dir / "scripts" / "renderEdit.mjs",
+            project_dir / "src" / "index.ts",
+        )
+        if any(not path.is_file() for path in required_paths):
+            raise ValueError("Remotion project files are incomplete")
+
+    def _validate_publisher(self, state: PipelineState) -> None:
+        if not self.settings.source_rights_confirmed:
+            raise ValueError("live publishing requires SOURCE_RIGHTS_CONFIRMED=true")
+        if not RightsLedger(self.settings.rights_ledger_path).has_any_active_route_grant(
+            source_platform=state.source_platform,
+            destination_platform=state.destination_platform,
+        ):
+            raise ValueError(
+                "live publishing requires an active permission record for this route"
+            )
+        platform = state.destination_platform
+        if platform == Platform.YOUTUBE_SHORTS:
+            if not self.settings.youtube_access_token:
+                raise ValueError("live YouTube publishing requires YOUTUBE_ACCESS_TOKEN")
+            return
+        if not self.settings.tiktok_publish_enabled:
+            raise ValueError("live TikTok publishing requires TIKTOK_PUBLISH_ENABLED=true")
+        if not self.settings.tiktok_post_options_confirmed:
+            raise ValueError("live TikTok publishing requires explicit post-option confirmation")
+        if not self.settings.tiktok_access_token:
+            raise ValueError("live TikTok publishing requires TIKTOK_ACCESS_TOKEN")

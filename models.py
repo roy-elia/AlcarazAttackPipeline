@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -63,6 +65,20 @@ class Platform(str, Enum):
     TIKTOK = "tiktok"
 
 
+class PipelineRoute(str, Enum):
+    """Supported cross-platform repurposing directions."""
+
+    YOUTUBE_TO_TIKTOK = "youtube_to_tiktok"
+    TIKTOK_TO_YOUTUBE = "tiktok_to_youtube"
+
+
+class DiscoveryMode(str, Enum):
+    """How the Scout obtains candidates from the selected source platform."""
+
+    PROFILES = "profiles"
+    SEARCH = "search"
+
+
 class ScrapingProvider(str, Enum):
     """Supported cloud scraping providers."""
 
@@ -86,6 +102,15 @@ class ApprovalDecision(str, Enum):
     REJECTED = "rejected"
 
 
+class TikTokPrivacyLevel(str, Enum):
+    """Privacy options returned by TikTok creator-info responses."""
+
+    PUBLIC_TO_EVERYONE = "PUBLIC_TO_EVERYONE"
+    MUTUAL_FOLLOW_FRIENDS = "MUTUAL_FOLLOW_FRIENDS"
+    FOLLOWER_OF_CREATOR = "FOLLOWER_OF_CREATOR"
+    SELF_ONLY = "SELF_ONLY"
+
+
 class FactVerificationStatus(str, Enum):
     """Verification status for a factual claim extracted from transcript text."""
 
@@ -101,6 +126,7 @@ class FactCheckItem(StrictSchema):
     claim: str = Field(
         ...,
         min_length=1,
+        max_length=2_000,
         description="The statement extracted from the source video transcript.",
     )
     status: FactVerificationStatus = Field(
@@ -131,6 +157,197 @@ class FactCheckItem(StrictSchema):
         return self
 
 
+class SourceVisualAssessment(StrictSchema):
+    """Local vision-model assessment of sampled source-video frames."""
+
+    content_type: Literal[
+        "live_match",
+        "practice",
+        "reaction",
+        "behind_the_scenes",
+        "interview",
+        "talking_head",
+        "slideshow",
+        "graphics",
+        "unknown",
+    ] = Field(
+        ...,
+        description="Dominant visual content type found in the sampled frames.",
+    )
+    tennis_court_visible: bool = Field(
+        ...,
+        description="Whether a tennis court is clearly visible.",
+    )
+    active_point_visible: bool = Field(
+        ...,
+        description="Whether sampled frames show active competitive tennis play.",
+    )
+    multiple_players_visible: bool = Field(
+        ...,
+        description="Whether both sides of a point are represented in the footage.",
+    )
+    scoreboard_or_match_context_visible: bool = Field(
+        ...,
+        description="Whether the footage provides visible match or tournament context.",
+    )
+    large_obstructive_text: bool = Field(
+        ...,
+        description="Whether large text or graphics materially obstruct the tennis action.",
+    )
+    ranking_or_list_format: bool = Field(
+        ...,
+        description="Whether the source is already edited as a ranking, countdown, or list.",
+    )
+    persistent_decorative_text: bool = Field(
+        ...,
+        description="Whether decorative titles or labels remain visible across several frames.",
+    )
+    foreign_watermark_visible: bool = Field(
+        ...,
+        description="Whether another social platform or creator watermark is visible.",
+    )
+    video_quality_score: int = Field(
+        ...,
+        ge=0,
+        le=10,
+        description="Perceived sharpness and watchability score from zero to ten.",
+    )
+    action_score: int = Field(
+        ...,
+        ge=0,
+        le=10,
+        description="Visible tennis action intensity score from zero to ten.",
+    )
+    vertical_fit_score: int = Field(
+        ...,
+        ge=0,
+        le=10,
+        description="Ability to frame the action safely in a vertical canvas.",
+    )
+    viral_moment_score: int = Field(
+        ...,
+        ge=0,
+        le=10,
+        description="Estimated strength of the moment as a complete short-form story.",
+    )
+    summary: str = Field(
+        ...,
+        min_length=1,
+        max_length=500,
+        description="Brief grounded description of what is visible in the sampled frames.",
+    )
+
+
+class SourceMediaAnalysis(StrictSchema):
+    """Deterministic local probe and optional vision analysis of one source."""
+
+    duration_seconds: float = Field(
+        ...,
+        gt=0,
+        description="Duration reported by ffprobe in seconds.",
+    )
+    width: int = Field(..., gt=0, description="Display width of the source video.")
+    height: int = Field(..., gt=0, description="Display height of the source video.")
+    fps: float = Field(..., gt=0, description="Average video frame rate.")
+    bitrate_bps: int = Field(
+        default=0,
+        ge=0,
+        description="Container or video-stream bitrate in bits per second.",
+    )
+    has_audio: bool = Field(
+        ...,
+        description="Whether the source contains an audio stream.",
+    )
+    mean_audio_db: float | None = Field(
+        default=None,
+        description="Mean audio level reported by FFmpeg, when measurable.",
+    )
+    mean_motion_score: float = Field(
+        ...,
+        ge=0,
+        description="Mean sampled frame-difference score.",
+    )
+    peak_motion_score: float = Field(
+        ...,
+        ge=0,
+        description="Peak sampled frame-difference score.",
+    )
+    scene_change_count: int = Field(
+        default=0,
+        ge=0,
+        description="Approximate count of large visual transitions in sampled frames.",
+    )
+    black_frame_ratio: float = Field(
+        default=0.0,
+        ge=0,
+        le=1,
+        description="Share of the source duration detected as fully black frames.",
+    )
+    blur_score: float | None = Field(
+        default=None,
+        ge=0,
+        description="Mean blur value reported by FFmpeg, when available.",
+    )
+    recommended_start_time: float = Field(
+        ...,
+        ge=0,
+        description="Start of the strongest contiguous render window.",
+    )
+    recommended_end_time: float = Field(
+        ...,
+        gt=0,
+        description="End of the strongest contiguous render window.",
+    )
+    technical_quality_score: float = Field(
+        ...,
+        ge=0,
+        le=100,
+        description="Deterministic technical quality score from zero to one hundred.",
+    )
+    visual_assessment: SourceVisualAssessment | None = Field(
+        default=None,
+        description="Optional assessment produced by a local Ollama vision model.",
+    )
+
+    @computed_field(return_type=float)
+    @property
+    def quality_score(self) -> float:
+        """Combine technical quality with semantic tennis-action quality."""
+
+        if self.visual_assessment is None:
+            return round(self.technical_quality_score, 2)
+
+        assessment = self.visual_assessment
+        semantic_score = (
+            (assessment.video_quality_score * 2.0)
+            + (assessment.action_score * 4.0)
+            + assessment.vertical_fit_score
+            + (assessment.viral_moment_score * 3.0)
+        )
+        if assessment.content_type in {"talking_head", "slideshow", "graphics"}:
+            semantic_score -= 30
+        if assessment.large_obstructive_text:
+            semantic_score -= 10
+        if assessment.ranking_or_list_format:
+            semantic_score -= 30
+        if assessment.persistent_decorative_text:
+            semantic_score -= 20
+        if not assessment.active_point_visible:
+            semantic_score -= 20
+        semantic_score = min(100.0, max(0.0, semantic_score))
+        return round((self.technical_quality_score * 0.4) + (semantic_score * 0.6), 2)
+
+    @model_validator(mode="after")
+    def validate_recommended_window(self) -> "SourceMediaAnalysis":
+        """Keep the recommended range inside the probed source duration."""
+
+        if self.recommended_end_time <= self.recommended_start_time:
+            raise ValueError("recommended_end_time must be greater than recommended_start_time")
+        if self.recommended_end_time > self.duration_seconds + 0.1:
+            raise ValueError("recommended render window exceeds source duration")
+        return self
+
+
 class SourceVideoAsset(StrictSchema):
     """Scout handoff describing one un-watermarked source video asset."""
 
@@ -141,16 +358,41 @@ class SourceVideoAsset(StrictSchema):
     origin_account: str = Field(
         ...,
         min_length=1,
+        max_length=200,
         description="The AEP username or account identifier that posted the source video.",
     )
     video_url: HttpUrl = Field(
         ...,
-        description="Direct link to the un-watermarked source media file.",
+        description="Source page or direct media URL returned by the discovery provider.",
+    )
+    source_id: str | None = Field(
+        default=None,
+        max_length=300,
+        description="Stable platform video identifier used for caching and deduplication.",
+    )
+    published_at: datetime | None = Field(
+        default=None,
+        description="Original platform publication timestamp when available.",
+    )
+    duration_seconds: float | None = Field(
+        default=None,
+        ge=0,
+        description="Source video duration in seconds when the scraper reports it.",
     )
     view_count: int = Field(
         ...,
         ge=0,
         description="Total view count reported by the scraping provider.",
+    )
+    like_count: int = Field(
+        default=0,
+        ge=0,
+        description="Total like count reported by the scraping provider.",
+    )
+    share_count: int = Field(
+        default=0,
+        ge=0,
+        description="Total share count reported by the scraping provider.",
     )
     comment_count: int = Field(
         ...,
@@ -165,12 +407,28 @@ class SourceVideoAsset(StrictSchema):
     audio_id: str = Field(
         ...,
         min_length=1,
+        max_length=500,
         description="Source platform audio or sound identifier.",
     )
     raw_transcript: str = Field(
         ...,
         min_length=1,
+        max_length=10_000,
         description="Transcript text returned by the scraping provider.",
+    )
+    source_width: int | None = Field(
+        default=None,
+        gt=0,
+        description="Source width reported by discovery before local probing.",
+    )
+    source_height: int | None = Field(
+        default=None,
+        gt=0,
+        description="Source height reported by discovery before local probing.",
+    )
+    media_analysis: SourceMediaAnalysis | None = Field(
+        default=None,
+        description="Local technical and semantic quality assessment for this source.",
     )
 
     @computed_field(return_type=int)
@@ -179,6 +437,21 @@ class SourceVideoAsset(StrictSchema):
         """Views + comments * 5 + saves * 10."""
 
         return self.view_count + (self.comment_count * 5) + (self.save_count * 10)
+
+    @computed_field(return_type=float)
+    @property
+    def weighted_engagement_rate(self) -> float:
+        """Return a view-normalized interaction rate for cross-account ranking."""
+
+        if self.view_count <= 0:
+            return 0.0
+        weighted_interactions = (
+            self.like_count
+            + (self.comment_count * 4)
+            + (self.share_count * 6)
+            + (self.save_count * 8)
+        )
+        return round(weighted_interactions / self.view_count, 6)
 
 
 class VideoEditClip(StrictSchema):
@@ -196,6 +469,7 @@ class VideoEditClip(StrictSchema):
     )
     overlay_text: str | None = Field(
         default=None,
+        max_length=120,
         description="Optional burned-in text to display during this clip.",
     )
 
@@ -231,6 +505,7 @@ class CreativeBrief(StrictSchema):
     hook_text: str = Field(
         ...,
         min_length=1,
+        max_length=100,
         description="The front-loaded hook text promised in the first three seconds.",
     )
     clips: list[VideoEditClip] = Field(
@@ -240,6 +515,7 @@ class CreativeBrief(StrictSchema):
     )
     fact_checks: list[FactCheckItem] = Field(
         default_factory=list,
+        max_length=20,
         description="Verification records for transcript-derived factual claims.",
     )
 
@@ -260,40 +536,23 @@ class CreativeBrief(StrictSchema):
 
     @model_validator(mode="after")
     def validate_visual_pacing_frequency(self) -> "CreativeBrief":
-        """Enforce 1.5-2.0 second visual pacing intervals between edit events."""
+        """Preserve complete points while preventing unusably short cuts or text spam."""
 
-        sorted_clips = sorted(self.clips, key=lambda clip: clip.start_time)
-        previous_event_time = 0.0
+        if len(self.clips) > 12:
+            raise ValueError("CreativeBrief cannot contain more than 12 source clips")
 
-        for clip in sorted_clips:
-            clip_gap = clip.start_time - previous_event_time
-            if clip_gap < 0:
-                raise ValueError("clips must not overlap or move backward in time")
-            if clip_gap and not (MIN_PACING_SECONDS <= clip_gap <= MAX_PACING_SECONDS):
-                raise ValueError(
-                    "gap between sequential clips must stay within the "
-                    f"{MIN_PACING_SECONDS}-{MAX_PACING_SECONDS} second cadence"
-                )
+        for clip in self.clips:
+            if clip.duration_seconds < 0.75:
+                raise ValueError("each source clip must be at least 0.75 seconds long")
+            if (
+                self.source.duration_seconds is not None
+                and clip.end_time > self.source.duration_seconds + 0.1
+            ):
+                raise ValueError("clip end_time exceeds the known source duration")
 
-            if not (MIN_PACING_SECONDS <= clip.duration_seconds <= MAX_PACING_SECONDS):
-                raise ValueError(
-                    "each clip duration must stay within the "
-                    f"{MIN_PACING_SECONDS}-{MAX_PACING_SECONDS} second visual cadence"
-                )
-
-            previous_event_time = clip.end_time
-
-        overlay_times = [
-            clip.start_time for clip in sorted_clips if clip.overlay_text is not None
-        ]
-        for previous_overlay, current_overlay in zip(overlay_times, overlay_times[1:]):
-            overlay_gap = current_overlay - previous_overlay
-            if not (MIN_PACING_SECONDS <= overlay_gap <= MAX_PACING_SECONDS):
-                raise ValueError(
-                    "gap between sequential text overlays must stay within the "
-                    f"{MIN_PACING_SECONDS}-{MAX_PACING_SECONDS} second cadence"
-                )
-
+        overlay_count = sum(clip.overlay_text is not None for clip in self.clips)
+        if overlay_count > 4:
+            raise ValueError("CreativeBrief cannot contain more than 4 text overlays")
         return self
 
     @field_validator("fact_checks")
@@ -323,6 +582,7 @@ class RenderedAsset(StrictSchema):
     render_id: str = Field(
         ...,
         min_length=1,
+        max_length=300,
         description="Provider render job identifier.",
     )
     cdn_url: HttpUrl | None = Field(
@@ -333,8 +593,29 @@ class RenderedAsset(StrictSchema):
         default=None,
         description="Absolute local filesystem path to the rendered MP4 for self-hosted renders.",
     )
+    content_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[a-f0-9]{64}$",
+        description="SHA-256 digest binding human approval to the published bytes.",
+    )
+    duration_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="Probed duration of the rendered MP4.",
+    )
+    width: int | None = Field(
+        default=None,
+        gt=0,
+        description="Probed rendered-video width.",
+    )
+    height: int | None = Field(
+        default=None,
+        gt=0,
+        description="Probed rendered-video height.",
+    )
     error_message: str | None = Field(
         default=None,
+        max_length=1_000,
         description="Provider error details when rendering fails.",
     )
 
@@ -360,7 +641,7 @@ class OptimizedMetadata(StrictSchema):
     )
     hashtags: list[str] = Field(
         default_factory=list,
-        max_length=12,
+        max_length=8,
         description="Platform-specific hashtag payload.",
     )
 
@@ -371,6 +652,34 @@ class OptimizedMetadata(StrictSchema):
 
         if any(not hashtag.strip() for hashtag in value):
             raise ValueError("hashtags cannot contain blank entries")
+        if any(len(hashtag) > 50 for hashtag in value):
+            raise ValueError("hashtags cannot exceed 50 characters")
+        return value
+
+
+class TikTokCreatorOptions(StrictSchema):
+    """Latest TikTok account permissions displayed during human approval."""
+
+    creator_username: str = Field(..., min_length=1, max_length=100)
+    creator_nickname: str = Field(..., min_length=1, max_length=200)
+    privacy_level_options: list[TikTokPrivacyLevel] = Field(
+        ...,
+        min_length=1,
+        max_length=4,
+    )
+    comment_disabled: bool
+    duet_disabled: bool
+    stitch_disabled: bool
+    max_video_post_duration_sec: int = Field(..., gt=0)
+
+    @field_validator("privacy_level_options")
+    @classmethod
+    def privacy_options_must_be_unique(
+        cls,
+        value: list[TikTokPrivacyLevel],
+    ) -> list[TikTokPrivacyLevel]:
+        if len(set(value)) != len(value):
+            raise ValueError("TikTok privacy options must be unique")
         return value
 
 
@@ -381,17 +690,28 @@ class PipelineState(StrictSchema):
         default=PipelineStage.DISCOVERY,
         description="Current stage of the LangGraph execution flow.",
     )
-    target_platform: Platform = Field(
+    source_platform: Platform = Field(
+        default=Platform.YOUTUBE_SHORTS,
+        description="Platform where the Scout agent discovers source videos.",
+    )
+    discovery_mode: DiscoveryMode = Field(
+        default=DiscoveryMode.PROFILES,
+        description="Whether target_accounts are profile identifiers or tennis search queries.",
+    )
+    destination_platform: Platform = Field(
         ...,
-        description="Primary publishing platform for this pipeline run.",
+        validation_alias=AliasChoices("destination_platform", "target_platform"),
+        description="Platform where the approved video will be published.",
     )
     target_accounts: list[str] = Field(
         ...,
         min_length=1,
-        description="AEP usernames or account identifiers to scrape.",
+        max_length=25,
+        description="Profile identifiers or bounded tennis search queries used by Scout.",
     )
     scouted_videos: list[SourceVideoAsset] = Field(
         default_factory=list,
+        max_length=50,
         description="Source assets selected by the Scout agent.",
     )
     active_brief: CreativeBrief | None = Field(
@@ -408,23 +728,38 @@ class PipelineState(StrictSchema):
     )
     published_urls: dict[Platform, HttpUrl] = Field(
         default_factory=dict,
+        max_length=2,
         description="Published URLs keyed by platform after successful upload.",
     )
     optimized_metadata: dict[Platform, OptimizedMetadata] = Field(
         default_factory=dict,
+        max_length=2,
         description="SEO metadata generated by the optimizer, keyed by platform.",
+    )
+    tiktok_creator_options: TikTokCreatorOptions | None = Field(
+        default=None,
+        description="Latest TikTok account permissions shown at the approval gate.",
     )
     logs: list[str] = Field(
         default_factory=list,
+        max_length=500,
         description="Human-readable execution notes accumulated by graph nodes.",
     )
+
+    @property
+    def target_platform(self) -> Platform:
+        """Backward-compatible alias for the publishing destination platform."""
+
+        return self.destination_platform
 
     @field_validator("target_accounts")
     @classmethod
     def target_accounts_must_be_unique(cls, value: list[str]) -> list[str]:
         """Avoid duplicate Scout requests for the same source account."""
 
-        normalized_accounts = [account.lower() for account in value]
+        if any(len(account) > 200 for account in value):
+            raise ValueError("target account identifiers cannot exceed 200 characters")
+        normalized_accounts = [account.casefold() for account in value]
         if len(set(normalized_accounts)) != len(normalized_accounts):
             raise ValueError("target_accounts must be unique")
         return value
@@ -432,6 +767,13 @@ class PipelineState(StrictSchema):
     @model_validator(mode="after")
     def validate_stage_requirements(self) -> "PipelineState":
         """Ensure graph state does not advance without required handoffs."""
+
+        if self.source_platform == self.destination_platform:
+            raise ValueError("source and destination platforms must be different")
+        if self.discovery_mode == DiscoveryMode.SEARCH and self.source_platform != Platform.TIKTOK:
+            raise ValueError("search discovery is currently supported only for TikTok")
+        if any(len(log) > 2_000 for log in self.logs):
+            raise ValueError("pipeline log entries cannot exceed 2,000 characters")
 
         if self.current_stage in {
             PipelineStage.SCOUTED,
@@ -470,5 +812,19 @@ class PipelineState(StrictSchema):
             PipelineStage.PUBLISHED,
         } and not self.optimized_metadata:
             raise ValueError(f"{self.current_stage.value} state requires optimized_metadata")
+
+        if (
+            self.current_stage
+            in {
+                PipelineStage.AWAITING_APPROVAL,
+                PipelineStage.APPROVED,
+                PipelineStage.PUBLISHED,
+            }
+            and self.destination_platform == Platform.TIKTOK
+            and self.tiktok_creator_options is None
+        ):
+            raise ValueError(
+                f"{self.current_stage.value} TikTok state requires creator options"
+            )
 
         return self

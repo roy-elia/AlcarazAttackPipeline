@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from config import Settings
-from models import OptimizedMetadata, Platform
+from models import OptimizedMetadata, Platform, TikTokCreatorOptions
 from services.publisher import TikTokPublisher, YouTubeShortsPublisher
 
 
@@ -23,11 +23,28 @@ def _live_settings(tmp_path, **overrides) -> Settings:
         mock_mode=False,
         mock_telegram=False,
         telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts={"example_creator_e"},
+        provider_upload_dns_validation_enabled=False,
+        youtube_upload_host_suffixes={"example"},
+        tiktok_upload_host_suffixes={"example"},
         render_output_dir=tmp_path,
         _env_file=None,
     )
     base.update(overrides)
     return Settings(**base)
+
+
+def _creator_options() -> TikTokCreatorOptions:
+    return TikTokCreatorOptions(
+        creator_username="creator",
+        creator_nickname="Creator",
+        privacy_level_options=["PUBLIC_TO_EVERYONE", "SELF_ONLY"],
+        comment_disabled=False,
+        duet_disabled=False,
+        stitch_disabled=False,
+        max_video_post_duration_sec=600,
+    )
 
 
 @pytest.mark.asyncio
@@ -45,12 +62,15 @@ async def test_youtube_uploads_local_file_in_chunks(tmp_path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path.endswith("/videos"):
             assert request.headers["X-Upload-Content-Length"] == "600000"
+            assert json.loads(request.content)["status"]["privacyStatus"] == "private"
             return httpx.Response(
                 200,
                 headers={"Location": "https://upload.example/session"},
                 json={},
             )
         if request.method == "PUT":
+            assert request.headers["Authorization"] == "Bearer tok"
+            assert request.headers["Content-Type"] == "video/mp4"
             content_range = request.headers["Content-Range"]
             puts.append((content_range, len(request.content)))
             total = int(content_range.split("/")[1])
@@ -58,6 +78,12 @@ async def test_youtube_uploads_local_file_in_chunks(tmp_path) -> None:
             if end + 1 >= total:
                 return httpx.Response(200, json={"id": "vid-xyz"})
             return httpx.Response(308)
+        if request.method == "GET" and request.url.path.endswith("/videos"):
+            assert request.headers["Authorization"] == "Bearer tok"
+            return httpx.Response(
+                200,
+                json={"items": [{"processingDetails": {"processingStatus": "succeeded"}}]},
+            )
         return httpx.Response(404)
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -87,12 +113,20 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
         tmp_path,
         tiktok_access_token="tok",
         tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_client_audited=True,
+        tiktok_privacy_level="PUBLIC_TO_EVERYONE",
+        tiktok_allow_comment=True,
+        tiktok_allow_duet=True,
+        tiktok_allow_stitch=True,
     )
 
     init_bodies: list[dict] = []
     put_requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "creator_info/query" in request.url.path:
+            return httpx.Response(200, json={"data": _creator_options().model_dump(mode="json")})
         if request.method == "POST" and "publish/video/init" in request.url.path:
             init_bodies.append(json.loads(request.content))
             return httpx.Response(
@@ -107,6 +141,30 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
         if request.method == "PUT":
             put_requests.append(request)
             return httpx.Response(201)
+        if request.method == "POST" and "publish/status/fetch" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "PUBLISH_COMPLETE",
+                        "publicaly_available_post_id": ["post-1"],
+                    }
+                },
+            )
+        if request.method == "POST" and "video/query" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "videos": [
+                            {
+                                "id": "post-1",
+                                "share_url": "https://www.tiktok.com/@creator/video/post-1",
+                            }
+                        ]
+                    }
+                },
+            )
         return httpx.Response(404)
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -118,11 +176,20 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
     )
     publisher = TikTokPublisher(settings=settings, client=client)
 
-    url = await publisher.publish_video(str(video), metadata)
+    url = await publisher.publish_video(
+        str(video),
+        metadata,
+        approved_creator_options=_creator_options(),
+    )
     await publisher.aclose()
 
-    assert url == "https://www.tiktok.com/uploaded/pub-1"
+    assert url == "https://www.tiktok.com/@creator/video/post-1"
     source_info = init_bodies[0]["source_info"]
+    post_info = init_bodies[0]["post_info"]
+    assert post_info["privacy_level"] == "PUBLIC_TO_EVERYONE"
+    assert post_info["disable_comment"] is False
+    assert post_info["disable_duet"] is False
+    assert post_info["disable_stitch"] is False
     assert source_info["source"] == "FILE_UPLOAD"
     assert source_info["video_size"] == 10_000
     assert source_info["total_chunk_count"] == 1
@@ -149,3 +216,33 @@ async def test_tiktok_publish_disabled_fails_fast(tmp_path) -> None:
         await publisher.publish_video(str(video), metadata)
 
     await publisher.aclose()
+
+
+def test_tiktok_rejects_privacy_not_offered_by_creator(tmp_path) -> None:
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_client_audited=True,
+        tiktok_privacy_level="PUBLIC_TO_EVERYONE",
+    )
+    publisher = object.__new__(TikTokPublisher)
+    publisher.settings = settings
+    private_only = _creator_options().model_copy(
+        update={"privacy_level_options": ["SELF_ONLY"]}
+    )
+
+    with pytest.raises(ValueError, match="privacy level"):
+        publisher._approved_post_info(private_only)
+
+
+def test_tiktok_http_200_error_payload_fails_closed() -> None:
+    with pytest.raises(RuntimeError, match="scope_not_authorized"):
+        TikTokPublisher._tiktok_data(
+            {
+                "data": {},
+                "error": {"code": "scope_not_authorized"},
+            },
+            context="creator info",
+        )

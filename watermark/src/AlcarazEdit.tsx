@@ -9,30 +9,27 @@ import {
   staticFile,
   useCurrentFrame,
 } from "remotion";
-import { loadFont } from "@remotion/google-fonts/Anton";
-import { AlcarazAttackTextMark } from "./AlcarazAttackTextMark";
 
 /**
  * AlcarazEdit — the pipeline's real renderer.
  *
- * The Creative Strategist produces a list of source-relative clip ranges
- * ([start,end] seconds within the scraped source video, 1.5-2.0s each,
- * 30-45s total). This composition plays those ranges back-to-back — a
- * "supercut" — burns per-clip overlay text, front-loads the hook for the
- * first ~3s, and composites the channel handle watermark on top.
+ * The Creative Strategist produces source-relative clip ranges totaling
+ * 30-45 seconds. The normal plan preserves one complete point. This composition
+ * uses contain framing so horizontal footage stays readable with black bars,
+ * and it leaves the video free of pipeline watermarking.
  *
  * Everything is deterministic; the output is a vertical 1080x1920 MP4.
  */
-
-const { fontFamily } = loadFont();
 
 /* ---------------------------------------------------------------- config */
 export const ALCARAZ_EDIT_FPS = 30;
 export const ALCARAZ_EDIT_WIDTH = 1080;
 export const ALCARAZ_EDIT_HEIGHT = 1920;
 
-const HOOK_SECONDS = 3;
+const HOOK_SECONDS = 1.25;
+const CLIP_OVERLAY_SECONDS = 1.5;
 const PREMOUNT_FRAMES = 15;
+const TEXT_FONT = "Arial, Helvetica, sans-serif";
 
 /* ----------------------------------------------------------------- props */
 export type AlcarazEditClip = {
@@ -49,20 +46,20 @@ export type AlcarazEditProps = {
   sourceSrc: string;
   clips: AlcarazEditClip[];
   hookText: string;
-  handle: string;
   muteSource: boolean;
 };
 
 export const DEFAULT_ALCARAZ_EDIT_PROPS: AlcarazEditProps = {
   sourceSrc: "sample.mp4",
-  hookText: "ALCARAZ RETURN WINNER",
-  handle: "@alcarazattack",
+  hookText: "",
   muteSource: false,
-  clips: Array.from({ length: 15 }, (_, index) => ({
-    startInSeconds: index * 2,
-    endInSeconds: (index + 1) * 2,
-    overlayText: `Beat ${index + 1}`,
-  })),
+  clips: [
+    {
+      startInSeconds: 0,
+      endInSeconds: 30,
+      overlayText: null,
+    },
+  ],
 };
 
 /* ------------------------------------------------------- integer planning */
@@ -105,28 +102,45 @@ export const calculateAlcarazEditMetadata: CalculateMetadataFunction<
 };
 
 /* --------------------------------------------------------------- overlays */
-const ClipOverlay: React.FC<{ text: string }> = ({ text }) => {
+const textOpacity = (frame: number, durationInFrames: number): number =>
+  interpolate(
+    frame,
+    [0, 5, Math.max(6, durationInFrames - 7), durationInFrames - 1],
+    [0, 1, 1, 0],
+    {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    },
+  );
+
+const ClipOverlay: React.FC<{
+  text: string;
+  durationInFrames: number;
+}> = ({ text, durationInFrames }) => {
+  const frame = useCurrentFrame();
   return (
     <AbsoluteFill
       style={{
         justifyContent: "flex-end",
         alignItems: "center",
-        paddingBottom: 320,
+        paddingBottom: 72,
+        opacity: textOpacity(frame, durationInFrames),
       }}
     >
       <div
         style={{
-          fontFamily,
-          fontSize: 84,
-          lineHeight: 1.05,
+          fontFamily: TEXT_FONT,
+          fontSize: 42,
+          fontWeight: 700,
+          lineHeight: 1.12,
           color: "#FFFFFF",
-          textTransform: "uppercase",
           textAlign: "center",
-          letterSpacing: 1,
-          maxWidth: "86%",
-          padding: "0 40px",
-          textShadow:
-            "0 3px 8px rgba(0,0,0,0.85), 0 0 2px rgba(0,0,0,0.9), 0 8px 30px rgba(0,0,0,0.5)",
+          letterSpacing: 0,
+          maxWidth: "92%",
+          padding: "16px 26px",
+          backgroundColor: "rgba(0, 0, 0, 0.84)",
+          border: "1px solid rgba(255, 255, 255, 0.22)",
+          borderRadius: 4,
         }}
       >
         {text}
@@ -135,34 +149,34 @@ const ClipOverlay: React.FC<{ text: string }> = ({ text }) => {
   );
 };
 
-const HookOverlay: React.FC<{ text: string }> = ({ text }) => {
+const HookOverlay: React.FC<{
+  text: string;
+  durationInFrames: number;
+}> = ({ text, durationInFrames }) => {
   const frame = useCurrentFrame();
-  const opacity = interpolate(frame, [0, 8], [0, 1], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-  });
   return (
     <AbsoluteFill
       style={{
         justifyContent: "flex-start",
         alignItems: "center",
-        paddingTop: 220,
-        opacity,
+        paddingTop: 72,
+        opacity: textOpacity(frame, durationInFrames),
       }}
     >
       <div
         style={{
-          fontFamily,
-          fontSize: 128,
-          lineHeight: 0.98,
-          color: "#F5FF61",
-          textTransform: "uppercase",
+          fontFamily: TEXT_FONT,
+          fontSize: 46,
+          fontWeight: 700,
+          lineHeight: 1.12,
+          color: "#FFFFFF",
           textAlign: "center",
-          letterSpacing: 1,
-          maxWidth: "90%",
-          padding: "0 32px",
-          textShadow:
-            "0 4px 0 #1A1A00, 0 6px 18px rgba(0,0,0,0.65), 0 0 3px rgba(0,0,0,0.9)",
+          letterSpacing: 0,
+          maxWidth: "92%",
+          padding: "18px 28px",
+          backgroundColor: "rgba(0, 0, 0, 0.88)",
+          border: "1px solid rgba(255, 255, 255, 0.24)",
+          borderRadius: 4,
         }}
       >
         {text}
@@ -200,10 +214,24 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
                 trimBefore={segment.startFrame}
                 trimAfter={segment.endFrame}
                 muted={muteSource}
-                style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                style={{ width: "100%", height: "100%", objectFit: "contain" }}
               />
               {segment.overlayText ? (
-                <ClipOverlay text={segment.overlayText} />
+                <Sequence
+                  durationInFrames={Math.min(
+                    segment.durationInFrames,
+                    Math.round(CLIP_OVERLAY_SECONDS * ALCARAZ_EDIT_FPS),
+                  )}
+                  layout="none"
+                >
+                  <ClipOverlay
+                    text={segment.overlayText}
+                    durationInFrames={Math.min(
+                      segment.durationInFrames,
+                      Math.round(CLIP_OVERLAY_SECONDS * ALCARAZ_EDIT_FPS),
+                    )}
+                  />
+                </Sequence>
               ) : null}
             </AbsoluteFill>
           </Series.Sequence>
@@ -211,12 +239,10 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
       </Series>
 
       {hookText ? (
-        <Sequence from={0} durationInFrames={hookFrames} layout="none">
-          <HookOverlay text={hookText} />
+        <Sequence durationInFrames={hookFrames} layout="none">
+          <HookOverlay text={hookText} durationInFrames={hookFrames} />
         </Sequence>
       ) : null}
-
-      <AlcarazAttackTextMark placement="corner" fontSize={48} />
     </AbsoluteFill>
   );
 };

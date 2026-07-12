@@ -1,152 +1,157 @@
-# Going live — the canary ladder
+# Going live safely
 
-The pipeline is fully built and verified in **mock mode** (33 tests green + a full
-mock end-to-end run). This guide walks it live **one service at a time** so a
-failure is always isolated and the Telegram human gate protects every step.
+The pipeline supports two routes:
 
-Turn on exactly one new rung at a time. Watch it. Only then climb.
+- `youtube_to_tiktok`: profile discovery from named YouTube channels.
+- `tiktok_to_youtube`: TikTok tennis search by default, or named TikTok profiles.
 
-## How the switches work
+Every run performs a route-aware preflight before discovery. Paid scraping is
+single-launch, result-capped, charge-capped, cached for six hours, and limited to
+one concurrent Actor run by default. Keep every public side effect mocked until
+the preceding rung has passed repeatedly.
 
-Each service reads `MOCK_MODE` as its default and can be overridden individually:
+## Commands
 
-- `MOCK_MODE=true` → everything mocked (default).
-- `MOCK_<SERVICE>=false` flips just that service live (`SCRAPER`, `STRATEGIST`,
-  `OPTIMIZER`, `RENDERER`, `TELEGRAM`, `PUBLISHER`).
-
-Two safety rules are enforced at startup (`config.py`):
-- Live Telegram (`MOCK_TELEGRAM=false`) requires `TELEGRAM_ALLOWED_USER_IDS`.
-- You cannot combine mock approval with a live publisher.
-
-Every run is two processes sharing a checkpoint DB:
+YouTube profiles to TikTok:
 
 ```bash
-python run_pipeline.py --accounts <acct> --platform youtube_shorts --thread-id <id>
-python approval_worker.py --thread-id <id>          # sends the render to Telegram, resumes on your tap
+python run_pipeline.py --route youtube_to_tiktok \
+  --accounts example_creator_a example_creator_b --thread-id canary-youtube
+python approval_worker.py --thread-id canary-youtube
 ```
 
-Audit artifacts (events, latest state, publish ledger) land under `runs/<id>/`.
+TikTok tennis search to YouTube (uses curated rally/hot-shot/match-point queries):
 
----
-
-## Rung 1 — the Telegram approval loop  *(no source, no posting)*
-
-Proves the real approve/reject round-trip end to end. Rendering is mocked, but the
-mock renderer now writes a **small placeholder video**, so Telegram actually
-receives a clip and your button tap really drives the graph.
-
-`.env`:
+```bash
+python run_pipeline.py --route tiktok_to_youtube --thread-id canary-tiktok
+python approval_worker.py --thread-id canary-tiktok
 ```
+
+Named TikTok profiles instead:
+
+```bash
+python run_pipeline.py --route tiktok_to_youtube --discovery-mode profiles \
+  --accounts account_one account_two --thread-id canary-profiles
+```
+
+## Rung 1: Telegram only
+
+Copy `.env.example` to `.env`, fill in the three Telegram values, and leave the
+other services mocked:
+
+```dotenv
 MOCK_MODE=true
 MOCK_TELEGRAM=false
-TELEGRAM_BOT_TOKEN=<your bot token>
-TELEGRAM_CHAT_ID=<your chat id>
-TELEGRAM_ALLOWED_USER_IDS=<your telegram user id>
+TELEGRAM_BOT_TOKEN=...
+TELEGRAM_CHAT_ID=...
+TELEGRAM_ALLOWED_USER_IDS=...
 ```
-Run it, then in Telegram tap **Approve** (and later, a second run, **Reject**):
+
+The worker sends the actual rendered bytes plus a separate message containing the
+full title, caption, hashtags, destination settings, and controls. The resume is
+bound to SHA-256 fingerprints of both the video and those exact post details.
+Files too large for an in-chat review fail closed.
+
+## Rung 2: Local text models
+
+No OpenAI key is required. Start Ollama and enable the two text agents:
+
 ```bash
-python run_pipeline.py --accounts example_creator_e --platform youtube_shorts --thread-id canary1
-python approval_worker.py --thread-id canary1
+ollama serve
+ollama pull qwen2.5:7b
 ```
-✅ Pass = approve resumes to "published" (mock URL); reject stops at "rejected";
-only your user id can decide (others get "Unauthorized").
 
-## Rung 2 — Ollama brains  *(real strategist + optimizer)*
-
-Adds the real LLM. Judge the **creative output**: read the `CreativeBrief` and the
-title/caption in the Telegram message and in `runs/<id>/latest_state.json`.
-
-Prereq: `ollama serve` running with the model pulled (`ollama pull qwen2.5:7b`).
-
-Add to `.env`:
-```
+```dotenv
 MOCK_STRATEGIST=false
 MOCK_OPTIMIZER=false
 LLM_PROVIDER=ollama
 OLLAMA_MODEL=qwen2.5:7b
-OLLAMA_BASE_URL=http://localhost:11434
 ```
-✅ Pass = a valid brief + on-brand metadata generate without touching the network
-for source/render/publish. If Ollama returns malformed JSON, the run fails loudly
-(no bad data slips through) — retry or adjust the model.
 
-## Rung 3 — real render  *(real source + real Remotion edit, still no posting)*
+The LLM chooses only a short grounded hook. Clip timing is deterministic, which
+keeps the prompt and local generation small and prevents malformed timelines.
 
-The big one: produce a **real edit** and review it in Telegram. No publish yet.
+## Rung 3: Discovery and local rendering
 
-Prereq: a scraping provider key so Scout can fetch a real, downloadable source MP4.
-> ⚠️ You listed Ollama + Telegram + publishing as ready, but **not a scraper**.
-> Rung 3 needs `SCRAPER_API_KEY` (+ a provider that returns a direct MP4 URL).
-> Until then you can still eyeball the renderer standalone:
-> `cd watermark && npx remotion studio` → open **AlcarazEdit**, or
-> `npx remotion render src/index.ts AlcarazEdit out.mp4` against a source you drop
-> into `watermark/public/`.
-
-Add to `.env`:
-```
+```dotenv
 MOCK_SCRAPER=false
 MOCK_RENDERER=false
-SCRAPER_API_KEY=<provider key>
+SCRAPER_PROVIDER=apify
+SCRAPER_API_KEY=...
+APIFY_MAX_ITEMS=5
+APIFY_MAX_TOTAL_CHARGE_USD=0.05
+SOURCE_ANALYSIS_CANDIDATE_LIMIT=2
 ```
-The rendered MP4 lands at `runs/<id>/<render_id>/<render_id>.mp4` and is sent to
-Telegram for review.
-✅ Pass = the edit plays, overlays/hook/watermark read well, and the 9:16 crop
-keeps the action (see Limitations if the source is 16:9).
 
-## Rung 4 — publish to YouTube  *(first real post)*
+Scout filters for current, high-engagement point/rally/match footage. It downloads
+only the strongest metadata candidates, then uses ffprobe/FFmpeg to reject low
+resolution, wrong duration, low frame rate, black footage, and weak motion. The
+renderer preserves a complete 30–45 second action window, uses `object-fit:
+contain`, and letterboxes horizontal footage instead of zooming away the court.
+Ranking/countdown edits, persistent decorative text, obstructive graphics, and
+ambiguous square/3:4/4:5 social crops are rejected rather than copied into a new
+post. No watermark is added. Optional generated titles are neutral white-on-black
+and disappear after 1.25 seconds; clip labels are capped at 1.5 seconds.
 
-Only after a rung-3 render looks good. Start with **YouTube Shorts only**.
+For stronger semantic filtering, install the optional local vision model:
 
-Add to `.env`:
-```
-MOCK_PUBLISHER=false
-YOUTUBE_ACCESS_TOKEN=<oauth token>
-```
-Run with `--platform youtube_shorts`, review the real edit in Telegram, tap
-**Approve**. The publish ledger (`runs/<id>/publish_ledger.json`) guards against
-double-posting: an interrupted publish forces manual reconciliation rather than a
-blind retry.
-> Tip: consider flipping the code's `privacyStatus` to `unlisted` for the very
-> first post (`services/publisher.py`, `_create_resumable_upload_session`), then
-> back to `public`.
-✅ Pass = one Short goes live and its URL is recorded in `published_urls`.
-
-## Rung 5 — TikTok  *(after its own verification)*
-
-TikTok uses a different upload flow (`FILE_UPLOAD`) that could not be tested here.
-It is gated off by default. Enable only when ready to verify it live:
-```
-TIKTOK_ACCESS_TOKEN=<oauth token>
-TIKTOK_PUBLISH_ENABLED=true
-```
-Run with `--platform tiktok`. Confirm your app's granted scope matches the
-direct-post endpoint (`/v2/post/publish/video/init/`); if it only has
-`video.upload`, switch `TIKTOK_PUBLISH_PATH` to the inbox/draft endpoint.
-
----
-
-## Known limitations & follow-ups
-
-- **Clip selection is not yet "smart."** `SourceVideoAsset` has no per-moment
-  timestamps or duration, so the strategist plans a fixed opening timeline, not a
-  true best-moments supercut. Fix: have the scraper return a timestamped
-  transcript / shot list. (Noted in `agents/strategist.py`.)
-- **Aspect ratio.** A 16:9 source is center-cropped to 9:16 and can clip the
-  action. Real Shorts/TikTok sources are usually already vertical; otherwise add a
-  blurred-pad background in `AlcarazEdit.tsx`.
-- **TikTok** end-to-end (init → pre-signed PUT → async `publish_id` → share URL)
-  is real-token-only and unverified — hence the gate.
-- **Checkpoint migration.** A thread paused under the old code carries a `url`
-  interrupt; the worker now expects `output_path` and will refuse it with a clear
-  message. Drain in-flight approvals before/after upgrading.
-- **Telegram > 50 MB** renders fall back to a text approval (no inline preview);
-  30–45s vertical clips normally sit well under that.
-
-## Rollback
-
-Every phase is a separate commit on `feat/remotion-local-render`. To undo the
-render/publish rewrite entirely, reset to the baseline snapshot:
 ```bash
-git log --oneline           # find "Snapshot existing pipeline implementation as baseline"
-git checkout <that-sha> -- .
+ollama pull qwen2.5vl:3b
 ```
+
+```dotenv
+SOURCE_VISION_ENABLED=true
+SOURCE_VISION_REQUIRED=true
+SOURCE_VISION_MODEL=qwen2.5vl:3b
+```
+
+This rejects talking heads, slideshows, non-point footage, obstructive text, and
+foreign social watermarks using sampled local frames. It costs no API credits but
+uses additional disk, memory, and compute.
+
+## Rung 4: One authorized live destination
+
+Live publishing is deliberately locked behind all of these controls:
+
+```dotenv
+MOCK_PUBLISHER=false
+SOURCE_RIGHTS_CONFIRMED=true
+APPROVED_SOURCE_ACCOUNTS=account_with_documented_permission
+```
+
+Then configure exactly one destination:
+
+```dotenv
+YOUTUBE_ACCESS_TOKEN=...
+```
+
+or:
+
+```dotenv
+TIKTOK_ACCESS_TOKEN=...
+TIKTOK_PUBLISH_ENABLED=true
+TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE
+```
+
+Only list accounts for which you have documented permission covering the video,
+audio, commentary, graphics, and redistribution. Approval does not create those
+rights. A transactional SQLite ledger at `runs/publish_ledger.sqlite` prevents the
+same source or rendered bytes from being published twice to one destination and
+forces manual reconciliation after an ambiguous provider result.
+
+## Operational notes
+
+- Audit events are redacted, size-bounded, rotated, and retained for 30 days by
+  default. Full current state is kept once in `runs/<thread>/latest_state.json`.
+- Source downloads and scraper results are private local TTL caches under
+  `runs/.cache/`; probing and rendering share the same acquired file.
+- Remotion reuses a persistent bundle cache and serializes bundle writes across
+  processes. Output is validated as a decodable 1080x1920, 30–45 second video
+  with audio before approval.
+- TikTok and YouTube extraction uses unofficial `yt-dlp` only after public-host
+  and platform-host validation. Platform changes can still require an update.
+- Real OAuth publication must be tested by the operator because an automated
+  test would create a public post. TikTok also requires an approved app and the
+  applicable direct-post scopes. The graph queries current creator permissions,
+  shows the account/privacy/interactions at approval, and refuses publication if
+  those permissions change before upload.

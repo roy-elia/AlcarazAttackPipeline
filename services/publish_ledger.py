@@ -1,23 +1,20 @@
-"""Private local publish-attempt ledger for fail-safe retries."""
+"""Transactional local publish ledger for deduplication and fail-safe retries."""
 
 from __future__ import annotations
 
-import json
 import os
-import re
+import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from config import Settings, get_settings
 from models import Platform
 
 
-SAFE_THREAD_ID_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
-
-
 class PublishLedger:
-    """Track publish attempts so resume/retry does not double-post blindly."""
+    """Atomically claim source/platform publications before external side effects."""
 
     def __init__(
         self,
@@ -25,7 +22,15 @@ class PublishLedger:
         runs_dir: Path | None = None,
     ) -> None:
         self.settings = settings or get_settings()
-        self.runs_dir = runs_dir or self.settings.audit_runs_dir
+        raw_path = (
+            runs_dir / "publish_ledger.sqlite"
+            if runs_dir is not None
+            else self.settings.publish_ledger_path
+        ).expanduser()
+        if raw_path.is_symlink() or raw_path.parent.is_symlink():
+            raise ValueError("publish ledger path must not use a symlink")
+        self.path = raw_path.resolve()
+        self._prepare_database()
 
     def record_for(
         self,
@@ -33,37 +38,113 @@ class PublishLedger:
         platform: Platform,
         render_id: str,
     ) -> dict[str, Any] | None:
-        """Return a prior publish record for this render/platform, if present."""
+        """Return a prior attempt for this thread/render/platform."""
 
-        data = self._read(thread_id)
-        record = data.get(platform.value)
-        if isinstance(record, dict) and record.get("render_id") == render_id:
-            return record
-        return None
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM publish_attempts
+                WHERE thread_id = ? AND destination_platform = ? AND render_id = ?
+                """,
+                (thread_id, platform.value, render_id),
+            ).fetchone()
+        return self._record(row)
 
-    def reserve(
+    def successful_source_keys(
         self,
+        *,
+        source_platform: Platform,
+        destination_platform: Platform,
+    ) -> set[str]:
+        """Return source keys already published to the selected destination."""
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT source_key FROM publish_attempts
+                WHERE source_platform = ? AND destination_platform = ? AND status = 'success'
+                """,
+                (source_platform.value, destination_platform.value),
+            ).fetchall()
+        return {str(row["source_key"]) for row in rows}
+
+    def claim(
+        self,
+        *,
         thread_id: str,
-        platform: Platform,
+        source_platform: Platform,
+        source_key: str,
+        destination_platform: Platform,
         render_id: str,
+        content_sha256: str,
     ) -> dict[str, Any]:
-        """Create an in-progress publish record before external side effects."""
+        """Reserve one source/destination and content digest in a single transaction."""
 
-        data = self._read(thread_id)
-        existing = data.get(platform.value)
-        if isinstance(existing, dict) and existing.get("render_id") == render_id:
-            return existing
+        if len(content_sha256) != 64:
+            raise ValueError("publish claim requires a SHA-256 content digest")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = connection.execute(
+                    """
+                    SELECT * FROM publish_attempts
+                    WHERE (
+                        source_platform = ? AND source_key = ? AND destination_platform = ?
+                    ) OR (
+                        destination_platform = ? AND content_sha256 = ?
+                    )
+                    LIMIT 1
+                    """,
+                    (
+                        source_platform.value,
+                        source_key,
+                        destination_platform.value,
+                        destination_platform.value,
+                        content_sha256,
+                    ),
+                ).fetchone()
+                if existing is not None:
+                    connection.commit()
+                    record = self._record(existing) or {}
+                    record["claimed"] = False
+                    return record
 
-        record = {
+                now = self._now()
+                connection.execute(
+                    """
+                    INSERT INTO publish_attempts (
+                        thread_id, source_platform, source_key, destination_platform,
+                        render_id, content_sha256, status, url, error_message, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'in_progress', NULL, NULL, ?)
+                    """,
+                    (
+                        thread_id,
+                        source_platform.value,
+                        source_key,
+                        destination_platform.value,
+                        render_id,
+                        content_sha256,
+                        now,
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+        return {
+            "thread_id": thread_id,
+            "source_platform": source_platform.value,
+            "source_key": source_key,
+            "destination_platform": destination_platform.value,
             "render_id": render_id,
-            "platform": platform.value,
+            "content_sha256": content_sha256,
             "status": "in_progress",
             "url": None,
-            "updated_at": self._now(),
+            "error_message": None,
+            "updated_at": now,
+            "claimed": True,
         }
-        data[platform.value] = record
-        self._write(thread_id, data)
-        return record
 
     def mark_success(
         self,
@@ -72,17 +153,16 @@ class PublishLedger:
         render_id: str,
         url: str,
     ) -> None:
-        """Mark a publish attempt as completed."""
+        """Mark a claimed attempt as successfully published."""
 
-        data = self._read(thread_id)
-        data[platform.value] = {
-            "render_id": render_id,
-            "platform": platform.value,
-            "status": "success",
-            "url": url,
-            "updated_at": self._now(),
-        }
-        self._write(thread_id, data)
+        self._mark(
+            thread_id=thread_id,
+            platform=platform,
+            render_id=render_id,
+            status="success",
+            url=url,
+            error_message=None,
+        )
 
     def mark_needs_reconciliation(
         self,
@@ -91,48 +171,114 @@ class PublishLedger:
         render_id: str,
         error_message: str,
     ) -> None:
-        """Mark an uncertain attempt so operators reconcile before retrying."""
+        """Block blind retries after an uncertain external side effect."""
 
-        data = self._read(thread_id)
-        data[platform.value] = {
-            "render_id": render_id,
-            "platform": platform.value,
-            "status": "needs_reconciliation",
-            "url": None,
-            "error_message": error_message,
-            "updated_at": self._now(),
-        }
-        self._write(thread_id, data)
+        self._mark(
+            thread_id=thread_id,
+            platform=platform,
+            render_id=render_id,
+            status="needs_reconciliation",
+            url=None,
+            error_message=error_message[:200],
+        )
 
-    def _read(self, thread_id: str) -> dict[str, Any]:
-        path = self._path(thread_id)
-        if not path.exists():
-            return {}
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            raise ValueError("publish ledger must contain a JSON object")
-        return payload
+    def _mark(
+        self,
+        *,
+        thread_id: str,
+        platform: Platform,
+        render_id: str,
+        status: str,
+        url: str | None,
+        error_message: str | None,
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE publish_attempts
+                SET status = ?, url = ?, error_message = ?, updated_at = ?
+                WHERE thread_id = ? AND destination_platform = ? AND render_id = ?
+                """,
+                (
+                    status,
+                    url,
+                    error_message,
+                    self._now(),
+                    thread_id,
+                    platform.value,
+                    render_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise RuntimeError("publish attempt was not claimed by this thread")
+            connection.commit()
 
-    def _write(self, thread_id: str, payload: dict[str, Any]) -> None:
-        path = self._path(thread_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.parent.chmod(0o700)
-        tmp_path = path.with_suffix(".json.tmp")
-        serialized = json.dumps(payload, indent=2, sort_keys=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(tmp_path, flags, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(serialized)
-            handle.write("\n")
-        os.chmod(tmp_path, 0o600)
-        tmp_path.replace(path)
-        os.chmod(path, 0o600)
+    def _prepare_database(self) -> None:
+        if self.path.exists() and self.path.is_symlink():
+            raise ValueError("publish ledger cannot be a symlink")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.chmod(0o700)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.close(fd)
+        os.chmod(self.path, 0o600)
+        with self._connection() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS publish_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    thread_id TEXT NOT NULL,
+                    source_platform TEXT NOT NULL,
+                    source_key TEXT NOT NULL,
+                    destination_platform TEXT NOT NULL,
+                    render_id TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('in_progress', 'success', 'needs_reconciliation')
+                    ),
+                    url TEXT,
+                    error_message TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (source_platform, source_key, destination_platform),
+                    UNIQUE (destination_platform, content_sha256)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS publish_attempt_thread_idx
+                ON publish_attempts (thread_id, destination_platform, render_id)
+                """
+            )
 
-    def _path(self, thread_id: str) -> Path:
-        safe_thread_id = SAFE_THREAD_ID_PATTERN.sub("_", thread_id).strip("._")
-        if not safe_thread_id:
-            safe_thread_id = "unknown"
-        return self.runs_dir / safe_thread_id / "publish_ledger.json"
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(
+            self.path,
+            timeout=30,
+            isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = FULL")
+        try:
+            yield connection
+        finally:
+            connection.close()
+            self._tighten_sidecar_permissions()
+
+    def _tighten_sidecar_permissions(self) -> None:
+        os.chmod(self.path, 0o600)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{self.path}{suffix}")
+            if sidecar.exists():
+                os.chmod(sidecar, 0o600)
+
+    @staticmethod
+    def _record(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        return dict(row) if row is not None else None
 
     @staticmethod
     def _now() -> str:

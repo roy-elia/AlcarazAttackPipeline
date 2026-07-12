@@ -11,13 +11,37 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 from uuid import uuid4
 
+os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
+
 from graph import build_graph
-from models import PipelineStage, PipelineState, Platform
+from config import get_settings
+from models import (
+    DiscoveryMode,
+    PipelineRoute,
+    PipelineStage,
+    PipelineState,
+    Platform,
+)
 from services.audit import AuditService
+from services.checkpoint_security import private_sqlite_checkpointer
+from services.cache_maintenance import CacheMaintenanceService
 
 
 DEFAULT_CHECKPOINT_DB = Path(".langgraph_checkpoints.sqlite")
 DEFAULT_RUNS_DIR = Path("runs")
+DEFAULT_TIKTOK_SEARCH_QUERIES = [
+    "tennis point of the match",
+    "tennis hot shot",
+    "tennis match point",
+    "Alcaraz rally",
+    "Sinner rally",
+]
+YOUTUBE_PROFILE_ALIASES = {
+    "alcaraz aep": "example_creator_a",
+    "example_creator_e": "example_creator_a",
+    "sinner aep": "example_creator_b",
+    "example_creator_f": "example_creator_b",
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -27,14 +51,47 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--accounts",
         nargs="+",
-        required=True,
+        default=[],
         help="Target AEP account usernames. Comma-separated values are also accepted.",
+    )
+    parser.add_argument(
+        "--discovery-mode",
+        choices=[mode.value for mode in DiscoveryMode],
+        default=None,
+        help="Profile discovery or TikTok tennis search. Defaults from the route.",
+    )
+    parser.add_argument(
+        "--queries",
+        nargs="+",
+        default=[],
+        help="TikTok search queries. Curated tennis-moment queries are used by default.",
+    )
+    parser.add_argument(
+        "--route",
+        choices=[route.value for route in PipelineRoute],
+        default=PipelineRoute.YOUTUBE_TO_TIKTOK.value,
+        help=(
+            "Cross-posting route. Defaults to youtube_to_tiktok for AEP YouTube "
+            "sources published to TikTok."
+        ),
+    )
+    parser.add_argument(
+        "--source-platform",
+        choices=[platform.value for platform in Platform],
+        default=None,
+        help="Override the route's source discovery platform.",
+    )
+    parser.add_argument(
+        "--destination-platform",
+        choices=[platform.value for platform in Platform],
+        default=None,
+        help="Override the route's publishing destination platform.",
     )
     parser.add_argument(
         "--platform",
         choices=[platform.value for platform in Platform],
-        default=Platform.YOUTUBE_SHORTS.value,
-        help="Primary publishing platform for this run.",
+        default=None,
+        help="Deprecated alias for --destination-platform.",
     )
     parser.add_argument(
         "--thread-id",
@@ -61,21 +118,43 @@ async def main() -> None:
     thread_id = args.thread_id or uuid4().hex
     checkpoint_db = Path(args.checkpoint_db)
     runs_dir = Path(args.runs_dir)
-    target_accounts = _normalize_accounts(args.accounts)
+    os.environ["AUDIT_RUNS_DIR"] = str(runs_dir)
+    os.environ["PUBLISH_LEDGER_PATH"] = str(runs_dir / "publish_ledger.sqlite")
+    os.environ["RIGHTS_LEDGER_PATH"] = str(runs_dir / "rights_ledger.sqlite")
+    os.environ["QUALITY_BENCHMARK_PATH"] = str(runs_dir / "quality_reviews.sqlite")
+    get_settings.cache_clear()
+    source_platform, destination_platform = _resolve_platforms(args)
+    discovery_mode, discovery_targets = _resolve_discovery_targets(
+        args,
+        source_platform=source_platform,
+    )
     initial_state = PipelineState(
-        target_platform=Platform(args.platform),
-        target_accounts=target_accounts,
+        source_platform=source_platform,
+        discovery_mode=discovery_mode,
+        destination_platform=destination_platform,
+        target_accounts=discovery_targets,
     )
     config = _thread_config(thread_id)
-    audit = AuditService(runs_dir=runs_dir)
+    settings = get_settings()
+    audit = AuditService(settings=settings, runs_dir=runs_dir)
+    expired_run_count = audit.prune_expired_runs()
+    cache_cleanup = CacheMaintenanceService(settings=settings).prune_expired()
     audit.record_event(
         thread_id=thread_id,
         event_type="pipeline_started",
         stage=PipelineStage.DISCOVERY.value,
         payload={
-            "target_platform": args.platform,
-            "target_accounts": target_accounts,
+            "target_platform": destination_platform.value,
+            "route": args.route,
+            "source_platform": source_platform.value,
+            "destination_platform": destination_platform.value,
+            "discovery_mode": discovery_mode.value,
+            "discovery_targets": discovery_targets,
             "checkpoint_db": str(checkpoint_db),
+            "maintenance": {
+                "expired_run_directories": expired_run_count,
+                **cache_cleanup,
+            },
         },
         state=initial_state,
     )
@@ -87,8 +166,11 @@ async def main() -> None:
     run_metadata = {
         "thread_id": thread_id,
         "checkpoint_db": str(checkpoint_db),
-        "target_platform": args.platform,
-        "target_accounts": target_accounts,
+        "route": args.route,
+        "source_platform": source_platform.value,
+        "destination_platform": destination_platform.value,
+        "discovery_mode": discovery_mode.value,
+        "discovery_targets": discovery_targets,
         "interrupted": "__interrupt__" in result,
         "interrupt": _interrupt_payload(result),
     }
@@ -123,17 +205,9 @@ async def main() -> None:
 async def _sqlite_checkpointer(checkpoint_db: Path) -> AsyncIterator[Any]:
     """Create a persistent async SQLite checkpointer for cross-process resume."""
 
-    os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
-    try:
-        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-    except ImportError as exc:
-        raise RuntimeError(
-            "Persistent CLI runs require langgraph-checkpoint-sqlite. "
-            "Install dependencies with `pip install -r requirements.txt`."
-        ) from exc
-
-    checkpoint_db.parent.mkdir(parents=True, exist_ok=True)
-    async with AsyncSqliteSaver.from_conn_string(str(checkpoint_db)) as checkpointer:
+    if os.environ.get("LANGGRAPH_STRICT_MSGPACK") != "true":
+        raise RuntimeError("strict LangGraph checkpoint deserialization is required")
+    async with private_sqlite_checkpointer(checkpoint_db) as checkpointer:
         yield checkpointer
 
 
@@ -148,6 +222,70 @@ def _normalize_accounts(raw_accounts: list[str]) -> list[str]:
     if not accounts:
         raise ValueError("at least one target account is required")
     return accounts
+
+
+def _resolve_platforms(args: argparse.Namespace) -> tuple[Platform, Platform]:
+    """Resolve source/destination platforms from route plus explicit overrides."""
+
+    route_map = {
+        PipelineRoute.YOUTUBE_TO_TIKTOK: (Platform.YOUTUBE_SHORTS, Platform.TIKTOK),
+        PipelineRoute.TIKTOK_TO_YOUTUBE: (Platform.TIKTOK, Platform.YOUTUBE_SHORTS),
+    }
+    route = PipelineRoute(args.route)
+    route_source, route_destination = route_map[route]
+
+    source_platform = (
+        Platform(args.source_platform) if args.source_platform else route_source
+    )
+    destination_arg = args.destination_platform or args.platform
+    destination_platform = (
+        Platform(destination_arg) if destination_arg else route_destination
+    )
+
+    if source_platform == destination_platform:
+        raise ValueError("source and destination platforms must be different")
+    return source_platform, destination_platform
+
+
+def _resolve_discovery_targets(
+    args: argparse.Namespace,
+    *,
+    source_platform: Platform,
+) -> tuple[DiscoveryMode, list[str]]:
+    """Choose profile or search discovery and normalize its bounded targets."""
+
+    requested_mode = getattr(args, "discovery_mode", None)
+    mode = (
+        DiscoveryMode(requested_mode)
+        if requested_mode
+        else (
+            DiscoveryMode.SEARCH
+            if source_platform == Platform.TIKTOK
+            else DiscoveryMode.PROFILES
+        )
+    )
+    if mode == DiscoveryMode.SEARCH:
+        if source_platform != Platform.TIKTOK:
+            raise ValueError("search discovery is currently supported only for TikTok")
+        queries = _normalize_accounts(
+            list(getattr(args, "queries", []) or DEFAULT_TIKTOK_SEARCH_QUERIES)
+        )
+        if len(queries) > 10 or any(len(query) > 100 for query in queries):
+            raise ValueError("TikTok search accepts at most ten 100-character queries")
+        return mode, queries
+
+    accounts = _normalize_accounts(list(getattr(args, "accounts", []) or []))
+    if source_platform == Platform.YOUTUBE_SHORTS:
+        accounts = list(
+            dict.fromkeys(
+                YOUTUBE_PROFILE_ALIASES.get(
+                    account.casefold().lstrip("@"),
+                    account.lstrip("@"),
+                )
+                for account in accounts
+            )
+        )
+    return mode, accounts
 
 
 def _thread_config(thread_id: str) -> dict[str, dict[str, str]]:

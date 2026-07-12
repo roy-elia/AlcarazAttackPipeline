@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
+import os
 import time
-from pathlib import Path
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
 from uuid import uuid4
 
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import Settings, get_settings
+from services.media_integrity import require_matching_sha256
 from services.publisher import validate_local_video_source
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 TELEGRAM_CAPTION_LIMIT = 1024
+TELEGRAM_MESSAGE_LIMIT = 4096
 
 
 class RetryableTelegramError(RuntimeError):
@@ -79,39 +83,50 @@ class HumanApprovalService:
         if self._owns_client:
             await self._client.aclose()
 
-    async def send_for_approval(self, video_path: str, brief_summary: str) -> bool:
+    async def send_for_approval(
+        self,
+        video_path: str,
+        brief_summary: str,
+        expected_sha256: str | None = None,
+    ) -> bool:
         """Send a Telegram approval request and wait for an inline-button decision."""
+
+        resolved = validate_local_video_source(video_path, self.settings)
+        if expected_sha256 is not None:
+            require_matching_sha256(resolved, expected_sha256)
+        elif not self.settings.use_mock_telegram:
+            raise ValueError("live approval requires the rendered asset SHA-256 digest")
 
         if self.settings.use_mock_telegram:
             await asyncio.sleep(1)
             return True
 
-        approval_id = uuid4().hex
-        await self._send_approval_video(
-            video_path=video_path,
-            brief_summary=brief_summary,
-            approval_id=approval_id,
-        )
-        return await self._wait_for_callback_decision(approval_id)
+        async with self._poller_lock():
+            approval_id = uuid4().hex
+            await self._send_approval_video(
+                video_path=video_path,
+                brief_summary=brief_summary,
+                approval_id=approval_id,
+                expected_sha256=expected_sha256,
+            )
+            return await self._wait_for_callback_decision(approval_id)
 
-    @retry(
-        retry=retry_if_exception(_is_retryable_exception),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        stop=stop_after_attempt(3),
-        reraise=True,
-    )
     async def _send_approval_video(
         self,
         video_path: str,
         brief_summary: str,
         approval_id: str,
+        expected_sha256: str | None,
     ) -> dict[str, Any]:
         """Upload the rendered video for review with inline approval controls."""
 
         resolved = validate_local_video_source(video_path, self.settings)
+        if expected_sha256 is None:
+            raise ValueError("approval upload requires the rendered asset SHA-256 digest")
+        require_matching_sha256(resolved, expected_sha256)
         if resolved.stat().st_size > self.settings.telegram_max_video_bytes:
-            return await self._send_approval_text_fallback(
-                resolved, brief_summary, approval_id
+            raise ValueError(
+                "rendered video is too large for an in-chat review; approval failed closed"
             )
 
         chat_id = self._require_chat_id()
@@ -123,41 +138,24 @@ class HumanApprovalService:
                     "chat_id": chat_id,
                     "caption": caption,
                     "supports_streaming": "true",
-                    "reply_markup": json.dumps(self._reply_markup(approval_id)),
                 },
                 files={"video": (resolved.name, handle, "video/mp4")},
             )
         _raise_for_retryable_status(response)
         _raise_for_telegram_status(response)
-        return self._telegram_result(response.json())
+        self._telegram_result(response.json())
 
-    @retry(
-        retry=retry_if_exception(_is_retryable_exception),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        stop=stop_after_attempt(3),
-        reraise=True,
-    )
-    async def _send_approval_text_fallback(
-        self,
-        video_path: Path,
-        brief_summary: str,
-        approval_id: str,
-    ) -> dict[str, Any]:
-        """Fall back to a text approval when the render is too large to upload."""
-
-        chat_id = self._require_chat_id()
-        text = self._build_approval_text(brief_summary, video_path.name)
-        response = await self._post_telegram(
+        details_response = await self._post_telegram(
             self._telegram_method_url("sendMessage"),
             json={
                 "chat_id": chat_id,
-                "text": text,
+                "text": self._build_approval_text(brief_summary),
                 "reply_markup": self._reply_markup(approval_id),
             },
         )
-        _raise_for_retryable_status(response)
-        _raise_for_telegram_status(response)
-        return self._telegram_result(response.json())
+        _raise_for_retryable_status(details_response)
+        _raise_for_telegram_status(details_response)
+        return self._telegram_result(details_response.json())
 
     @staticmethod
     def _reply_markup(approval_id: str) -> dict[str, Any]:
@@ -311,6 +309,24 @@ class HumanApprovalService:
         base_url = str(self.settings.telegram_api_base_url).rstrip("/")
         return f"{base_url}/bot{token}/{method_name}"
 
+    @asynccontextmanager
+    async def _poller_lock(self) -> AsyncIterator[None]:
+        """Allow only one local worker to consume this bot's getUpdates stream."""
+
+        raw_lock_path = self.settings.telegram_poll_lock_path.expanduser()
+        if raw_lock_path.is_symlink() or raw_lock_path.parent.is_symlink():
+            raise ValueError("Telegram poll lock cannot be a symlink")
+        lock_path = raw_lock_path.resolve()
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.parent.chmod(0o700)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
+            os.close(fd)
+
     def _require_bot_token(self) -> str:
         if not self.settings.telegram_bot_token:
             raise ValueError("TELEGRAM_BOT_TOKEN is required for approval requests")
@@ -341,17 +357,18 @@ class HumanApprovalService:
 
     @staticmethod
     def _build_approval_caption(brief_summary: str) -> str:
-        trimmed_summary = brief_summary[: TELEGRAM_CAPTION_LIMIT - 40]
-        return f"Review this rendered short-form edit.\n\n{trimmed_summary}"
+        del brief_summary
+        caption = "Review this rendered edit. Final post details and controls follow."
+        if len(caption) > TELEGRAM_CAPTION_LIMIT:
+            raise ValueError("Telegram review caption exceeds the platform limit")
+        return caption
 
     @staticmethod
-    def _build_approval_text(brief_summary: str, video_name: str) -> str:
-        trimmed_summary = brief_summary[:3300]
-        return (
-            "Review this rendered short-form edit (too large to preview here).\n\n"
-            f"{trimmed_summary}\n\n"
-            f"Rendered file: {video_name}"
-        )
+    def _build_approval_text(brief_summary: str) -> str:
+        text = f"Approve these exact post details?\n\n{brief_summary}"
+        if len(text) > TELEGRAM_MESSAGE_LIMIT:
+            raise ValueError("approval details exceed Telegram's message limit")
+        return text
 
     @staticmethod
     def _telegram_result(payload: dict[str, Any]) -> Any:

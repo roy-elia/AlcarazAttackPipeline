@@ -1,56 +1,35 @@
 """Self-hosted Remotion video rendering wrapper.
 
-The live path downloads the scraped source MP4 to a per-run directory, invokes
-the Remotion render bridge (watermark/scripts/renderEdit.mjs) as a subprocess,
-and returns a RenderedAsset pointing at the local output file. Rendering uses
-Remotion's bundled ffmpeg, so the broken system ffmpeg is never touched.
+The live path acquires the source MP4 once, invokes the Remotion render bridge
+as an isolated subprocess, validates the output with ffprobe, and returns a
+content-hashed local RenderedAsset.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
+import os
 import shutil
+import signal
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from uuid import uuid4
 
 import httpx
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import Settings, get_settings
 from models import (
     CreativeBrief,
     MAX_TARGET_RENDER_SECONDS,
-    MAX_PACING_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
-    MIN_PACING_SECONDS,
     RenderProvider,
     RenderedAsset,
 )
-
-
-RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
-CHANNEL_HANDLE = "@alcarazattack"
-
-
-def _is_retryable_exception(exc: BaseException) -> bool:
-    """Return True when an outbound request should be retried."""
-
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code in RETRYABLE_HTTP_STATUS_CODES
-    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
-
-
-def _raise_for_retryable_status(response: httpx.Response) -> None:
-    """Raise only for status codes that tenacity should retry."""
-
-    if response.status_code in RETRYABLE_HTTP_STATUS_CODES:
-        raise httpx.HTTPStatusError(
-            f"retryable HTTP status {response.status_code}",
-            request=response.request,
-            response=response,
-        )
+from services.downloader import SourceDownloadService
+from services.media_integrity import sha256_file, validate_rendered_media
 
 
 class VideoRenderService:
@@ -89,29 +68,54 @@ class VideoRenderService:
         render_id = f"mock-render-{uuid4().hex[:12]}"
         if self.settings.use_mock_renderer:
             await asyncio.sleep(1)
-            mock_dir = self.settings.render_output_dir / render_id
+            mock_root = self.settings.render_output_dir.expanduser()
+            if mock_root.is_symlink():
+                raise ValueError("render output directory must not be a symlink")
+            output_root = mock_root.resolve()
+            mock_parent = Path(run_dir).expanduser() if run_dir is not None else output_root
+            if mock_parent.is_symlink():
+                raise ValueError("render run directory must not be a symlink")
+            mock_dir = mock_parent.resolve() / render_id
+            if not mock_dir.is_relative_to(output_root):
+                raise ValueError("render run directory escapes the configured output root")
             mock_dir.mkdir(parents=True, exist_ok=True)
+            mock_dir.chmod(0o700)
             mock_path = (mock_dir / f"{render_id}.mp4").resolve()
             self._write_mock_output(mock_path)
             return RenderedAsset(
                 provider=self.settings.render_provider,
                 render_id=render_id,
                 output_path=str(mock_path),
+                content_sha256=sha256_file(mock_path),
             )
 
         render_id = f"remotion-{uuid4().hex[:12]}"
-        work_dir = (
-            Path(run_dir)
+        raw_output_root = self.settings.render_output_dir.expanduser()
+        if raw_output_root.is_symlink():
+            raise ValueError("render output directory must not be a symlink")
+        output_root = raw_output_root.resolve()
+        requested_work_dir = (
+            Path(run_dir).expanduser() / render_id
             if run_dir is not None
-            else self.settings.render_output_dir / render_id
-        ).resolve()
+            else output_root / render_id
+        )
+        if requested_work_dir.is_symlink():
+            raise ValueError("render work directory must not be a symlink")
+        work_dir = requested_work_dir.resolve()
+        if not work_dir.is_relative_to(output_root):
+            raise ValueError("render work directory escapes the configured output root")
         work_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.chmod(0o700)
         output_path = work_dir / f"{render_id}.mp4"
         source_path = work_dir / "source.mp4"
         job_path = work_dir / "job.json"
 
         try:
-            await self._download_source(str(brief.source.video_url), source_path)
+            downloader = SourceDownloadService(
+                settings=self.settings,
+                client=self._client,
+            )
+            await downloader.download_source_video(brief.source, source_path)
             job = {
                 "compositionId": self.settings.remotion_composition_id,
                 "outputPath": str(output_path),
@@ -119,7 +123,20 @@ class VideoRenderService:
                 "inputProps": self._map_brief_to_props(brief, source_path.name),
                 "timeoutMs": int(self.settings.remotion_render_timeout_seconds * 1000),
             }
-            result = await self._invoke_remotion(job, job_path)
+            bundle_cache = self.settings.remotion_bundle_cache_dir.expanduser()
+            if bundle_cache.is_symlink():
+                raise ValueError("Remotion bundle cache cannot be a symlink")
+            resolved_bundle_cache = bundle_cache.resolve()
+            project_dir = self.settings.remotion_project_dir.resolve()
+            if (
+                resolved_bundle_cache == project_dir
+                or not resolved_bundle_cache.is_relative_to(project_dir)
+            ):
+                raise ValueError("Remotion bundle cache must be inside the project directory")
+            job["bundleCacheDir"] = str(resolved_bundle_cache)
+            job["concurrency"] = self.settings.remotion_render_concurrency
+            async with self._remotion_lock():
+                result = await self._invoke_remotion(job, job_path)
         except Exception as exc:  # noqa: BLE001 - surfaced as a RenderedAsset error
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
@@ -138,10 +155,26 @@ class VideoRenderService:
                 ),
             )
 
+        try:
+            media_info = await validate_rendered_media(output_path, self.settings)
+        except Exception as exc:  # noqa: BLE001 - returned as a typed render failure
+            output_path.unlink(missing_ok=True)
+            return RenderedAsset(
+                provider=RenderProvider.REMOTION,
+                render_id=render_id,
+                error_message=f"Rendered media validation failed: {exc.__class__.__name__}",
+            )
+
+        output_path.chmod(0o600)
+
         return RenderedAsset(
             provider=RenderProvider.REMOTION,
             render_id=render_id,
             output_path=str(output_path),
+            content_sha256=sha256_file(output_path),
+            duration_seconds=round(media_info.duration_seconds, 3),
+            width=media_info.width,
+            height=media_info.height,
         )
 
     def _validate_brief_for_render(self, brief: CreativeBrief) -> None:
@@ -158,11 +191,13 @@ class VideoRenderService:
             )
 
         for clip in brief.clips:
-            if not (MIN_PACING_SECONDS <= clip.duration_seconds <= MAX_PACING_SECONDS):
-                raise ValueError(
-                    "clip duration must stay within the "
-                    f"{MIN_PACING_SECONDS}-{MAX_PACING_SECONDS} second pacing cadence"
-                )
+            if clip.duration_seconds < 0.75:
+                raise ValueError("render clips must be at least 0.75 seconds long")
+            if (
+                brief.source.duration_seconds is not None
+                and clip.end_time > brief.source.duration_seconds + 0.1
+            ):
+                raise ValueError("render clip exceeds the known source duration")
 
     def _map_brief_to_props(
         self,
@@ -173,8 +208,7 @@ class VideoRenderService:
 
         return {
             "sourceSrc": source_basename,
-            "hookText": brief.hook_text,
-            "handle": CHANNEL_HANDLE,
+            "hookText": brief.hook_text if self.settings.render_burn_hook_text else "",
             "muteSource": False,
             "clips": [
                 {
@@ -199,35 +233,7 @@ class VideoRenderService:
             shutil.copyfile(fixture, output_path)
         else:
             output_path.write_bytes(b"\x00")
-
-    @retry(
-        retry=retry_if_exception(_is_retryable_exception),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        stop=stop_after_attempt(3),
-        reraise=True,
-    )
-    async def _download_source(self, url: str, dest: Path) -> Path:
-        """Stream the scraped source MP4 to a local file, capping the size."""
-
-        max_bytes = self.settings.publisher_max_video_bytes
-        async with self._client.stream("GET", url) as response:
-            _raise_for_retryable_status(response)
-            response.raise_for_status()
-            content_length = response.headers.get("Content-Length")
-            if content_length and int(content_length) > max_bytes:
-                raise ValueError("source video exceeds configured maximum download size")
-
-            total = 0
-            with dest.open("wb") as handle:
-                async for chunk in response.aiter_bytes():
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ValueError("source video exceeds configured maximum download size")
-                    handle.write(chunk)
-
-        if dest.stat().st_size == 0:
-            raise ValueError("source video download returned no bytes")
-        return dest
+        output_path.chmod(0o600)
 
     async def _invoke_remotion(
         self,
@@ -236,7 +242,10 @@ class VideoRenderService:
     ) -> dict[str, Any]:
         """Run the Remotion render bridge as a subprocess and parse its result."""
 
-        job_path.write_text(json.dumps(job), encoding="utf-8")
+        fd = os.open(job_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(job))
+        os.chmod(job_path, 0o600)
         project_dir = self.settings.remotion_project_dir.resolve()
         script = project_dir / "scripts" / "renderEdit.mjs"
         if not script.exists():
@@ -249,6 +258,7 @@ class VideoRenderService:
             cwd=str(project_dir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         try:
             stdout, stderr = await asyncio.wait_for(
@@ -256,7 +266,10 @@ class VideoRenderService:
                 timeout=self.settings.remotion_render_timeout_seconds + 30,
             )
         except asyncio.TimeoutError:
-            process.kill()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                process.kill()
             await process.wait()
             raise TimeoutError("Remotion render timed out")
 
@@ -267,6 +280,24 @@ class VideoRenderService:
             tail = stderr.decode("utf-8", errors="replace").strip()[-500:]
             return {"status": "error", "message": tail or "Remotion render failed"}
         return {"status": "error", "message": "Remotion render returned no result"}
+
+    @asynccontextmanager
+    async def _remotion_lock(self) -> AsyncIterator[None]:
+        """Serialize persistent bundle-cache writes across pipeline processes."""
+
+        raw_lock_path = self.settings.remotion_render_lock_path.expanduser()
+        if raw_lock_path.is_symlink() or raw_lock_path.parent.is_symlink():
+            raise ValueError("Remotion render lock cannot be a symlink")
+        lock_path = raw_lock_path.resolve()
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.parent.chmod(0o700)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
+            os.close(fd)
 
     @staticmethod
     def _parse_render_result(stdout: bytes) -> dict[str, Any] | None:

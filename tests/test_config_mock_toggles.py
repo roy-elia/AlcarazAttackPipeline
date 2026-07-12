@@ -51,6 +51,8 @@ def test_mock_telegram_cannot_feed_live_publisher() -> None:
 def test_live_publisher_validates_without_host_allowlist() -> None:
     settings = Settings(
         mock_mode=False,
+        source_rights_confirmed=True,
+        approved_source_accounts={"example_creator_e"},
         telegram_allowed_user_ids={12345},
         _env_file=None,
     )

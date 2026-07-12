@@ -1,0 +1,94 @@
+"""Zero-side-effect end-to-end pipeline simulation, optionally using local Ollama."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run an isolated no-cost pipeline simulation.")
+    parser.add_argument(
+        "--local-llm",
+        action="store_true",
+        help="Use the configured local Ollama model for strategist and optimizer.",
+    )
+    return parser.parse_args()
+
+
+async def main() -> None:
+    args = parse_args()
+    with tempfile.TemporaryDirectory(prefix="alcaraz-pipeline-simulation-") as temp_dir:
+        _force_isolated_mock_environment(Path(temp_dir), local_llm=args.local_llm)
+
+        from langgraph.types import Command
+
+        from config import get_settings
+        from graph import build_graph
+        from models import PipelineStage, PipelineState, Platform
+
+        get_settings.cache_clear()
+        app = build_graph()
+        config = {"configurable": {"thread_id": f"simulation-{uuid4().hex}"}}
+        initial_state = PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_e"],
+        )
+        interrupted = await app.ainvoke(initial_state.model_dump(mode="json"), config=config)
+        interrupt_payload = interrupted["__interrupt__"][0].value
+        result = await app.ainvoke(
+            Command(
+                resume={
+                    "approved": True,
+                    "content_sha256": interrupt_payload["content_sha256"],
+                    "approval_sha256": interrupt_payload["approval_sha256"],
+                }
+            ),
+            config=config,
+        )
+        if result.get("current_stage") != PipelineStage.PUBLISHED:
+            raise RuntimeError("isolated simulation did not reach the published stage")
+        print(
+            json.dumps(
+                {
+                    "current_stage": str(result["current_stage"]),
+                    "published_platforms": [
+                        getattr(platform, "value", str(platform))
+                        for platform in result.get("published_urls", {})
+                    ],
+                    "local_llm": args.local_llm,
+                },
+                indent=2,
+            )
+        )
+
+
+def _force_isolated_mock_environment(root: Path, *, local_llm: bool) -> None:
+    os.environ.update(
+        {
+            "AUDIT_ENABLED": "false",
+            "LANGGRAPH_STRICT_MSGPACK": "true",
+            "MOCK_MODE": "true",
+            "MOCK_SCRAPER": "true",
+            "MOCK_STRATEGIST": "false" if local_llm else "true",
+            "MOCK_RENDERER": "true",
+            "MOCK_TELEGRAM": "true",
+            "MOCK_OPTIMIZER": "false" if local_llm else "true",
+            "MOCK_PUBLISHER": "true",
+            "PUBLISH_LEDGER_PATH": str(root / "publish-ledger.sqlite"),
+            "RENDER_OUTPUT_DIR": str(root / "runs"),
+            "SCRAPER_CACHE_DIR": str(root / "scraper-cache"),
+            "SOURCE_CACHE_DIR": str(root / "source-cache"),
+            "TELEGRAM_POLL_LOCK_PATH": str(root / "telegram.lock"),
+        }
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -48,6 +48,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# Canonicalize a valid application directory before it is ever passed to a
+# filesystem command. Invalid paths are reported later and are never scanned.
+APP_DIR_VALID=false
+if [ -n "$APP_DIR" ] && [ -d "$APP_DIR" ]; then
+  APP_DIR="$(cd -- "$APP_DIR" 2>/dev/null && pwd -P)"
+  [ -n "$APP_DIR" ] && APP_DIR_VALID=true
+fi
+
 # ---- colors (only on a terminal, and only if not disabled) ------------------
 if [ -t 1 ] && $COLOR; then
   BOLD=$(printf '\033[1m'); DIM=$(printf '\033[2m')
@@ -336,10 +344,10 @@ sp="$(stat -c '%a' /etc/shadow 2>/dev/null)"
 case "$sp" in ""|600|640|400) [ -n "$sp" ] && finding OK "/etc/shadow permissions are $sp" ;; *) finding WARN "/etc/shadow permissions are $sp (too open)" "chmod 640 /etc/shadow" ;; esac
 
 # World-writable files. Default: just /etc + app dir (fast). --deep: whole FS.
-scan_roots="/etc"
-[ -n "$APP_DIR" ] && scan_roots="$scan_roots $APP_DIR"
-$DEEP && scan_roots="/"
-ww="$(find $scan_roots -xdev -type f -perm -0002 2>/dev/null | head -20)"
+scan_roots=(/etc)
+$APP_DIR_VALID && scan_roots+=("$APP_DIR")
+$DEEP && scan_roots=(/)
+ww="$(find "${scan_roots[@]}" -xdev -type f -perm -0002 2>/dev/null | head -20)"
 if [ -n "$ww" ]; then
   finding WARN "World-writable file(s) found (showing up to 20):" "Review and tighten: chmod o-w <file>"
   printf '%s\n' "$ww" | sed 's/^/         /'
@@ -411,7 +419,7 @@ if [ -n "$APP_DIR" ]; then
       secretf="$(git -C "$APP_DIR" ls-files 2>/dev/null | grep -Ei '\.(pem|key|p12|pfx)$|(^|/)id_(rsa|ed25519|ecdsa)$' | head -10)"
       [ -n "$secretf" ] && { finding WARN "Secret-shaped file(s) tracked in git:" "Remove and rotate"; printf '%s\n' "$secretf" | sed 's/^/         /'; }
       # Inline secrets committed in tracked source (heuristic; false positives possible).
-      inline="$(git -C "$APP_DIR" grep -InE '(API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY)[[:space:]]*[:=][[:space:]]*['\''"]?[A-Za-z0-9/_+.:-]{16,}' -- ':!*.env.example' ':!*test*' ':!*sample*' 2>/dev/null | head -10)"
+      inline="$(git -C "$APP_DIR" grep -InE '(API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY)[[:space:]]*[:=][[:space:]]*['\''"]?[A-Za-z0-9/_+.:-]{16,}' -- ':!*.env.example' ':!*test*' ':!*sample*' 2>/dev/null | head -10 | awk -F: '{print $1 ":" $2}')"
       [ -n "$inline" ] && { finding WARN "Possible hardcoded secret(s) in tracked files (verify — may be false positives):" "Move to .env / a secret manager and rotate if real"; printf '%s\n' "$inline" | sed 's/^/         /'; }
     else
       finding INFO "$APP_DIR is not a git repo; skipping git secret checks"

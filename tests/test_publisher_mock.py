@@ -68,3 +68,21 @@ async def test_tiktok_publisher_rejects_caption_over_limit() -> None:
         )
 
     await publisher.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tiktok_publisher_counts_astral_characters_as_two_utf16_units() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz return winner",
+        caption="x" * 1099 + "\U0001f3be" * 551,
+    )
+    publisher = TikTokPublisher(settings=Settings(mock_mode=True, _env_file=None))
+
+    with pytest.raises(ValueError, match="2,200"):
+        await publisher.publish_video(
+            video_path="runs/render-1/render-1.mp4",
+            metadata=metadata,
+        )
+
+    await publisher.aclose()

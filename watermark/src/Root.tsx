@@ -109,7 +109,7 @@ const PreviewDark: React.FC = () => {
 export const RemotionRoot: React.FC = () => {
   return (
     <>
-      {/* The pipeline's final edit: source supercut + overlays + watermark */}
+      {/* The pipeline's final edit: source supercut + overlays, no channel watermark */}
       <Composition
         id="AlcarazEdit"
         component={AlcarazEdit}

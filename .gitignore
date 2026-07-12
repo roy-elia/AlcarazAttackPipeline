@@ -6,4 +6,5 @@ __pycache__/
 .env
 .runs/
 runs/
+watermark/.cache/
 .langgraph_checkpoints.sqlite*

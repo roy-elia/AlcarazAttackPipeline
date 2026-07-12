@@ -1,0 +1,330 @@
+"""Private permission ledger used to gate live cross-platform publication."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+from uuid import uuid4
+
+from pydantic import Field, field_validator, model_validator
+
+from models import Platform, StrictSchema
+
+
+class RightsGrant(StrictSchema):
+    """A documented permission grant for one source account."""
+
+    grant_id: str = Field(
+        default_factory=lambda: uuid4().hex,
+        min_length=16,
+        max_length=64,
+        description="Opaque identifier for this permission record.",
+    )
+    source_account: str = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="Source account whose videos are covered by the permission.",
+    )
+    source_platform: Platform = Field(
+        ...,
+        description="Platform on which the covered source account publishes.",
+    )
+    destination_platforms: frozenset[Platform] = Field(
+        ...,
+        min_length=1,
+        description="Destinations to which the source may be republished.",
+    )
+    licensor: str = Field(
+        ...,
+        min_length=1,
+        max_length=300,
+        description="Person or organization that granted the permission.",
+    )
+    evidence_reference: str = Field(
+        ...,
+        min_length=1,
+        max_length=1_000,
+        description="Non-secret reference to the permission evidence or agreement.",
+    )
+    valid_from: datetime = Field(
+        ...,
+        description="UTC-aware time from which the permission is effective.",
+    )
+    valid_until: datetime = Field(
+        ...,
+        description="UTC-aware time at which the permission expires.",
+    )
+    territories: frozenset[str] = Field(
+        default_factory=lambda: frozenset({"worldwide"}),
+        min_length=1,
+        max_length=50,
+        description="Territories covered by the permission.",
+    )
+    derivative_edits_allowed: bool = Field(
+        ...,
+        description="Whether reframing, clipping, captions, and other edits are allowed.",
+    )
+    commercial_use_allowed: bool = Field(
+        ...,
+        description="Whether monetized or promotional publication is allowed.",
+    )
+    audio_cleared: bool = Field(
+        ...,
+        description="Whether the source audio is cleared for the destinations.",
+    )
+    graphics_cleared: bool = Field(
+        ...,
+        description="Whether visible broadcast and third-party graphics are cleared.",
+    )
+    revoked_at: datetime | None = Field(
+        default=None,
+        description="UTC-aware revocation time, when the grant has been withdrawn.",
+    )
+
+    @field_validator("source_account")
+    @classmethod
+    def normalize_account(cls, value: str) -> str:
+        return value.casefold().lstrip("@")
+
+    @field_validator("valid_from", "valid_until", "revoked_at")
+    @classmethod
+    def require_timezone(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.tzinfo is None:
+            raise ValueError("permission timestamps must include a timezone")
+        return value
+
+    @field_validator("territories")
+    @classmethod
+    def normalize_territories(cls, value: frozenset[str]) -> frozenset[str]:
+        normalized = frozenset(item.strip().casefold() for item in value if item.strip())
+        if not normalized:
+            raise ValueError("at least one territory is required")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_window(self) -> "RightsGrant":
+        if self.valid_until <= self.valid_from:
+            raise ValueError("valid_until must be after valid_from")
+        if self.source_platform in self.destination_platforms:
+            raise ValueError("source and destination platforms must be different")
+        return self
+
+    def is_active_for(
+        self,
+        destination_platform: Platform,
+        *,
+        at: datetime | None = None,
+    ) -> bool:
+        """Return whether all required rights are active for the destination."""
+
+        checked_at = at or datetime.now(timezone.utc)
+        if checked_at.tzinfo is None:
+            raise ValueError("rights check timestamp must include a timezone")
+        return (
+            self.revoked_at is None
+            and self.valid_from <= checked_at < self.valid_until
+            and destination_platform in self.destination_platforms
+            and self.derivative_edits_allowed
+            and self.commercial_use_allowed
+            and self.audio_cleared
+            and self.graphics_cleared
+        )
+
+
+class RightsLedger:
+    """Persist and verify explicit reuse permissions with fail-closed semantics."""
+
+    def __init__(self, path: Path) -> None:
+        raw_path = path.expanduser()
+        if raw_path.is_symlink() or raw_path.parent.is_symlink():
+            raise ValueError("rights ledger path must not use a symlink")
+        self.path = raw_path.resolve()
+        self._prepare_database()
+
+    def add(self, grant: RightsGrant) -> RightsGrant:
+        """Add an immutable permission grant."""
+
+        payload = grant.model_dump(mode="json")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                INSERT INTO rights_grants (
+                    grant_id, source_account, source_platform, grant_json,
+                    valid_from, valid_until, revoked_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    grant.grant_id,
+                    grant.source_account,
+                    grant.source_platform.value,
+                    json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                    grant.valid_from.astimezone(timezone.utc).isoformat(),
+                    grant.valid_until.astimezone(timezone.utc).isoformat(),
+                    None,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            connection.commit()
+        return grant
+
+    def revoke(self, grant_id: str, *, at: datetime | None = None) -> RightsGrant:
+        """Revoke a grant without deleting its audit history."""
+
+        revoked_at = at or datetime.now(timezone.utc)
+        if revoked_at.tzinfo is None:
+            raise ValueError("revocation timestamp must include a timezone")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT grant_json FROM rights_grants WHERE grant_id = ?",
+                (grant_id,),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                raise KeyError("permission grant was not found")
+            grant = RightsGrant.model_validate_json(row["grant_json"]).model_copy(
+                update={"revoked_at": revoked_at}
+            )
+            connection.execute(
+                "UPDATE rights_grants SET grant_json = ?, revoked_at = ? WHERE grant_id = ?",
+                (
+                    grant.model_dump_json(),
+                    revoked_at.astimezone(timezone.utc).isoformat(),
+                    grant_id,
+                ),
+            )
+            connection.commit()
+        return grant
+
+    def list_grants(self, *, include_revoked: bool = True) -> list[RightsGrant]:
+        """Return permission records ordered newest first."""
+
+        query = "SELECT grant_json FROM rights_grants"
+        if not include_revoked:
+            query += " WHERE revoked_at IS NULL"
+        query += " ORDER BY created_at DESC"
+        with self._connection() as connection:
+            rows = connection.execute(query).fetchall()
+        return [RightsGrant.model_validate_json(row["grant_json"]) for row in rows]
+
+    def active_grant_for(
+        self,
+        *,
+        source_account: str,
+        source_platform: Platform,
+        destination_platform: Platform,
+        at: datetime | None = None,
+    ) -> RightsGrant | None:
+        """Return the first complete active grant for a route and source account."""
+
+        normalized = source_account.casefold().lstrip("@")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT grant_json FROM rights_grants
+                WHERE source_account = ? AND source_platform = ? AND revoked_at IS NULL
+                ORDER BY valid_until DESC
+                """,
+                (normalized, source_platform.value),
+            ).fetchall()
+        for row in rows:
+            grant = RightsGrant.model_validate_json(row["grant_json"])
+            if grant.is_active_for(destination_platform, at=at):
+                return grant
+        return None
+
+    def require_active_grant(
+        self,
+        *,
+        source_account: str,
+        source_platform: Platform,
+        destination_platform: Platform,
+        at: datetime | None = None,
+    ) -> RightsGrant:
+        """Return a qualifying grant or fail before an external side effect."""
+
+        grant = self.active_grant_for(
+            source_account=source_account,
+            source_platform=source_platform,
+            destination_platform=destination_platform,
+            at=at,
+        )
+        if grant is None:
+            raise PermissionError(
+                "no active permission covers this source, destination, editing, "
+                "commercial use, audio, and graphics"
+            )
+        return grant
+
+    def has_any_active_route_grant(
+        self,
+        *,
+        source_platform: Platform,
+        destination_platform: Platform,
+        at: datetime | None = None,
+    ) -> bool:
+        """Return whether the ledger has at least one active grant for a route."""
+
+        return any(
+            grant.source_platform == source_platform
+            and grant.is_active_for(destination_platform, at=at)
+            for grant in self.list_grants(include_revoked=False)
+        )
+
+    def _prepare_database(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.parent.is_symlink():
+            raise ValueError("rights ledger parent must not be a symlink")
+        if self.path.parent.stat().st_uid != os.getuid():
+            raise PermissionError("rights ledger parent must be owned by the current user")
+        self.path.parent.chmod(0o700)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        if self.path.stat().st_uid != os.getuid():
+            raise PermissionError("rights ledger must be owned by the current user")
+        os.chmod(self.path, 0o600)
+        with self._connection() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rights_grants (
+                    grant_id TEXT PRIMARY KEY,
+                    source_account TEXT NOT NULL,
+                    source_platform TEXT NOT NULL,
+                    grant_json TEXT NOT NULL,
+                    valid_from TEXT NOT NULL,
+                    valid_until TEXT NOT NULL,
+                    revoked_at TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS rights_route_idx
+                ON rights_grants (source_account, source_platform, revoked_at)
+                """
+            )
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(
+            self.path,
+            timeout=30,
+            isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield connection
+        finally:
+            connection.close()

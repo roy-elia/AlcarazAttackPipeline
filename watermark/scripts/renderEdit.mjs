@@ -1,15 +1,14 @@
 // Node render bridge for the Python pipeline.
 //
-// Reads a job JSON file, bundles the Remotion project, renders the requested
-// composition to a local MP4, and prints exactly one JSON result line to
+// Reads a job JSON file, refreshes a persistent Remotion bundle cache, renders
+// the requested composition to a local MP4, and prints one JSON result line to
 // stdout: {"status":"success","outputPath":...,"durationInFrames":n} or
 // {"status":"error","message":...}. Non-zero exit on error.
 //
-// Uses Remotion's bundled ffmpeg (via @remotion/renderer) — the broken system
-// ffmpeg is never invoked. The config file (remotion.config.ts) does not apply
-// to these Node APIs, so the tailwind override and overwrite are set here.
+// The config file (remotion.config.ts) does not apply to these Node APIs, so
+// the tailwind override and overwrite are set here.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,6 +32,7 @@ const main = async () => {
     inputProps = {},
     timeoutMs,
     concurrency,
+    bundleCacheDir,
   } = job;
 
   if (!compositionId || !outputPath) {
@@ -42,20 +42,29 @@ const main = async () => {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const entryPoint = path.resolve(scriptDir, "..", "src", "index.ts");
 
+  // A cached bundle retains the previous per-run publicDir symlink. The Python
+  // service serializes renders and constrains bundleCacheDir to this project,
+  // so replacing only this cache entry is safe and avoids stale source media.
+  if (bundleCacheDir) {
+    rmSync(path.join(bundleCacheDir, "public"), { recursive: true, force: true });
+  }
+
+  // staticFile() resolves against the bundled public directory. For pipeline
+  // renders, Python downloads source.mp4 into a per-run directory and passes it
+  // here as publicDir, so the bundle must be built with that directory.
   const serveUrl = await bundle({
     entryPoint,
     webpackOverride: enableTailwind,
+    ...(publicDir ? { publicDir } : {}),
+    ...(bundleCacheDir ? { outDir: bundleCacheDir } : {}),
+    enableCaching: true,
+    symlinkPublicDir: true,
   });
-
-  // staticFile() resolves against publicDir at render time, so the source MP4
-  // downloaded into the per-run directory is used without re-bundling it.
-  const publicDirOption = publicDir ? { publicDir } : {};
 
   const composition = await selectComposition({
     serveUrl,
     id: compositionId,
     inputProps,
-    ...publicDirOption,
   });
 
   await renderMedia({
@@ -65,7 +74,6 @@ const main = async () => {
     outputLocation: outputPath,
     inputProps,
     overwrite: true,
-    ...publicDirOption,
     ...(timeoutMs ? { timeoutInMilliseconds: timeoutMs } : {}),
     ...(concurrency ? { concurrency } : {}),
   });
