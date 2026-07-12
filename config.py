@@ -140,6 +140,17 @@ class Settings(BaseSettings):
         default=10, ge=0,
         description="Hard per-UTC-day publish-attempt ceiling across all runs.",
     )
+    scheduler_runs_per_day: int = Field(
+        default=1,
+        ge=1,
+        le=2,
+        description="Discovery cycles the scheduler runs per UTC day (once or twice daily).",
+    )
+    max_daily_posts_per_destination: int = Field(
+        default=2,
+        ge=0,
+        description="Per-destination daily post cap; 0 disables the scheduler frequency pre-gate.",
+    )
     openai_api_key: str | None = Field(
         default=None,
         description="OpenAI API key used by LangChain OpenAI clients.",

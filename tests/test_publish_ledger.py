@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import pytest
 
 from config import Settings
 from models import Platform
@@ -63,6 +66,58 @@ def test_has_successful_post(tmp_path) -> None:
 
     assert ledger.has_successful_post(destination_platform=Platform.YOUTUBE_SHORTS) is True
     assert ledger.has_successful_post(destination_platform=Platform.TIKTOK) is False
+
+
+def test_successful_publish_count_since(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+
+    def _publish(thread_id: str, source_key: str, digest: str, destination: Platform) -> None:
+        ledger.claim(
+            thread_id=thread_id,
+            source_platform=Platform.YOUTUBE_SHORTS,
+            source_key=source_key,
+            destination_platform=destination,
+            render_id=f"render-{thread_id}",
+            content_sha256=digest,
+        )
+        ledger.mark_success(
+            thread_id=thread_id,
+            platform=destination,
+            render_id=f"render-{thread_id}",
+            url=f"https://example.com/{thread_id}",
+        )
+
+    _publish("t1", "yt:a", "a" * 64, Platform.TIKTOK)
+    _publish("t2", "yt:b", "b" * 64, Platform.TIKTOK)
+    _publish("y1", "tt:c", "c" * 64, Platform.YOUTUBE_SHORTS)
+
+    midnight = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    assert (
+        ledger.successful_publish_count(
+            destination_platform=Platform.TIKTOK, since=midnight
+        )
+        == 2
+    )
+    # A YouTube success is excluded from the TikTok destination count.
+    assert (
+        ledger.successful_publish_count(
+            destination_platform=Platform.YOUTUBE_SHORTS, since=midnight
+        )
+        == 1
+    )
+    # A `since` in the far future excludes every prior post.
+    future = datetime(2999, 1, 1, tzinfo=timezone.utc)
+    assert (
+        ledger.successful_publish_count(
+            destination_platform=Platform.TIKTOK, since=future
+        )
+        == 0
+    )
+    # Naive datetimes are rejected to avoid ambiguous UTC-day math.
+    with pytest.raises(ValueError):
+        ledger.successful_publish_count(
+            destination_platform=Platform.TIKTOK, since=datetime(2000, 1, 1)
+        )
 
 
 def test_concurrent_publish_claim_has_exactly_one_winner(tmp_path) -> None:

@@ -47,6 +47,7 @@ from services.source_quality import (
 
 
 SAFE_THREAD_ID_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
+SCOUT_NO_CANDIDATES_LOG = "Scout found no source videos that met the quality gates."
 
 
 async def preflight_node(state: PipelineState) -> dict:
@@ -172,7 +173,7 @@ async def scout_node(state: PipelineState) -> dict:
             "logs": [
                 *state.logs,
                 *quality_logs,
-                "Scout found no source videos that met the quality gates.",
+                SCOUT_NO_CANDIDATES_LOG,
             ],
         }
         _audit_transition("scout_failed", state, update)

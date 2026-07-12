@@ -8,7 +8,7 @@ import json
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 from uuid import uuid4
 
 import httpx
@@ -376,3 +376,58 @@ class HumanApprovalService:
             description = payload.get("description", "Telegram API request failed")
             raise ValueError(str(description))
         return payload.get("result")
+
+
+async def send_operational_alert(
+    message: str,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> None:
+    """Send a plain-text operational alert to the configured Telegram chat.
+
+    No-ops in mock mode so hermetic runs never touch the network.
+    """
+
+    settings = settings or get_settings()
+    if settings.use_mock_telegram:
+        return
+    if not settings.telegram_bot_token or not settings.telegram_chat_id:
+        raise ValueError(
+            "operational alerts require TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+        )
+
+    text = message.strip()[:TELEGRAM_MESSAGE_LIMIT] or "(empty alert)"
+    base_url = str(settings.telegram_api_base_url).rstrip("/")
+    url = f"{base_url}/bot{settings.telegram_bot_token}/sendMessage"
+    owns_client = client is None
+    client = client or httpx.AsyncClient(timeout=settings.request_timeout_seconds)
+    try:
+        try:
+            response = await client.post(
+                url, json={"chat_id": settings.telegram_chat_id, "text": text}
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise RetryableTelegramError(
+                None, f"Telegram transport error: {exc.__class__.__name__}"
+            ) from None
+        _raise_for_telegram_status(response)
+        payload = response.json()
+        if not payload.get("ok"):
+            raise ValueError(str(payload.get("description", "Telegram alert failed")))
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+def default_scheduler_notifier(
+    settings: Settings | None = None,
+) -> Callable[[str, str], None]:
+    """Build a synchronous notifier for the (sync) scheduler process."""
+
+    resolved = settings or get_settings()
+
+    def notify(kind: str, message: str) -> None:
+        asyncio.run(send_operational_alert(f"[{kind}] {message}", settings=resolved))
+
+    return notify

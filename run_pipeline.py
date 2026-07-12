@@ -13,7 +13,8 @@ from uuid import uuid4
 
 os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
 
-from graph import build_graph
+from graph import build_graph, SCOUT_NO_CANDIDATES_LOG
+from scheduler import EXIT_PIPELINE_ERROR, EXIT_PIPELINE_NO_SUITABLE_VIDEO
 from config import get_settings
 from models import (
     DiscoveryMode,
@@ -141,7 +142,7 @@ def _acquire_run_budget(settings) -> tuple[RunBudget | None, Reservation | None]
         return budget, None
 
 
-async def main() -> None:
+async def main() -> int:
     """Start the graph and stop cleanly when it reaches the approval interrupt."""
 
     args = parse_args()
@@ -241,6 +242,7 @@ async def main() -> None:
             f"python approval_worker.py --thread-id {thread_id} "
             f"--checkpoint-db {checkpoint_db} --runs-dir {runs_dir}"
         )
+    return _terminal_exit_code(bool(run_metadata["interrupted"]), result)
 
 
 @asynccontextmanager
@@ -346,5 +348,18 @@ def _state_payload_from_graph_result(result: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in result.items() if key != "__interrupt__"}
 
 
+def _terminal_exit_code(interrupted: bool, result: dict[str, Any]) -> int:
+    """Classify the terminal graph outcome into a scheduler-visible exit code."""
+
+    if interrupted:
+        return 0
+    if str(result.get("current_stage", "")) != PipelineStage.FAILED.value:
+        return 0
+    logs = result.get("logs") or []
+    if any(SCOUT_NO_CANDIDATES_LOG in str(entry) for entry in logs):
+        return EXIT_PIPELINE_NO_SUITABLE_VIDEO
+    return EXIT_PIPELINE_ERROR
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

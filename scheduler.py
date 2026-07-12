@@ -14,10 +14,12 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Iterator, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
+from models import Platform
 from services.run_budget import (
     BudgetAmounts,
     BudgetExceeded,
@@ -31,6 +33,12 @@ PIPELINE_SCRIPT = PROJECT_DIR / "run_pipeline.py"
 DEFAULT_PIPELINE_ARGS = ("--accounts", "example_creator_a", "example_creator_b")
 EXIT_BUDGET_EXHAUSTED = 75
 EXIT_TIMEOUT = 124
+# Child (run_pipeline.py) terminal-outcome exit codes, mapped to notifications here.
+EXIT_PIPELINE_NO_SUITABLE_VIDEO = 20
+EXIT_PIPELINE_ERROR = 21
+
+# (kind, human_message) -> None. Best-effort; must never raise into the scheduler.
+NotifyHook = Callable[[str, str], None]
 _APP_ENV_PREFIXES = (
     "APIFY_",
     "AUDIT_",
@@ -97,6 +105,10 @@ class SchedulerConfig:
     lock_path: Path
     pipeline_args: tuple[str, ...]
     reservation: BudgetAmounts
+    runs_per_day: int = 1
+    max_posts_per_destination: int = 2
+    post_destination: Platform = Platform.TIKTOK
+    budget_db_path: Path = PROJECT_DIR / "runs" / "run_budget.sqlite"
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -156,6 +168,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=0,
         help="Defaults to zero because this scheduler never resumes approval interrupts.",
+    )
+    parser.add_argument(
+        "--runs-per-day",
+        type=int,
+        choices=(1, 2),
+        default=int(os.environ.get("SCHEDULER_RUNS_PER_DAY", "1")),
+        help="Discovery cycles to run per UTC day (once or twice daily).",
+    )
+    parser.add_argument(
+        "--max-posts-per-destination",
+        type=int,
+        default=int(os.environ.get("RUN_BUDGET_MAX_DAILY_POSTS_PER_DESTINATION", "2")),
+        help="Skip paid discovery once the destination already hit this many posts today (0 disables).",
+    )
+    parser.add_argument(
+        "--post-destination",
+        default=os.environ.get("SCHEDULER_POST_DESTINATION", Platform.TIKTOK.value),
+        choices=[platform.value for platform in Platform],
+        help="Destination platform whose daily post cap gates discovery.",
     )
     parser.add_argument("pipeline_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -266,6 +297,165 @@ def run_cycle(config: SchedulerConfig, budget: RunBudget) -> int:
         raise
 
 
+@dataclass(frozen=True)
+class CycleDecision:
+    """Outcome of the free local pre-gate that runs before any paid cycle."""
+
+    should_run: bool
+    reason: str          # ok | cadence_met | frequency_capped | budget_exhausted
+    alert: bool          # whether this warrants a Telegram operational alert
+    message: str
+    exit_code: int
+
+
+def evaluate_cycle(
+    config: SchedulerConfig,
+    budget: RunBudget,
+    *,
+    posts_today: Callable[[Platform, datetime], int],
+    now: datetime,
+) -> CycleDecision:
+    """Decide, using only free local state, whether a paid discovery cycle may run."""
+
+    day = now.astimezone(timezone.utc).date()
+    snapshot = budget.usage(day)
+
+    per_run_scrapes = config.reservation.scraper_runs
+    if per_run_scrapes > 0:
+        if snapshot.allocated.scraper_runs >= config.runs_per_day * per_run_scrapes:
+            return CycleDecision(
+                False,
+                "cadence_met",
+                False,
+                f"Discovery already ran {config.runs_per_day} time(s) today; "
+                "skipping to hold the daily cadence.",
+                0,
+            )
+
+    if config.max_posts_per_destination > 0:
+        since = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+        posted = posts_today(config.post_destination, since)
+        if posted >= config.max_posts_per_destination:
+            return CycleDecision(
+                False,
+                "frequency_capped",
+                False,
+                f"{config.post_destination.value} already reached {posted} post(s) "
+                "today; skipping paid discovery.",
+                0,
+            )
+
+    try:
+        budget.check(config.reservation, day=day)
+    except BudgetExceeded as exc:
+        return CycleDecision(
+            False,
+            "budget_exhausted",
+            True,
+            f"Daily budget ceiling blocks discovery: {exc}",
+            EXIT_BUDGET_EXHAUSTED,
+        )
+
+    return CycleDecision(True, "ok", False, "Discovery cycle authorized.", 0)
+
+
+def run_scheduled_cycle(
+    config: SchedulerConfig,
+    budget: RunBudget,
+    *,
+    notify: NotifyHook,
+    posts_today: Callable[[Platform, datetime], int],
+    now: datetime,
+    run: Callable[[SchedulerConfig, RunBudget], int] = run_cycle,
+) -> int:
+    """Gate, run (or skip), and notify for exactly one cycle. Pure of timers/locks."""
+
+    if config.dry_run:
+        try:
+            return run(config, budget)
+        except BudgetExceeded as exc:
+            # Preserve the pre-refactor dry-run contract: report + return 75,
+            # do NOT page (dry-run is a validation mode).
+            print(str(exc), file=sys.stderr)
+            return EXIT_BUDGET_EXHAUSTED
+
+    decision = evaluate_cycle(config, budget, posts_today=posts_today, now=now)
+    if not decision.should_run:
+        print(
+            json.dumps(
+                {"cycle_skipped": decision.reason, "message": decision.message},
+                sort_keys=True,
+            )
+        )
+        if decision.alert:
+            _emit_notification(notify, decision.reason, decision.message)
+        return decision.exit_code
+
+    try:
+        return_code = run(config, budget)
+    except BudgetExceeded as exc:
+        _emit_notification(
+            notify, "budget_exhausted", f"Daily budget ceiling blocks discovery: {exc}"
+        )
+        return EXIT_BUDGET_EXHAUSTED
+
+    _notify_child_outcome(notify, return_code)
+    return return_code
+
+
+def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
+    if return_code == 0:
+        return
+    if return_code == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
+        _emit_notification(
+            notify,
+            "no_suitable_video",
+            "Discovery finished but found no source video that passed the quality "
+            "and rights gates.",
+        )
+        return
+    if return_code == EXIT_TIMEOUT:
+        _emit_notification(
+            notify, "error", "The discovery run exceeded its timeout and was terminated."
+        )
+        return
+    _emit_notification(
+        notify, "error", f"The discovery run failed with exit code {return_code}."
+    )
+
+
+def _emit_notification(notify: NotifyHook, kind: str, message: str) -> None:
+    try:
+        notify(kind, message)
+    except Exception as exc:  # noqa: BLE001 - alerts must never crash the scheduler
+        print(
+            f"scheduler notification failed: {exc.__class__.__name__}", file=sys.stderr
+        )
+
+
+def default_notifier(settings: object | None = None) -> NotifyHook:
+    """Build the production Telegram notifier (mock-aware, best-effort)."""
+
+    from services.telegram import default_scheduler_notifier
+
+    return default_scheduler_notifier(settings)
+
+
+def default_posts_counter() -> Callable[[Platform, datetime], int]:
+    """Count today's successful posts per destination from the shared publish ledger."""
+
+    from services.publish_ledger import PublishLedger
+
+    ledger = PublishLedger(runs_dir=PROJECT_DIR / "runs")
+
+    def counter(destination: Platform, since: datetime) -> int:
+        return ledger.successful_publish_count(
+            destination_platform=destination, since=since
+        )
+
+    return counter
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     ceilings = DailyCeilings(
@@ -280,6 +470,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         renders=args.reserve_renders,
         publish_attempts=args.reserve_publish_attempts,
     )
+    budget_db_path = _project_path(args.budget_db)
     config = SchedulerConfig(
         once=args.once,
         dry_run=args.dry_run,
@@ -290,18 +481,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         lock_path=_project_path(args.lock_path),
         pipeline_args=tuple(args.pipeline_args),
         reservation=reservation,
+        runs_per_day=args.runs_per_day,
+        max_posts_per_destination=args.max_posts_per_destination,
+        post_destination=Platform(args.post_destination),
+        budget_db_path=budget_db_path,
     )
-    budget = RunBudget(_project_path(args.budget_db), ceilings)
+    # Share one ledger with the in-graph paid-call gate (findings track), which
+    # reads settings.run_budget_path / env RUN_BUDGET_PATH.
+    os.environ["RUN_BUDGET_PATH"] = str(budget_db_path)
+
+    from config import get_settings
+
+    clock = lambda: datetime.now(timezone.utc)  # noqa: E731
+    budget = RunBudget(budget_db_path, ceilings, clock=clock)
+    settings = get_settings()
+    notify = default_notifier(settings)
+    posts_today = default_posts_counter()
 
     try:
         with single_instance_lock(config.lock_path):
             while True:
-                try:
-                    return_code = run_cycle(config, budget)
-                except BudgetExceeded as exc:
-                    print(str(exc), file=sys.stderr)
-                    return_code = EXIT_BUDGET_EXHAUSTED
-
+                return_code = run_scheduled_cycle(
+                    config,
+                    budget,
+                    notify=notify,
+                    posts_today=posts_today,
+                    now=clock(),
+                )
                 if config.once or config.dry_run:
                     return return_code
                 delay = max(
@@ -389,6 +595,8 @@ def _validate_numeric_args(
         parser.error("daily ceilings and reservations must be non-negative")
     if args.max_daily_scraper_usd < 0 or args.reserve_scraper_usd < 0:
         parser.error("scraper USD ceilings and reservations must be non-negative")
+    if args.max_posts_per_destination < 0:
+        parser.error("--max-posts-per-destination must be non-negative")
 
 
 def _sanitized_path(value: str) -> str:

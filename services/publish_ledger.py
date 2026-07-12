@@ -72,6 +72,28 @@ class PublishLedger:
             ).fetchall()
         return {str(row["source_key"]) for row in rows}
 
+    def successful_publish_count(
+        self,
+        *,
+        destination_platform: Platform,
+        since: datetime,
+    ) -> int:
+        """Count successful posts to a destination at or after a UTC instant."""
+
+        if since.tzinfo is None:
+            raise ValueError("since must be timezone-aware")
+        threshold = since.astimezone(timezone.utc).isoformat()
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS total FROM publish_attempts
+                WHERE destination_platform = ? AND status = 'success'
+                  AND updated_at >= ?
+                """,
+                (destination_platform.value, threshold),
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
     def has_successful_post(self, *, destination_platform: Platform) -> bool:
         """Return whether any prior post to this destination already succeeded."""
 
