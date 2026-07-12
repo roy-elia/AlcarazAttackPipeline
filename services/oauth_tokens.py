@@ -941,7 +941,65 @@ def _parse_environment_lifetime(value: str) -> timedelta:
     return timedelta(seconds=seconds)
 
 
+class AccessTokenSource:
+    """Adapt an OAuthTokenManager to a provider-specific async token getter."""
+
+    def __init__(
+        self,
+        provider: Provider,
+        manager: OAuthTokenManager,
+        credentials: OAuthCredentials,
+    ) -> None:
+        self._provider = provider
+        self._manager = manager
+        self._credentials = credentials
+
+    async def access_token(self) -> str:
+        if self._provider == "youtube":
+            return await self._manager.get_youtube_access_token(
+                cast(YouTubeOAuthCredentials, self._credentials)
+            )
+        return await self._manager.get_tiktok_access_token(
+            cast(TikTokOAuthCredentials, self._credentials)
+        )
+
+    async def aclose(self) -> None:
+        # No-op when the httpx client is shared from the publisher
+        # (manager._owns_client is False); closes it only when manager owns it.
+        await self._manager.aclose()
+
+
+def build_access_token_source(
+    provider: Provider,
+    settings: Any,
+    *,
+    client: httpx.AsyncClient | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> "AccessTokenSource | None":
+    """Build a refreshing token source, or None when OAuth refresh is disabled."""
+
+    if not getattr(settings, "oauth_refresh_enabled", False):
+        return None
+    store = OAuthTokenStore(settings.oauth_token_store_path)
+    record = store.load(provider)
+    if record is None or not record.refresh_token:
+        raise OAuthRefreshError(
+            f"{provider} OAuth refresh is enabled but no bootstrapped refresh token exists"
+        )
+    if provider == "youtube":
+        credentials: OAuthCredentials = YouTubeOAuthCredentials.from_environment(environ)
+    else:
+        credentials = TikTokOAuthCredentials.from_environment(environ)
+    manager = OAuthTokenManager(
+        store,
+        client=client,
+        expiry_skew=timedelta(seconds=settings.oauth_expiry_skew_seconds),
+    )
+    return AccessTokenSource(provider, manager, credentials)
+
+
 __all__ = [
+    "AccessTokenSource",
     "DEFAULT_EXPIRY_SKEW",
     "OAuthRefreshError",
     "OAuthTokenError",
@@ -953,4 +1011,5 @@ __all__ = [
     "YouTubeOAuthCredentials",
     "YouTubeTokenRecord",
     "bootstrap_tokens_from_environment",
+    "build_access_token_source",
 ]

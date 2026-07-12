@@ -73,6 +73,7 @@ async def main() -> None:
         Path(args.runs_dir) / "quality_reviews.sqlite"
     )
     get_settings.cache_clear()
+    _bootstrap_oauth_token_store()
     config = _thread_config(args.thread_id)
     audit = AuditService(runs_dir=Path(args.runs_dir))
 
@@ -137,6 +138,18 @@ async def main() -> None:
             default=str,
         )
     )
+
+
+def _bootstrap_oauth_token_store() -> None:
+    """Seed the private OAuth token store from env once, without logging secrets."""
+    settings = get_settings()
+    if not settings.oauth_refresh_enabled or settings.use_mock_publisher:
+        return
+    from services.oauth_tokens import (
+        OAuthTokenStore,
+        bootstrap_tokens_from_environment,
+    )
+    bootstrap_tokens_from_environment(OAuthTokenStore(settings.oauth_token_store_path))
 
 
 @asynccontextmanager

@@ -544,6 +544,22 @@ class Settings(BaseSettings):
         description="Maximum rendered video size accepted for approval and publishing.",
     )
 
+    oauth_refresh_enabled: bool = Field(
+        default=False,
+        description="Refresh publisher OAuth access tokens from a private token store "
+        "before use; when false, publishers use the static *_ACCESS_TOKEN env values.",
+    )
+    oauth_token_store_path: Path = Field(
+        default=Path("runs/.secrets/oauth_tokens.json"),
+        description="Private 0600 JSON store of refreshable YouTube/TikTok OAuth token pairs.",
+    )
+    oauth_expiry_skew_seconds: int = Field(
+        default=300,
+        ge=0,
+        le=3600,
+        description="Refresh an access token this many seconds before it actually expires.",
+    )
+
     youtube_access_token: str | None = Field(
         default=None,
         description="OAuth access token for YouTube Data API v3 publishing.",

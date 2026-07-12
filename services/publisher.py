@@ -24,6 +24,7 @@ from models import (
     TikTokCreatorOptions,
 )
 from services.media_integrity import require_matching_sha256
+from services.oauth_tokens import AccessTokenSource, build_access_token_source
 from services.url_security import validate_public_source_url
 
 
@@ -64,10 +65,16 @@ class YouTubeShortsPublisher:
         self,
         settings: Settings | None = None,
         client: httpx.AsyncClient | None = None,
+        token_source: AccessTokenSource | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._client = client or httpx.AsyncClient(timeout=self.settings.request_timeout_seconds)
         self._owns_client = client is None
+        self._token_source = token_source
+        if self._token_source is None and not self.settings.use_mock_publisher:
+            self._token_source = build_access_token_source(
+                "youtube", self.settings, client=self._client
+            )
 
     async def __aenter__(self) -> "YouTubeShortsPublisher":
         return self
@@ -76,8 +83,10 @@ class YouTubeShortsPublisher:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the owned HTTP client."""
+        """Close the owned HTTP client and any owned token source."""
 
+        if self._token_source is not None:
+            await self._token_source.aclose()
         if self._owns_client:
             await self._client.aclose()
 
@@ -141,7 +150,7 @@ class YouTubeShortsPublisher:
     ) -> str:
         """Create the YouTube videos.insert resumable upload session."""
 
-        token = self._require_access_token()
+        token = await self._access_token()
         url = self._youtube_url("/videos")
         response = await self._client.post(
             url,
@@ -226,12 +235,13 @@ class YouTubeShortsPublisher:
     ) -> tuple[int, dict[str, Any]]:
         """Upload one chunk, reconciling ambiguous responses before any replay."""
 
+        token = await self._access_token()
         try:
             response = await self._client.put(
                 upload_url,
                 content=chunk,
                 headers={
-                    "Authorization": f"Bearer {self._require_access_token()}",
+                    "Authorization": f"Bearer {token}",
                     "Content-Type": "video/mp4",
                     "Content-Length": str(len(chunk)),
                     "Content-Range": content_range,
@@ -261,11 +271,12 @@ class YouTubeShortsPublisher:
     ) -> tuple[int, dict[str, Any]]:
         """Query persisted bytes in a resumable session without uploading content."""
 
+        token = await self._access_token()
         response = await self._client.put(
             upload_url,
             content=b"",
             headers={
-                "Authorization": f"Bearer {self._require_access_token()}",
+                "Authorization": f"Bearer {token}",
                 "Content-Length": "0",
                 "Content-Range": f"bytes */{total_size}",
             },
@@ -281,10 +292,11 @@ class YouTubeShortsPublisher:
 
         deadline = time.monotonic() + self.settings.youtube_processing_timeout_seconds
         while time.monotonic() < deadline:
+            token = await self._access_token()
             response = await self._client.get(
                 f"{str(self.settings.youtube_api_base_url).rstrip('/')}/videos",
                 params={"part": "status,processingDetails", "id": video_id},
-                headers={"Authorization": f"Bearer {self._require_access_token()}"},
+                headers={"Authorization": f"Bearer {token}"},
             )
             _raise_for_retryable_status(response)
             response.raise_for_status()
@@ -319,7 +331,9 @@ class YouTubeShortsPublisher:
         base_url = str(self.settings.youtube_upload_base_url).rstrip("/")
         return f"{base_url}/{path.lstrip('/')}"
 
-    def _require_access_token(self) -> str:
+    async def _access_token(self) -> str:
+        if self._token_source is not None:
+            return await self._token_source.access_token()
         if not self.settings.youtube_access_token:
             raise ValueError("YOUTUBE_ACCESS_TOKEN is required for YouTube publishing")
         return self.settings.youtube_access_token
@@ -332,10 +346,16 @@ class TikTokPublisher:
         self,
         settings: Settings | None = None,
         client: httpx.AsyncClient | None = None,
+        token_source: AccessTokenSource | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._client = client or httpx.AsyncClient(timeout=self.settings.request_timeout_seconds)
         self._owns_client = client is None
+        self._token_source = token_source
+        if self._token_source is None and not self.settings.use_mock_publisher:
+            self._token_source = build_access_token_source(
+                "tiktok", self.settings, client=self._client
+            )
 
     async def __aenter__(self) -> "TikTokPublisher":
         return self
@@ -344,8 +364,10 @@ class TikTokPublisher:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the owned HTTP client."""
+        """Close the owned HTTP client and any owned token source."""
 
+        if self._token_source is not None:
+            await self._token_source.aclose()
         if self._owns_client:
             await self._client.aclose()
 
@@ -444,7 +466,7 @@ class TikTokPublisher:
     ) -> dict[str, Any]:
         """Initialize a TikTok publish request for a locally uploaded MP4."""
 
-        token = self._require_access_token()
+        token = await self._access_token()
         request_payload = {
             "post_info": {"title": caption, **post_info},
             "source_info": {
@@ -486,7 +508,7 @@ class TikTokPublisher:
         reraise=True,
     )
     async def _fetch_tiktok_creator_info(self) -> dict[str, Any]:
-        token = self._require_access_token()
+        token = await self._access_token()
         response = await self._client.post(
             self._tiktok_url(self.settings.tiktok_creator_info_path),
             headers={
@@ -586,7 +608,7 @@ class TikTokPublisher:
         reraise=True,
     )
     async def _fetch_tiktok_status(self, publish_id: str) -> dict[str, Any]:
-        token = self._require_access_token()
+        token = await self._access_token()
         response = await self._client.post(
             self._tiktok_url(self.settings.tiktok_publish_status_path),
             headers={
@@ -606,7 +628,7 @@ class TikTokPublisher:
         reraise=True,
     )
     async def _query_tiktok_share_url(self, post_id: str) -> str:
-        token = self._require_access_token()
+        token = await self._access_token()
         response = await self._client.post(
             self._tiktok_url(self.settings.tiktok_video_query_path),
             params={"fields": "id,share_url"},
@@ -644,7 +666,9 @@ class TikTokPublisher:
         base_url = str(self.settings.tiktok_api_base_url).rstrip("/")
         return f"{base_url}/{path.lstrip('/')}"
 
-    def _require_access_token(self) -> str:
+    async def _access_token(self) -> str:
+        if self._token_source is not None:
+            return await self._token_source.access_token()
         if not self.settings.tiktok_access_token:
             raise ValueError("TIKTOK_ACCESS_TOKEN is required for TikTok publishing")
         return self.settings.tiktok_access_token

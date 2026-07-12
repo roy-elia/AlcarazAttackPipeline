@@ -8,6 +8,12 @@ import httpx
 
 from config import Settings, get_settings
 from models import PipelineState, Platform
+from services.oauth_tokens import (
+    OAuthTokenError,
+    OAuthTokenStore,
+    TikTokOAuthCredentials,
+    YouTubeOAuthCredentials,
+)
 from services.rights_ledger import RightsLedger
 
 
@@ -119,12 +125,41 @@ class PreflightService:
             )
         platform = state.destination_platform
         if platform == Platform.YOUTUBE_SHORTS:
-            if not self.settings.youtube_access_token:
-                raise ValueError("live YouTube publishing requires YOUTUBE_ACCESS_TOKEN")
+            if not self._provider_token_ready("youtube"):
+                raise ValueError(
+                    "live YouTube publishing requires YOUTUBE_ACCESS_TOKEN or a "
+                    "bootstrapped OAuth refresh token"
+                )
             return
         if not self.settings.tiktok_publish_enabled:
             raise ValueError("live TikTok publishing requires TIKTOK_PUBLISH_ENABLED=true")
         if not self.settings.tiktok_post_options_confirmed:
             raise ValueError("live TikTok publishing requires explicit post-option confirmation")
-        if not self.settings.tiktok_access_token:
-            raise ValueError("live TikTok publishing requires TIKTOK_ACCESS_TOKEN")
+        if not self._provider_token_ready("tiktok"):
+            raise ValueError(
+                "live TikTok publishing requires TIKTOK_ACCESS_TOKEN or a "
+                "bootstrapped OAuth refresh token"
+            )
+
+    def _provider_token_ready(self, provider: str) -> bool:
+        """Local (no-network) check that a usable access-token path is configured."""
+        if self.settings.oauth_refresh_enabled:
+            record = OAuthTokenStore(self.settings.oauth_token_store_path).load(provider)
+            if record is None or not record.refresh_token:
+                raise ValueError(
+                    f"OAUTH_REFRESH_ENABLED is set but no {provider} refresh token is bootstrapped"
+                )
+            creds_cls = (
+                YouTubeOAuthCredentials if provider == "youtube" else TikTokOAuthCredentials
+            )
+            try:
+                creds_cls.from_environment()
+            except OAuthTokenError as exc:
+                raise ValueError(str(exc)) from None
+            return True
+        static = (
+            self.settings.youtube_access_token
+            if provider == "youtube"
+            else self.settings.tiktok_access_token
+        )
+        return bool(static)
