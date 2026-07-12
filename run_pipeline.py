@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, AsyncIterator
 from uuid import uuid4
@@ -14,7 +15,11 @@ from uuid import uuid4
 os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
 
 from graph import build_graph, SCOUT_NO_CANDIDATES_LOG
-from scheduler import EXIT_PIPELINE_ERROR, EXIT_PIPELINE_NO_SUITABLE_VIDEO
+from scheduler import (
+    EXIT_BUDGET_EXHAUSTED,
+    EXIT_PIPELINE_ERROR,
+    EXIT_PIPELINE_NO_SUITABLE_VIDEO,
+)
 from config import get_settings
 from models import (
     DiscoveryMode,
@@ -119,7 +124,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _acquire_run_budget(settings) -> tuple[RunBudget | None, Reservation | None]:
+def _acquire_run_budget(
+    settings, discovery_targets: list[str]
+) -> tuple[RunBudget | None, Reservation | None]:
     if (not settings.run_budget_enabled or settings.use_mock_scraper
             or os.environ.get("RUN_BUDGET_PARENT_RESERVED") == "1"):
         return None, None
@@ -130,9 +137,16 @@ def _acquire_run_budget(settings) -> tuple[RunBudget | None, Reservation | None]
         publish_attempts=settings.run_budget_max_daily_publish_attempts,
     )
     budget = RunBudget(settings.run_budget_path, ceilings)
+    # The Apify path batches every target into ONE charge-capped Actor run; the
+    # generic provider fans out one uncapped request per target. Reserve (and thus
+    # cap) per target for generic so the daily USD/run ceiling stays honest.
+    request_count = (
+        1 if settings.scraper_provider == "apify" else max(1, len(discovery_targets))
+    )
     amounts = BudgetAmounts(
-        scraper_usd=settings.apify_max_total_charge_usd,
-        scraper_runs=1,
+        # Decimal arithmetic avoids float drift that the ledger's 6-decimal cap rejects.
+        scraper_usd=Decimal(str(settings.apify_max_total_charge_usd)) * request_count,
+        scraper_runs=request_count,
         renders=0 if settings.use_mock_renderer else 1,
         publish_attempts=0,
     )
@@ -140,6 +154,25 @@ def _acquire_run_budget(settings) -> tuple[RunBudget | None, Reservation | None]
         return budget, budget.reserve(amounts)
     except BudgetExceeded:
         return budget, None
+
+
+def _bootstrap_oauth_token_store() -> None:
+    """Seed the private OAuth token store from env once, without logging secrets.
+
+    run_pipeline reaches preflight (which checks provider token readiness) before
+    approval_worker runs, so the store must be seeded here too or the first live
+    refresh-enabled run fails preflight with an empty store.
+    """
+
+    settings = get_settings()
+    if not settings.oauth_refresh_enabled or settings.use_mock_publisher:
+        return
+    from services.oauth_tokens import (
+        OAuthTokenStore,
+        bootstrap_tokens_from_environment,
+    )
+
+    bootstrap_tokens_from_environment(OAuthTokenStore(settings.oauth_token_store_path))
 
 
 async def main() -> int:
@@ -168,6 +201,7 @@ async def main() -> int:
     )
     config = _thread_config(thread_id)
     settings = get_settings()
+    _bootstrap_oauth_token_store()
     audit = AuditService(settings=settings, runs_dir=runs_dir)
     expired_run_count = audit.prune_expired_runs()
     cache_cleanup = CacheMaintenanceService(settings=settings).prune_expired()
@@ -191,13 +225,13 @@ async def main() -> int:
         state=initial_state,
     )
 
-    budget, reservation = _acquire_run_budget(settings)
+    budget, reservation = _acquire_run_budget(settings, discovery_targets)
     if budget is not None and reservation is None:
         audit.record_event(thread_id=thread_id, event_type="run_budget_exhausted",
             stage=PipelineStage.DISCOVERY.value,
             payload={"budget_path": str(settings.run_budget_path)}, state=initial_state)
         print(json.dumps({"thread_id": thread_id, "run_budget_exhausted": True}, indent=2))
-        return
+        return EXIT_BUDGET_EXHAUSTED
     try:
         async with _sqlite_checkpointer(checkpoint_db) as checkpointer:
             app = build_graph(checkpointer=checkpointer)
