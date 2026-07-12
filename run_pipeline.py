@@ -25,6 +25,13 @@ from models import (
 from services.audit import AuditService
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.cache_maintenance import CacheMaintenanceService
+from services.run_budget import (
+    BudgetAmounts,
+    BudgetExceeded,
+    DailyCeilings,
+    Reservation,
+    RunBudget,
+)
 
 
 DEFAULT_CHECKPOINT_DB = Path(".langgraph_checkpoints.sqlite")
@@ -111,6 +118,29 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _acquire_run_budget(settings) -> tuple[RunBudget | None, Reservation | None]:
+    if (not settings.run_budget_enabled or settings.use_mock_scraper
+            or os.environ.get("RUN_BUDGET_PARENT_RESERVED") == "1"):
+        return None, None
+    ceilings = DailyCeilings(
+        scraper_usd=settings.run_budget_max_daily_scraper_usd,
+        scraper_runs=settings.run_budget_max_daily_scraper_runs,
+        renders=settings.run_budget_max_daily_renders,
+        publish_attempts=settings.run_budget_max_daily_publish_attempts,
+    )
+    budget = RunBudget(settings.run_budget_path, ceilings)
+    amounts = BudgetAmounts(
+        scraper_usd=settings.apify_max_total_charge_usd,
+        scraper_runs=1,
+        renders=0 if settings.use_mock_renderer else 1,
+        publish_attempts=0,
+    )
+    try:
+        return budget, budget.reserve(amounts)
+    except BudgetExceeded:
+        return budget, None
+
+
 async def main() -> None:
     """Start the graph and stop cleanly when it reaches the approval interrupt."""
 
@@ -122,6 +152,7 @@ async def main() -> None:
     os.environ["PUBLISH_LEDGER_PATH"] = str(runs_dir / "publish_ledger.sqlite")
     os.environ["RIGHTS_LEDGER_PATH"] = str(runs_dir / "rights_ledger.sqlite")
     os.environ["QUALITY_BENCHMARK_PATH"] = str(runs_dir / "quality_reviews.sqlite")
+    os.environ["RUN_BUDGET_PATH"] = str(runs_dir / "run_budget.sqlite")
     get_settings.cache_clear()
     source_platform, destination_platform = _resolve_platforms(args)
     discovery_mode, discovery_targets = _resolve_discovery_targets(
@@ -159,9 +190,20 @@ async def main() -> None:
         state=initial_state,
     )
 
-    async with _sqlite_checkpointer(checkpoint_db) as checkpointer:
-        app = build_graph(checkpointer=checkpointer)
-        result = await app.ainvoke(initial_state.model_dump(mode="json"), config=config)
+    budget, reservation = _acquire_run_budget(settings)
+    if budget is not None and reservation is None:
+        audit.record_event(thread_id=thread_id, event_type="run_budget_exhausted",
+            stage=PipelineStage.DISCOVERY.value,
+            payload={"budget_path": str(settings.run_budget_path)}, state=initial_state)
+        print(json.dumps({"thread_id": thread_id, "run_budget_exhausted": True}, indent=2))
+        return
+    try:
+        async with _sqlite_checkpointer(checkpoint_db) as checkpointer:
+            app = build_graph(checkpointer=checkpointer)
+            result = await app.ainvoke(initial_state.model_dump(mode="json"), config=config)
+    finally:
+        if budget is not None and reservation is not None:
+            budget.commit(reservation.reservation_id)
 
     run_metadata = {
         "thread_id": thread_id,

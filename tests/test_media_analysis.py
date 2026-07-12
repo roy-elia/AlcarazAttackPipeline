@@ -5,8 +5,14 @@ from __future__ import annotations
 import pytest
 
 from config import Settings
-from models import SourceMediaAnalysis, SourceVisualAssessment
+from models import SourceMediaAnalysis, SourceVideoAsset, SourceVisualAssessment
 from services.media_analysis import SourceMediaAnalysisService
+from services.quality_benchmark import ReviewDecision
+from services.quality_calibration import (
+    BenchmarkCase,
+    evaluate_source_gate,
+    recommend_min_quality_score,
+)
 
 
 def _analysis(*, active_point: bool) -> SourceMediaAnalysis:
@@ -68,7 +74,7 @@ def test_motion_window_selects_dense_action_cluster() -> None:
     assert end - start == 30
 
 
-def test_visual_assessment_resolves_contradictory_talking_head_label() -> None:
+def test_visual_assessment_fails_closed_on_contradiction() -> None:
     assessment = _analysis(active_point=True).visual_assessment
     assert assessment is not None
     contradictory = assessment.model_copy(
@@ -77,8 +83,8 @@ def test_visual_assessment_resolves_contradictory_talking_head_label() -> None:
 
     normalized = SourceMediaAnalysisService._normalize_visual_assessment(contradictory)
 
-    assert normalized.content_type == "live_match"
-    assert normalized.active_point_visible is True
+    assert normalized.content_type == "talking_head"
+    assert normalized.active_point_visible is False
 
 
 def test_semantic_gate_rejects_preedited_ranking_graphics() -> None:
@@ -116,3 +122,61 @@ def test_media_gate_accepts_standard_vertical_and_landscape_framing(
     service.settings = Settings(mock_mode=True, _env_file=None)
 
     service._validate_hard_media_requirements(37, width, height, 30)
+
+
+def _benchmark_asset(index: int, active_point: bool) -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform="tiktok",
+        origin_account="review_account",
+        video_url=f"https://cdn.example/v{index}",
+        source_id=f"vid-{index}",
+        view_count=50_000,
+        comment_count=10,
+        save_count=5,
+        audio_id="audio",
+        raw_transcript="alcaraz match point winner",
+        duration_seconds=36,
+        source_width=1080,
+        source_height=1920,
+        media_analysis=_analysis(active_point=active_point),
+        published_at=None,
+    )
+
+
+def _benchmark_case(index: int, active_point: bool, label: ReviewDecision) -> BenchmarkCase:
+    asset = _benchmark_asset(index, active_point)
+    return BenchmarkCase(label=label, asset=asset, case_id=f"case-{index}")
+
+
+def test_vision_gate_and_calibration_agree_with_human_labels() -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=55,
+        source_vision_enabled=True,
+        source_vision_required=True,
+        min_source_action_score=0,
+        min_source_view_count=0,
+        min_source_weighted_engagement_rate=0,
+        reject_preedited_source_formats=False,
+        _env_file=None,
+    )
+    cases = [
+        *(
+            _benchmark_case(index, True, ReviewDecision.APPROVED)
+            for index in range(10)
+        ),
+        *(
+            _benchmark_case(100 + index, False, ReviewDecision.REJECTED)
+            for index in range(10)
+        ),
+    ]
+
+    report = evaluate_source_gate(cases, settings=settings)
+    assert report.precision == 1.0
+    assert report.recall == 1.0
+    assert not report.false_accepts
+    assert not report.false_rejects
+
+    recommendation = recommend_min_quality_score(cases, min_samples=10)
+    assert recommendation.meets_target is True
+    assert recommendation.recommended_threshold is not None

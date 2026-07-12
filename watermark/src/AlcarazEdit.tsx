@@ -102,16 +102,24 @@ export const calculateAlcarazEditMetadata: CalculateMetadataFunction<
 };
 
 /* --------------------------------------------------------------- overlays */
-const textOpacity = (frame: number, durationInFrames: number): number =>
-  interpolate(
-    frame,
-    [0, 5, Math.max(6, durationInFrames - 7), durationInFrames - 1],
-    [0, 1, 1, 0],
-    {
-      extrapolateLeft: "clamp",
-      extrapolateRight: "clamp",
-    },
-  );
+const textOpacity = (frame: number, durationInFrames: number): number => {
+  if (durationInFrames <= 2) {
+    return 1;
+  }
+  const last = durationInFrames - 1;
+  const fade = Math.max(1, Math.min(5, Math.floor((durationInFrames - 1) / 2)));
+  const fadeInEnd = fade;
+  const fadeOutStart = last - fade;
+  if (fadeOutStart <= fadeInEnd) {
+    const mid = Math.max(1, Math.floor(last / 2));
+    return interpolate(frame, [0, mid, last], [0, 1, 0], {
+      extrapolateLeft: "clamp", extrapolateRight: "clamp",
+    });
+  }
+  return interpolate(frame, [0, fadeInEnd, fadeOutStart, last], [0, 1, 1, 0], {
+    extrapolateLeft: "clamp", extrapolateRight: "clamp",
+  });
+};
 
 const ClipOverlay: React.FC<{
   text: string;

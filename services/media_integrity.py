@@ -16,6 +16,7 @@ from config import Settings
 from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
+    RENDER_DURATION_TOLERANCE_SECONDS,
     VERTICAL_HEIGHT,
     VERTICAL_WIDTH,
 )
@@ -57,9 +58,9 @@ async def validate_rendered_media(path: Path, settings: Settings) -> MediaFileIn
 
     info = await probe_media_file(path, settings)
     if not (
-        MIN_TARGET_RENDER_SECONDS - 0.1
+        MIN_TARGET_RENDER_SECONDS - RENDER_DURATION_TOLERANCE_SECONDS
         <= info.duration_seconds
-        <= MAX_TARGET_RENDER_SECONDS + 0.1
+        <= MAX_TARGET_RENDER_SECONDS + RENDER_DURATION_TOLERANCE_SECONDS
     ):
         raise ValueError("rendered video duration is outside the 30-45 second target")
     if (info.width, info.height) != (VERTICAL_WIDTH, VERTICAL_HEIGHT):

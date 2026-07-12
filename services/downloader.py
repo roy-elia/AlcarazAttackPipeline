@@ -104,6 +104,8 @@ class SourceDownloadService:
 
         await self._validate_source_url(source)
         cache_path = self._cache_path(source)
+        if cache_path.is_symlink():
+            raise ValueError("source cache entry must not be a symlink")
         cache_key = str(cache_path)
         lock = self._cache_locks.setdefault(cache_key, asyncio.Lock())
         async with lock:
@@ -300,6 +302,8 @@ class SourceDownloadService:
     def _validate_downloaded_file(self, path: Path) -> Path:
         """Validate a downloaded source file before handing it to Remotion."""
 
+        if path.is_symlink():
+            raise ValueError("downloaded source video must not be a symlink")
         if not path.exists() or not path.is_file():
             raise ValueError("downloaded source video is missing")
         size = path.stat().st_size
@@ -333,7 +337,7 @@ class SourceDownloadService:
         return cache_root.resolve() / f"{digest}.mp4"
 
     def _cache_entry_is_fresh(self, path: Path) -> bool:
-        if not path.exists() or not path.is_file():
+        if path.is_symlink() or not path.exists() or not path.is_file():
             return False
         ttl = self.settings.source_cache_ttl_seconds
         if ttl <= 0:
@@ -348,7 +352,10 @@ class SourceDownloadService:
         lock_path = cache_path.with_suffix(".lock")
         if lock_path.is_symlink():
             raise ValueError("source cache lock must not be a symlink")
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        lock_flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            lock_flags |= os.O_NOFOLLOW
+        fd = os.open(lock_path, lock_flags, 0o600)
         try:
             await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
             yield

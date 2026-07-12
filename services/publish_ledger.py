@@ -27,6 +27,10 @@ class PublishLedger:
             if runs_dir is not None
             else self.settings.publish_ledger_path
         ).expanduser()
+        # Keep mock canary attempts in a separate ledger so a mock success can
+        # never poison the live source/content dedup gate (and vice versa).
+        if self.settings.use_mock_publisher:
+            raw_path = raw_path.with_name(f"{raw_path.stem}.mock{raw_path.suffix}")
         if raw_path.is_symlink() or raw_path.parent.is_symlink():
             raise ValueError("publish ledger path must not use a symlink")
         self.path = raw_path.resolve()
@@ -219,9 +223,18 @@ class PublishLedger:
         if self.path.exists() and self.path.is_symlink():
             raise ValueError("publish ledger cannot be a symlink")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.parent.is_symlink():
+            raise ValueError("publish ledger parent must not be a symlink")
+        if hasattr(os, "getuid") and self.path.parent.stat().st_uid != os.getuid():
+            raise PermissionError("publish ledger parent must be owned by the current user")
         self.path.parent.chmod(0o700)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(self.path, flags, 0o600)
         os.close(fd)
+        if hasattr(os, "getuid") and self.path.stat().st_uid != os.getuid():
+            raise PermissionError("publish ledger must be owned by the current user")
         os.chmod(self.path, 0o600)
         with self._connection() as connection:
             connection.execute(

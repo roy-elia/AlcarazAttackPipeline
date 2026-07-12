@@ -46,6 +46,7 @@ _APP_ENV_PREFIXES = (
     "REMOTION_",
     "RENDER_",
     "REQUEST_",
+    "RUN_BUDGET_",
     "SCRAPER_",
     "SOURCE_",
     "TELEGRAM_",
@@ -178,6 +179,7 @@ def sanitized_environment(
     }
     environment["PATH"] = _sanitized_path(source.get("PATH", os.defpath))
     environment["LANGGRAPH_STRICT_MSGPACK"] = "true"
+    environment["RUN_BUDGET_PARENT_RESERVED"] = "1"
     return environment
 
 

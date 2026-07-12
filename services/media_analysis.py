@@ -130,6 +130,13 @@ class SourceMediaAnalysisService:
         if black_ratio > self.settings.source_max_black_frame_ratio:
             raise ValueError("source contains too much fully black footage")
 
+        motion_values = [value for _, value in motion_samples]
+        mean_motion = statistics.fmean(motion_values) if motion_values else 0.0
+        if mean_motion < self.settings.source_min_mean_motion:
+            raise ValueError(
+                "source motion is too low; static or slideshow footage rejected"
+            )
+
         mean_audio_db = (
             await self._analyze_audio(path) if probe["has_audio"] else None
         )
@@ -492,14 +499,16 @@ class SourceMediaAnalysisService:
     def _normalize_visual_assessment(
         assessment: SourceVisualAssessment,
     ) -> SourceVisualAssessment:
-        """Resolve an impossible content label from otherwise consistent evidence."""
+        """Resolve contradictory evidence conservatively (never reject -> accept)."""
 
-        if (
+        # A rejectable content label is authoritative. If the model also set an
+        # acceptance signal (it can hallucinate fields independently), clear that
+        # conflicting signal instead of upgrading the label, so one hallucinated
+        # field cannot flip a reject into an accept.
+        if assessment.content_type in {"talking_head", "slideshow", "graphics"} and (
             assessment.active_point_visible
-            and assessment.tennis_court_visible
-            and assessment.content_type in {"talking_head", "slideshow", "graphics"}
         ):
-            return assessment.model_copy(update={"content_type": "live_match"})
+            return assessment.model_copy(update={"active_point_visible": False})
         return assessment
 
     @staticmethod

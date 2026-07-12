@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -107,9 +108,37 @@ class Settings(BaseSettings):
         le=3650,
         description="Maximum age of locally retained quality reviews.",
     )
+    quality_benchmark_cases_dir: Path = Field(
+        default=Path("runs/quality_benchmark_cases"),
+        description="Local directory of labeled gate-benchmark cases used for calibration.",
+    )
     preflight_enabled: bool = Field(
         default=True,
         description="Validate the selected route and live dependencies before discovery starts.",
+    )
+    run_budget_enabled: bool = Field(
+        default=True,
+        description="Enforce the shared daily credit ceiling on direct run_pipeline.py runs.",
+    )
+    run_budget_path: Path = Field(
+        default=Path("runs/run_budget.sqlite"),
+        description="Shared SQLite budget ledger enforced by run_pipeline.py and scheduler.py.",
+    )
+    run_budget_max_daily_scraper_usd: Decimal = Field(
+        default=Decimal("1.00"), ge=Decimal("0"),
+        description="Hard per-UTC-day paid scraper charge ceiling across all runs.",
+    )
+    run_budget_max_daily_scraper_runs: int = Field(
+        default=20, ge=0,
+        description="Hard per-UTC-day paid scraper run-count ceiling across all runs.",
+    )
+    run_budget_max_daily_renders: int = Field(
+        default=10, ge=0,
+        description="Hard per-UTC-day live render ceiling across all runs.",
+    )
+    run_budget_max_daily_publish_attempts: int = Field(
+        default=10, ge=0,
+        description="Hard per-UTC-day publish-attempt ceiling across all runs.",
     )
     openai_api_key: str | None = Field(
         default=None,
@@ -352,6 +381,10 @@ class Settings(BaseSettings):
         ge=0,
         le=1,
         description="Maximum fully black duration allowed in a source candidate.",
+    )
+    source_min_mean_motion: float = Field(
+        default=1.5, ge=0, le=100,
+        description="Reject static or slideshow footage whose mean sampled motion is below this floor.",
     )
     source_analysis_timeout_seconds: float = Field(
         default=120.0,
@@ -714,6 +747,12 @@ class Settings(BaseSettings):
                 "live publishing requires a real human approval service"
             )
 
+        if self.use_mock_renderer and not self.use_mock_publisher:
+            raise ValueError(
+                "MOCK_RENDERER=true cannot be combined with MOCK_PUBLISHER=false; "
+                "an unvalidated mock render must never reach a live destination"
+            )
+
         if not self.use_mock_publisher and not self.source_rights_confirmed:
             raise ValueError(
                 "SOURCE_RIGHTS_CONFIRMED=true is required before live publishing"
@@ -757,6 +796,11 @@ class Settings(BaseSettings):
         if self.source_vision_required and not self.source_vision_enabled:
             raise ValueError(
                 "SOURCE_VISION_REQUIRED=true requires SOURCE_VISION_ENABLED=true"
+            )
+        if self.source_vision_enabled and not self.source_analysis_enabled:
+            raise ValueError(
+                "SOURCE_VISION_ENABLED=true requires SOURCE_ANALYSIS_ENABLED=true; "
+                "vision runs only inside local media analysis"
             )
         if self.source_analysis_accepted_limit > self.source_analysis_candidate_limit:
             raise ValueError(

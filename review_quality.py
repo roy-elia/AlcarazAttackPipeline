@@ -20,9 +20,20 @@ from services.quality_benchmark import (
     ReviewDecision,
     SourceExample,
 )
+from services.quality_calibration import (
+    calibration_summary,
+    evaluate_source_gate,
+    load_benchmark_cases,
+    parse_recorded_asset,
+    save_benchmark_case,
+)
 
 
 DEFAULT_DATABASE = Path(".quality-benchmark/quality_reviews.sqlite3")
+DEFAULT_CASES_DIR = Path(".quality-benchmark/cases")
+_BENCH_COMMANDS = frozenset(
+    {"bench-add", "bench-list", "bench-evaluate", "bench-calibrate"}
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Record and inspect local human quality calibration examples."
     )
     parser.add_argument("--db", type=Path, default=DEFAULT_DATABASE)
+    parser.add_argument("--cases-dir", type=Path, default=DEFAULT_CASES_DIR)
     parser.add_argument("--max-examples", type=int, default=DEFAULT_MAX_EXAMPLES)
     parser.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -68,12 +80,42 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("report", help="Print aggregate calibration statistics.")
     export = commands.add_parser("export", help="Export aggregate-only JSON.")
     export.add_argument("--output", type=Path, required=True)
+
+    bench_add = commands.add_parser(
+        "bench-add",
+        help="Add a labeled gate-benchmark case from a recorded source asset JSON.",
+    )
+    bench_add.add_argument("--asset-json", type=Path, required=True)
+    bench_add.add_argument(
+        "--label", required=True, choices=[item.value for item in ReviewDecision]
+    )
+    bench_add.add_argument("--note")
+
+    commands.add_parser(
+        "bench-list", help="List sanitized benchmark case ids, platforms, and labels."
+    )
+    commands.add_parser(
+        "bench-evaluate",
+        help="Replay the current source gate over the benchmark set (no network).",
+    )
+    calibrate = commands.add_parser(
+        "bench-calibrate",
+        help="Recommend gate thresholds from labeled benchmark cases only.",
+    )
+    calibrate.add_argument("--target-precision", type=float, default=1.0)
+    calibrate.add_argument("--min-samples", type=int, default=20)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command in _BENCH_COMMANDS:
+        try:
+            _run_benchmark_command(args)
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        return 0
     try:
         store = QualityBenchmarkStore(
             args.db,
@@ -117,6 +159,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         parser.error(str(exc))
     return 0
+
+
+def _run_benchmark_command(args: argparse.Namespace) -> None:
+    if args.command == "bench-add":
+        asset = parse_recorded_asset(args.asset_json.read_text(encoding="utf-8"))
+        destination = save_benchmark_case(
+            args.cases_dir,
+            asset=asset,
+            label=ReviewDecision(args.label),
+            note=args.note,
+        )
+        _print_json({"case": destination.name, "label": args.label})
+    elif args.command == "bench-list":
+        cases = load_benchmark_cases(args.cases_dir)
+        _print_json(
+            [
+                {
+                    "case_id": case.case_id[:16],
+                    "platform": case.asset.platform.value,
+                    "label": case.label.value,
+                    "note": case.note,
+                }
+                for case in cases
+            ]
+        )
+    elif args.command == "bench-evaluate":
+        from config import get_settings
+
+        cases = load_benchmark_cases(args.cases_dir)
+        _print_json(evaluate_source_gate(cases, settings=get_settings()).to_dict())
+    elif args.command == "bench-calibrate":
+        cases = load_benchmark_cases(args.cases_dir)
+        _print_json(
+            calibration_summary(
+                cases,
+                target_precision=args.target_precision,
+                min_samples=args.min_samples,
+            )
+        )
 
 
 def _score(value: str) -> ComponentScore:
