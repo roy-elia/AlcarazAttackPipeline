@@ -673,6 +673,13 @@ class Settings(BaseSettings):
         default_factory=frozenset,
         description="Source accounts for which the operator has documented reuse rights.",
     )
+    allow_public_posts: bool = Field(
+        default=False,
+        description="Master opt-in for public/non-private visibility. When false, every "
+        "live post is forced to a private/unlisted (YouTube) or SELF_ONLY (TikTok) "
+        "audience; even when true the first authorized post to a platform stays "
+        "private so the first live post is never public.",
+    )
 
     @property
     def use_mock_scraper(self) -> bool:
@@ -793,6 +800,16 @@ class Settings(BaseSettings):
             and self.tiktok_privacy_level != TikTokPrivacyLevel.SELF_ONLY
         ):
             raise ValueError("unaudited TikTok clients may only publish with SELF_ONLY privacy")
+
+        if not self.use_mock_publisher and not self.allow_public_posts:
+            if self.youtube_privacy_status == "public":
+                raise ValueError(
+                    "YOUTUBE_PRIVACY_STATUS=public requires ALLOW_PUBLIC_POSTS=true"
+                )
+            if self.tiktok_privacy_level != TikTokPrivacyLevel.SELF_ONLY:
+                raise ValueError(
+                    "a non-SELF_ONLY TIKTOK_PRIVACY_LEVEL requires ALLOW_PUBLIC_POSTS=true"
+                )
 
         if self.youtube_chunk_size_bytes % (256 * 1024) != 0:
             raise ValueError("YOUTUBE_CHUNK_SIZE_BYTES must be a multiple of 256 KiB")

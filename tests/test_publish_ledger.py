@@ -49,6 +49,22 @@ def test_publish_claim_deduplicates_source_across_threads(tmp_path) -> None:
     ) == {"tiktok:source-123"}
 
 
+def test_has_successful_post(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    assert ledger.has_successful_post(destination_platform=Platform.YOUTUBE_SHORTS) is False
+
+    _claim(ledger, thread_id="one", digest="a" * 64)
+    ledger.mark_success(
+        thread_id="one",
+        platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        url="https://youtube.com/shorts/confirmed",
+    )
+
+    assert ledger.has_successful_post(destination_platform=Platform.YOUTUBE_SHORTS) is True
+    assert ledger.has_successful_post(destination_platform=Platform.TIKTOK) is False
+
+
 def test_concurrent_publish_claim_has_exactly_one_winner(tmp_path) -> None:
     ledger = PublishLedger(settings=_settings(tmp_path))
 

@@ -14,6 +14,7 @@ from services.oauth_tokens import (
     TikTokOAuthCredentials,
     YouTubeOAuthCredentials,
 )
+from services.publisher import is_safe_visibility
 from services.rights_ledger import RightsLedger
 
 
@@ -124,6 +125,10 @@ class PreflightService:
                 "live publishing requires an active permission record for this route"
             )
         platform = state.destination_platform
+        if not is_safe_visibility(self.settings, platform) and not self.settings.allow_public_posts:
+            raise ValueError(
+                "live publishing requires ALLOW_PUBLIC_POSTS=true for public visibility"
+            )
         if platform == Platform.YOUTUBE_SHORTS:
             if not self._provider_token_ready("youtube"):
                 raise ValueError(

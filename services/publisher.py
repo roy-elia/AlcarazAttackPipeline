@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 import httpx
@@ -22,6 +22,7 @@ from models import (
     Platform,
     RenderedAsset,
     TikTokCreatorOptions,
+    TikTokPrivacyLevel,
 )
 from services.media_integrity import require_matching_sha256
 from services.oauth_tokens import AccessTokenSource, build_access_token_source
@@ -31,6 +32,46 @@ from services.url_security import validate_public_source_url
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 TIKTOK_CAPTION_LIMIT = 2200
 TIKTOK_MAX_SINGLE_CHUNK_BYTES = 64 * 1024 * 1024
+
+YOUTUBE_SAFE_PRIVACY_STATUSES = frozenset({"private", "unlisted"})
+
+
+def is_safe_visibility(settings: Settings, platform: Platform) -> bool:
+    """Return whether the configured visibility is a non-public, first-post-safe audience."""
+
+    if platform == Platform.YOUTUBE_SHORTS:
+        return settings.youtube_privacy_status in YOUTUBE_SAFE_PRIVACY_STATUSES
+    if platform == Platform.TIKTOK:
+        return settings.tiktok_privacy_level == TikTokPrivacyLevel.SELF_ONLY
+    return False
+
+
+def enforce_visibility_policy(
+    settings: Settings,
+    platform: Platform,
+    *,
+    is_first_post: bool,
+) -> None:
+    """Fail closed unless the requested visibility is allowed for this post.
+
+    A safe audience (YouTube private/unlisted, TikTok SELF_ONLY) is always allowed.
+    A public/non-private audience additionally requires the operator opt-in
+    (ALLOW_PUBLIC_POSTS=true) and is refused for the first authorized post to a
+    platform, so the first live post is never public.
+    """
+
+    if is_safe_visibility(settings, platform):
+        return
+    if not settings.allow_public_posts:
+        raise ValueError(
+            "public/non-private visibility requires ALLOW_PUBLIC_POSTS=true"
+        )
+    if is_first_post:
+        raise ValueError(
+            "the first authorized post to a platform must use a private/unlisted "
+            "(YouTube) or SELF_ONLY (TikTok) audience; enable public visibility only "
+            "after the first canary post is verified"
+        )
 
 
 def _is_retryable_exception(exc: BaseException) -> bool:
@@ -90,7 +131,14 @@ class YouTubeShortsPublisher:
         if self._owns_client:
             await self._client.aclose()
 
-    async def publish_short(self, video_path: str, metadata: OptimizedMetadata) -> str:
+    async def publish_short(
+        self,
+        video_path: str,
+        metadata: OptimizedMetadata,
+        *,
+        is_first_post: bool = True,
+        revalidate_rights: Callable[[], None] | None = None,
+    ) -> str:
         """Publish a locally rendered video as a YouTube Short; return its permalink."""
 
         if metadata.platform != Platform.YOUTUBE_SHORTS:
@@ -101,7 +149,14 @@ class YouTubeShortsPublisher:
             await asyncio.sleep(1)
             return f"https://youtube.com/shorts/mock-{uuid4().hex[:12]}"
 
+        enforce_visibility_policy(
+            self.settings,
+            Platform.YOUTUBE_SHORTS,
+            is_first_post=is_first_post,
+        )
         source_path = validate_local_video_source(video_path, self.settings)
+        if revalidate_rights is not None:
+            revalidate_rights()
         upload_url = await self._create_resumable_upload_session(
             title=title,
             description=description,
@@ -377,6 +432,8 @@ class TikTokPublisher:
         metadata: OptimizedMetadata,
         *,
         approved_creator_options: TikTokCreatorOptions | None = None,
+        is_first_post: bool = True,
+        revalidate_rights: Callable[[], None] | None = None,
     ) -> str:
         """Publish a locally rendered video to TikTok via FILE_UPLOAD."""
 
@@ -391,6 +448,11 @@ class TikTokPublisher:
             await asyncio.sleep(1)
             return f"https://www.tiktok.com/@mock/video/mock-{uuid4().hex[:12]}"
 
+        enforce_visibility_policy(
+            self.settings,
+            Platform.TIKTOK,
+            is_first_post=is_first_post,
+        )
         if not self.settings.tiktok_publish_enabled:
             raise ValueError(
                 "live TikTok publishing is disabled; set TIKTOK_PUBLISH_ENABLED=true "
@@ -410,6 +472,8 @@ class TikTokPublisher:
         if video_size > TIKTOK_MAX_SINGLE_CHUNK_BYTES:
             raise ValueError("rendered video exceeds the TikTok single-chunk upload limit")
 
+        if revalidate_rights is not None:
+            revalidate_rights()
         payload = await self._initialize_tiktok_upload(
             caption=caption,
             video_size=video_size,
@@ -705,6 +769,8 @@ class PublishingService:
         platforms: list[Platform],
         *,
         tiktok_creator_options: TikTokCreatorOptions | None = None,
+        is_first_post_for: Callable[[Platform], bool] | None = None,
+        revalidate_rights: Callable[[], None] | None = None,
     ) -> dict[Platform, str]:
         """Publish one locally rendered asset concurrently to the requested platforms."""
 
@@ -727,6 +793,10 @@ class PublishingService:
                 video_path=video_path,
                 metadata=metadata,
                 tiktok_creator_options=tiktok_creator_options,
+                is_first_post=(
+                    True if is_first_post_for is None else is_first_post_for(platform)
+                ),
+                revalidate_rights=revalidate_rights,
             )
             for platform in unique_platforms
         ]
@@ -739,6 +809,9 @@ class PublishingService:
         video_path: str,
         metadata: OptimizedMetadata,
         tiktok_creator_options: TikTokCreatorOptions | None,
+        *,
+        is_first_post: bool = True,
+        revalidate_rights: Callable[[], None] | None = None,
     ) -> tuple[Platform, str]:
         platform_metadata = metadata.model_copy(update={"platform": platform})
 
@@ -747,7 +820,12 @@ class PublishingService:
                 settings=self.settings,
                 client=self._client,
             )
-            return platform, await publisher.publish_short(video_path, platform_metadata)
+            return platform, await publisher.publish_short(
+                video_path,
+                platform_metadata,
+                is_first_post=is_first_post,
+                revalidate_rights=revalidate_rights,
+            )
 
         if platform == Platform.TIKTOK:
             publisher = TikTokPublisher(
@@ -758,6 +836,8 @@ class PublishingService:
                 video_path,
                 platform_metadata,
                 approved_creator_options=tiktok_creator_options,
+                is_first_post=is_first_post,
+                revalidate_rights=revalidate_rights,
             )
 
         raise ValueError(f"unsupported publishing platform: {platform}")

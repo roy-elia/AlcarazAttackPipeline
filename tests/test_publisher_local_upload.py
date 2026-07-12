@@ -116,6 +116,7 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
         tiktok_post_options_confirmed=True,
         tiktok_client_audited=True,
         tiktok_privacy_level="PUBLIC_TO_EVERYONE",
+        allow_public_posts=True,
         tiktok_allow_comment=True,
         tiktok_allow_duet=True,
         tiktok_allow_stitch=True,
@@ -180,6 +181,7 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
         str(video),
         metadata,
         approved_creator_options=_creator_options(),
+        is_first_post=False,
     )
     await publisher.aclose()
 
@@ -226,6 +228,7 @@ def test_tiktok_rejects_privacy_not_offered_by_creator(tmp_path) -> None:
         tiktok_post_options_confirmed=True,
         tiktok_client_audited=True,
         tiktok_privacy_level="PUBLIC_TO_EVERYONE",
+        allow_public_posts=True,
     )
     publisher = object.__new__(TikTokPublisher)
     publisher.settings = settings
@@ -246,3 +249,279 @@ def test_tiktok_http_200_error_payload_fails_closed() -> None:
             },
             context="creator info",
         )
+
+
+def test_public_youtube_rejected_at_config_without_opt_in(tmp_path) -> None:
+    with pytest.raises(ValueError, match="ALLOW_PUBLIC_POSTS"):
+        _live_settings(
+            tmp_path,
+            youtube_access_token="tok",
+            youtube_privacy_status="public",
+        )
+
+
+def test_public_tiktok_rejected_at_config_without_opt_in(tmp_path) -> None:
+    with pytest.raises(ValueError, match="ALLOW_PUBLIC_POSTS"):
+        _live_settings(
+            tmp_path,
+            tiktok_privacy_level="PUBLIC_TO_EVERYONE",
+        )
+
+
+@pytest.mark.asyncio
+async def test_youtube_first_post_public_refused_even_with_opt_in(tmp_path) -> None:
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_privacy_status="public",
+        allow_public_posts=True,
+    )
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    # Enforcement precedes validate_local_video_source, so the file need not exist.
+    with pytest.raises(ValueError, match="first authorized post"):
+        await publisher.publish_short(
+            str(tmp_path / "missing.mp4"),
+            metadata,
+            is_first_post=True,
+        )
+    await publisher.aclose()
+
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_youtube_public_allowed_after_first_post(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 300_000)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_privacy_status="public",
+        allow_public_posts=True,
+        youtube_chunk_size_bytes=256 * 1024,
+    )
+
+    session_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/videos"):
+            session_requests.append(request)
+            return httpx.Response(
+                200,
+                headers={"Location": "https://upload.example/session"},
+                json={},
+            )
+        if request.method == "PUT":
+            content_range = request.headers["Content-Range"]
+            total = int(content_range.split("/")[1])
+            end = int(content_range.split(" ")[1].split("-")[1].split("/")[0])
+            if end + 1 >= total:
+                return httpx.Response(200, json={"id": "vid-pub"})
+            return httpx.Response(308)
+        if request.method == "GET" and request.url.path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                json={"items": [{"processingDetails": {"processingStatus": "succeeded"}}]},
+            )
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    url = await publisher.publish_short(str(video), metadata, is_first_post=False)
+    await publisher.aclose()
+
+    assert url == "https://youtube.com/shorts/vid-pub"
+    assert json.loads(session_requests[0].content)["status"]["privacyStatus"] == "public"
+
+
+@pytest.mark.asyncio
+async def test_youtube_revalidate_rights_blocks_upload(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 300_000)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_privacy_status="public",
+        allow_public_posts=True,
+        youtube_chunk_size_bytes=256 * 1024,
+    )
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    def deny() -> None:
+        raise PermissionError("grant revoked mid-flight")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    with pytest.raises(PermissionError, match="grant revoked"):
+        await publisher.publish_short(
+            str(video),
+            metadata,
+            is_first_post=False,
+            revalidate_rights=deny,
+        )
+    await publisher.aclose()
+
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_tiktok_self_only_first_post_ok(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "creator_info/query" in request.url.path:
+            return httpx.Response(200, json={"data": _creator_options().model_dump(mode="json")})
+        if request.method == "POST" and "publish/video/init" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "publish_id": "pub-1",
+                        "upload_url": "https://tiktok-upload.example/put",
+                    }
+                },
+            )
+        if request.method == "PUT":
+            return httpx.Response(201)
+        if request.method == "POST" and "publish/status/fetch" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "PUBLISH_COMPLETE",
+                        "publicaly_available_post_id": ["post-1"],
+                    }
+                },
+            )
+        if request.method == "POST" and "video/query" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "videos": [
+                            {
+                                "id": "post-1",
+                                "share_url": "https://www.tiktok.com/@creator/video/post-1",
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="Great point — timing or movement?",
+        hashtags=["#tennis"],
+    )
+    publisher = TikTokPublisher(settings=settings, client=client)
+
+    url = await publisher.publish_video(
+        str(video),
+        metadata,
+        approved_creator_options=_creator_options(),
+        is_first_post=True,
+    )
+    await publisher.aclose()
+
+    assert url == "https://www.tiktok.com/@creator/video/post-1"
+
+
+@pytest.mark.asyncio
+async def test_tiktok_revalidate_rights_blocks_upload(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+    )
+
+    writes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "creator_info/query" in request.url.path:
+            return httpx.Response(200, json={"data": _creator_options().model_dump(mode="json")})
+        if request.method == "POST" and "publish/video/init" in request.url.path:
+            writes.append("init")
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "publish_id": "pub-1",
+                        "upload_url": "https://tiktok-upload.example/put",
+                    }
+                },
+            )
+        if request.method == "PUT":
+            writes.append("put")
+            return httpx.Response(201)
+        return httpx.Response(404)
+
+    def deny() -> None:
+        raise PermissionError("grant revoked mid-flight")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="Great point",
+        hashtags=["#tennis"],
+    )
+    publisher = TikTokPublisher(settings=settings, client=client)
+
+    with pytest.raises(PermissionError, match="grant revoked"):
+        await publisher.publish_video(
+            str(video),
+            metadata,
+            approved_creator_options=_creator_options(),
+            is_first_post=True,
+            revalidate_rights=deny,
+        )
+    await publisher.aclose()
+
+    assert writes == []

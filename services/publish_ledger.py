@@ -72,6 +72,20 @@ class PublishLedger:
             ).fetchall()
         return {str(row["source_key"]) for row in rows}
 
+    def has_successful_post(self, *, destination_platform: Platform) -> bool:
+        """Return whether any prior post to this destination already succeeded."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM publish_attempts
+                WHERE destination_platform = ? AND status = 'success'
+                LIMIT 1
+                """,
+                (destination_platform.value,),
+            ).fetchone()
+        return row is not None
+
     def claim(
         self,
         *,

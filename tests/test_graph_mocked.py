@@ -123,6 +123,8 @@ async def test_graph_interrupts_and_resumes_with_mocks(
             platforms: list[Platform],
             *,
             tiktok_creator_options: object = None,
+            is_first_post_for: object = None,
+            revalidate_rights: object = None,
         ) -> dict[Platform, str]:
             assert asset.output_path == "runs/render-1/render-1.mp4"
             assert metadata.title == "Alcaraz return winner"

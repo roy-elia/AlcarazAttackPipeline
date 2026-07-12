@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
@@ -574,6 +574,8 @@ async def publish_node(state: PipelineState) -> dict:
         _audit_transition("pipeline_failed", state, update)
         return update
 
+    is_first_post = True
+    revalidate_rights: Callable[[], None] | None = None
     if not settings.use_mock_publisher:
         grant = RightsLedger(settings.rights_ledger_path).require_active_grant(
             source_account=state.active_brief.source.origin_account,
@@ -586,6 +588,21 @@ async def publish_node(state: PipelineState) -> dict:
             {},
             {"grant_id": grant.grant_id},
         )
+        is_first_post = not ledger.has_successful_post(
+            destination_platform=state.destination_platform
+        )
+        _rights_source_account = state.active_brief.source.origin_account
+        _rights_source_platform = state.active_brief.source.platform
+        _rights_destination_platform = state.destination_platform
+
+        def revalidate_rights() -> None:
+            """Re-verify the exact-source grant immediately before the upload."""
+
+            RightsLedger(settings.rights_ledger_path).require_active_grant(
+                source_account=_rights_source_account,
+                source_platform=_rights_source_platform,
+                destination_platform=_rights_destination_platform,
+            )
 
     claim = ledger.claim(
         thread_id=thread_id,
@@ -624,6 +641,8 @@ async def publish_node(state: PipelineState) -> dict:
                     metadata=metadata,
                     platforms=[state.destination_platform],
                     tiktok_creator_options=state.tiktok_creator_options,
+                    is_first_post_for=lambda _platform: is_first_post,
+                    revalidate_rights=revalidate_rights,
                 )
         except Exception as exc:
             ledger.mark_needs_reconciliation(
