@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -19,6 +20,14 @@ import fcntl
 from pydantic import BaseModel
 
 from config import Settings, get_settings
+from services.checkpoint_security import (
+    dedicated_storage_directory,
+    ensure_dedicated_storage_directory,
+    ensure_private_subdirectory,
+    open_app_directory,
+    open_private_file,
+    secure_private_file,
+)
 
 
 SAFE_THREAD_ID_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -39,7 +48,11 @@ class AuditService:
         runs_dir: Path | None = None,
     ) -> None:
         self.settings = settings or get_settings()
-        self.runs_dir = runs_dir or self.settings.audit_runs_dir
+        self.configured_runs_dir = runs_dir or self.settings.audit_runs_dir
+        self.runs_dir = dedicated_storage_directory(
+            self.configured_runs_dir,
+            "audit",
+        )
 
     def record_event(
         self,
@@ -75,12 +88,15 @@ class AuditService:
         serialized = self._bounded_event(event)
         with self._run_lock(run_dir):
             self._rotate_events_if_needed(event_path, len(serialized.encode("utf-8")) + 1)
-            fd = os.open(event_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = open_private_file(
+                event_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                category="audit-run",
+            )
             with os.fdopen(fd, "a", encoding="utf-8") as handle:
                 handle.write(serialized + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.chmod(event_path, 0o600)
 
     def write_latest_state(self, thread_id: str, state: Any) -> None:
         """Atomically write the latest state snapshot for a run."""
@@ -91,10 +107,7 @@ class AuditService:
         run_dir = self._run_dir(thread_id)
         self._ensure_private_dir(run_dir)
         output_path = run_dir / "latest_state.json"
-        tmp_path = run_dir / f".latest_state.{os.getpid()}.{time.time_ns()}.tmp"
-        self._write_private_json(tmp_path, self._json_safe(state))
-        tmp_path.replace(output_path)
-        os.chmod(output_path, 0o600)
+        self._write_private_json(output_path, self._json_safe(state))
 
     def write_run_metadata(self, thread_id: str, metadata: dict[str, Any]) -> None:
         """Write stable run metadata next to audit events."""
@@ -109,41 +122,49 @@ class AuditService:
     def prune_expired_runs(self) -> int:
         """Remove only recognizable expired run directories, never caches or ledgers."""
 
-        root = self.runs_dir.resolve()
-        if not root.exists() or root.is_symlink():
+        root = self.runs_dir
+        try:
+            root_fd = open_app_directory(root, "audit")
+        except (FileNotFoundError, PermissionError, ValueError):
             return 0
         cutoff = time.time() - (self.settings.audit_retention_days * 86_400)
         removed = 0
-        for candidate in root.iterdir():
-            if not candidate.is_dir() or candidate.is_symlink() or candidate.name.startswith("."):
-                continue
-            recognizable = any(
-                (candidate / filename).exists()
-                for filename in ("run.json", "events.jsonl", "latest_state.json")
-            ) or candidate.name.startswith(("remotion-", "mock-render-"))
-            if not recognizable or candidate.stat().st_mtime >= cutoff:
-                continue
-            shutil.rmtree(candidate)
-            removed += 1
-        return removed
+        try:
+            for name in os.listdir(root_fd):
+                if name.startswith(".") or os.sep in name:
+                    continue
+                candidate = root / name
+                try:
+                    candidate_fd = open_app_directory(candidate, "audit-run")
+                except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError):
+                    continue
+                try:
+                    recognizable = self._recognizable_run(candidate_fd, name)
+                    expired = os.fstat(candidate_fd).st_mtime < cutoff
+                finally:
+                    os.close(candidate_fd)
+                if not recognizable or not expired:
+                    continue
+                shutil.rmtree(name, dir_fd=root_fd)
+                removed += 1
+            return removed
+        finally:
+            os.close(root_fd)
 
     def _run_dir(self, thread_id: str) -> Path:
-        if self.runs_dir.is_symlink():
-            raise ValueError("audit runs directory must not be a symlink")
+        ensure_dedicated_storage_directory(self.configured_runs_dir, "audit")
         safe_thread_id = SAFE_THREAD_ID_PATTERN.sub("_", thread_id).strip("._")
         if not safe_thread_id:
             safe_thread_id = "unknown"
-        run_dir = self.runs_dir / safe_thread_id
-        if run_dir.is_symlink():
-            raise ValueError("audit run directory must not be a symlink")
-        return run_dir
+        return self.runs_dir / safe_thread_id
 
-    @staticmethod
-    def _ensure_private_dir(path: Path) -> None:
-        if path.is_symlink():
-            raise ValueError("audit directory must not be a symlink")
-        path.mkdir(parents=True, exist_ok=True)
-        path.chmod(0o700)
+    def _ensure_private_dir(self, path: Path) -> None:
+        ensure_private_subdirectory(
+            self.runs_dir,
+            path.name,
+            parent_category="audit",
+            category="audit-run",
+        )
 
     @staticmethod
     def _write_private_json(path: Path, payload: Any) -> None:
@@ -153,11 +174,39 @@ class AuditService:
             ensure_ascii=False,
             default=str,
         )
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(serialized)
-            handle.write("\n")
-        os.chmod(path, 0o600)
+        AuditService._validate_optional_run_file(path)
+        tmp_name = f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        tmp_path = path.with_name(tmp_name)
+        fd = open_private_file(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            category="audit-run",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception:
+            AuditService._unlink_run_file(tmp_path)
+            raise
+        try:
+            directory_fd = open_app_directory(path.parent, "audit-run")
+            try:
+                os.replace(
+                    tmp_name,
+                    path.name,
+                    src_dir_fd=directory_fd,
+                    dst_dir_fd=directory_fd,
+                )
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except Exception:
+            AuditService._unlink_run_file(tmp_path)
+            raise
+        secure_private_file(path, category="audit-run")
 
     def _json_safe(self, value: Any, *, key: str | None = None) -> Any:
         if isinstance(value, BaseModel):
@@ -202,26 +251,84 @@ class AuditService:
         return json.dumps(compact, ensure_ascii=False)
 
     def _rotate_events_if_needed(self, path: Path, incoming_bytes: int) -> None:
-        if not path.exists():
+        try:
+            fd = open_private_file(path, os.O_RDONLY, category="audit-run")
+        except FileNotFoundError:
             return
-        if path.stat().st_size + incoming_bytes <= self.settings.audit_max_file_bytes:
+        try:
+            current_size = os.fstat(fd).st_size
+        finally:
+            os.close(fd)
+        if current_size + incoming_bytes <= self.settings.audit_max_file_bytes:
             return
         rotated = path.with_name("events.1.jsonl")
-        rotated.unlink(missing_ok=True)
-        path.replace(rotated)
-        os.chmod(rotated, 0o600)
+        self._unlink_run_file(rotated)
+        directory_fd = open_app_directory(path.parent, "audit-run")
+        try:
+            os.replace(
+                path.name,
+                rotated.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+            )
+        finally:
+            os.close(directory_fd)
+        secure_private_file(rotated, category="audit-run")
 
     @staticmethod
     @contextmanager
     def _run_lock(run_dir: Path) -> Iterator[None]:
         lock_path = run_dir / ".audit.lock"
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = open_private_file(
+            lock_path,
+            os.O_RDWR | os.O_CREAT,
+            category="audit-run",
+        )
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
+
+    @staticmethod
+    def _unlink_run_file(path: Path) -> None:
+        directory_fd = open_app_directory(path.parent, "audit-run")
+        try:
+            try:
+                fd = open_private_file(path, os.O_RDONLY, category="audit-run")
+            except FileNotFoundError:
+                return
+            else:
+                os.close(fd)
+            os.unlink(path.name, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    @staticmethod
+    def _validate_optional_run_file(path: Path) -> None:
+        try:
+            fd = open_private_file(path, os.O_RDONLY, category="audit-run")
+        except FileNotFoundError:
+            return
+        os.close(fd)
+
+    @staticmethod
+    def _recognizable_run(directory_fd: int, name: str) -> bool:
+        if name.startswith(("remotion-", "mock-render-")):
+            return True
+        for filename in ("run.json", "events.jsonl", "latest_state.json"):
+            try:
+                metadata = os.stat(
+                    filename,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(metadata.st_mode):
+                return True
+        return False
 
     @staticmethod
     def _redact_string(value: str) -> str:

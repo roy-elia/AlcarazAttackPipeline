@@ -8,3 +8,4 @@ __pycache__/
 runs/
 watermark/.cache/
 .langgraph_checkpoints.sqlite*
+.alcaraz-attack-pipeline-checkpoints/.app-storage

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import stat
+
 import httpx
 import pytest
 
@@ -15,6 +17,8 @@ def _settings(tmp_path) -> Settings:
         mock_mode=True,
         render_output_dir=tmp_path,
         source_cache_dir=tmp_path / "cache",
+        source_preview_cache_dir=tmp_path / "preview-cache",
+        source_preview_max_bytes=1_048_576,
         source_url_dns_validation_enabled=False,
         tiktok_source_host_suffixes={"tiktok.com", "tiktokcdn.com", "example.com"},
         publisher_max_video_bytes=1_000_000,
@@ -121,9 +125,137 @@ def test_ytdlp_command_uses_python_module_and_no_shell(tmp_path) -> None:
     )
 
     assert command[1:3] == ["-m", "yt_dlp"]
+    assert "--no-js-runtimes" in command
+    runtime_index = command.index("--js-runtimes")
+    assert command[runtime_index + 1].startswith("node:/")
     assert "--no-playlist" in command
     assert "--merge-output-format" in command
+    format_index = command.index("--format")
+    assert "vcodec^=avc1" in command[format_index + 1]
+    assert "height<=1920" in command[format_index + 1]
     assert "--match-filter" in command
     assert "vcodec!=none" in command
     assert "https://www.youtube.com/shorts/abc123" in command
     assert isinstance(command, list)
+
+
+@pytest.mark.asyncio
+async def test_preview_uses_separate_private_cache_and_is_discardable(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+    calls: list[tuple[str, object]] = []
+
+    async def fake_preview(url: str, dest) -> object:
+        calls.append((url, dest))
+        dest.write_bytes(b"preview-video")
+        return dest
+
+    monkeypatch.setattr(service, "_download_preview_uncached", fake_preview)
+    source = _source("https://www.tiktok.com/@example_creator_e/video/preview123")
+
+    first = await service.download_preview_to_cache(source)
+    second = await service.download_preview_to_cache(source)
+
+    assert first == second
+    assert len(calls) == 1
+    assert first.parent == (tmp_path / "preview-cache").resolve()
+    assert stat.S_IMODE(first.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(first.stat().st_mode) == 0o600
+    assert not service._cache_path(source).exists()
+
+    await service.discard_preview(source)
+    await service.aclose()
+
+    assert not first.exists()
+
+
+@pytest.mark.asyncio
+async def test_preview_ytdlp_request_is_resolution_and_size_bounded(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+    captured: dict[str, object] = {}
+
+    async def fake_ytdlp(
+        url: str,
+        dest,
+        *,
+        format_selector: str | None = None,
+        max_bytes: int | None = None,
+    ) -> object:
+        captured.update(
+            url=url,
+            dest=dest,
+            format_selector=format_selector,
+            max_bytes=max_bytes,
+        )
+        dest.write_bytes(b"preview")
+        return dest
+
+    monkeypatch.setattr(service, "_download_with_ytdlp", fake_ytdlp)
+    dest = tmp_path / "preview.mp4"
+
+    await service._download_preview_uncached(
+        "https://www.youtube.com/watch?v=preview123",
+        dest,
+    )
+    await service.aclose()
+
+    assert "height<=360" in str(captured["format_selector"])
+    assert captured["max_bytes"] == 1_048_576
+
+
+@pytest.mark.asyncio
+async def test_full_cache_is_reusable_only_after_success_marker(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+
+    async def fake_download(_url: str, dest) -> object:
+        dest.write_bytes(b"full-video")
+        return dest
+
+    monkeypatch.setattr(service, "_download_uncached", fake_download)
+    source = _source("https://www.tiktok.com/@example_creator_e/video/approved123")
+
+    cached = await service.download_to_cache(source)
+
+    assert service.has_fresh_cached_source(source)
+    assert not service.has_approved_cached_source(source)
+
+    await service.mark_cached_source_approved(source)
+    marker = service._approval_marker_path(source)
+
+    assert service.has_approved_cached_source(source)
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+
+    await service.discard_cached_source(source)
+    await service.aclose()
+
+    assert not cached.exists()
+    assert not marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_preview_download_leaves_no_media_payload(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+
+    async def fake_preview(_url: str, dest) -> object:
+        dest.write_bytes(b"partial")
+        raise RuntimeError("extractor failed")
+
+    monkeypatch.setattr(service, "_download_preview_uncached", fake_preview)
+    source = _source("https://www.tiktok.com/@example_creator_e/video/failedpreview")
+
+    with pytest.raises(RuntimeError, match="extractor failed"):
+        await service.download_preview_to_cache(source)
+    await service.aclose()
+
+    assert not service._preview_cache_path(source).exists()

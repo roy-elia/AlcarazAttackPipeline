@@ -26,8 +26,10 @@ export const ALCARAZ_EDIT_FPS = 30;
 export const ALCARAZ_EDIT_WIDTH = 1080;
 export const ALCARAZ_EDIT_HEIGHT = 1920;
 
-const HOOK_SECONDS = 1.25;
+const CONTEXT_SECONDS = 1.25;
+const REPLAY_LABEL_SECONDS = 0.9;
 const CLIP_OVERLAY_SECONDS = 1.5;
+const MIN_SAFE_LETTERBOX_HEIGHT = 140;
 const PREMOUNT_FRAMES = 15;
 const TEXT_FONT = "Arial, Helvetica, sans-serif";
 
@@ -39,35 +41,76 @@ export type AlcarazEditClip = {
   endInSeconds: number;
   /** Optional burned-in text shown during this clip. */
   overlayText: string | null;
+  /** Typed editorial treatment; replay labels never alter source geometry. */
+  role: "primary" | "replay";
+  /** Source playback speed; replay emphasis may be slower than real time. */
+  playbackRate: number;
 };
 
 export type AlcarazEditProps = {
   /** Basename resolved via staticFile(), or an http(s) URL (Studio preview). */
   sourceSrc: string;
+  /** Probed display dimensions used to size the source without distortion. */
+  sourceWidth: number | null;
+  sourceHeight: number | null;
   clips: AlcarazEditClip[];
   hookText: string;
+  contextText: string;
   muteSource: boolean;
 };
 
 export const DEFAULT_ALCARAZ_EDIT_PROPS: AlcarazEditProps = {
   sourceSrc: "sample.mp4",
+  sourceWidth: 1920,
+  sourceHeight: 1080,
   hookText: "",
+  contextText: "",
   muteSource: false,
   clips: [
     {
       startInSeconds: 0,
       endInSeconds: 30,
       overlayText: null,
+      role: "primary",
+      playbackRate: 1,
     },
   ],
+};
+
+export const fitSourceInsideCanvas = (
+  sourceWidth: number | null,
+  sourceHeight: number | null,
+): {width: number; height: number} => {
+  if (
+    sourceWidth === null ||
+    sourceHeight === null ||
+    !Number.isFinite(sourceWidth) ||
+    !Number.isFinite(sourceHeight) ||
+    sourceWidth <= 0 ||
+    sourceHeight <= 0
+  ) {
+    return {width: ALCARAZ_EDIT_WIDTH, height: ALCARAZ_EDIT_HEIGHT};
+  }
+  const scale = Math.min(
+    ALCARAZ_EDIT_WIDTH / sourceWidth,
+    ALCARAZ_EDIT_HEIGHT / sourceHeight,
+  );
+  return {
+    width: Math.max(2, Math.floor((sourceWidth * scale) / 2) * 2),
+    height: Math.max(2, Math.floor((sourceHeight * scale) / 2) * 2),
+  };
 };
 
 /* ------------------------------------------------------- integer planning */
 type Segment = {
   startFrame: number;
   endFrame: number;
+  mediaTrimBeforeFrame: number;
+  mediaTrimAfterFrame: number;
   durationInFrames: number;
   overlayText: string | null;
+  role: "primary" | "replay";
+  playbackRate: number;
 };
 
 /**
@@ -78,11 +121,24 @@ const planSegments = (clips: AlcarazEditClip[], fps: number): Segment[] =>
   clips.map((clip) => {
     const startFrame = Math.round(clip.startInSeconds * fps);
     const endFrame = Math.round(clip.endInSeconds * fps);
+    const sourceDurationInFrames = Math.max(1, endFrame - startFrame);
+    const playbackRate = Math.min(2, Math.max(0.5, clip.playbackRate));
+    const durationInFrames = Math.max(
+      1,
+      Math.round(sourceDurationInFrames / playbackRate),
+    );
     return {
       startFrame,
       endFrame,
-      durationInFrames: Math.max(1, endFrame - startFrame),
+      // Remotion trims source frames before applying playbackRate.
+      mediaTrimBeforeFrame: startFrame,
+      // OffthreadVideo's internal Sequence still needs the stretched timeline
+      // endpoint or a slowed segment becomes blank before its parent ends.
+      mediaTrimAfterFrame: startFrame + durationInFrames,
+      durationInFrames,
       overlayText: clip.overlayText,
+      role: clip.role,
+      playbackRate,
     };
   });
 
@@ -157,17 +213,18 @@ const ClipOverlay: React.FC<{
   );
 };
 
-const HookOverlay: React.FC<{
+const LetterboxContext: React.FC<{
   text: string;
   durationInFrames: number;
-}> = ({ text, durationInFrames }) => {
+  barHeight: number;
+}> = ({ text, durationInFrames, barHeight }) => {
   const frame = useCurrentFrame();
   return (
     <AbsoluteFill
       style={{
-        justifyContent: "flex-start",
+        height: barHeight,
+        justifyContent: "center",
         alignItems: "center",
-        paddingTop: 72,
         opacity: textOpacity(frame, durationInFrames),
       }}
     >
@@ -180,11 +237,9 @@ const HookOverlay: React.FC<{
           color: "#FFFFFF",
           textAlign: "center",
           letterSpacing: 0,
-          maxWidth: "92%",
-          padding: "18px 28px",
-          backgroundColor: "rgba(0, 0, 0, 0.88)",
-          border: "1px solid rgba(255, 255, 255, 0.24)",
-          borderRadius: 4,
+          maxWidth: "86%",
+          padding: "12px 8px",
+          borderBottom: "2px solid rgba(255, 255, 255, 0.72)",
         }}
       >
         {text}
@@ -193,19 +248,71 @@ const HookOverlay: React.FC<{
   );
 };
 
+const ReplayLabel: React.FC<{
+  durationInFrames: number;
+  barHeight: number;
+}> = ({ durationInFrames, barHeight }) => {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill
+      style={{
+        height: barHeight,
+        justifyContent: "center",
+        alignItems: "center",
+        opacity: textOpacity(frame, durationInFrames),
+      }}
+    >
+      <div
+        style={{
+          fontFamily: TEXT_FONT,
+          fontSize: 26,
+          fontWeight: 700,
+          lineHeight: 1,
+          color: "rgba(255, 255, 255, 0.88)",
+          letterSpacing: 0,
+          padding: "9px 14px",
+          borderTop: "1px solid rgba(255, 255, 255, 0.52)",
+          borderBottom: "1px solid rgba(255, 255, 255, 0.52)",
+        }}
+      >
+        REPLAY
+      </div>
+    </AbsoluteFill>
+  );
+};
+
+const ReplayFlash: React.FC = () => {
+  const frame = useCurrentFrame();
+  const opacity = interpolate(frame, [0, 2, 6], [0.22, 0.1, 0], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  return <AbsoluteFill style={{backgroundColor: "#FFFFFF", opacity}} />;
+};
+
 /* ------------------------------------------------------------- component */
 export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
   sourceSrc,
+  sourceWidth,
+  sourceHeight,
   clips,
   hookText,
+  contextText,
   muteSource,
 }) => {
   const segments = planSegments(clips, ALCARAZ_EDIT_FPS);
   const source = sourceSrc.startsWith("http") ? sourceSrc : staticFile(sourceSrc);
-  const hookFrames = Math.min(
-    Math.round(HOOK_SECONDS * ALCARAZ_EDIT_FPS),
+  const fittedSource = fitSourceInsideCanvas(sourceWidth, sourceHeight);
+  const contextFrames = Math.min(
+    Math.round(CONTEXT_SECONDS * ALCARAZ_EDIT_FPS),
     Math.max(1, totalDurationInFrames(segments)),
   );
+  const topLetterboxHeight = Math.max(
+    0,
+    Math.floor((ALCARAZ_EDIT_HEIGHT - fittedSource.height) / 2),
+  );
+  const hasSafeLetterbox = topLetterboxHeight >= MIN_SAFE_LETTERBOX_HEIGHT;
+  const openingText = contextText || hookText;
 
   return (
     <AbsoluteFill style={{ backgroundColor: "#000000" }}>
@@ -216,13 +323,25 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
             durationInFrames={segment.durationInFrames}
             premountFor={PREMOUNT_FRAMES}
           >
-            <AbsoluteFill>
+            <AbsoluteFill
+              style={{
+                alignItems: "center",
+                justifyContent: "center",
+                overflow: "hidden",
+              }}
+            >
               <OffthreadVideo
                 src={source}
-                trimBefore={segment.startFrame}
-                trimAfter={segment.endFrame}
+                trimBefore={segment.mediaTrimBeforeFrame}
+                trimAfter={segment.mediaTrimAfterFrame}
                 muted={muteSource}
-                style={{ width: "100%", height: "100%", objectFit: "contain" }}
+                playbackRate={segment.playbackRate}
+                style={{
+                  width: fittedSource.width,
+                  height: fittedSource.height,
+                  objectFit: "contain",
+                  flex: "0 0 auto",
+                }}
               />
               {segment.overlayText ? (
                 <Sequence
@@ -241,14 +360,40 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
                   />
                 </Sequence>
               ) : null}
+              {segment.role === "replay" && hasSafeLetterbox ? (
+                <>
+                  <Sequence durationInFrames={7} layout="none">
+                    <ReplayFlash />
+                  </Sequence>
+                  <Sequence
+                    durationInFrames={Math.min(
+                      segment.durationInFrames,
+                      Math.round(REPLAY_LABEL_SECONDS * ALCARAZ_EDIT_FPS),
+                    )}
+                    layout="none"
+                  >
+                    <ReplayLabel
+                      barHeight={topLetterboxHeight}
+                      durationInFrames={Math.min(
+                        segment.durationInFrames,
+                        Math.round(REPLAY_LABEL_SECONDS * ALCARAZ_EDIT_FPS),
+                      )}
+                    />
+                  </Sequence>
+                </>
+              ) : null}
             </AbsoluteFill>
           </Series.Sequence>
         ))}
       </Series>
 
-      {hookText ? (
-        <Sequence durationInFrames={hookFrames} layout="none">
-          <HookOverlay text={hookText} durationInFrames={hookFrames} />
+      {openingText && hasSafeLetterbox ? (
+        <Sequence durationInFrames={contextFrames} layout="none">
+          <LetterboxContext
+            text={openingText}
+            durationInFrames={contextFrames}
+            barHeight={topLetterboxHeight}
+          />
         </Sequence>
       ) : null}
     </AbsoluteFill>

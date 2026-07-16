@@ -29,8 +29,8 @@ from services.quality_calibration import (
 )
 
 
-DEFAULT_DATABASE = Path(".quality-benchmark/quality_reviews.sqlite3")
-DEFAULT_CASES_DIR = Path(".quality-benchmark/cases")
+DEFAULT_DATABASE = Path("runs/quality_reviews.sqlite")
+DEFAULT_CASES_DIR = Path("runs/quality_benchmark_cases")
 _BENCH_COMMANDS = frozenset(
     {"bench-add", "bench-list", "bench-evaluate", "bench-calibrate"}
 )

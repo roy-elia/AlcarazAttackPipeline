@@ -5,9 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
-import shutil
-import signal
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +17,7 @@ from models import (
     VERTICAL_HEIGHT,
     VERTICAL_WIDTH,
 )
+from services.subprocess_security import communicate_with_cleanup, spawn_process
 
 
 @dataclass(frozen=True)
@@ -77,11 +75,8 @@ async def validate_rendered_media(path: Path, settings: Settings) -> MediaFileIn
 async def probe_media_file(path: Path, settings: Settings) -> MediaFileInfo:
     """Read media stream facts through an isolated ffprobe subprocess."""
 
-    executable = shutil.which(settings.ffprobe_bin)
-    if executable is None:
-        raise FileNotFoundError(f"required media executable not found: {settings.ffprobe_bin}")
     command = [
-        executable,
+        settings.ffprobe_bin,
         "-v",
         "error",
         "-show_entries",
@@ -93,21 +88,12 @@ async def probe_media_file(path: Path, settings: Settings) -> MediaFileInfo:
         "json",
         str(path),
     ]
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
+    process = await spawn_process(command)
+    stdout, _stderr = await communicate_with_cleanup(
+        process,
+        timeout_seconds=settings.source_analysis_timeout_seconds,
+        timeout_message="ffprobe timed out",
     )
-    try:
-        stdout, _stderr = await asyncio.wait_for(
-            process.communicate(),
-            timeout=settings.source_analysis_timeout_seconds,
-        )
-    except asyncio.TimeoutError:
-        _kill_process_group(process)
-        await process.wait()
-        raise TimeoutError("ffprobe timed out") from None
     if process.returncode != 0:
         raise ValueError("media file is not decodable")
 
@@ -167,10 +153,3 @@ def _rotation_degrees(stream: dict[str, Any]) -> int:
             if isinstance(item, dict) and item.get("rotation") is not None:
                 return int(float(item["rotation"]))
     return 0
-
-
-def _kill_process_group(process: asyncio.subprocess.Process) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        process.kill()

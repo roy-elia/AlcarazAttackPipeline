@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from config import Settings
 from models import Platform, SourceVideoAsset
 from services.source_quality import (
@@ -88,6 +90,92 @@ def test_source_quality_sort_key_prefers_edit_friendly_duration() -> None:
     assert ranked[0].audio_id == "benchmark-shape"
 
 
+def test_source_quality_sort_key_prefers_strong_trimmable_rally() -> None:
+    settings = _settings()
+    exact_but_weak = _source(
+        url_id="exact-weak",
+        views=150_000,
+        duration=35,
+        transcript="Carlos Alcaraz clip.",
+    )
+    long_rally = _source(
+        url_id="long-rally",
+        views=600_000,
+        duration=63,
+        transcript="Sinner finishes a 46-shot rally with an unreal winner.",
+    )
+
+    ranked = sorted(
+        [exact_but_weak, long_rally],
+        key=lambda video: source_quality_sort_key(video, settings=settings),
+        reverse=True,
+    )
+
+    assert ranked[0] == long_rally
+
+
+def test_source_filter_tolerates_subframe_duration_rounding() -> None:
+    candidate = _source(
+        url_id="rounded-duration",
+        views=500_000,
+        duration=29.91,
+    )
+
+    filtered, logs = filter_source_quality([candidate], settings=_settings())
+
+    assert filtered == [candidate]
+    assert not any("source duration" in log for log in logs)
+
+
+def test_long_source_is_admitted_only_for_local_segment_mining() -> None:
+    long_source = _source(
+        url_id="long-highlight",
+        views=900_000,
+        duration=360,
+        transcript="Alcaraz and Sinner trade match-point rallies.",
+    )
+    settings = _settings().model_copy(
+        update={"source_segment_max_duration_seconds": 720}
+    )
+
+    normal, normal_logs = filter_source_quality([long_source], settings=settings)
+    mineable, mining_logs = filter_source_quality(
+        [long_source],
+        settings=settings,
+        allow_mineable_long_sources=True,
+    )
+
+    assert normal == []
+    assert normal_logs[-1] == "Filtered 1 candidates outside 30-90s source duration."
+    assert mineable == [long_source]
+    assert not any("duration" in log for log in mining_logs)
+
+
+def test_stale_source_bypass_is_explicit_for_verified_replacement_only() -> None:
+    old_official = _source(
+        url_id="old-official",
+        views=900_000,
+        duration=36,
+    ).model_copy(
+        update={"published_at": datetime(2023, 8, 13, tzinfo=timezone.utc)}
+    )
+
+    normal, normal_logs = filter_source_quality(
+        [old_official],
+        settings=_settings(),
+    )
+    verified, verified_logs = filter_source_quality(
+        [old_official],
+        settings=_settings(),
+        allow_stale_sources=True,
+    )
+
+    assert normal == []
+    assert any("older than" in log for log in normal_logs)
+    assert verified == [old_official]
+    assert not any("older than" in log for log in verified_logs)
+
+
 def test_filter_source_quality_rejects_generic_edit_without_tennis_action() -> None:
     settings = _settings()
     generic_edit = _source(
@@ -125,6 +213,20 @@ def test_source_content_score_rewards_actual_point_language() -> None:
 
     assert source_content_score(rally) >= 3
     assert source_content_score(plain_edit) < 3
+
+
+def test_required_vision_bypasses_sparse_title_keyword_gate() -> None:
+    settings = _settings().model_copy(update={"source_vision_required": True})
+    sparse = _source(
+        url_id="sparse-title",
+        views=500_000,
+        transcript="Carlos Alcaraz",
+    )
+
+    filtered, logs = filter_source_quality([sparse], settings=settings)
+
+    assert filtered == [sparse]
+    assert not any("action signals" in log for log in logs)
 
 
 def test_source_content_score_recognizes_plural_action_titles() -> None:

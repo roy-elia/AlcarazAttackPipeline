@@ -130,6 +130,59 @@ def test_evaluate_cycle_blocks_on_budget_ceiling(tmp_path) -> None:
     assert budget.usage(NOW.date()).allocated == BudgetAmounts()
 
 
+def test_twice_daily_cadence_allows_only_one_run_per_utc_slot(tmp_path) -> None:
+    current = [datetime(2026, 7, 12, 1, 0, tzinfo=timezone.utc)]
+    budget = RunBudget(
+        tmp_path / "slots.sqlite",
+        DailyCeilings(scraper_usd="1", scraper_runs=4, renders=4),
+        clock=lambda: current[0],
+    )
+    config = _config(
+        tmp_path,
+        runs_per_day=2,
+        reservation=BudgetAmounts(scraper_usd="0.05", scraper_runs=1, renders=1),
+    )
+    budget.commit(budget.reserve(config.reservation).reservation_id)
+
+    same_slot = scheduler.evaluate_cycle(
+        config,
+        budget,
+        posts_today=lambda dest, since: 0,
+        now=datetime(2026, 7, 12, 2, 0, tzinfo=timezone.utc),
+    )
+    next_slot = scheduler.evaluate_cycle(
+        config,
+        budget,
+        posts_today=lambda dest, since: 0,
+        now=datetime(2026, 7, 12, 13, 0, tzinfo=timezone.utc),
+    )
+
+    assert same_slot.reason == "cadence_met"
+    assert same_slot.should_run is False
+    assert next_slot.should_run is True
+
+
+def test_twice_daily_late_start_does_not_backfill_adjacent_run(tmp_path) -> None:
+    current = [datetime(2026, 7, 12, 15, 0, tzinfo=timezone.utc)]
+    budget = RunBudget(
+        tmp_path / "late-slot.sqlite",
+        DailyCeilings(scraper_usd="1", scraper_runs=4, renders=4),
+        clock=lambda: current[0],
+    )
+    config = _config(tmp_path, runs_per_day=2)
+    budget.commit(budget.reserve(config.reservation).reservation_id)
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        budget,
+        posts_today=lambda dest, since: 0,
+        now=datetime(2026, 7, 12, 16, 0, tzinfo=timezone.utc),
+    )
+
+    assert decision.should_run is False
+    assert "current UTC cadence slot" in decision.message
+
+
 # --------------------------------------------------------------------------- #
 # run_scheduled_cycle (gate + run/skip + notify)
 # --------------------------------------------------------------------------- #
@@ -185,6 +238,22 @@ def test_run_scheduled_cycle_reports_error_and_timeout(tmp_path) -> None:
         assert return_code == code
 
     assert [kind for kind, _ in alerts] == ["error", "error"]
+
+
+def test_child_budget_exit_code_is_preserved_and_classified(tmp_path) -> None:
+    alerts, notify = _recorder()
+
+    return_code = scheduler.run_scheduled_cycle(
+        _config(tmp_path),
+        _budget(tmp_path),
+        notify=notify,
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+        run=lambda cfg, bud: scheduler.EXIT_BUDGET_EXHAUSTED,
+    )
+
+    assert return_code == scheduler.EXIT_BUDGET_EXHAUSTED
+    assert alerts[0][0] == "budget_exhausted"
 
 
 def test_run_scheduled_cycle_budget_skip_alerts_and_skips_run(tmp_path) -> None:
@@ -267,6 +336,90 @@ def test_notification_failure_never_crashes(tmp_path) -> None:
     )
 
     assert return_code == scheduler.EXIT_PIPELINE_ERROR
+
+
+def test_pipeline_invocation_normalizes_targets_destination_and_runs_dir(
+    tmp_path,
+) -> None:
+    invocation = scheduler.resolve_pipeline_invocation(
+        [
+            "--accounts",
+            "@example_creator_e,example_creator_a",
+            "@example_creator_f",
+            "--runs-dir",
+            str(tmp_path / "child-runs"),
+        ]
+    )
+
+    assert invocation.discovery_targets == ("example_creator_a", "example_creator_b")
+    assert invocation.source == Platform.YOUTUBE_SHORTS
+    assert invocation.destination == Platform.TIKTOK
+    assert invocation.runs_dir == (tmp_path / "child-runs").resolve()
+    assert invocation.budget_db_path == invocation.runs_dir / "run_budget.sqlite"
+
+
+def test_scheduler_rejects_child_path_and_destination_contradictions(
+    tmp_path,
+) -> None:
+    args = scheduler.parse_args(
+        [
+            "--budget-db",
+            str(tmp_path / "other.sqlite"),
+            "--post-destination",
+            Platform.TIKTOK.value,
+            "--",
+            "--route",
+            "tiktok_to_youtube",
+            "--queries",
+            "tennis rally",
+            "--runs-dir",
+            str(tmp_path / "child-runs"),
+        ]
+    )
+    invocation = scheduler.resolve_pipeline_invocation(args.pipeline_args)
+
+    with pytest.raises(ValueError, match="--budget-db contradicts"):
+        scheduler._validate_derived_configuration(
+            args,
+            invocation=invocation,
+            ceilings=DailyCeilings(
+                scraper_usd="1", scraper_runs=20, renders=10, publish_attempts=10
+            ),
+            reservation=BudgetAmounts(
+                scraper_usd="0.05", scraper_runs=1, renders=1
+            ),
+        )
+
+    args.budget_db = invocation.budget_db_path
+    with pytest.raises(ValueError, match="--post-destination contradicts"):
+        scheduler._validate_derived_configuration(
+            args,
+            invocation=invocation,
+            ceilings=DailyCeilings(
+                scraper_usd="1", scraper_runs=20, renders=10, publish_attempts=10
+            ),
+            reservation=BudgetAmounts(
+                scraper_usd="0.05", scraper_runs=1, renders=1
+            ),
+        )
+
+
+def test_pipeline_rejects_conflicting_destination_aliases() -> None:
+    from run_pipeline import _resolve_platforms, parse_args
+
+    args = parse_args(
+        [
+            "--accounts",
+            "example_creator_a",
+            "--destination-platform",
+            Platform.TIKTOK.value,
+            "--platform",
+            Platform.YOUTUBE_SHORTS.value,
+        ]
+    )
+
+    with pytest.raises(ValueError, match="must not disagree"):
+        _resolve_platforms(args)
 
 
 # --------------------------------------------------------------------------- #

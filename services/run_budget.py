@@ -244,6 +244,42 @@ class RunBudget:
 
         return Reservation(reservation_id, reservation.day, committed, "committed")
 
+    def correct_committed_overreservation(
+        self,
+        reservation_id: str,
+        actual: BudgetAmounts,
+    ) -> Reservation:
+        """Decrease proven over-accounting without reopening a committed entry."""
+
+        with self._transaction() as connection:
+            row = self._reservation_row(connection, reservation_id)
+            if row is None:
+                raise KeyError(f"unknown reservation: {reservation_id}")
+            reservation = _reservation_from_row(row)
+            if reservation.state != "committed":
+                raise RuntimeError("only a committed reservation can be corrected")
+            if not _amounts_fit_within(actual, reservation.amounts):
+                raise ValueError("a correction cannot increase committed amounts")
+            if actual == reservation.amounts:
+                return reservation
+
+            now = self._utc_now().isoformat()
+            values = _database_amounts(actual)
+            connection.execute(
+                """
+                UPDATE reservations
+                SET scraper_usd_micros = ?, scraper_runs = ?, renders = ?,
+                    publish_attempts = ?, updated_at = ?
+                WHERE reservation_id = ? AND state = 'committed'
+                """,
+                (*values, now, reservation_id),
+            )
+            self._record_event(
+                connection, reservation_id, reservation.day, "commit", actual, now
+            )
+
+        return Reservation(reservation_id, reservation.day, actual, "committed")
+
     def release(self, reservation_id: str) -> Reservation:
         """Release unused capacity. Releasing the same reservation is idempotent."""
 
@@ -487,6 +523,15 @@ def _decimal_usd(value: Decimal | str | float | int) -> Decimal:
     if amount != amount.quantize(MICRO_USD):
         raise ValueError("scraper_usd supports at most six decimal places")
     return amount.quantize(MICRO_USD)
+
+
+def _amounts_fit_within(actual: BudgetAmounts, ceiling: BudgetAmounts) -> bool:
+    return (
+        actual.scraper_usd <= ceiling.scraper_usd
+        and actual.scraper_runs <= ceiling.scraper_runs
+        and actual.renders <= ceiling.renders
+        and actual.publish_attempts <= ceiling.publish_attempts
+    )
 
 
 def _database_amounts(amounts: BudgetAmounts) -> tuple[int, int, int, int]:

@@ -187,7 +187,21 @@ fi
 # 3. FIREWALL
 # =============================================================================
 section "Firewall"
-if have ufw; then
+if [ "$OS" = "Darwin" ]; then
+  mac_firewall=/usr/libexec/ApplicationFirewall/socketfilterfw
+  if [ -x "$mac_firewall" ]; then
+    mac_firewall_state="$($mac_firewall --getglobalstate 2>/dev/null || true)"
+    if printf '%s' "$mac_firewall_state" | grep -qi 'enabled'; then
+      finding OK "macOS application firewall is enabled"
+    elif [ -n "$mac_firewall_state" ]; then
+      finding WARN "macOS application firewall is disabled" "Enable it in System Settings > Network > Firewall"
+    else
+      finding INFO "Unable to read macOS application firewall state"
+    fi
+  else
+    finding INFO "macOS application firewall utility is unavailable"
+  fi
+elif have ufw; then
   if $IS_ROOT; then
     if ufw status 2>/dev/null | grep -qi 'Status: active'; then
       finding OK "ufw is active"
@@ -240,9 +254,21 @@ is_public_bind() {
 }
 
 listener_src=""
-if have ss; then listener_src="ss"; elif have netstat; then listener_src="netstat"; fi
+listener_skip_reason=""
+if [ "$OS" != "Linux" ]; then
+  # BSD/macOS netstat uses a different flag grammar; invoking Linux's `-tlpn`
+  # can block while parsing `-p` as a protocol argument. Host listener auditing
+  # is intentionally Linux-only, but the application checks below still run.
+  listener_skip_reason="non-Linux host; skipping Linux listener inventory"
+elif have ss; then
+  listener_src="ss"
+elif have netstat; then
+  listener_src="netstat"
+fi
 
-if [ -z "$listener_src" ]; then
+if [ -n "$listener_skip_reason" ]; then
+  finding INFO "$listener_skip_reason"
+elif [ -z "$listener_src" ]; then
   finding INFO "Neither ss nor netstat found; skipping port inventory"
 else
   # Feed the loop via process substitution (NOT a pipe) so finding()'s counters
@@ -309,7 +335,9 @@ shells="$(awk -F: '($7 ~ /(bash|zsh|sh|fish)$/){print $1}' /etc/passwd 2>/dev/nu
 # 6. INTRUSION PREVENTION
 # =============================================================================
 section "Intrusion prevention"
-if have fail2ban-client; then
+if [ "$OS" != "Linux" ]; then
+  finding INFO "fail2ban check is Linux-only; skipping on $OS"
+elif have fail2ban-client; then
   if systemctl is-active fail2ban >/dev/null 2>&1 || pgrep -x fail2ban-server >/dev/null 2>&1; then
     finding OK "fail2ban is installed and running"
   else

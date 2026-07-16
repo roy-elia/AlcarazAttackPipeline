@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
+import time
+
+import pytest
 
 from config import Settings
 from models import PipelineState, Platform
@@ -27,7 +31,7 @@ def test_audit_service_writes_events_and_latest_state(tmp_path) -> None:
         state=state,
     )
 
-    run_dir = tmp_path / "thread_with_unsafe_chars"
+    run_dir = service.runs_dir / "thread_with_unsafe_chars"
     events = [
         json.loads(line)
         for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
@@ -42,6 +46,7 @@ def test_audit_service_writes_events_and_latest_state(tmp_path) -> None:
     assert latest_state["current_stage"] == "discovery"
     assert latest_state["target_accounts"] == ["example_creator_e"]
     assert stat.S_IMODE(run_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(service.runs_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE((run_dir / "events.jsonl").stat().st_mode) == 0o600
     assert stat.S_IMODE((run_dir / "latest_state.json").stat().st_mode) == 0o600
 
@@ -56,7 +61,7 @@ def test_audit_service_respects_disabled_setting(tmp_path) -> None:
         payload={"ignored": True},
     )
 
-    assert not (tmp_path / "disabled").exists()
+    assert not service.runs_dir.exists()
 
 
 def test_audit_service_redacts_secrets_and_signed_url_queries(tmp_path) -> None:
@@ -72,7 +77,7 @@ def test_audit_service_redacts_secrets_and_signed_url_queries(tmp_path) -> None:
         },
     )
 
-    serialized = (tmp_path / "redaction" / "events.jsonl").read_text(
+    serialized = (service.runs_dir / "redaction" / "events.jsonl").read_text(
         encoding="utf-8"
     )
     event = json.loads(serialized)
@@ -81,3 +86,80 @@ def test_audit_service_redacts_secrets_and_signed_url_queries(tmp_path) -> None:
     assert "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef" not in serialized
     assert event["payload"]["authorization"] == "[redacted]"
     assert event["payload"]["url"] == "https://cdn.example.com/video.mp4"
+
+
+def test_audit_root_does_not_chmod_configured_parent(tmp_path) -> None:
+    configured_parent = tmp_path / "shared-runs"
+    configured_parent.mkdir(mode=0o755)
+    configured_parent.chmod(0o755)
+    settings = Settings(
+        audit_enabled=True,
+        audit_runs_dir=configured_parent,
+        _env_file=None,
+    )
+    service = AuditService(settings=settings)
+
+    service.record_event("thread", "started")
+
+    assert stat.S_IMODE(configured_parent.stat().st_mode) == 0o755
+    assert service.runs_dir.parent == configured_parent
+    assert (service.runs_dir / ".app-storage").is_file()
+
+
+def test_pruning_requires_marked_confined_run_directory(tmp_path) -> None:
+    settings = Settings(
+        audit_enabled=True,
+        audit_runs_dir=tmp_path,
+        audit_retention_days=1,
+        _env_file=None,
+    )
+    service = AuditService(settings=settings)
+    service.record_event("owned", "started")
+    owned = service.runs_dir / "owned"
+
+    rogue = service.runs_dir / "rogue"
+    rogue.mkdir()
+    (rogue / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / ".app-storage").write_text(
+        "alcaraz-attack-pipeline:audit-run:v1\n",
+        encoding="ascii",
+    )
+    (external / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    (service.runs_dir / "escaped").symlink_to(external, target_is_directory=True)
+
+    expired = time.time() - (3 * 86_400)
+    os.utime(owned, (expired, expired))
+    os.utime(rogue, (expired, expired))
+    os.utime(external, (expired, expired))
+
+    assert service.prune_expired_runs() == 1
+    assert not owned.exists()
+    assert rogue.exists()
+    assert external.exists()
+
+
+def test_pruning_refuses_unmarked_audit_root(tmp_path) -> None:
+    settings = Settings(audit_enabled=True, audit_runs_dir=tmp_path, _env_file=None)
+    service = AuditService(settings=settings)
+    service.record_event("owned", "started")
+    (service.runs_dir / ".app-storage").unlink()
+
+    assert service.prune_expired_runs() == 0
+    assert (service.runs_dir / "owned").exists()
+
+
+def test_audit_snapshot_rejects_symlink_target(tmp_path) -> None:
+    settings = Settings(audit_enabled=True, audit_runs_dir=tmp_path, _env_file=None)
+    service = AuditService(settings=settings)
+    service.record_event("owned", "started")
+    run_dir = service.runs_dir / "owned"
+    external = tmp_path / "external.json"
+    external.write_text("preserve me", encoding="utf-8")
+    (run_dir / "latest_state.json").symlink_to(external)
+
+    with pytest.raises(ValueError, match="symlink"):
+        service.write_latest_state("owned", {"unsafe": True})
+
+    assert external.read_text(encoding="utf-8") == "preserve me"

@@ -14,7 +14,13 @@ import httpx
 import pytest
 
 from config import Settings
-from models import OptimizedMetadata, Platform, TikTokCreatorOptions
+from models import (
+    OptimizedMetadata,
+    Platform,
+    TikTokCreatorOptions,
+    TikTokPostConsent,
+    YouTubeChannelIdentity,
+)
 from services.publisher import TikTokPublisher, YouTubeShortsPublisher
 
 
@@ -26,6 +32,7 @@ def _live_settings(tmp_path, **overrides) -> Settings:
         source_rights_confirmed=True,
         approved_source_accounts={"example_creator_e"},
         provider_upload_dns_validation_enabled=False,
+        publisher_allow_test_endpoints=True,
         youtube_upload_host_suffixes={"example"},
         tiktok_upload_host_suffixes={"example"},
         render_output_dir=tmp_path,
@@ -47,6 +54,23 @@ def _creator_options() -> TikTokCreatorOptions:
     )
 
 
+def _channel_identity() -> YouTubeChannelIdentity:
+    return YouTubeChannelIdentity(
+        channel_id="channel-1",
+        channel_title="Alcaraz Channel",
+        custom_url="@alcaraz",
+    )
+
+
+def _consent(**overrides: object) -> TikTokPostConsent:
+    values: dict[str, object] = {
+        "confirmed": True,
+        "privacy_level": "SELF_ONLY",
+    }
+    values.update(overrides)
+    return TikTokPostConsent(**values)  # type: ignore[arg-type]
+
+
 @pytest.mark.asyncio
 async def test_youtube_uploads_local_file_in_chunks(tmp_path) -> None:
     video = tmp_path / "render.mp4"
@@ -60,6 +84,21 @@ async def test_youtube_uploads_local_file_in_chunks(tmp_path) -> None:
     puts: list[tuple[str, int]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/channels"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "channel-1",
+                            "snippet": {
+                                "title": "Alcaraz Channel",
+                                "customUrl": "@alcaraz",
+                            },
+                        }
+                    ]
+                },
+            )
         if request.method == "POST" and request.url.path.endswith("/videos"):
             assert request.headers["X-Upload-Content-Length"] == "600000"
             assert json.loads(request.content)["status"]["privacyStatus"] == "private"
@@ -95,10 +134,14 @@ async def test_youtube_uploads_local_file_in_chunks(tmp_path) -> None:
     )
     publisher = YouTubeShortsPublisher(settings=settings, client=client)
 
-    url = await publisher.publish_short(str(video), metadata)
+    result = await publisher.publish_short(
+        str(video),
+        metadata,
+        approved_channel_identity=_channel_identity(),
+    )
     await publisher.aclose()
 
-    assert url == "https://youtube.com/shorts/vid-xyz"
+    assert str(result.share_url) == "https://youtube.com/shorts/vid-xyz"
     assert len(puts) == 3
     assert sum(size for _, size in puts) == 600_000
     assert puts[0][0] == "bytes 0-262143/600000"
@@ -120,6 +163,8 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
         tiktok_allow_comment=True,
         tiktok_allow_duet=True,
         tiktok_allow_stitch=True,
+        tiktok_commercial_content_disclosure=True,
+        tiktok_brand_organic_toggle=True,
     )
 
     init_bodies: list[dict] = []
@@ -177,21 +222,31 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
     )
     publisher = TikTokPublisher(settings=settings, client=client)
 
-    url = await publisher.publish_video(
+    result = await publisher.publish_video(
         str(video),
         metadata,
         approved_creator_options=_creator_options(),
+        approved_post_consent=_consent(
+            privacy_level="PUBLIC_TO_EVERYONE",
+            allow_comment=True,
+            allow_duet=True,
+            allow_stitch=True,
+            commercial_content_disclosure=True,
+            brand_organic_toggle=True,
+        ),
         is_first_post=False,
     )
     await publisher.aclose()
 
-    assert url == "https://www.tiktok.com/@creator/video/post-1"
+    assert str(result.share_url) == "https://www.tiktok.com/@creator/video/post-1"
     source_info = init_bodies[0]["source_info"]
     post_info = init_bodies[0]["post_info"]
     assert post_info["privacy_level"] == "PUBLIC_TO_EVERYONE"
     assert post_info["disable_comment"] is False
     assert post_info["disable_duet"] is False
     assert post_info["disable_stitch"] is False
+    assert post_info["brand_organic_toggle"] is True
+    assert post_info["brand_content_toggle"] is False
     assert source_info["source"] == "FILE_UPLOAD"
     assert source_info["video_size"] == 10_000
     assert source_info["total_chunk_count"] == 1
@@ -237,7 +292,10 @@ def test_tiktok_rejects_privacy_not_offered_by_creator(tmp_path) -> None:
     )
 
     with pytest.raises(ValueError, match="privacy level"):
-        publisher._approved_post_info(private_only)
+        publisher._approved_post_info(
+            private_only,
+            _consent(privacy_level="PUBLIC_TO_EVERYONE"),
+        )
 
 
 def test_tiktok_http_200_error_payload_fails_closed() -> None:
@@ -248,6 +306,14 @@ def test_tiktok_http_200_error_payload_fails_closed() -> None:
                 "error": {"code": "scope_not_authorized"},
             },
             context="creator info",
+        )
+
+
+def test_tiktok_branded_content_rejects_self_only_privacy() -> None:
+    with pytest.raises(ValueError, match="branded content requires"):
+        _consent(
+            commercial_content_disclosure=True,
+            brand_content_toggle=True,
         )
 
 
@@ -319,6 +385,21 @@ async def test_youtube_public_allowed_after_first_post(tmp_path) -> None:
     session_requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/channels"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "channel-1",
+                            "snippet": {
+                                "title": "Alcaraz Channel",
+                                "customUrl": "@alcaraz",
+                            },
+                        }
+                    ]
+                },
+            )
         if request.method == "POST" and request.url.path.endswith("/videos"):
             session_requests.append(request)
             return httpx.Response(
@@ -349,10 +430,15 @@ async def test_youtube_public_allowed_after_first_post(tmp_path) -> None:
     )
     publisher = YouTubeShortsPublisher(settings=settings, client=client)
 
-    url = await publisher.publish_short(str(video), metadata, is_first_post=False)
+    result = await publisher.publish_short(
+        str(video),
+        metadata,
+        approved_channel_identity=_channel_identity(),
+        is_first_post=False,
+    )
     await publisher.aclose()
 
-    assert url == "https://youtube.com/shorts/vid-pub"
+    assert str(result.share_url) == "https://youtube.com/shorts/vid-pub"
     assert json.loads(session_requests[0].content)["status"]["privacyStatus"] == "public"
 
 
@@ -390,12 +476,54 @@ async def test_youtube_revalidate_rights_blocks_upload(tmp_path) -> None:
         await publisher.publish_short(
             str(video),
             metadata,
+            approved_channel_identity=_channel_identity(),
             is_first_post=False,
             revalidate_rights=deny,
         )
     await publisher.aclose()
 
     assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_youtube_channel_change_blocks_upload_session(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 300_000)
+    settings = _live_settings(tmp_path, youtube_access_token="tok")
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "channel-2",
+                        "snippet": {"title": "Different Channel"},
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    with pytest.raises(ValueError, match="channel identity changed"):
+        await publisher.publish_short(
+            str(video),
+            metadata,
+            approved_channel_identity=_channel_identity(),
+        )
+    await publisher.aclose()
+
+    assert len(requests) == 1
+    assert requests[0].url.path.endswith("/channels")
 
 
 @pytest.mark.asyncio
@@ -427,26 +555,7 @@ async def test_tiktok_self_only_first_post_ok(tmp_path) -> None:
         if request.method == "POST" and "publish/status/fetch" in request.url.path:
             return httpx.Response(
                 200,
-                json={
-                    "data": {
-                        "status": "PUBLISH_COMPLETE",
-                        "publicaly_available_post_id": ["post-1"],
-                    }
-                },
-            )
-        if request.method == "POST" and "video/query" in request.url.path:
-            return httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "videos": [
-                            {
-                                "id": "post-1",
-                                "share_url": "https://www.tiktok.com/@creator/video/post-1",
-                            }
-                        ]
-                    }
-                },
+                json={"data": {"status": "PUBLISH_COMPLETE"}},
             )
         return httpx.Response(404)
 
@@ -459,15 +568,19 @@ async def test_tiktok_self_only_first_post_ok(tmp_path) -> None:
     )
     publisher = TikTokPublisher(settings=settings, client=client)
 
-    url = await publisher.publish_video(
+    result = await publisher.publish_video(
         str(video),
         metadata,
         approved_creator_options=_creator_options(),
+        approved_post_consent=_consent(),
         is_first_post=True,
     )
     await publisher.aclose()
 
-    assert url == "https://www.tiktok.com/@creator/video/post-1"
+    assert result.state.value == "completed"
+    assert result.publication_id == "pub-1"
+    assert result.post_id is None
+    assert result.share_url is None
 
 
 @pytest.mark.asyncio
@@ -519,9 +632,48 @@ async def test_tiktok_revalidate_rights_blocks_upload(tmp_path) -> None:
             str(video),
             metadata,
             approved_creator_options=_creator_options(),
+            approved_post_consent=_consent(),
             is_first_post=True,
             revalidate_rights=deny,
         )
     await publisher.aclose()
 
     assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_unaudited_tiktok_rejects_public_per_run_consent(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        allow_public_posts=True,
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    publisher = TikTokPublisher(settings=settings, client=client)
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="Great point",
+    )
+
+    with pytest.raises(ValueError, match="unaudited TikTok clients"):
+        await publisher.publish_video(
+            str(video),
+            metadata,
+            approved_creator_options=_creator_options(),
+            approved_post_consent=_consent(privacy_level="PUBLIC_TO_EVERYONE"),
+            is_first_post=False,
+        )
+    await publisher.aclose()
+
+    assert requests == []

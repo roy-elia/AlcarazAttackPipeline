@@ -13,8 +13,9 @@ import json
 import httpx
 import pytest
 
+import services.telegram as telegram_module
 from config import Settings
-from services.media_integrity import sha256_file
+from services.media_integrity import MediaFileInfo, sha256_file
 from services.telegram import HumanApprovalService, TELEGRAM_CAPTION_LIMIT
 
 
@@ -60,7 +61,10 @@ async def test_mock_mode_auto_approves_without_network(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_video_builds_multipart_with_keyboard(tmp_path) -> None:
+async def test_send_video_builds_multipart_with_keyboard(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -70,6 +74,18 @@ async def test_send_video_builds_multipart_with_keyboard(tmp_path) -> None:
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+
+    async def fake_probe(*_args: object, **_kwargs: object) -> MediaFileInfo:
+        return MediaFileInfo(
+            duration_seconds=30.01,
+            width=1080,
+            height=1920,
+            fps=30,
+            video_codec="h264",
+            has_audio=True,
+        )
+
+    monkeypatch.setattr(telegram_module, "probe_media_file", fake_probe)
 
     video = _mp4(tmp_path)
     await service._send_approval_video(
@@ -87,12 +103,17 @@ async def test_send_video_builds_multipart_with_keyboard(tmp_path) -> None:
     body = video_request.content
     assert b'name="video"' in body
     assert b'name="caption"' in body
+    assert b'name="width"' in body and b"1080" in body
+    assert b'name="height"' in body and b"1920" in body
+    assert b'name="duration"' in body and b"31" in body
     assert b"approve:abc123" not in body
     assert details_request.url.path.endswith("/sendMessage")
     details = json.loads(details_request.content)
     keyboard = details["reply_markup"]["inline_keyboard"][0]
     assert keyboard[0]["callback_data"] == "approve:abc123"
     assert keyboard[1]["callback_data"] == "reject:abc123"
+    feedback_button = details["reply_markup"]["inline_keyboard"][1][0]
+    assert feedback_button["callback_data"] == "feedback:abc123"
 
 
 @pytest.mark.asyncio

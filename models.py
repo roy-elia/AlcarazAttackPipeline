@@ -31,6 +31,7 @@ MAX_TARGET_RENDER_SECONDS = 45.0
 # 30-45s clip-seconds bounds by this tolerance so a valid brief is never
 # rejected after a full render.
 RENDER_DURATION_TOLERANCE_SECONDS = 0.6
+SOURCE_END_TOLERANCE_SECONDS = 0.1
 MIN_PACING_SECONDS = 1.5
 MAX_PACING_SECONDS = 2.0
 VERTICAL_ASPECT_RATIO = "9:16"
@@ -99,6 +100,13 @@ class RenderProvider(str, Enum):
     REMOTION = "remotion"
 
 
+class VideoEditRole(str, Enum):
+    """Editorial purpose of one source-relative timeline block."""
+
+    PRIMARY = "primary"
+    REPLAY = "replay"
+
+
 class ApprovalDecision(str, Enum):
     """Human approval gate decisions."""
 
@@ -114,6 +122,12 @@ class TikTokPrivacyLevel(str, Enum):
     MUTUAL_FOLLOW_FRIENDS = "MUTUAL_FOLLOW_FRIENDS"
     FOLLOWER_OF_CREATOR = "FOLLOWER_OF_CREATOR"
     SELF_ONLY = "SELF_ONLY"
+
+
+class PublicationState(str, Enum):
+    """Terminal state returned after a provider accepts and processes a post."""
+
+    COMPLETED = "completed"
 
 
 class FactVerificationStatus(str, Enum):
@@ -191,6 +205,20 @@ class SourceVisualAssessment(StrictSchema):
         ...,
         description="Whether both sides of a point are represented in the footage.",
     )
+    shot_exchange_visible: bool = Field(
+        default=False,
+        description=(
+            "Whether ordered frames show at least one returned-shot exchange between "
+            "opponents rather than only a serve, pose, or isolated stroke."
+        ),
+    )
+    point_payoff_visible: bool = Field(
+        default=False,
+        description=(
+            "Whether the sampled sequence visibly reaches an outcome, winner, error, "
+            "or meaningful player or crowd reaction."
+        ),
+    )
     scoreboard_or_match_context_visible: bool = Field(
         ...,
         description="Whether the footage provides visible match or tournament context.",
@@ -227,7 +255,10 @@ class SourceVisualAssessment(StrictSchema):
         ...,
         ge=0,
         le=10,
-        description="Ability to frame the action safely in a vertical canvas.",
+        description=(
+            "Ability to frame the action safely with contain scaling and optional "
+            "letterboxing, without cropping, zooming, squeezing, or stretching."
+        ),
     )
     viral_moment_score: int = Field(
         ...,
@@ -241,7 +272,6 @@ class SourceVisualAssessment(StrictSchema):
         max_length=500,
         description="Brief grounded description of what is visible in the sampled frames.",
     )
-
 
 class SourceMediaAnalysis(StrictSchema):
     """Deterministic local probe and optional vision analysis of one source."""
@@ -270,12 +300,12 @@ class SourceMediaAnalysis(StrictSchema):
     mean_motion_score: float = Field(
         ...,
         ge=0,
-        description="Mean sampled frame-difference score.",
+        description="Mean frame-difference score inside the recommended render window.",
     )
     peak_motion_score: float = Field(
         ...,
         ge=0,
-        description="Peak sampled frame-difference score.",
+        description="Peak frame-difference score inside the recommended render window.",
     )
     scene_change_count: int = Field(
         default=0,
@@ -286,7 +316,7 @@ class SourceMediaAnalysis(StrictSchema):
         default=0.0,
         ge=0,
         le=1,
-        description="Share of the source duration detected as fully black frames.",
+        description="Share of the recommended render window detected as fully black.",
     )
     blur_score: float | None = Field(
         default=None,
@@ -309,10 +339,45 @@ class SourceMediaAnalysis(StrictSchema):
         le=100,
         description="Deterministic technical quality score from zero to one hundred.",
     )
+    visible_player_names: list[str] = Field(
+        default_factory=list,
+        max_length=8,
+        description=(
+            "Player names recovered from readable on-screen labels by local OCR; "
+            "empty when names are not legible."
+        ),
+    )
+    visible_event_text: str | None = Field(
+        default=None,
+        max_length=120,
+        description=(
+            "Event or location text recovered by local OCR without interpreting it "
+            "as a score."
+        ),
+    )
     visual_assessment: SourceVisualAssessment | None = Field(
         default=None,
         description="Optional assessment produced by a local Ollama vision model.",
     )
+
+    @field_validator("visible_player_names")
+    @classmethod
+    def validate_visible_player_names(cls, value: list[str]) -> list[str]:
+        """Keep only bounded, distinct names copied from visible labels."""
+
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            name = " ".join(item.split())
+            if not name or len(name) > 80:
+                raise ValueError("visible player names must contain 1-80 characters")
+            key = name.casefold()
+            if key in {"unknown", "player", "player 1", "player 2"}:
+                continue
+            if key not in seen:
+                seen.add(key)
+                normalized.append(name)
+        return normalized
 
     @computed_field(return_type=float)
     @property
@@ -348,7 +413,10 @@ class SourceMediaAnalysis(StrictSchema):
 
         if self.recommended_end_time <= self.recommended_start_time:
             raise ValueError("recommended_end_time must be greater than recommended_start_time")
-        if self.recommended_end_time > self.duration_seconds + 0.1:
+        if (
+            self.recommended_end_time
+            > self.duration_seconds + SOURCE_END_TOLERANCE_SECONDS
+        ):
             raise ValueError("recommended render window exceeds source duration")
         return self
 
@@ -477,13 +545,26 @@ class VideoEditClip(StrictSchema):
         max_length=120,
         description="Optional burned-in text to display during this clip.",
     )
+    role: VideoEditRole = Field(
+        default=VideoEditRole.PRIMARY,
+        description="Editorial purpose used by the renderer for restrained treatments.",
+    )
+    playback_rate: float = Field(
+        default=1.0,
+        ge=0.5,
+        le=2.0,
+        description=(
+            "Source playback speed; values below one are reserved for purposeful "
+            "payoff emphasis rather than changing source geometry."
+        ),
+    )
 
     @computed_field(return_type=float)
     @property
     def duration_seconds(self) -> float:
-        """Clip duration in seconds."""
+        """Rendered clip duration in seconds after playback-speed adjustment."""
 
-        return round(self.end_time - self.start_time, 3)
+        return round((self.end_time - self.start_time) / self.playback_rate, 3)
 
     @field_validator("end_time")
     @classmethod
@@ -551,9 +632,18 @@ class CreativeBrief(StrictSchema):
                 raise ValueError("each source clip must be at least 0.75 seconds long")
             if (
                 self.source.duration_seconds is not None
-                and clip.end_time > self.source.duration_seconds + 0.1
+                and clip.end_time
+                > self.source.duration_seconds + SOURCE_END_TOLERANCE_SECONDS
             ):
                 raise ValueError("clip end_time exceeds the known source duration")
+            analysis = self.source.media_analysis
+            if analysis is not None and (
+                clip.start_time
+                < analysis.recommended_start_time - SOURCE_END_TOLERANCE_SECONDS
+                or clip.end_time
+                > analysis.recommended_end_time + SOURCE_END_TOLERANCE_SECONDS
+            ):
+                raise ValueError("clip exceeds the approved media-analysis window")
 
         overlay_count = sum(clip.overlay_text is not None for clip in self.clips)
         if overlay_count > 4:
@@ -688,6 +778,66 @@ class TikTokCreatorOptions(StrictSchema):
         return value
 
 
+class YouTubeChannelIdentity(StrictSchema):
+    """Authenticated YouTube destination shown to and approved by the reviewer."""
+
+    channel_id: str = Field(..., min_length=1, max_length=128)
+    channel_title: str = Field(..., min_length=1, max_length=200)
+    custom_url: str | None = Field(default=None, max_length=200)
+
+
+class TikTokPostConsent(StrictSchema):
+    """Per-run TikTok post choices bound to the human approval digest."""
+
+    confirmed: bool
+    privacy_level: TikTokPrivacyLevel
+    allow_comment: bool = False
+    allow_duet: bool = False
+    allow_stitch: bool = False
+    commercial_content_disclosure: bool = False
+    brand_organic_toggle: bool = False
+    brand_content_toggle: bool = False
+
+    @model_validator(mode="after")
+    def validate_commercial_declaration(self) -> "TikTokPostConsent":
+        has_commercial_declaration = (
+            self.brand_organic_toggle or self.brand_content_toggle
+        )
+        if self.commercial_content_disclosure != has_commercial_declaration:
+            raise ValueError(
+                "TikTok commercial disclosure must match the selected declaration"
+            )
+        if (
+            self.brand_content_toggle
+            and self.privacy_level != TikTokPrivacyLevel.PUBLIC_TO_EVERYONE
+        ):
+            raise ValueError(
+                "TikTok branded content requires PUBLIC_TO_EVERYONE privacy"
+            )
+        return self
+
+
+class PublicationResult(StrictSchema):
+    """Truthful terminal publication result, including private posts without URLs."""
+
+    platform: Platform
+    state: PublicationState = PublicationState.COMPLETED
+    visibility: str = Field(..., min_length=1, max_length=50)
+    publication_id: str | None = Field(default=None, min_length=1, max_length=300)
+    post_id: str | None = Field(default=None, min_length=1, max_length=300)
+    share_url: HttpUrl | None = None
+
+    @model_validator(mode="after")
+    def require_public_tiktok_share_url(self) -> "PublicationResult":
+        if (
+            self.platform == Platform.TIKTOK
+            and self.visibility != TikTokPrivacyLevel.SELF_ONLY.value
+            and self.share_url is None
+        ):
+            raise ValueError("public TikTok publications require a verified share URL")
+        return self
+
+
 class PipelineState(StrictSchema):
     """Central LangGraph state container for the full execution flow."""
 
@@ -734,7 +884,12 @@ class PipelineState(StrictSchema):
     published_urls: dict[Platform, HttpUrl] = Field(
         default_factory=dict,
         max_length=2,
-        description="Published URLs keyed by platform after successful upload.",
+        description="Backward-compatible share URLs keyed by publishing platform.",
+    )
+    publication_results: dict[Platform, PublicationResult] = Field(
+        default_factory=dict,
+        max_length=2,
+        description="Typed terminal publication results, including private URL-less posts.",
     )
     optimized_metadata: dict[Platform, OptimizedMetadata] = Field(
         default_factory=dict,
@@ -744,6 +899,14 @@ class PipelineState(StrictSchema):
     tiktok_creator_options: TikTokCreatorOptions | None = Field(
         default=None,
         description="Latest TikTok account permissions shown at the approval gate.",
+    )
+    tiktok_post_consent: TikTokPostConsent | None = Field(
+        default=None,
+        description="Per-run TikTok choices included in the human approval digest.",
+    )
+    youtube_channel_identity: YouTubeChannelIdentity | None = Field(
+        default=None,
+        description="Authenticated YouTube channel identity shown at approval.",
     )
     logs: list[str] = Field(
         default_factory=list,
@@ -811,6 +974,12 @@ class PipelineState(StrictSchema):
         } and self.approval_status != ApprovalDecision.APPROVED:
             raise ValueError(f"{self.current_stage.value} state requires approval_status=approved")
 
+        if self.current_stage == PipelineStage.PUBLISHED:
+            result = self.publication_results.get(self.destination_platform)
+            legacy_url = self.published_urls.get(self.destination_platform)
+            if result is None and legacy_url is None:
+                raise ValueError("published state requires a publication result")
+
         if self.current_stage in {
             PipelineStage.AWAITING_APPROVAL,
             PipelineStage.APPROVED,
@@ -831,5 +1000,37 @@ class PipelineState(StrictSchema):
             raise ValueError(
                 f"{self.current_stage.value} TikTok state requires creator options"
             )
+
+        if (
+            self.current_stage
+            in {
+                PipelineStage.AWAITING_APPROVAL,
+                PipelineStage.APPROVED,
+                PipelineStage.PUBLISHED,
+            }
+            and self.destination_platform == Platform.TIKTOK
+            and self.tiktok_post_consent is None
+        ):
+            raise ValueError(
+                f"{self.current_stage.value} TikTok state requires per-run post consent"
+            )
+
+        if (
+            self.current_stage
+            in {
+                PipelineStage.AWAITING_APPROVAL,
+                PipelineStage.APPROVED,
+                PipelineStage.PUBLISHED,
+            }
+            and self.destination_platform == Platform.YOUTUBE_SHORTS
+            and self.youtube_channel_identity is None
+        ):
+            raise ValueError(
+                f"{self.current_stage.value} YouTube state requires channel identity"
+            )
+
+        for platform, result in self.publication_results.items():
+            if result.platform != platform:
+                raise ValueError("publication result platform must match its mapping key")
 
         return self

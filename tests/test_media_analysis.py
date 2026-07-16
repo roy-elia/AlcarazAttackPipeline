@@ -2,17 +2,34 @@
 
 from __future__ import annotations
 
+import base64
+from pathlib import Path
+import shutil
+
 import pytest
 
 from config import Settings
-from models import SourceMediaAnalysis, SourceVideoAsset, SourceVisualAssessment
-from services.media_analysis import SourceMediaAnalysisService
+from models import Platform, SourceMediaAnalysis, SourceVideoAsset, SourceVisualAssessment
+from services.media_analysis import (
+    CreatorTextConfirmation,
+    FOREIGN_WATERMARK_REJECTION_REASON,
+    FramingConfirmation,
+    HighlightWindowSelection,
+    PointPayoffConfirmation,
+    SourceMediaAnalysisService,
+    VisionCandidateLimitReached,
+    WatermarkConfirmation,
+    WindowVisualAssessment,
+)
+from services.highlight_miner import HighlightWindow
+from services.media_analysis_cache import SourceMediaAnalysisCache
 from services.quality_benchmark import ReviewDecision
 from services.quality_calibration import (
     BenchmarkCase,
     evaluate_source_gate,
     recommend_min_quality_score,
 )
+from services.source_matcher import FrameFingerprint, SameMomentProfile
 
 
 def _analysis(*, active_point: bool) -> SourceMediaAnalysis:
@@ -26,7 +43,7 @@ def _analysis(*, active_point: bool) -> SourceMediaAnalysis:
         mean_audio_db=-18,
         mean_motion_score=8,
         peak_motion_score=20,
-        scene_change_count=2,
+        scene_change_count=1,
         black_frame_ratio=0,
         recommended_start_time=0,
         recommended_end_time=36,
@@ -36,6 +53,8 @@ def _analysis(*, active_point: bool) -> SourceMediaAnalysis:
             tennis_court_visible=active_point,
             active_point_visible=active_point,
             multiple_players_visible=active_point,
+            shot_exchange_visible=active_point,
+            point_payoff_visible=active_point,
             scoreboard_or_match_context_visible=active_point,
             large_obstructive_text=False,
             ranking_or_list_format=False,
@@ -50,6 +69,681 @@ def _analysis(*, active_point: bool) -> SourceMediaAnalysis:
     )
 
 
+def _visual_assessment(**updates: object) -> SourceVisualAssessment:
+    assessment = _analysis(active_point=True).visual_assessment
+    assert assessment is not None
+    return assessment.model_copy(update=updates)
+
+
+def test_visible_player_names_are_exact_bounded_and_deduplicated() -> None:
+    payload = _analysis(active_point=True).model_dump(exclude={"quality_score"})
+    payload["visible_player_names"] = [
+        " Kyrgios ",
+        "unknown",
+        "kyrgios",
+        "Novak Djokovic",
+    ]
+
+    assessment = SourceMediaAnalysis.model_validate(payload)
+
+    assert assessment.visible_player_names == ["Kyrgios", "Novak Djokovic"]
+
+
+def test_noisy_local_ocr_recovers_known_player_and_event_labels() -> None:
+    players, event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "RGIOS\nJOF OVIC\nTRISBANE"
+    )
+
+    assert players == ["Djokovic", "Kyrgios"]
+    assert event == "Brisbane"
+
+
+def test_event_ocr_requires_two_distinct_timestamp_votes() -> None:
+    players, event = SourceMediaAnalysisService._combine_ocr_match_contexts(
+        [
+            (["Alcaraz"], "Rome Open"),
+            (["Alcaraz"], None),
+            ([], "Madrid Open"),
+            ([], "Madrid Open"),
+        ]
+    )
+
+    assert players == ["Alcaraz"]
+    assert event == "Madrid Open"
+
+
+def test_single_timestamp_event_ocr_is_not_grounding_evidence() -> None:
+    players, event = SourceMediaAnalysisService._combine_ocr_match_contexts(
+        [
+            (["Djokovic"], "Rome Open"),
+            (["Kyrgios"], None),
+            ([], None),
+            ([], None),
+        ]
+    )
+
+    assert players == ["Djokovic", "Kyrgios"]
+    assert event is None
+
+
+def test_exact_reviewer_watermark_feedback_overrides_cached_vision() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    service._feedback_watermarked_source_keys = frozenset(
+        {(Platform.YOUTUBE_SHORTS.value, "reviewed-source")}
+    )
+    service._feedback_watermarked_accounts = frozenset()
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_b",
+        video_url="https://youtube.com/shorts/reviewed-source",
+        source_id="reviewed-source",
+        view_count=10,
+        comment_count=1,
+        save_count=0,
+        audio_id="rally",
+        raw_transcript="Alcaraz rally",
+    )
+
+    updated = service._apply_source_feedback(source, _analysis(active_point=True))
+
+    assert updated.visual_assessment is not None
+    assert updated.visual_assessment.foreign_watermark_visible
+    assert service._rejection_reason(updated) == FOREIGN_WATERMARK_REJECTION_REASON
+
+
+def test_repeated_account_watermark_feedback_covers_unseen_source() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service._feedback_watermarked_source_keys = frozenset()
+    service._feedback_watermarked_accounts = frozenset({"example_creator_b"})
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="@example_creator_b",
+        video_url="https://youtube.com/shorts/unseen-source",
+        source_id="unseen-source",
+        view_count=10,
+        comment_count=1,
+        save_count=0,
+        audio_id="rally",
+        raw_transcript="Sinner rally",
+    )
+
+    assert service._source_feedback_reports_watermark(source)
+
+
+def test_explicit_cleanup_account_is_not_rejected_for_known_mark() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_watermark_cleanup_accounts={"example_creator_b"},
+        _env_file=None,
+    )
+    service._feedback_watermarked_source_keys = frozenset()
+    service._feedback_watermarked_accounts = frozenset({"example_creator_b"})
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_b",
+        video_url="https://youtube.com/shorts/coverable-source",
+        source_id="coverable-source",
+        view_count=10,
+        comment_count=1,
+        save_count=0,
+        audio_id="rally",
+        raw_transcript="Sinner rally",
+    )
+    marked = _analysis(active_point=True)
+    assert marked.visual_assessment is not None
+    marked = marked.model_copy(
+        update={
+            "visual_assessment": marked.visual_assessment.model_copy(
+                update={"foreign_watermark_visible": True}
+            )
+        }
+    )
+
+    updated = service._apply_source_feedback(source, marked)
+
+    assert updated.visual_assessment is not None
+    assert not updated.visual_assessment.foreign_watermark_visible
+    assert service._rejection_reason(updated) is None
+
+
+@pytest.mark.asyncio
+async def test_native_ocr_prefers_installed_tesseract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    commands: list[list[str]] = []
+
+    async def fake_run(command: list[str]) -> tuple[bytes, bytes]:
+        commands.append(command)
+        return b"KYRGIOS DJOKOVIC BRISBANE", b""
+
+    monkeypatch.setattr(
+        "services.media_analysis.shutil.which",
+        lambda name: "/opt/homebrew/bin/tesseract" if name == "tesseract" else None,
+    )
+    monkeypatch.setattr(service, "_run_process", fake_run)
+
+    output = await service._native_ocr_text([tmp_path / "frame.jpg"])
+
+    assert "KYRGIOS DJOKOVIC BRISBANE" in output
+    assert len(commands) == 2
+    assert all(command[0] == "/opt/homebrew/bin/tesseract" for command in commands)
+
+
+def test_visual_rejection_evidence_is_bounded_and_actionable() -> None:
+    analysis = _analysis(active_point=False)
+    assessment = analysis.visual_assessment
+    assert assessment is not None
+    analysis = analysis.model_copy(
+        update={
+            "visual_assessment": assessment.model_copy(
+                update={"summary": "Player\ninterview. " + ("detail " * 100)}
+            )
+        }
+    )
+
+    log = SourceMediaAnalysisService._visual_evidence_log(
+        "candidate01",
+        analysis,
+        preview=True,
+    )
+
+    assert "preview candidate01 at 0.0-36.0s" in log
+    assert "active_point=False" in log
+    assert "shot_exchange=False" in log
+    assert "payoff=False" in log
+    assert "\n" not in log
+    assert len(log) < 500
+
+
+def _long_source() -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform="youtube_shorts",
+        origin_account="wimbledon",
+        video_url="https://youtube.com/watch?v=longpreview",
+        source_id="longpreview",
+        duration_seconds=180,
+        view_count=500_000,
+        comment_count=1_000,
+        save_count=0,
+        audio_id="longpreview",
+        raw_transcript="A complete Alcaraz rally at Wimbledon.",
+    )
+
+
+def _window_analysis(
+    *,
+    active_point: bool,
+    start_time: float = 40.0,
+) -> SourceMediaAnalysis:
+    return _analysis(active_point=active_point).model_copy(
+        update={
+            "duration_seconds": 180.0,
+            "recommended_start_time": start_time,
+            "recommended_end_time": start_time + 36.0,
+        }
+    )
+
+
+class _PreviewDownloader:
+    def __init__(self, tmp_path) -> None:
+        self.preview_path = tmp_path / "preview.mp4"
+        self.full_path = tmp_path / "full.mp4"
+        self.preview_downloads = 0
+        self.full_downloads = 0
+        self.preview_discards = 0
+        self.full_discards = 0
+        self.full_approvals = 0
+
+    def supports_preview(self, _source: SourceVideoAsset) -> bool:
+        return True
+
+    def has_fresh_cached_source(self, _source: SourceVideoAsset) -> bool:
+        return False
+
+    def has_approved_cached_source(self, _source: SourceVideoAsset) -> bool:
+        return False
+
+    async def download_preview_to_cache(self, _source: SourceVideoAsset):
+        self.preview_downloads += 1
+        return self.preview_path
+
+    async def download_to_cache(self, _source: SourceVideoAsset):
+        self.full_downloads += 1
+        return self.full_path
+
+    async def discard_preview(self, _source: SourceVideoAsset) -> None:
+        self.preview_discards += 1
+
+    async def discard_cached_source(self, _source: SourceVideoAsset) -> None:
+        self.full_discards += 1
+
+    async def mark_cached_source_approved(self, _source: SourceVideoAsset) -> None:
+        self.full_approvals += 1
+
+
+def _preview_settings(tmp_path) -> Settings:
+    return Settings(
+        mock_mode=True,
+        source_preview_enabled=True,
+        source_preview_cache_dir=tmp_path / "previews",
+        source_cache_dir=tmp_path / "sources",
+        source_segment_mining_enabled=True,
+        source_segment_max_duration_seconds=240,
+        source_vision_enabled=True,
+        source_vision_candidate_limit=3,
+        source_analysis_min_score=0,
+        _env_file=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_rejected_preview_never_acquires_full_quality_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    service = SourceMediaAnalysisService(
+        settings=_preview_settings(tmp_path),
+        downloader=downloader,
+    )
+
+    async def fake_analyze(
+        _path,
+        _source,
+        *,
+        preview_mode: bool = False,
+        preferred_window: HighlightWindow | None = None,
+    ) -> SourceMediaAnalysis:
+        assert preview_mode is True
+        assert preferred_window is None
+        return _window_analysis(active_point=False)
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    accepted, logs = await service.analyze_candidates([_long_source()])
+    await service.aclose()
+
+    assert accepted == []
+    assert downloader.preview_downloads == 1
+    assert downloader.full_downloads == 0
+    assert downloader.preview_discards == 1
+    assert any("Rejected source preview" in log for log in logs)
+
+
+@pytest.mark.asyncio
+async def test_passing_preview_revalidates_exact_window_before_caching_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    service = SourceMediaAnalysisService(
+        settings=_preview_settings(tmp_path),
+        downloader=downloader,
+    )
+    observed_windows: list[tuple[float, float]] = []
+
+    async def fake_analyze(
+        _path,
+        _source,
+        *,
+        preview_mode: bool = False,
+        preferred_window: HighlightWindow | None = None,
+    ) -> SourceMediaAnalysis:
+        if preview_mode:
+            assert preferred_window is None
+            return _window_analysis(active_point=True, start_time=40.0)
+        assert preferred_window is not None
+        observed_windows.append(
+            (preferred_window.start_time, preferred_window.end_time)
+        )
+        return _window_analysis(active_point=True, start_time=40.0)
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    accepted, logs = await service.analyze_candidates([_long_source()])
+    await service.aclose()
+
+    assert len(accepted) == 1
+    assert observed_windows == [(40.0, 76.0)]
+    assert downloader.full_downloads == 1
+    assert downloader.preview_discards == 1
+    assert downloader.full_discards == 0
+    assert downloader.full_approvals == 1
+    assert any("exact-window revalidation" in log for log in logs)
+
+
+@pytest.mark.asyncio
+async def test_verified_replacement_window_bypasses_highlight_reselection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    service = SourceMediaAnalysisService(
+        settings=_preview_settings(tmp_path),
+        downloader=downloader,
+    )
+    requested = HighlightWindow(
+        start_time=120,
+        end_time=156,
+        score=0.91,
+        mean_motion=0,
+        peak_motion=0,
+        mean_audio_db=None,
+        peak_audio_db=None,
+        scene_change_count=0,
+    )
+    observed: list[tuple[bool, float, float]] = []
+
+    async def fake_analyze(
+        _path,
+        _source,
+        *,
+        preview_mode: bool = False,
+        preferred_window: HighlightWindow | None = None,
+    ) -> SourceMediaAnalysis:
+        assert preferred_window is requested
+        observed.append(
+            (preview_mode, preferred_window.start_time, preferred_window.end_time)
+        )
+        return _window_analysis(active_point=True, start_time=120)
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed(
+        [_long_source()],
+        preferred_windows={"longpreview": requested},
+    )
+    await service.aclose()
+
+    assert len(result.accepted) == 1
+    assert observed == [(True, 120, 156), (False, 120, 156)]
+
+
+@pytest.mark.asyncio
+async def test_detailed_analysis_preserves_watermark_rejection_for_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={
+            "source_preview_enabled": False,
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_same_moment_match_enabled": True,
+        }
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+    analysis = _analysis(active_point=True)
+    assert analysis.visual_assessment is not None
+    watermarked_analysis = analysis.model_copy(
+        update={
+            "visual_assessment": analysis.visual_assessment.model_copy(
+                update={"foreign_watermark_visible": True}
+            )
+        }
+    )
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        return watermarked_analysis
+
+    expected_profile = SameMomentProfile(
+        context_terms=("roger federer",),
+        fingerprints=(FrameFingerprint(0, b"\x00", (0, 0, 0)),),
+    )
+
+    async def fake_profile(*_args: object, **_kwargs: object) -> SameMomentProfile:
+        assert downloader.full_discards == 0
+        return expected_profile
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+    monkeypatch.setattr(service._same_moment_matcher, "build_profile", fake_profile)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert result.accepted == ()
+    assert len(result.rejected) == 1
+    assert result.rejected[0].source.source_id == "longpreview"
+    assert result.rejected[0].source.media_analysis == watermarked_analysis
+    assert result.rejected[0].reason == FOREIGN_WATERMARK_REJECTION_REASON
+    assert result.rejected[0].match_profile == expected_profile
+    assert downloader.full_discards == 1
+
+
+@pytest.mark.asyncio
+async def test_preview_watermark_profile_is_built_before_preview_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_same_moment_match_enabled": True,
+        }
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+    analysis = _window_analysis(active_point=True)
+    assert analysis.visual_assessment is not None
+    analysis = analysis.model_copy(
+        update={
+            "visual_assessment": analysis.visual_assessment.model_copy(
+                update={"foreign_watermark_visible": True}
+            )
+        }
+    )
+    expected_profile = SameMomentProfile(
+        context_terms=("wimbledon",),
+        fingerprints=(FrameFingerprint(1, b"\x01", (1, 1, 1)),),
+    )
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        return analysis
+
+    async def fake_profile(*_args: object, **_kwargs: object) -> SameMomentProfile:
+        assert downloader.preview_discards == 0
+        return expected_profile
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+    monkeypatch.setattr(service._same_moment_matcher, "build_profile", fake_profile)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert result.accepted == ()
+    assert result.rejected[0].match_profile == expected_profile
+    assert downloader.preview_discards == 1
+    assert downloader.full_downloads == 0
+
+
+@pytest.mark.asyncio
+async def test_profile_failure_still_deletes_branded_full_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={
+            "source_preview_enabled": False,
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_same_moment_match_enabled": True,
+        }
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+    analysis = _analysis(active_point=True)
+    assert analysis.visual_assessment is not None
+    analysis = analysis.model_copy(
+        update={
+            "visual_assessment": analysis.visual_assessment.model_copy(
+                update={"foreign_watermark_visible": True}
+            )
+        }
+    )
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        return analysis
+
+    async def fail_profile(*_args: object, **_kwargs: object) -> SameMomentProfile:
+        raise RuntimeError("local fingerprint failure")
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+    monkeypatch.setattr(service._same_moment_matcher, "build_profile", fail_profile)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert result.accepted == ()
+    assert result.rejected[0].match_profile is None
+    assert downloader.full_discards == 1
+    assert any("Could not retain a local same-moment profile" in log for log in result.logs)
+
+
+@pytest.mark.asyncio
+async def test_same_moment_profile_reuses_dense_watermark_ocr(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_same_moment_match_enabled": True,
+        }
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+    source = _long_source()
+    source_key = service._same_moment_source_key(source)
+    service._same_moment_ocr_context[source_key] = "J SINNER\nT PAUL\nTORONTO"
+    expected_profile = SameMomentProfile(
+        context_terms=("jannik sinner", "tommy paul"),
+        fingerprints=(FrameFingerprint(2, b"\x02", (2, 2, 2)),),
+    )
+    observed: dict[str, object] = {}
+
+    async def fake_profile(*_args: object, **kwargs: object) -> SameMomentProfile:
+        observed.update(kwargs)
+        return expected_profile
+
+    monkeypatch.setattr(service._same_moment_matcher, "build_profile", fake_profile)
+
+    profile = await service._build_same_moment_profile(
+        tmp_path / "source.mp4",
+        source,
+        _window_analysis(active_point=True),
+    )
+    await service.aclose()
+
+    assert profile == expected_profile
+    assert observed["ocr_text"] == "J SINNER\nT PAUL\nTORONTO"
+    assert source_key not in service._same_moment_ocr_context
+
+
+@pytest.mark.asyncio
+async def test_failed_full_revalidation_deletes_new_full_quality_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    service = SourceMediaAnalysisService(
+        settings=_preview_settings(tmp_path),
+        downloader=downloader,
+    )
+
+    async def fake_analyze(
+        _path,
+        _source,
+        *,
+        preview_mode: bool = False,
+        preferred_window: HighlightWindow | None = None,
+    ) -> SourceMediaAnalysis:
+        return _window_analysis(active_point=preview_mode)
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    accepted, _logs = await service.analyze_candidates([_long_source()])
+    await service.aclose()
+
+    assert accepted == []
+    assert downloader.full_downloads == 1
+    assert downloader.full_discards == 1
+    assert downloader.preview_discards == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_non_preview_candidate_does_not_remain_cached(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def fake_analyze(
+        _path,
+        _source,
+        *,
+        preview_mode: bool = False,
+        preferred_window: HighlightWindow | None = None,
+    ) -> SourceMediaAnalysis:
+        assert preview_mode is False
+        assert preferred_window is None
+        return _window_analysis(active_point=False)
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    accepted, _logs = await service.analyze_candidates([_long_source()])
+    await service.aclose()
+
+    assert accepted == []
+    assert downloader.full_downloads == 1
+    assert downloader.full_discards == 1
+    assert downloader.full_approvals == 0
+
+
+def test_preview_resolution_gate_allows_360p_only_in_preview_mode() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        _env_file=None,
+    )
+
+    service._validate_hard_media_requirements(
+        180,
+        640,
+        360,
+        30,
+        preview_mode=True,
+    )
+    with pytest.raises(ValueError, match="short edge"):
+        service._validate_hard_media_requirements(180, 640, 360, 30)
+
+
+def test_exact_window_rebuild_preserves_timestamps_and_recomputes_signals() -> None:
+    preferred = HighlightWindow(40, 76, 90, 1, 2, -30, -20, 0)
+    motion = [(float(second), 8.0) for second in range(180)]
+    audio = [(float(second), -18.0) for second in range(180)]
+
+    rebuilt = SourceMediaAnalysisService._rebuild_exact_window(
+        object.__new__(SourceMediaAnalysisService),
+        preferred,
+        duration=180,
+        motion_samples=motion,
+        audio_samples=audio,
+    )
+
+    assert (rebuilt.start_time, rebuilt.end_time) == (40, 76)
+    assert rebuilt.mean_motion == 8.0
+    assert rebuilt.mean_audio_db == -18.0
+
+
 def test_semantic_gate_rejects_high_quality_non_point_footage() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(
@@ -59,6 +753,874 @@ def test_semantic_gate_rejects_high_quality_non_point_footage() -> None:
     )
     assert service._rejection_reason(_analysis(active_point=False)) == (
         "local vision found no active competitive tennis point"
+    )
+
+
+def test_semantic_gate_requires_a_visible_payoff() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        _env_file=None,
+    )
+    analysis = _analysis(active_point=True)
+    assert analysis.visual_assessment is not None
+    analysis = analysis.model_copy(
+        update={
+            "visual_assessment": analysis.visual_assessment.model_copy(
+                update={"point_payoff_visible": False}
+            )
+        }
+    )
+
+    assert service._rejection_reason(analysis) == (
+        "local vision did not confirm a point conclusion or reaction"
+    )
+
+
+def test_uncached_vision_candidate_limit_is_enforced() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_candidate_limit=2,
+        _env_file=None,
+    )
+    service._vision_candidate_count = 0
+
+    service._reserve_vision_candidate()
+    service._reserve_vision_candidate()
+
+    with pytest.raises(VisionCandidateLimitReached):
+        service._reserve_vision_candidate()
+
+
+def test_source_pool_vision_reservation_preserves_global_capacity() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_candidate_limit=3,
+        _env_file=None,
+    )
+    service._vision_candidate_count = 0
+    service._vision_pool_start = 0
+    service._vision_pool_limit = 2
+
+    service._reserve_vision_candidate()
+    service._reserve_vision_candidate()
+
+    with pytest.raises(VisionCandidateLimitReached, match="source-pool"):
+        service._reserve_vision_candidate()
+    assert service._vision_candidate_count == 2
+
+
+def test_multi_window_selection_falls_back_from_unsafe_model_choice() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        _env_file=None,
+    )
+    windows = [
+        HighlightWindow(0, 36, 90, 10, 20, -20, -10, 0),
+        HighlightWindow(90, 126, 80, 8, 18, -22, -11, 0),
+    ]
+    selection = HighlightWindowSelection(
+        selected_candidate_index=0,
+        candidates=[
+            WindowVisualAssessment(
+                candidate_index=0,
+                assessment=_visual_assessment(vertical_fit_score=4),
+            ),
+            WindowVisualAssessment(
+                candidate_index=1,
+                assessment=_visual_assessment(vertical_fit_score=8),
+            ),
+        ],
+    )
+
+    selected_window, selected_assessment = service._choose_assessed_highlight_window(
+        windows,
+        selection,
+    )
+
+    assert selected_window == windows[1]
+    assert selected_assessment.vertical_fit_score == 8
+
+
+def test_multi_window_selection_fails_closed_when_every_candidate_is_unsafe() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        _env_file=None,
+    )
+    windows = [
+        HighlightWindow(0, 36, 90, 10, 20, -20, -10, 0),
+        HighlightWindow(90, 126, 80, 8, 18, -22, -11, 0),
+    ]
+    selection = HighlightWindowSelection(
+        selected_candidate_index=0,
+        candidates=[
+            WindowVisualAssessment(
+                candidate_index=0,
+                assessment=_visual_assessment(vertical_fit_score=4),
+            ),
+            WindowVisualAssessment(
+                candidate_index=1,
+                assessment=_visual_assessment(active_point_visible=False),
+            ),
+        ],
+    )
+
+    selected_window, selected_assessment = service._choose_assessed_highlight_window(
+        windows,
+        selection,
+    )
+
+    assert selected_window == windows[0]
+    assert service._visual_rejection_reason(selected_assessment) is not None
+
+
+def test_highlight_selection_requires_unique_complete_candidate_indices() -> None:
+    duplicate = WindowVisualAssessment(
+        candidate_index=0,
+        assessment=_visual_assessment(),
+    )
+    with pytest.raises(ValueError, match="unique"):
+        HighlightWindowSelection(
+            selected_candidate_index=0,
+            candidates=[duplicate, duplicate],
+        )
+
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    incomplete = HighlightWindowSelection(
+        selected_candidate_index=0,
+        candidates=[duplicate],
+    )
+    windows = [
+        HighlightWindow(0, 36, 90, 10, 20, -20, -10, 0),
+        HighlightWindow(90, 126, 80, 8, 18, -22, -11, 0),
+    ]
+    with pytest.raises(ValueError, match="every highlight candidate"):
+        service._choose_assessed_highlight_window(windows, incomplete)
+
+
+@pytest.mark.asyncio
+async def test_multi_window_assessment_uses_two_contact_sheet_images(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        source_vision_enabled=True,
+        source_vision_frame_count=8,
+        source_cache_dir=tmp_path,
+        _env_file=None,
+    )
+    windows = [
+        HighlightWindow(0, 36, 90, 10, 20, -20, -10, 0),
+        HighlightWindow(90, 126, 80, 8, 18, -22, -11, 0),
+    ]
+    source = SourceVideoAsset(
+        platform="youtube_shorts",
+        origin_account="wimbledon",
+        video_url="https://youtube.com/watch?v=windowcompare",
+        source_id="windowcompare",
+        duration_seconds=180,
+        view_count=500_000,
+        comment_count=1_000,
+        save_count=0,
+        audio_id="windowcompare",
+        raw_transcript="Alcaraz and Sinner trade shots at Wimbledon.",
+    )
+    request_image_counts: list[int] = []
+    contact_frame_counts: list[int] = []
+
+    async def fake_extract(
+        path: object,
+        frame_dir: object,
+        start_time: float,
+        end_time: float,
+        *,
+        frame_count: int | None = None,
+    ) -> list[object]:
+        assert frame_count == 4
+        paths = []
+        for index in range(frame_count):
+            frame_path = frame_dir / f"frame-{index}.jpg"
+            frame_path.write_bytes(b"jpeg")
+            paths.append(frame_path)
+        return paths
+
+    async def fake_contact_sheets(
+        frame_paths: list[Path],
+        *,
+        output_dir: Path,
+        prefix: str,
+    ) -> list[str]:
+        contact_frame_counts.append(len(frame_paths))
+        assert output_dir.name.startswith("candidate-")
+        assert prefix == "comparison"
+        return [f"sheet-{len(contact_frame_counts)}"]
+
+    async def fake_request(
+        *,
+        prompt: str,
+        images: list[str],
+    ) -> HighlightWindowSelection:
+        assert "candidate_index" in prompt
+        request_image_counts.append(len(images))
+        return HighlightWindowSelection(
+            selected_candidate_index=0,
+            candidates=[
+                WindowVisualAssessment(
+                    candidate_index=0,
+                    assessment=_visual_assessment(vertical_fit_score=4),
+                ),
+                WindowVisualAssessment(
+                    candidate_index=1,
+                    assessment=_visual_assessment(vertical_fit_score=8),
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(service, "_extract_vision_frames", fake_extract)
+    monkeypatch.setattr(service, "_encode_contact_sheets", fake_contact_sheets)
+    monkeypatch.setattr(service, "_request_highlight_window_selection", fake_request)
+
+    selected_window, _assessment = (
+        await service._assess_highlight_windows_with_local_vision(
+            path=tmp_path / "source.mp4",
+            source=source,
+            windows=windows,
+        )
+    )
+
+    assert selected_window == windows[1]
+    assert request_image_counts == [2]
+    assert contact_frame_counts == [4, 4]
+    assert list(tmp_path.glob(".vision-compare-*")) == []
+
+
+@pytest.mark.asyncio
+async def test_multi_window_action_denial_gets_one_focused_sheet_reassessment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        source_vision_enabled=True,
+        source_vision_frame_count=8,
+        source_cache_dir=tmp_path,
+        _env_file=None,
+    )
+    windows = [
+        HighlightWindow(99, 135, 90, 10, 20, -20, -10, 1),
+        HighlightWindow(200, 236, 80, 8, 18, -22, -11, 1),
+    ]
+    source = SourceVideoAsset(
+        platform="youtube_shorts",
+        origin_account="tennistv",
+        video_url="https://youtube.com/watch?v=focusedcompare",
+        source_id="focusedcompare",
+        duration_seconds=300,
+        view_count=500_000,
+        comment_count=1_000,
+        save_count=0,
+        audio_id="focusedcompare",
+        raw_transcript="Sinner faces Paul in Toronto.",
+    )
+    focused_calls: list[int] = []
+
+    async def fake_extract(
+        path: object,
+        frame_dir: Path,
+        start_time: float,
+        end_time: float,
+        *,
+        frame_count: int | None = None,
+    ) -> list[Path]:
+        assert frame_count == 4
+        paths = []
+        for index in range(4):
+            frame_path = frame_dir / f"frame-{index}.jpg"
+            frame_path.write_bytes(b"jpeg")
+            paths.append(frame_path)
+        return paths
+
+    async def fake_contact_sheets(
+        frame_paths: list[Path],
+        *,
+        output_dir: Path,
+        prefix: str,
+    ) -> list[str]:
+        return [f"sheet-{output_dir.name}"]
+
+    async def fake_selection(
+        *,
+        prompt: str,
+        images: list[str],
+    ) -> HighlightWindowSelection:
+        denied = _visual_assessment(
+            active_point_visible=False,
+            shot_exchange_visible=False,
+            point_payoff_visible=False,
+            action_score=1,
+            viral_moment_score=1,
+            summary="Players are on a tennis court.",
+        )
+        return HighlightWindowSelection(
+            selected_candidate_index=0,
+            candidates=[
+                WindowVisualAssessment(candidate_index=0, assessment=denied),
+                WindowVisualAssessment(candidate_index=1, assessment=denied),
+            ],
+        )
+
+    async def fake_focused(
+        *,
+        prompt: str,
+        images: list[str],
+        schema: dict[str, object],
+    ) -> SourceVisualAssessment:
+        assert "racket/striking pose" in prompt
+        assert images == ["sheet-candidate-0"]
+        focused_calls.append(len(images))
+        return _visual_assessment()
+
+    monkeypatch.setattr(service, "_extract_vision_frames", fake_extract)
+    monkeypatch.setattr(service, "_encode_contact_sheets", fake_contact_sheets)
+    monkeypatch.setattr(service, "_request_highlight_window_selection", fake_selection)
+    monkeypatch.setattr(service, "_request_visual_assessment", fake_focused)
+
+    selected, assessment = await service._assess_highlight_windows_with_local_vision(
+        path=tmp_path / "source.mp4",
+        source=source,
+        windows=windows,
+    )
+
+    assert selected == windows[0]
+    assert assessment.active_point_visible is True
+    assert assessment.shot_exchange_visible is True
+    assert focused_calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_payoff_contact_sheet_centers_on_mined_signal_peak(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    window = HighlightWindow(
+        99,
+        135,
+        90,
+        10,
+        20,
+        -20,
+        -10,
+        1,
+        payoff_time=129,
+    )
+    extracted_ranges: list[tuple[float, float, int | None]] = []
+
+    async def fake_extract(
+        path: Path,
+        frame_dir: Path,
+        start_time: float,
+        end_time: float,
+        *,
+        frame_count: int | None = None,
+    ) -> list[Path]:
+        extracted_ranges.append((start_time, end_time, frame_count))
+        paths = []
+        for index in range(4):
+            frame_path = frame_dir / f"frame-{index}.jpg"
+            frame_path.write_bytes(b"jpeg")
+            paths.append(frame_path)
+        return paths
+
+    async def fake_contact_sheets(
+        frame_paths: list[Path],
+        *,
+        output_dir: Path,
+        prefix: str,
+    ) -> list[str]:
+        assert len(frame_paths) == 4
+        assert output_dir.name == "payoff"
+        assert prefix == "payoff"
+        return ["focused-payoff-sheet"]
+
+    monkeypatch.setattr(service, "_extract_vision_frames", fake_extract)
+    monkeypatch.setattr(service, "_encode_contact_sheets", fake_contact_sheets)
+
+    images = await service._payoff_contact_images(
+        path=tmp_path / "source.mp4",
+        frame_dir=tmp_path,
+        window=window,
+    )
+
+    assert images == ["focused-payoff-sheet"]
+    assert extracted_ranges == [(125.0, 133.0, 4)]
+
+
+@pytest.mark.asyncio
+async def test_contact_sheet_preserves_four_ordered_frame_panels(tmp_path) -> None:
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("FFmpeg tools are not installed")
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    frame_paths: list[Path] = []
+    for index, color in enumerate(("red", "green", "blue", "white")):
+        frame_path = tmp_path / f"frame-{index}.jpg"
+        await service._run_process(
+            [
+                service.settings.ffmpeg_bin,
+                "-hide_banner",
+                "-nostats",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s=64x36:d=0.1",
+                "-frames:v",
+                "1",
+                "-y",
+                str(frame_path),
+            ]
+        )
+        frame_paths.append(frame_path)
+
+    encoded = await service._encode_contact_sheets(
+        frame_paths,
+        output_dir=tmp_path,
+        prefix="unit-contact",
+    )
+
+    assert len(encoded) == 1
+    assert base64.b64decode(encoded[0]).startswith(b"\xff\xd8")
+    sheet_path = tmp_path / "unit-contact-00.jpg"
+    stdout, _stderr = await service._run_process(
+        [
+            service.settings.ffprobe_bin,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            str(sheet_path),
+        ]
+    )
+    assert stdout.strip() == b"128x72"
+
+
+@pytest.mark.asyncio
+async def test_video_signal_scan_captures_real_scene_cut_timestamp(tmp_path) -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is not installed")
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    path = tmp_path / "scene-cut.mp4"
+    await service._run_process(
+        [
+            service.settings.ffmpeg_bin,
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180:r=30:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x180:r=30:d=3",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[out]",
+            "-map",
+            "[out]",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            str(path),
+        ]
+    )
+
+    motion, _black, scene_times, _blur = await service._analyze_video_signal(
+        path,
+        6.0,
+    )
+
+    assert motion
+    assert any(2.8 <= timestamp <= 3.2 for timestamp in scene_times)
+
+
+@pytest.mark.asyncio
+async def test_analyze_file_uses_safe_alternate_mined_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        source_segment_max_duration_seconds=240,
+        source_segment_target_duration_seconds=36,
+        source_segment_visual_candidate_count=2,
+        source_vision_enabled=True,
+        source_vision_required=True,
+        source_vision_frame_count=8,
+        source_analysis_cache_enabled=False,
+        source_min_mean_motion=0,
+        source_min_short_edge_pixels=240,
+        source_min_long_edge_pixels=320,
+        _env_file=None,
+    )
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = settings
+    service._vision_candidate_count = 0
+    service._analysis_cache = SourceMediaAnalysisCache(settings)
+    source = SourceVideoAsset(
+        platform="youtube_shorts",
+        origin_account="wimbledon",
+        video_url="https://youtube.com/watch?v=alternatewindow",
+        source_id="alternatewindow",
+        duration_seconds=180,
+        view_count=500_000,
+        comment_count=1_000,
+        save_count=0,
+        audio_id="alternatewindow",
+        raw_transcript="Two complete Wimbledon points.",
+    )
+    motion_samples = [
+        (
+            float(second),
+            12.0 if 30 <= second <= 65 else 10.0 if 120 <= second <= 155 else 1.0,
+        )
+        for second in range(180)
+    ]
+
+    async def fake_probe(_path: object) -> dict[str, object]:
+        return {
+            "duration_seconds": 180.0,
+            "width": 1280,
+            "height": 720,
+            "fps": 30.0,
+            "bitrate_bps": 4_000_000,
+            "has_audio": True,
+        }
+
+    async def fake_video_signal(
+        _path: object,
+        _duration: float,
+    ) -> tuple[
+        list[tuple[float, float]],
+        list[tuple[float, float]],
+        list[float],
+        None,
+    ]:
+        return motion_samples, [], [], None
+
+    async def fake_audio_signal(
+        _path: object,
+    ) -> tuple[float, list[tuple[float, float]]]:
+        return -25.0, [(float(second), -25.0) for second in range(180)]
+
+    async def fake_visual_compare(
+        *,
+        path: object,
+        source: SourceVideoAsset,
+        windows: list[HighlightWindow],
+    ) -> tuple[HighlightWindow, SourceVisualAssessment]:
+        assert len(windows) == 2
+        return windows[1], _visual_assessment(vertical_fit_score=8)
+
+    monkeypatch.setattr(service, "_probe", fake_probe)
+    monkeypatch.setattr(service, "_analyze_video_signal", fake_video_signal)
+    monkeypatch.setattr(service, "_analyze_audio_signal", fake_audio_signal)
+    monkeypatch.setattr(
+        service,
+        "_assess_highlight_windows_with_local_vision",
+        fake_visual_compare,
+    )
+
+    analysis = await service.analyze_file(tmp_path / "source.mp4", source)
+
+    assert analysis.recommended_start_time == 120
+    assert analysis.recommended_end_time == 156
+    assert analysis.visual_assessment is not None
+    assert analysis.visual_assessment.vertical_fit_score == 8
+
+
+def test_sparse_frame_exchange_signal_is_not_the_sole_rejection_reason() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        _env_file=None,
+    )
+    analysis = _analysis(active_point=True)
+    assert analysis.visual_assessment is not None
+    analysis = analysis.model_copy(
+        update={
+            "visual_assessment": analysis.visual_assessment.model_copy(
+                update={"shot_exchange_visible": False}
+            )
+        }
+    )
+
+    assert service._rejection_reason(analysis) is None
+
+
+def test_semantic_gate_rejects_multi_segment_story_edit() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        source_max_scene_change_count=1,
+        _env_file=None,
+    )
+    analysis = _analysis(active_point=True).model_copy(
+        update={"scene_change_count": 2}
+    )
+
+    assert service._rejection_reason(analysis) == (
+        "source contains too many transitions for one coherent tennis story"
+    )
+
+
+def test_default_transition_ceiling_matches_aep_reference_range() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        _env_file=None,
+    )
+    accepted = _analysis(active_point=True).model_copy(
+        update={"scene_change_count": 5}
+    )
+    rejected = accepted.model_copy(update={"scene_change_count": 6})
+
+    assert service._rejection_reason(accepted) is None
+    assert service._rejection_reason(rejected) == (
+        "source contains too many transitions for one coherent tennis story"
+    )
+
+
+def test_vision_timestamps_reserve_the_final_sample_for_payoff() -> None:
+    timestamps = SourceMediaAnalysisService._frame_timestamps(0, 41, 8)
+
+    assert len(timestamps) == 8
+    assert timestamps[-1] == 40.65
+    assert timestamps[-2] < 39
+
+
+def test_strong_point_without_payoff_requests_focused_confirmation() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    assessment = _visual_assessment(point_payoff_visible=False)
+
+    assert service._assessment_needs_payoff_confirmation(assessment)
+
+
+def test_low_action_score_with_visible_exchange_requests_reassessment() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_min_action_score=6,
+        _env_file=None,
+    )
+    assessment = _visual_assessment(action_score=4)
+
+    assert service._assessment_needs_action_reassessment(assessment)
+
+
+def test_passing_action_score_does_not_request_reassessment() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_min_action_score=6,
+        _env_file=None,
+    )
+
+    assert not service._assessment_needs_action_reassessment(
+        _visual_assessment(action_score=6)
+    )
+
+
+def test_near_threshold_point_without_payoff_requests_confirmation() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_min_viral_moment_score=6,
+        _env_file=None,
+    )
+    assessment = _visual_assessment(
+        point_payoff_visible=False,
+        viral_moment_score=5,
+    )
+
+    assert service._assessment_needs_payoff_confirmation(assessment)
+
+
+def test_payoff_confirmation_repairs_only_missing_payoff_flag() -> None:
+    assessment = _visual_assessment(point_payoff_visible=False)
+    confirmation = PointPayoffConfirmation(
+        point_concluded_or_result_visible=False,
+        meaningful_reaction_visible=True,
+        point_still_in_progress=False,
+        evidence_text="The final frame shows the opponent laughing after play stops.",
+    )
+
+    updated = SourceMediaAnalysisService._apply_payoff_confirmation(
+        assessment,
+        confirmation,
+    )
+
+    assert updated.point_payoff_visible is True
+    assert updated.model_dump(exclude={"point_payoff_visible"}) == assessment.model_dump(
+        exclude={"point_payoff_visible"}
+    )
+
+
+def test_payoff_confirmation_reaches_unchanged_complete_moment_threshold() -> None:
+    assessment = _visual_assessment(
+        point_payoff_visible=False,
+        viral_moment_score=5,
+    )
+    confirmation = PointPayoffConfirmation(
+        point_concluded_or_result_visible=True,
+        meaningful_reaction_visible=False,
+        point_still_in_progress=False,
+        evidence_text="The scoreboard changes after the rally.",
+    )
+
+    updated = SourceMediaAnalysisService._apply_payoff_confirmation(
+        assessment,
+        confirmation,
+        min_viral_score=6,
+    )
+
+    assert updated.point_payoff_visible is True
+    assert updated.viral_moment_score == 6
+
+
+def test_payoff_confirmation_never_upgrades_live_action() -> None:
+    assessment = _visual_assessment(point_payoff_visible=False)
+    confirmation = PointPayoffConfirmation(
+        point_concluded_or_result_visible=False,
+        meaningful_reaction_visible=False,
+        point_still_in_progress=True,
+        evidence_text="The ball remains live in the final frame.",
+    )
+
+    assert (
+        SourceMediaAnalysisService._apply_payoff_confirmation(
+            assessment,
+            confirmation,
+        )
+        == assessment
+    )
+
+
+def test_payoff_confirmation_rejects_contradictory_same_point_state() -> None:
+    with pytest.raises(ValueError, match="cannot also be marked in progress"):
+        PointPayoffConfirmation(
+            point_concluded_or_result_visible=True,
+            meaningful_reaction_visible=False,
+            point_still_in_progress=True,
+            evidence_text="The point concludes but the same point remains live.",
+        )
+
+
+def test_normal_broadcast_graphics_can_receive_focused_confirmation() -> None:
+    assessment = _visual_assessment(
+        large_obstructive_text=True,
+        ranking_or_list_format=True,
+        persistent_decorative_text=True,
+    )
+
+    assert SourceMediaAnalysisService._assessment_needs_text_confirmation(
+        assessment
+    )
+
+    confirmation = CreatorTextConfirmation(
+        large_creator_text_obstructs_action=False,
+        ranking_or_list_visible=False,
+        persistent_decorative_creator_text=False,
+        only_normal_broadcast_graphics=True,
+        evidence_text="Only the scorebug, TennisTV logo, and TORONTO court mark appear.",
+    )
+    updated = SourceMediaAnalysisService._apply_creator_text_confirmation(
+        assessment,
+        confirmation,
+    )
+
+    assert updated.large_obstructive_text is False
+    assert updated.ranking_or_list_format is False
+    assert updated.persistent_decorative_text is False
+
+
+def test_creator_overlay_confirmation_remains_fail_closed() -> None:
+    assessment = _visual_assessment(large_obstructive_text=True)
+    confirmation = CreatorTextConfirmation(
+        large_creator_text_obstructs_action=True,
+        ranking_or_list_visible=False,
+        persistent_decorative_creator_text=False,
+        only_normal_broadcast_graphics=False,
+        evidence_text="A large creator caption covers the near baseline.",
+    )
+
+    assert (
+        SourceMediaAnalysisService._apply_creator_text_confirmation(
+            assessment,
+            confirmation,
+        )
+        == assessment
+    )
+
+
+def test_creator_text_confirmation_rejects_contradictory_flags() -> None:
+    with pytest.raises(ValueError, match="cannot also be creator overlays"):
+        CreatorTextConfirmation(
+            large_creator_text_obstructs_action=True,
+            ranking_or_list_visible=False,
+            persistent_decorative_creator_text=False,
+            only_normal_broadcast_graphics=True,
+            evidence_text="Contradictory classification.",
+        )
+
+
+def test_semantic_gate_rejects_weak_complete_moment_score() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        source_vision_min_viral_moment_score=6,
+        _env_file=None,
+    )
+    analysis = _analysis(active_point=True)
+    assert analysis.visual_assessment is not None
+    analysis = analysis.model_copy(
+        update={
+            "visual_assessment": analysis.visual_assessment.model_copy(
+                update={"viral_moment_score": 5}
+            )
+        }
+    )
+
+    assert service._rejection_reason(analysis) == (
+        "local vision found no strong complete tennis moment"
     )
 
 
@@ -87,6 +1649,350 @@ def test_visual_assessment_fails_closed_on_contradiction() -> None:
     assert normalized.active_point_visible is False
 
 
+def test_inconsistent_action_summary_requests_confirmation() -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+    contradictory = assessment.model_copy(
+        update={
+            "content_type": "talking_head",
+            "active_point_visible": False,
+            "action_score": 0,
+            "summary": "Players are actively competing on the court.",
+        }
+    )
+
+    assert SourceMediaAnalysisService._assessment_is_internally_inconsistent(
+        contradictory
+    )
+
+
+def test_return_attempt_summary_requests_confirmation_of_talking_head_label() -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+    contradictory = assessment.model_copy(
+        update={
+            "content_type": "talking_head",
+            "active_point_visible": False,
+            "multiple_players_visible": False,
+            "action_score": 5,
+            "summary": (
+                "One player is hitting the ball and the other player is trying "
+                "to return it."
+            ),
+        }
+    )
+
+    assert SourceMediaAnalysisService._assessment_is_internally_inconsistent(
+        contradictory
+    )
+
+
+def test_back_and_forth_summary_requests_action_confirmation() -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+    contradictory = assessment.model_copy(
+        update={
+            "content_type": "talking_head",
+            "active_point_visible": False,
+            "action_score": 6,
+            "summary": "They continue playing back and forth across the court.",
+        }
+    )
+
+    assert SourceMediaAnalysisService._assessment_is_internally_inconsistent(
+        contradictory
+    )
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The player in pink is returning the serve on court.",
+        "The players rallied from opposite sides of the tennis court.",
+    ],
+)
+def test_return_and_rally_word_forms_request_action_confirmation(
+    summary: str,
+) -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+    contradictory = assessment.model_copy(
+        update={
+            "content_type": "talking_head",
+            "active_point_visible": False,
+            "action_score": 6,
+            "summary": summary,
+        }
+    )
+
+    assert SourceMediaAnalysisService._assessment_is_internally_inconsistent(
+        contradictory
+    )
+
+
+def test_consistent_non_action_assessment_needs_no_confirmation() -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+
+    assert not SourceMediaAnalysisService._assessment_is_internally_inconsistent(
+        assessment
+    )
+
+
+def test_confirmed_shot_exchange_repairs_only_conflicting_label() -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+    confirmation = assessment.model_copy(
+        update={
+            "content_type": "talking_head",
+            "action_score": 4,
+            "summary": "Both players are hitting the ball back and forth over the net.",
+        }
+    )
+
+    reconciled = SourceMediaAnalysisService._reconcile_confirmed_assessment(
+        confirmation
+    )
+
+    assert reconciled.content_type == "live_match"
+    assert reconciled.active_point_visible is True
+    assert reconciled.tennis_court_visible is True
+    assert reconciled.multiple_players_visible is True
+    assert reconciled.shot_exchange_visible is True
+
+
+def test_second_pass_explicit_rally_reaches_unchanged_action_threshold() -> None:
+    confirmation = _visual_assessment(
+        action_score=4,
+        summary="Both players are hitting the ball back and forth over the net.",
+    )
+
+    reconciled = SourceMediaAnalysisService._reconcile_confirmed_assessment(
+        confirmation,
+        min_action_score=6,
+    )
+
+    assert reconciled.action_score == 6
+
+
+def test_weak_second_pass_action_does_not_receive_threshold_bridge() -> None:
+    confirmation = _visual_assessment(
+        action_score=2,
+        summary="Both players are hitting the ball back and forth over the net.",
+    )
+
+    reconciled = SourceMediaAnalysisService._reconcile_confirmed_assessment(
+        confirmation,
+        min_action_score=6,
+    )
+
+    assert reconciled.action_score == 2
+
+
+def test_confirmation_with_low_action_score_stays_rejected() -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+    weak_confirmation = assessment.model_copy(
+        update={
+            "action_score": 1,
+            "summary": "Both players are hitting the ball back and forth over the net.",
+        }
+    )
+
+    assert (
+        SourceMediaAnalysisService._reconcile_confirmed_assessment(weak_confirmation)
+        == weak_confirmation
+    )
+
+
+def test_corroborated_panel_motion_repairs_low_action_flags() -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+    panel_confirmation = assessment.model_copy(
+        update={
+            "content_type": "live_match",
+            "tennis_court_visible": True,
+            "multiple_players_visible": True,
+            "action_score": 1,
+            "summary": (
+                "A tennis match is in progress with players changing court "
+                "position and racket/striking pose across at least three panels."
+            ),
+        }
+    )
+
+    reconciled = SourceMediaAnalysisService._reconcile_confirmed_assessment(
+        panel_confirmation
+    )
+
+    assert reconciled.active_point_visible is True
+    assert reconciled.shot_exchange_visible is True
+
+
+def test_panel_motion_without_court_and_both_sides_stays_rejected() -> None:
+    assessment = _analysis(active_point=False).visual_assessment
+    assert assessment is not None
+    weak_panel_claim = assessment.model_copy(
+        update={
+            "content_type": "live_match",
+            "action_score": 1,
+            "summary": (
+                "Players changing court position and racket/striking pose "
+                "across at least three panels."
+            ),
+        }
+    )
+
+    assert (
+        SourceMediaAnalysisService._reconcile_confirmed_assessment(weak_panel_claim)
+        == weak_panel_claim
+    )
+
+
+def test_watermark_confirmation_rejects_contradictory_decision() -> None:
+    with pytest.raises(ValueError, match="both foreign and broadcast-only"):
+        WatermarkConfirmation(
+            foreign_social_watermark_visible=True,
+            normal_broadcast_branding_only=True,
+            evidence_text="ATP Tour",
+        )
+
+
+def test_foreign_watermark_confirmation_requires_evidence() -> None:
+    with pytest.raises(ValueError, match="visible evidence"):
+        WatermarkConfirmation(
+            foreign_social_watermark_visible=True,
+            normal_broadcast_branding_only=False,
+        )
+
+
+def test_native_ocr_creator_mark_detection_ignores_broadcast_branding() -> None:
+    assert SourceMediaAnalysisService._ocr_text_has_creator_mark(
+        "Itaú betway ATP TOUR MADE BY example_creator_b",
+        origin_account="example_creator_b",
+    )
+    assert not SourceMediaAnalysisService._ocr_text_has_creator_mark(
+        "Itaú betway ATP TOUR Emirates score 4 5 15 15",
+        origin_account="example_creator_b",
+    )
+
+
+def test_native_ocr_detects_source_account_handle() -> None:
+    assert SourceMediaAnalysisService._ocr_text_has_creator_mark(
+        "@example_creator_a",
+        origin_account="example_creator_a",
+    )
+
+
+def test_native_ocr_allows_reviewed_official_origin_branding() -> None:
+    assert not SourceMediaAnalysisService._ocr_text_has_creator_mark(
+        "TennisTV ATP TOUR National Bank Open",
+        origin_account="TennisTV",
+        allow_origin_branding=True,
+    )
+    assert SourceMediaAnalysisService._ocr_text_has_creator_mark(
+        "TennisTV TikTok @reposter",
+        origin_account="TennisTV",
+        allow_origin_branding=True,
+    )
+
+
+def test_native_ocr_tolerates_one_character_creator_handle_error() -> None:
+    assert SourceMediaAnalysisService._ocr_text_has_creator_mark(
+        "BNP PARIBAS\nSNRA P\nLACOSTE",
+        origin_account="example_creator_b",
+    )
+    assert not SourceMediaAnalysisService._ocr_text_has_creator_mark(
+        "BNP PARIBAS\nLACOSTE\nFEDERER",
+        origin_account="example_creator_b",
+    )
+
+
+@pytest.mark.asyncio
+async def test_focused_watermark_ocr_uses_dense_full_width_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    frame_dir = tmp_path / "frames"
+    frame_dir.mkdir()
+    commands: list[list[str]] = []
+
+    async def fake_run(command: list[str]) -> tuple[bytes, bytes]:
+        commands.append(command)
+        for index in range(1, 19):
+            (frame_dir / f"watermark-{index:02d}.jpg").write_bytes(b"frame")
+        return b"", b""
+
+    monkeypatch.setattr(service, "_run_process", fake_run)
+
+    frames = await service._extract_watermark_ocr_frames(
+        tmp_path / "source.mp4",
+        frame_dir,
+        5.0,
+        41.0,
+    )
+
+    assert len(frames) == 18
+    assert commands[0][commands[0].index("-frames:v") + 1] == "18"
+    filter_value = commands[0][commands[0].index("-vf") + 1]
+    assert "fps=0.50000000" in filter_value
+    assert "scale=1080:-2" in filter_value
+
+
+def test_framing_confirmation_rejects_contradictory_safe_decision() -> None:
+    with pytest.raises(ValueError, match="complete natural context"):
+        FramingConfirmation(
+            natural_proportions=True,
+            safe_with_contain_letterboxing=True,
+            tight_crop_zoom_or_distortion=True,
+            evidence_text="The source is visibly zoomed.",
+        )
+
+
+def test_borderline_natural_framing_can_be_confirmed_for_contain_render() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_min_vertical_fit_score=7,
+        _env_file=None,
+    )
+    borderline = _visual_assessment(vertical_fit_score=6)
+    confirmation = FramingConfirmation(
+        natural_proportions=True,
+        safe_with_contain_letterboxing=True,
+        tight_crop_zoom_or_distortion=False,
+        evidence_text="Both baselines remain visible with natural proportions.",
+    )
+
+    assert service._assessment_needs_framing_confirmation(borderline)
+    confirmed = service._apply_framing_confirmation(borderline, confirmation)
+
+    assert confirmed.vertical_fit_score == 7
+
+
+def test_framing_confirmation_cannot_override_strong_crop_rejection() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_min_vertical_fit_score=7,
+        _env_file=None,
+    )
+    rejected = _visual_assessment(vertical_fit_score=5)
+    confirmation = FramingConfirmation(
+        natural_proportions=True,
+        safe_with_contain_letterboxing=True,
+        tight_crop_zoom_or_distortion=False,
+        evidence_text="Both sides appear visible.",
+    )
+
+    assert not service._assessment_needs_framing_confirmation(rejected)
+    assert service._apply_framing_confirmation(rejected, confirmation) == rejected
+
+
+
+
 def test_semantic_gate_rejects_preedited_ranking_graphics() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(mock_mode=True, source_analysis_min_score=0, _env_file=None)
@@ -105,12 +2011,140 @@ def test_semantic_gate_rejects_preedited_ranking_graphics() -> None:
     )
 
 
+def test_semantic_gate_rejects_unsafe_vertical_framing() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, source_analysis_min_score=0, _env_file=None)
+    analysis = _analysis(active_point=True)
+    assert analysis.visual_assessment is not None
+    analysis = analysis.model_copy(
+        update={
+            "visual_assessment": analysis.visual_assessment.model_copy(
+                update={"vertical_fit_score": 4}
+            )
+        }
+    )
+
+    assert service._rejection_reason(analysis) == (
+        "local vision found unsafe zoomed or distorted vertical framing"
+    )
+
+
+def test_contain_framing_boundary_accepts_six_and_rejects_five() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        source_vision_min_vertical_fit_score=6,
+        _env_file=None,
+    )
+    accepted = _analysis(active_point=True)
+    assert accepted.visual_assessment is not None
+    accepted = accepted.model_copy(
+        update={
+            "visual_assessment": accepted.visual_assessment.model_copy(
+                update={"vertical_fit_score": 6}
+            )
+        }
+    )
+    rejected = accepted.model_copy(
+        update={
+            "visual_assessment": accepted.visual_assessment.model_copy(
+                update={"vertical_fit_score": 5}
+            )
+        }
+    )
+
+    assert service._rejection_reason(accepted) is None
+    assert service._rejection_reason(rejected) == (
+        "local vision found unsafe zoomed or distorted vertical framing"
+    )
+
+
 def test_media_gate_rejects_ambiguous_three_by_four_social_crop() -> None:
     service = object.__new__(SourceMediaAnalysisService)
-    service.settings = Settings(mock_mode=True, _env_file=None)
+    service.settings = Settings(
+        mock_mode=True,
+        source_reject_ambiguous_aspect_ratios=True,
+        _env_file=None,
+    )
 
     with pytest.raises(ValueError, match="pre-cropped aspect ratio"):
         service._validate_hard_media_requirements(37, 2160, 2880, 30)
+
+
+def test_media_gate_contains_high_resolution_four_by_five_by_default() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+
+    service._validate_hard_media_requirements(37, 1440, 1800, 60)
+
+
+def test_media_gate_allows_only_bounded_duration_rounding() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+
+    service._validate_hard_media_requirements(29.91, 1440, 1800, 60)
+    with pytest.raises(ValueError, match="duration"):
+        service._validate_hard_media_requirements(29.89, 1440, 1800, 60)
+
+
+def test_media_gate_accepts_long_source_only_when_mining_is_enabled() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+
+    with pytest.raises(ValueError, match="duration"):
+        service._validate_hard_media_requirements(360, 1920, 1080, 30)
+
+    service.settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        source_segment_max_duration_seconds=720,
+        _env_file=None,
+    )
+    service._validate_hard_media_requirements(360, 1920, 1080, 30)
+
+
+def test_window_black_ratio_ignores_black_intro_outside_selected_segment() -> None:
+    ratio = SourceMediaAnalysisService._black_ratio_for_window(
+        [(0.0, 20.0), (100.0, 101.0)],
+        start_time=90.0,
+        end_time=126.0,
+    )
+
+    assert ratio == pytest.approx(1 / 36)
+
+
+def test_audio_samples_are_parsed_with_timestamps() -> None:
+    output = """
+frame:0 pts:0 pts_time:0
+lavfi.astats.Overall.RMS_level=-32.5
+frame:1 pts:16000 pts_time:1
+lavfi.astats.Overall.RMS_level=-12.25
+lavfi.astats.Overall.RMS_level=-inf
+"""
+
+    assert SourceMediaAnalysisService._parse_audio_samples(output) == [
+        (0.0, -32.5),
+        (1.0, -12.25),
+    ]
+
+
+def test_scene_detection_uses_only_the_recommended_render_window() -> None:
+    samples = [
+        (5.0, 60.0),
+        (15.0, 55.0),
+        (35.0, 3.0),
+        (45.0, 4.0),
+        (55.0, 5.0),
+    ]
+
+    values = SourceMediaAnalysisService._motion_values_for_window(
+        samples,
+        start_time=30.0,
+        end_time=60.0,
+    )
+
+    assert values == [3.0, 4.0, 5.0]
 
 
 @pytest.mark.parametrize("width,height", [(1080, 1920), (1920, 1080)])

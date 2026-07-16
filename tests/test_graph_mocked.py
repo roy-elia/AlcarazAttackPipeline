@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timedelta, timezone
+
 import pytest
+from langchain_core.exceptions import OutputParserException
 from langgraph.types import Command
 
 import graph as pipeline_graph
@@ -14,10 +18,30 @@ from models import (
     PipelineStage,
     PipelineState,
     Platform,
+    PublicationResult,
     RenderProvider,
     RenderedAsset,
     SourceVideoAsset,
+    SourceMediaAnalysis,
+    SourceVisualAssessment,
+    TikTokCreatorOptions,
+    TikTokPostConsent,
     VideoEditClip,
+)
+from services.publish_ledger import PublishLedger
+from services.highlight_miner import HighlightWindow
+from services.media_analysis import (
+    FOREIGN_WATERMARK_REJECTION_REASON,
+    CandidateAnalysisResult,
+    SourceCandidateRejection,
+)
+from services.rights_ledger import RightsGrant, RightsLedger
+from services.tennis_calendar import TournamentContext
+from services.source_matcher import (
+    FrameFingerprint,
+    SameMomentMatchResult,
+    SameMomentProfile,
+    SameMomentWindow,
 )
 
 
@@ -43,6 +67,1501 @@ def creative_brief(source_asset: SourceVideoAsset) -> CreativeBrief:
         clips=[VideoEditClip(start_time=0, end_time=30, overlay_text=None)],
         fact_checks=[],
     )
+
+
+def _youtube_candidate(
+    source_id: str,
+    *,
+    account: str = "tennistv",
+) -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account=account,
+        video_url=f"https://www.youtube.com/shorts/{source_id}",
+        source_id=source_id,
+        duration_seconds=36,
+        view_count=500_000,
+        like_count=25_000,
+        comment_count=800,
+        save_count=0,
+        audio_id=source_id,
+        raw_transcript=(
+            "Carlos Alcaraz saves match point with an unreal rally and passing shot winner."
+        ),
+    )
+
+
+def _youtube_fallback_settings(tmp_path) -> Settings:
+    return Settings(
+        mock_mode=True,
+        mock_scraper=False,
+        mock_renderer=True,
+        source_analysis_enabled=True,
+        audit_enabled=False,
+        audit_runs_dir=tmp_path / "audit",
+        publish_ledger_path=tmp_path / "publish.sqlite",
+        scraper_cache_dir=tmp_path / "scraper-cache",
+        youtube_apify_fallback_enabled=False,
+        youtube_search_fallback_enabled=True,
+        youtube_search_queries=["Carlos Alcaraz match point"],
+        youtube_search_max_results_per_query=3,
+        youtube_search_max_total_results=6,
+        youtube_search_allowed_accounts={"tennistv", "atptour"},
+        _env_file=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_scout_does_not_search_when_profile_pool_passes_media_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    profile = _youtube_candidate("profile001")
+    events: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            assert accounts == ["example_creator_a"]
+            assert platform == Platform.YOUTUBE_SHORTS
+            events.append("profiles")
+            return [profile]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("accepted profile candidates must suppress fallback")
+
+    class AcceptingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "AcceptingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            events.append("analyze:" + ",".join(video.source_id or "" for video in videos))
+            return videos, []
+
+    settings = _youtube_fallback_settings(tmp_path)
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", AcceptingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == ["profile001"]
+    assert events == ["profiles", "analyze:profile001"]
+
+
+@pytest.mark.asyncio
+async def test_scout_routes_mineable_long_source_through_local_analyzer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    long_source = _youtube_candidate("long001").model_copy(
+        update={"duration_seconds": 360.0}
+    )
+    analyzed_durations: list[float | None] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [long_source]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("accepted mined candidates must suppress fallback")
+
+    class AcceptingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "AcceptingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            analyzed_durations.extend(video.duration_seconds for video in videos)
+            return videos, ["Local highlight miner accepted one window."]
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_segment_mining_enabled": True,
+            "source_segment_max_duration_seconds": 720,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", AcceptingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert analyzed_durations == [360.0]
+    assert update["scouted_videos"][0]["source_id"] == "long001"
+
+
+@pytest.mark.asyncio
+async def test_scout_caps_long_source_downloads_per_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    long_sources = [
+        _youtube_candidate(f"long{index:03d}").model_copy(
+            update={"duration_seconds": 360.0}
+        )
+        for index in range(4)
+    ]
+    analyzed_ids: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return long_sources
+
+    class AcceptingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "AcceptingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            analyzed_ids.extend(video.source_id or "" for video in videos)
+            return videos[:1], []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_segment_mining_enabled": True,
+            "source_segment_max_duration_seconds": 720,
+            "source_segment_candidate_limit": 2,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", AcceptingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+        )
+    )
+
+    assert analyzed_ids == ["long000", "long001"]
+    assert any("bounded mining limit of 2" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_scout_searches_after_empty_accepted_pool_and_deduplicates_initial_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    initial_duplicate = _youtube_candidate("shared001")
+    initial_rejected = _youtube_candidate("profile002")
+    fallback_duplicate = _youtube_candidate("shared001", account="atptour")
+    fallback_accepted = _youtube_candidate("fallback03", account="atptour")
+    events: list[str] = []
+    analyzer_instances = 0
+    captured_as_of: list[object] = []
+    captured_vision_limits: list[int | None] = []
+    context = TournamentContext(
+        name="Wimbledon",
+        year=2026,
+        phase="recent",
+        source="calendar",
+        event_id="wimbledon-2026",
+    )
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            assert accounts == ["example_creator_a"]
+            assert platform == Platform.YOUTUBE_SHORTS
+            events.append("profiles")
+            return [initial_duplicate, initial_rejected]
+
+        def youtube_search_tournament_context(
+            self,
+            *,
+            as_of: object,
+        ) -> TournamentContext:
+            captured_as_of.append(as_of)
+            return context
+
+        async def search_youtube_fallback_videos(
+            self,
+            *,
+            as_of: object,
+            tournament_context: TournamentContext | None,
+        ) -> list[SourceVideoAsset]:
+            captured_as_of.append(as_of)
+            assert tournament_context is context
+            events.append("search")
+            return [fallback_duplicate, fallback_accepted]
+
+    class RejectThenAcceptAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            nonlocal analyzer_instances
+            analyzer_instances += 1
+            return None
+
+        async def __aenter__(self) -> "RejectThenAcceptAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            captured_vision_limits.append(uncached_vision_limit)
+            source_ids = [video.source_id or "" for video in videos]
+            events.append("analyze:" + ",".join(source_ids))
+            if "fallback03" in source_ids:
+                return videos, ["Fallback media selection accepted one candidate."]
+            return [], ["Initial profile media selection rejected every candidate."]
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_preview_enabled": True,
+            "source_vision_enabled": True,
+            "source_vision_candidate_limit": 4,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(
+        pipeline_graph,
+        "SourceMediaAnalysisService",
+        RejectThenAcceptAnalyzer,
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == ["fallback03"]
+    assert events == [
+        "profiles",
+        "analyze:shared001,profile002",
+        "search",
+        "analyze:fallback03",
+    ]
+    assert analyzer_instances == 1
+    assert len(captured_as_of) == 2
+    assert captured_as_of[0] is captured_as_of[1]
+    assert captured_vision_limits == [2, None]
+    assert any("wimbledon-2026 (recent)" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_scout_substitutes_clean_source_before_generic_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    branded = _youtube_candidate("branded01", account="example_creator_b")
+    replacement = _youtube_candidate("official02", account="atptour")
+    events: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            events.append("profiles")
+            return [branded]
+
+        async def search_clean_youtube_replacements(
+            self,
+            source: SourceVideoAsset,
+            *,
+            as_of: object,
+        ) -> list[SourceVideoAsset]:
+            assert source.source_id == "branded01"
+            assert as_of is not None
+            events.append("clean-search")
+            return [replacement]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("a clean replacement must suppress generic search")
+
+    class WatermarkThenAcceptAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "WatermarkThenAcceptAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates_detailed(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+            preferred_windows: dict[str, HighlightWindow] | None = None,
+        ) -> CandidateAnalysisResult:
+            source_ids = [video.source_id or "" for video in videos]
+            events.append("analyze:" + ",".join(source_ids))
+            if source_ids == ["branded01"]:
+                return CandidateAnalysisResult(
+                    accepted=(),
+                    logs=("Detected transient creator branding.",),
+                    rejected=(
+                        SourceCandidateRejection(
+                            source=videos[0],
+                            reason=FOREIGN_WATERMARK_REJECTION_REASON,
+                        ),
+                    ),
+                )
+            return CandidateAnalysisResult(
+                accepted=tuple(videos),
+                logs=("Replacement passed local media analysis.",),
+                rejected=(),
+            )
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_clean_replacement_max_sources": 1,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(
+        pipeline_graph,
+        "SourceMediaAnalysisService",
+        WatermarkThenAcceptAnalyzer,
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_b"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == [
+        "official02"
+    ]
+    assert events == [
+        "profiles",
+        "analyze:branded01",
+        "clean-search",
+        "analyze:official02",
+    ]
+    assert any("was not edited, covered, or used" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_scout_can_recover_from_second_branded_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    first_branded = _youtube_candidate("branded01", account="example_creator_b")
+    second_branded = _youtube_candidate("branded02", account="example_creator_b")
+    weak_official = _youtube_candidate("official01", account="atptour")
+    accepted_official = _youtube_candidate("official02", account="tennistv")
+    searched_sources: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [first_branded, second_branded]
+
+        async def search_clean_youtube_replacements(
+            self,
+            source: SourceVideoAsset,
+            *,
+            as_of: object,
+        ) -> list[SourceVideoAsset]:
+            assert as_of is not None
+            source_id = source.source_id or ""
+            searched_sources.append(source_id)
+            return [
+                weak_official
+                if source_id == "branded01"
+                else accepted_official
+            ]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("the second clean replacement must suppress fallback")
+
+    class SecondSourceRecoveryAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "SecondSourceRecoveryAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates_detailed(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+            preferred_windows: dict[str, HighlightWindow] | None = None,
+        ) -> CandidateAnalysisResult:
+            source_ids = [video.source_id or "" for video in videos]
+            if set(source_ids) == {"branded01", "branded02"}:
+                return CandidateAnalysisResult(
+                    accepted=(),
+                    logs=("Both profile sources contain creator branding.",),
+                    rejected=tuple(
+                        SourceCandidateRejection(
+                            source=video,
+                            reason=FOREIGN_WATERMARK_REJECTION_REASON,
+                        )
+                        for video in videos
+                    ),
+                )
+            return CandidateAnalysisResult(
+                accepted=tuple(
+                    video
+                    for video in videos
+                    if video.source_id == "official02"
+                ),
+                logs=("The second official replacement passed local analysis.",),
+                rejected=tuple(
+                    SourceCandidateRejection(
+                        source=video,
+                        reason="local quality gate rejected the first replacement",
+                    )
+                    for video in videos
+                    if video.source_id != "official02"
+                ),
+            )
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_clean_replacement_max_sources": 2,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(
+        pipeline_graph,
+        "SourceMediaAnalysisService",
+        SecondSourceRecoveryAnalyzer,
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_b"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == [
+        "official02"
+    ]
+    assert searched_sources == ["branded01", "branded02"]
+
+
+@pytest.mark.asyncio
+async def test_scout_visually_verifies_same_moment_before_quality_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    branded = _youtube_candidate("brandedvisual", account="example_creator_b")
+    verified = _youtube_candidate(
+        "verifiedofficial",
+        account="wimbledon",
+    ).model_copy(
+        update={"published_at": datetime(2023, 8, 13, tzinfo=timezone.utc)}
+    )
+    lookalike = _youtube_candidate("lookalikeofficial", account="atptour")
+    low_views = _youtube_candidate("lowviews", account="atptour").model_copy(
+        update={"view_count": 10}
+    )
+    overlong = _youtube_candidate("overlong", account="tennistv").model_copy(
+        update={"duration_seconds": 839}
+    )
+    profile = SameMomentProfile(
+        context_terms=("roger federer", "wimbledon"),
+        fingerprints=(FrameFingerprint(0, b"\x00", (0, 0, 0)),),
+    )
+    events: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [branded]
+
+        async def search_clean_youtube_replacements(
+            self,
+            source: SourceVideoAsset,
+            *,
+            as_of: object,
+        ) -> list[SourceVideoAsset]:
+            assert source.raw_transcript.startswith("roger federer wimbledon")
+            events.append("official-search")
+            return [low_views, overlong, lookalike, verified]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("verified recovery must suppress generic fallback")
+
+    class Analyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "Analyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates_detailed(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+            preferred_windows: dict[str, HighlightWindow] | None = None,
+        ) -> CandidateAnalysisResult:
+            source_ids = [video.source_id or "" for video in videos]
+            events.append("analyze:" + ",".join(source_ids))
+            if source_ids == ["brandedvisual"]:
+                assert preferred_windows is None
+                return CandidateAnalysisResult(
+                    accepted=(),
+                    logs=(),
+                    rejected=(
+                        SourceCandidateRejection(
+                            source=videos[0],
+                            reason=FOREIGN_WATERMARK_REJECTION_REASON,
+                            match_profile=profile,
+                        ),
+                    ),
+                )
+            assert source_ids == ["verifiedofficial"]
+            assert preferred_windows is not None
+            assert preferred_windows["verifiedofficial"].start_time == 120
+            assert preferred_windows["verifiedofficial"].end_time == 156
+            return CandidateAnalysisResult(
+                accepted=tuple(videos),
+                logs=("Verified source passed full quality gates.",),
+                rejected=(),
+            )
+
+    class Matcher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "Matcher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        def enrich_source_context(
+            self,
+            source: SourceVideoAsset,
+            observed_profile: SameMomentProfile,
+        ) -> SourceVideoAsset:
+            assert observed_profile == profile
+            events.append("enrich")
+            return source.model_copy(
+                update={
+                    "raw_transcript": (
+                        "roger federer wimbledon " + source.raw_transcript
+                    )
+                }
+            )
+
+        async def match_candidates(
+            self,
+            observed_profile: SameMomentProfile,
+            candidates: list[SourceVideoAsset],
+        ) -> SameMomentMatchResult:
+            assert observed_profile == profile
+            assert candidates == [lookalike, verified]
+            events.append("visual-match")
+            return SameMomentMatchResult(
+                matches=(verified,),
+                logs=("Visually rejected the unrelated official result.",),
+                preferred_windows=(
+                    SameMomentWindow(
+                        source_key="verifiedofficial",
+                        start_time=120,
+                        end_time=156,
+                        similarity=0.91,
+                    ),
+                ),
+            )
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_same_moment_match_enabled": True,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", Analyzer)
+    monkeypatch.setattr(pipeline_graph, "SameMomentMatcher", Matcher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_b"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == [
+        "verifiedofficial"
+    ]
+    assert events == [
+        "analyze:brandedvisual",
+        "enrich",
+        "official-search",
+        "visual-match",
+        "analyze:verifiedofficial",
+    ]
+    assert any("Clean-source prefilter" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_scout_mines_distinct_official_alternative_after_camera_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    branded = _youtube_candidate("brandedangle", account="example_creator_b")
+    official = _youtube_candidate(
+        "officialangle",
+        account="tennistv",
+    ).model_copy(
+        update={"published_at": datetime(2023, 8, 13, tzinfo=timezone.utc)}
+    )
+    profile = SameMomentProfile(
+        context_terms=("jannik sinner", "canadian open toronto"),
+        fingerprints=(FrameFingerprint(0, b"\x00", (0, 0, 0)),),
+    )
+    events: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [branded]
+
+        async def search_clean_youtube_replacements(
+            self,
+            source: SourceVideoAsset,
+            *,
+            as_of: object,
+        ) -> list[SourceVideoAsset]:
+            events.append("official-search")
+            return [official]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("accepted official alternative suppresses fallback")
+
+    class Analyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "Analyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates_detailed(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+            preferred_windows: dict[str, HighlightWindow] | None = None,
+        ) -> CandidateAnalysisResult:
+            source_ids = [video.source_id or "" for video in videos]
+            events.append("analyze:" + ",".join(source_ids))
+            if source_ids == ["brandedangle"]:
+                return CandidateAnalysisResult(
+                    accepted=(),
+                    logs=(),
+                    rejected=(
+                        SourceCandidateRejection(
+                            source=videos[0],
+                            reason=FOREIGN_WATERMARK_REJECTION_REASON,
+                            match_profile=profile,
+                        ),
+                    ),
+                )
+            assert source_ids == ["officialangle"]
+            assert preferred_windows is None
+            return CandidateAnalysisResult(
+                accepted=tuple(videos),
+                logs=("Distinct official highlight passed quality gates.",),
+                rejected=(),
+            )
+
+    class Matcher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "Matcher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        def enrich_source_context(
+            self,
+            source: SourceVideoAsset,
+            observed_profile: SameMomentProfile,
+        ) -> SourceVideoAsset:
+            return source
+
+        async def match_candidates(
+            self,
+            observed_profile: SameMomentProfile,
+            candidates: list[SourceVideoAsset],
+        ) -> SameMomentMatchResult:
+            assert candidates == [official]
+            events.append("camera-mismatch")
+            return SameMomentMatchResult(
+                matches=(),
+                logs=("Official source used a different camera angle.",),
+            )
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_same_moment_match_enabled": True,
+            "youtube_official_alternative_enabled": True,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", Analyzer)
+    monkeypatch.setattr(pipeline_graph, "SameMomentMatcher", Matcher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_b"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == [
+        "officialangle"
+    ]
+    assert events == [
+        "analyze:brandedangle",
+        "official-search",
+        "camera-mismatch",
+        "analyze:officialangle",
+    ]
+    assert any("distinct quality-approved official" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_same_moment_recovery_fails_closed_without_source_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    branded = _youtube_candidate("noprofile", account="example_creator_b")
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [branded]
+
+        async def search_clean_youtube_replacements(
+            self,
+            source: SourceVideoAsset,
+            *,
+            as_of: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("search must not run without a visual profile")
+
+    class Analyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "Analyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates_detailed(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> CandidateAnalysisResult:
+            return CandidateAnalysisResult(
+                accepted=(),
+                logs=(),
+                rejected=(
+                    SourceCandidateRejection(
+                        source=videos[0],
+                        reason=FOREIGN_WATERMARK_REJECTION_REASON,
+                    ),
+                ),
+            )
+
+    class Matcher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "Matcher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "youtube_search_fallback_enabled": False,
+            "youtube_clean_source_substitution_enabled": True,
+            "youtube_same_moment_match_enabled": True,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", Analyzer)
+    monkeypatch.setattr(pipeline_graph, "SameMomentMatcher", Matcher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_b"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert any("no safe local same-moment profile" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_clean_source_substitution_cannot_bypass_reuse_rights(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    branded = _youtube_candidate("rightsbrand", account="licensed")
+    replacement = _youtube_candidate("norights02", account="atptour")
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [branded]
+
+        async def search_clean_youtube_replacements(
+            self,
+            source: SourceVideoAsset,
+            *,
+            as_of: object,
+        ) -> list[SourceVideoAsset]:
+            return [replacement]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("generic search must not route around missing rights")
+
+    class WatermarkAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "WatermarkAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates_detailed(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> CandidateAnalysisResult:
+            assert [video.source_id for video in videos] == ["rightsbrand"]
+            return CandidateAnalysisResult(
+                accepted=(),
+                logs=(),
+                rejected=(
+                    SourceCandidateRejection(
+                        source=videos[0],
+                        reason=FOREIGN_WATERMARK_REJECTION_REASON,
+                    ),
+                ),
+            )
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "source_rights_confirmed": True,
+            "approved_source_accounts": frozenset({"licensed"}),
+            "rights_ledger_path": tmp_path / "rights.sqlite",
+            "youtube_clean_source_substitution_enabled": True,
+        }
+    )
+    now = datetime.now(timezone.utc)
+    RightsLedger(settings.rights_ledger_path).add(
+        RightsGrant(
+            source_account="licensed",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platforms=frozenset({Platform.TIKTOK}),
+            licensor="Test licensor",
+            evidence_reference="test-rights-record",
+            valid_from=now - timedelta(days=1),
+            valid_until=now + timedelta(days=1),
+            territories=frozenset({"worldwide"}),
+            derivative_edits_allowed=True,
+            commercial_use_allowed=True,
+            audio_cleared=True,
+            graphics_cleared=True,
+        )
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(
+        pipeline_graph,
+        "SourceMediaAnalysisService",
+        WatermarkAnalyzer,
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["licensed"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert any("reuse-rights" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_scout_does_not_search_around_reuse_rights_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    unauthorized = _youtube_candidate("rights001", account="unlicensed")
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [unauthorized]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("fallback must not route around missing rights")
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "source_rights_confirmed": True,
+            "source_analysis_enabled": False,
+            "approved_source_accounts": frozenset({"licensed"}),
+            "rights_ledger_path": tmp_path / "rights.sqlite",
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["unlicensed"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert any("reuse-rights controls" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_optimizer_repairs_over_limit_local_model_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    raw_output = json.dumps(
+        {
+            "platform": "tiktok",
+            "title": "Alcaraz controls the clay point with perfect timing " * 3,
+            "caption": "How does Alcaraz read this point so early?",
+            "hashtags": [
+                "tennis",
+                "#alcaraz",
+                "#Alcaraz",
+                " ",
+                "#clay court",
+                "#" + "x" * 80,
+                "#one",
+                "#two",
+                "#three",
+                "#four",
+                "#five",
+                "#six",
+            ],
+        }
+    )
+
+    class InvalidStructuredLlm:
+        async def ainvoke(self, _prompt: object) -> object:
+            raise OutputParserException(
+                "title exceeded the schema limit",
+                llm_output=raw_output,
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: InvalidStructuredLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-optimizer-repair",
+            output_path="runs/render-optimizer-repair/video.mp4",
+            content_sha256="b" * 64,
+        ),
+    )
+
+    update = await pipeline_graph.optimize_node(state)
+
+    metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
+    assert metadata.platform == Platform.TIKTOK
+    assert len(metadata.title) == 100
+    assert len(metadata.hashtags) <= 8
+    assert metadata.hashtags[0] == "#tennis"
+    assert metadata.hashtags.count("#alcaraz") == 1
+    assert all(len(hashtag) <= 50 for hashtag in metadata.hashtags)
+    assert "normalized local model metadata" in update["logs"][-1]
+
+
+@pytest.mark.asyncio
+async def test_optimizer_rejects_unsupported_player_and_event_names(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    class HallucinatingStructuredLlm:
+        async def ainvoke(self, _prompt: object) -> OptimizedMetadata:
+            return OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title="AlCazar versus Nadal",
+                caption="Who wins this ATP Finals point, AlCazar or Nadal?",
+                hashtags=["#tennis", "#Nadal", "#ATPFinals"],
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: HallucinatingStructuredLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-grounding-fallback",
+            output_path="runs/render-grounding-fallback/video.mp4",
+            content_sha256="d" * 64,
+        ),
+    )
+
+    update = await pipeline_graph.optimize_node(state)
+
+    metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
+    assert metadata.title == creative_brief.hook_text
+    assert metadata.hashtags == ["#tennis", "#alcaraz"]
+    assert "source-derived metadata" in update["logs"][-1]
+
+
+def test_optimizer_grounds_arbitrary_player_names_in_visible_labels(
+    creative_brief: CreativeBrief,
+) -> None:
+    visual = SourceVisualAssessment(
+        content_type="live_match",
+        tennis_court_visible=True,
+        active_point_visible=True,
+        multiple_players_visible=True,
+        shot_exchange_visible=True,
+        point_payoff_visible=True,
+        scoreboard_or_match_context_visible=True,
+        large_obstructive_text=False,
+        ranking_or_list_format=False,
+        persistent_decorative_text=False,
+        foreign_watermark_visible=False,
+        video_quality_score=8,
+        action_score=8,
+        vertical_fit_score=8,
+        viral_moment_score=9,
+        summary="A visible doubles rally.",
+    )
+    source = creative_brief.source.model_copy(
+        update={
+            "raw_transcript": "The Funniest Duo in Tennis",
+            "audio_id": "The Funniest Duo in Tennis",
+            "media_analysis": SourceMediaAnalysis(
+                duration_seconds=36,
+                width=1080,
+                height=1440,
+                fps=60,
+                has_audio=True,
+                mean_motion_score=10,
+                peak_motion_score=50,
+                recommended_start_time=0,
+                recommended_end_time=36,
+                technical_quality_score=95,
+                visible_player_names=["Kyrgios", "Djokovic"],
+                visible_event_text="Brisbane",
+                visual_assessment=visual,
+            ),
+        }
+    )
+    brief = creative_brief.model_copy(
+        update={
+            "source": source,
+            "hook_text": "Djokovic vs Kyrgios rally",
+        }
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_b"],
+        scouted_videos=[source],
+        active_brief=brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-visible-context",
+            output_path="runs/render-visible-context/video.mp4",
+            content_sha256="e" * 64,
+        ),
+    )
+    valid = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Djokovic and Kyrgios in Brisbane",
+        caption="Which partner read the point better? #tennis",
+        hashtags=["#tennis", "#Djokovic", "#Kyrgios", "#Brisbane"],
+    )
+    hallucinated = valid.model_copy(
+        update={"title": "De Minaur and Kyrgios in Brisbane"}
+    )
+    outcome_hallucinated = valid.model_copy(
+        update={"title": "Djokovic wins in Brisbane"}
+    )
+    action_hallucinated = valid.model_copy(
+        update={"title": "Djokovic and Kyrgios battle for net in Brisbane"}
+    )
+
+    assert pipeline_graph._optimizer_metadata_is_grounded(valid, state)
+    assert not pipeline_graph._optimizer_metadata_is_grounded(hallucinated, state)
+    assert not pipeline_graph._optimizer_metadata_is_grounded(
+        outcome_hallucinated,
+        state,
+    )
+    assert not pipeline_graph._optimizer_metadata_is_grounded(
+        action_hallucinated,
+        state,
+    )
+    assert pipeline_graph._fallback_optimized_metadata(state).hashtags == [
+        "#tennis",
+        "#Kyrgios",
+        "#Djokovic",
+    ]
+    punctuated_brief = brief.model_copy(
+        update={"hook_text": "Djokovic vs Kyrgios rally."}
+    )
+    punctuated_state = state.model_copy(update={"active_brief": punctuated_brief})
+    assert "rally.." not in pipeline_graph._fallback_optimized_metadata(
+        punctuated_state
+    ).caption
+
+
+@pytest.mark.asyncio
+async def test_optimizer_falls_back_when_local_model_json_is_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    class MalformedStructuredLlm:
+        async def ainvoke(self, _prompt: object) -> object:
+            raise OutputParserException("invalid JSON", llm_output="not-json")
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: MalformedStructuredLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-optimizer-fallback",
+            output_path="runs/render-optimizer-fallback/video.mp4",
+            content_sha256="c" * 64,
+        ),
+    )
+
+    update = await pipeline_graph.optimize_node(state)
+
+    metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
+    assert metadata.title == creative_brief.hook_text
+    assert metadata.hashtags == ["#tennis", "#alcaraz"]
+    assert "normalized local model metadata" in update["logs"][-1]
 
 
 @pytest.mark.asyncio
@@ -123,14 +1642,27 @@ async def test_graph_interrupts_and_resumes_with_mocks(
             platforms: list[Platform],
             *,
             tiktok_creator_options: object = None,
+            tiktok_post_consent: object = None,
+            youtube_channel_identity: object = None,
             is_first_post_for: object = None,
             revalidate_rights: object = None,
-        ) -> dict[Platform, str]:
+            before_external_side_effect: object = None,
+        ) -> dict[Platform, PublicationResult]:
             assert asset.output_path == "runs/render-1/render-1.mp4"
             assert metadata.title == "Alcaraz return winner"
             assert platforms == [Platform.TIKTOK]
             assert tiktok_creator_options is not None
-            return {Platform.TIKTOK: "https://www.tiktok.com/@mock/video/final"}
+            assert tiktok_post_consent is not None
+            assert youtube_channel_identity is None
+            assert callable(before_external_side_effect)
+            before_external_side_effect(Platform.TIKTOK)
+            return {
+                Platform.TIKTOK: PublicationResult(
+                    platform=Platform.TIKTOK,
+                    visibility="SELF_ONLY",
+                    publication_id="publish-final",
+                )
+            }
 
     async def fake_run_strategist(state: PipelineState) -> dict:
         state = PipelineState.model_validate(state)
@@ -176,10 +1708,12 @@ async def test_graph_interrupts_and_resumes_with_mocks(
     assert len(interrupt_payload["approval_sha256"]) == 64
     assert interrupt_payload["source_platform"] == "youtube_shorts"
     assert interrupt_payload["destination_platform"] == "tiktok"
+    assert "quality_context" not in interrupt_payload
     assert "Title: Alcaraz return winner" in interrupt_payload["brief_summary"]
     assert "TikTok account: Mock TikTok Account (@mock)" in interrupt_payload[
         "brief_summary"
     ]
+    assert "Commercial content disclosure: no" in interrupt_payload["brief_summary"]
 
     resumed = await app.ainvoke(
         Command(
@@ -200,11 +1734,18 @@ async def test_graph_interrupts_and_resumes_with_mocks(
     assert metadata is not None
     title = metadata.title if isinstance(metadata, OptimizedMetadata) else metadata["title"]
     assert title == "Alcaraz return winner"
-    published_urls = resumed["published_urls"]
-    published_url = published_urls.get(Platform.TIKTOK) or published_urls.get(
+    assert resumed["published_urls"] == {}
+    publication_results = resumed["publication_results"]
+    publication_result = publication_results.get(Platform.TIKTOK) or publication_results.get(
         Platform.TIKTOK.value
     )
-    assert published_url == "https://www.tiktok.com/@mock/video/final"
+    assert publication_result is not None
+    publication_id = (
+        publication_result.publication_id
+        if isinstance(publication_result, PublicationResult)
+        else publication_result["publication_id"]
+    )
+    assert publication_id == "publish-final"
 
 
 @pytest.mark.asyncio
@@ -353,9 +1894,7 @@ def test_approval_resume_requires_boolean_and_matching_digest() -> None:
         )
 
 
-def test_approval_digest_covers_tiktok_interaction_settings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_approval_digest_covers_per_run_tiktok_consent() -> None:
     state = PipelineState(
         source_platform=Platform.YOUTUBE_SHORTS,
         destination_platform=Platform.TIKTOK,
@@ -368,28 +1907,22 @@ def test_approval_digest_covers_tiktok_interaction_settings(
                 hashtags=["#tennis"],
             )
         },
-    )
-    monkeypatch.setattr(
-        pipeline_graph,
-        "get_settings",
-        lambda: Settings(
-            mock_mode=True,
-            tiktok_allow_comment=True,
-            _env_file=None,
+        tiktok_post_consent=TikTokPostConsent(
+            confirmed=True,
+            privacy_level="SELF_ONLY",
+            allow_comment=True,
         ),
     )
     enabled_digest = pipeline_graph._approval_payload_sha256(state)
-    monkeypatch.setattr(
-        pipeline_graph,
-        "get_settings",
-        lambda: Settings(
-            mock_mode=True,
-            tiktok_allow_comment=False,
-            _env_file=None,
-        ),
+    disabled_state = state.model_copy(
+        update={
+            "tiktok_post_consent": state.tiktok_post_consent.model_copy(
+                update={"allow_comment": False}
+            )
+        }
     )
 
-    assert pipeline_graph._approval_payload_sha256(state) != enabled_digest
+    assert pipeline_graph._approval_payload_sha256(disabled_state) != enabled_digest
 
 
 @pytest.mark.asyncio
@@ -427,3 +1960,78 @@ async def test_publication_options_failure_stops_cleanly(
     assert update["current_stage"] == PipelineStage.FAILED.value
     assert "RuntimeError" in update["logs"][-1]
     assert "secret details" not in update["logs"][-1]
+
+
+@pytest.mark.asyncio
+async def test_publish_preflight_failure_does_not_poison_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    source_asset: SourceVideoAsset,
+    creative_brief: CreativeBrief,
+) -> None:
+    class FailingBeforeUploadPublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FailingBeforeUploadPublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def dispatch_to_platforms(self, *args: object, **kwargs: object) -> object:
+            assert callable(kwargs["before_external_side_effect"])
+            raise ValueError("account validation failed before upload")
+
+    settings = Settings(
+        mock_mode=True,
+        publish_ledger_path=tmp_path / "ledger.sqlite",
+        audit_runs_dir=tmp_path,
+        _env_file=None,
+    )
+    monkeypatch.setattr(pipeline_graph, "PublishingService", FailingBeforeUploadPublisher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+    state = PipelineState(
+        current_stage=PipelineStage.APPROVED,
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[source_asset],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-preflight-failure",
+            output_path="runs/render-preflight-failure.mp4",
+            content_sha256="f" * 64,
+        ),
+        approval_status=ApprovalDecision.APPROVED,
+        optimized_metadata={
+            Platform.TIKTOK: OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title="Approved title",
+                caption="Approved caption",
+            )
+        },
+        tiktok_creator_options=TikTokCreatorOptions(
+            creator_username="mock",
+            creator_nickname="Mock",
+            privacy_level_options=["SELF_ONLY"],
+            comment_disabled=False,
+            duet_disabled=False,
+            stitch_disabled=False,
+            max_video_post_duration_sec=600,
+        ),
+        tiktok_post_consent=TikTokPostConsent(
+            confirmed=True,
+            privacy_level="SELF_ONLY",
+        ),
+    )
+
+    with pytest.raises(ValueError, match="before upload"):
+        await pipeline_graph.publish_node(state)
+
+    assert PublishLedger(settings=settings).record_for(
+        "unknown",
+        Platform.TIKTOK,
+        "render-preflight-failure",
+    ) is None

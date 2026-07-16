@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
+import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -16,22 +19,30 @@ from langgraph.types import Command
 
 from graph import build_graph
 from config import get_settings
+from models import Platform
+from services.reviewer_feedback import (
+    FeedbackCategory,
+    FeedbackStore,
+    ReviewerFeedback,
+    TelegramReviewOutcome,
+    classify_feedback,
+    sanitize_feedback_text,
+)
 from services.telegram import HumanApprovalService
 from services.audit import AuditService
 from services.checkpoint_security import private_sqlite_checkpointer
-from services.quality_benchmark import (
-    ComponentScore,
-    QualityBenchmarkStore,
-    QualityComponent,
-    QualityReview,
-    RejectionCode,
-    RejectionReason,
-    ReviewDecision,
-    SourceExample,
-)
+from services.run_budget import BudgetAmounts, BudgetExceeded, DailyCeilings, RunBudget
 
 
 DEFAULT_CHECKPOINT_DB = Path(".langgraph_checkpoints.sqlite")
+EXIT_BUDGET_EXHAUSTED = 75
+EXIT_PIPELINE_ERROR = 21
+EXIT_NO_PENDING_APPROVAL = 22
+EXIT_APPROVAL_TIMEOUT = 23
+
+
+class NoPendingApprovalError(RuntimeError):
+    """Raised when a thread has no approval interrupt ready for processing."""
 
 
 def parse_args() -> argparse.Namespace:
@@ -55,10 +66,15 @@ def parse_args() -> argparse.Namespace:
         default="runs",
         help="Directory for per-thread audit artifacts.",
     )
+    parser.add_argument(
+        "--if-pending",
+        action="store_true",
+        help="Exit cleanly with code 22 when the thread has no pending approval.",
+    )
     return parser.parse_args()
 
 
-async def main() -> None:
+async def main() -> int:
     """Read the pending interrupt, request approval, and resume the graph."""
 
     args = parse_args()
@@ -72,58 +88,151 @@ async def main() -> None:
     os.environ["QUALITY_BENCHMARK_PATH"] = str(
         Path(args.runs_dir) / "quality_reviews.sqlite"
     )
+    os.environ["REVIEWER_FEEDBACK_PATH"] = str(
+        Path(args.runs_dir) / "reviewer_feedback.sqlite"
+    )
+    os.environ["RUN_BUDGET_PATH"] = str(Path(args.runs_dir) / "run_budget.sqlite")
     get_settings.cache_clear()
+    settings = get_settings()
     _bootstrap_oauth_token_store()
     config = _thread_config(args.thread_id)
     audit = AuditService(runs_dir=Path(args.runs_dir))
 
-    async with _sqlite_checkpointer(Path(args.checkpoint_db)) as checkpointer:
-        app = build_graph(checkpointer=checkpointer)
-        interrupt_payload = await _pending_interrupt_payload(app, config)
+    async with _approval_thread_lock(Path(args.runs_dir), args.thread_id):
+        async with _sqlite_checkpointer(Path(args.checkpoint_db)) as checkpointer:
+            app = build_graph(checkpointer=checkpointer)
+            try:
+                interrupt_payload = await _pending_interrupt_payload(app, config)
+            except NoPendingApprovalError:
+                if not args.if_pending:
+                    raise
+                print(
+                    json.dumps(
+                        {
+                            "thread_id": args.thread_id,
+                            "pending_approval": False,
+                        },
+                        indent=2,
+                    )
+                )
+                return EXIT_NO_PENDING_APPROVAL
 
-        output_path = str(interrupt_payload["output_path"])
-        content_sha256 = str(interrupt_payload.get("content_sha256") or "")
-        if len(content_sha256) != 64:
-            raise ValueError("approval interrupt payload is missing content_sha256")
-        approval_sha256 = str(interrupt_payload.get("approval_sha256") or "")
-        if len(approval_sha256) != 64:
-            raise ValueError("approval interrupt payload is missing approval_sha256")
-        brief_summary = str(interrupt_payload.get("brief_summary") or "")
+            output_path = str(interrupt_payload["output_path"])
+            content_sha256 = str(interrupt_payload.get("content_sha256") or "")
+            if len(content_sha256) != 64:
+                raise ValueError("approval interrupt payload is missing content_sha256")
+            approval_sha256 = str(interrupt_payload.get("approval_sha256") or "")
+            if len(approval_sha256) != 64:
+                raise ValueError("approval interrupt payload is missing approval_sha256")
+            brief_summary = str(interrupt_payload.get("brief_summary") or "")
 
-        async with HumanApprovalService() as approval_service:
-            approved = await approval_service.send_for_approval(
-                video_path=output_path,
-                brief_summary=brief_summary,
-                expected_sha256=content_sha256,
+            try:
+                async with HumanApprovalService(settings=settings) as approval_service:
+                    review = await approval_service.send_for_review(
+                        video_path=output_path,
+                        brief_summary=brief_summary,
+                        expected_sha256=content_sha256,
+                    )
+            except TimeoutError:
+                audit.record_event(
+                    thread_id=args.thread_id,
+                    event_type="approval_worker_timeout",
+                    stage="awaiting_approval",
+                    payload={"interrupt": interrupt_payload},
+                )
+                print(
+                    json.dumps(
+                        {
+                            "thread_id": args.thread_id,
+                            "pending_approval": True,
+                            "timed_out": True,
+                        },
+                        indent=2,
+                    )
+                )
+                return EXIT_APPROVAL_TIMEOUT
+            requested_approval = review.approved
+            review = _reject_blocking_feedback(review)
+            approved = review.approved
+            feedback_record_id = _record_review_feedback(
+                settings=settings,
+                thread_id=args.thread_id,
+                interrupt_payload=interrupt_payload,
+                review=review,
             )
 
-        audit.record_event(
-            thread_id=args.thread_id,
-            event_type="approval_worker_decision",
-            stage="approved" if approved else "rejected",
-            payload={
-                "approved": approved,
-                "interrupt": interrupt_payload,
-            },
-        )
-        _record_quality_review(interrupt_payload, approved, audit, args.thread_id)
-        result = await app.ainvoke(
-            Command(
-                resume={
+            audit.record_event(
+                thread_id=args.thread_id,
+                event_type="approval_worker_decision",
+                stage="approved" if approved else "rejected",
+                payload={
                     "approved": approved,
-                    "content_sha256": content_sha256,
-                    "approval_sha256": approval_sha256,
-                }
-            ),
-            config=config,
-        )
+                    "requested_approval": requested_approval,
+                    "blocking_feedback_override": requested_approval and not approved,
+                    "feedback_record_id": feedback_record_id,
+                    "feedback_categories": [
+                        category.value for category in review.categories
+                    ],
+                    "feedback_length": len(review.feedback_text or ""),
+                    "interrupt": interrupt_payload,
+                },
+            )
+            try:
+                _reserve_publish_attempt(
+                    thread_id=args.thread_id,
+                    content_sha256=content_sha256,
+                    approved=approved,
+                )
+            except BudgetExceeded as exc:
+                audit.record_event(
+                    thread_id=args.thread_id,
+                    event_type="publish_budget_exhausted",
+                    stage="approved",
+                    payload={"resource": exc.resource},
+                )
+                print(
+                    json.dumps(
+                        {
+                            "thread_id": args.thread_id,
+                            "approved": approved,
+                            "publish_budget_exhausted": True,
+                        },
+                        indent=2,
+                    )
+                )
+                await _send_status_update(
+                    settings,
+                    "Review recorded. Publishing is paused because the daily "
+                    "publication-attempt budget has been reached.",
+                )
+                return EXIT_BUDGET_EXHAUSTED
 
+            result = await app.ainvoke(
+                Command(
+                    resume={
+                        "approved": approved,
+                        "content_sha256": content_sha256,
+                        "approval_sha256": approval_sha256,
+                    }
+                ),
+                config=config,
+            )
+
+    current_stage = _stage_value(result.get("current_stage"))
     audit.record_event(
         thread_id=args.thread_id,
         event_type="pipeline_completed",
-        stage=str(result.get("current_stage", "")),
+        stage=current_stage,
         payload={"approved": approved},
         state=result,
+    )
+    await _send_status_update(
+        settings,
+        _completion_status_message(
+            result,
+            approved=approved,
+            current_stage=current_stage,
+        ),
     )
 
     print(
@@ -131,13 +240,186 @@ async def main() -> None:
             {
                 "thread_id": args.thread_id,
                 "approved": approved,
-                "current_stage": str(result.get("current_stage", "")),
+                "current_stage": current_stage,
                 "published_urls": _json_safe(result.get("published_urls", {})),
+                "publication_results": _json_safe(
+                    result.get("publication_results", {})
+                ),
             },
             indent=2,
             default=str,
         )
     )
+    if approved and current_stage == "failed":
+        return EXIT_PIPELINE_ERROR
+    return 0
+
+
+def _reject_blocking_feedback(
+    review: TelegramReviewOutcome,
+) -> TelegramReviewOutcome:
+    """Fail closed when an approval also reports third-party source branding."""
+
+    categories = (
+        classify_feedback(review.feedback_text)
+        if review.feedback_text
+        else list(review.categories)
+    )
+    if review.approved and FeedbackCategory.SOURCE_WATERMARK in categories:
+        return review.model_copy(
+            update={
+                "approved": False,
+                "categories": categories,
+            }
+        )
+    if categories != list(review.categories):
+        return review.model_copy(update={"categories": categories})
+    return review
+
+
+def _record_review_feedback(
+    *,
+    settings: Any,
+    thread_id: str,
+    interrupt_payload: dict[str, Any],
+    review: TelegramReviewOutcome,
+) -> int:
+    """Persist the review before any approved graph can resume publishing."""
+
+    render_id = str(interrupt_payload.get("render_id") or "")
+    content_sha256 = str(interrupt_payload.get("content_sha256") or "")
+    if not render_id:
+        raise ValueError("approval interrupt payload is missing render_id")
+    feedback = ReviewerFeedback(
+        thread_id=thread_id,
+        render_id=render_id,
+        content_sha256=content_sha256,
+        approved=review.approved,
+        feedback_text=review.feedback_text,
+        categories=review.categories,
+        source_platform=Platform(str(interrupt_payload["source_platform"])),
+        destination_platform=Platform(
+            str(interrupt_payload["destination_platform"])
+        ),
+        origin_account=(
+            str(interrupt_payload["origin_account"])
+            if interrupt_payload.get("origin_account")
+            else None
+        ),
+        source_id=(
+            str(interrupt_payload["source_id"])
+            if interrupt_payload.get("source_id")
+            else None
+        ),
+    )
+    return FeedbackStore.from_settings(settings).record(feedback)
+
+
+async def _send_status_update(settings: Any, message: str) -> bool:
+    """Best-effort phone update that can never invalidate completed publication."""
+
+    try:
+        async with HumanApprovalService(settings=settings) as service:
+            await service.send_status_update(message)
+    except Exception:  # noqa: BLE001 - notification failure is intentionally non-fatal
+        return False
+    return True
+
+
+def _completion_status_message(
+    result: dict[str, Any],
+    *,
+    approved: bool,
+    current_stage: str,
+) -> str:
+    """Build a concise, non-secret Telegram completion update."""
+
+    if not approved:
+        return (
+            "Feedback saved. The video was rejected and nothing was published. "
+            "Your quality preferences will be applied to later runs."
+        )
+    if current_stage == "published":
+        published_urls = result.get("published_urls") or {}
+        if isinstance(published_urls, dict) and published_urls:
+            endpoints = ", ".join(
+                f"{getattr(platform, 'value', platform)}: "
+                f"{sanitize_feedback_text(str(url), max_length=500)}"
+                for platform, url in published_urls.items()
+            )
+            return f"Pipeline completed and published successfully. {endpoints}"
+        return "Pipeline completed successfully. The destination accepted the post."
+    if current_stage == "failed":
+        return "The review was approved, but the pipeline failed before publication."
+    return f"Review complete. Pipeline stopped at stage: {current_stage or 'unknown'}."
+
+
+def _reserve_publish_attempt(
+    *,
+    thread_id: str,
+    content_sha256: str,
+    approved: bool,
+) -> None:
+    """Atomically consume one live publication attempt before graph resume."""
+
+    settings = get_settings()
+    if (
+        not approved
+        or not settings.run_budget_enabled
+        or settings.use_mock_publisher
+    ):
+        return
+    budget = RunBudget(
+        settings.run_budget_path,
+        DailyCeilings(
+            scraper_usd=Decimal(str(settings.run_budget_max_daily_scraper_usd)),
+            scraper_runs=settings.run_budget_max_daily_scraper_runs,
+            renders=settings.run_budget_max_daily_renders,
+            publish_attempts=settings.run_budget_max_daily_publish_attempts,
+        ),
+    )
+    reservation_id = "publish-" + hashlib.sha256(
+        f"{thread_id}:{content_sha256}".encode("utf-8")
+    ).hexdigest()
+    existing = budget.reservation(reservation_id)
+    if existing is not None:
+        if existing.state == "committed":
+            raise RuntimeError("this approved publication attempt was already consumed")
+        if existing.state == "released":
+            raise RuntimeError("this approved publication attempt was previously released")
+    reservation = budget.reserve(
+        BudgetAmounts(publish_attempts=1),
+        reservation_id=reservation_id,
+    )
+    budget.commit(reservation.reservation_id)
+
+
+@asynccontextmanager
+async def _approval_thread_lock(
+    runs_dir: Path,
+    thread_id: str,
+) -> AsyncIterator[None]:
+    """Serialize checkpoint read, Telegram decision, and resume for one thread."""
+
+    raw_root = runs_dir.expanduser()
+    if raw_root.is_symlink():
+        raise ValueError("approval lock directory must not be a symlink")
+    root = raw_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    lock_root = root / ".locks"
+    lock_root.mkdir(mode=0o700, exist_ok=True)
+    lock_root.chmod(0o700)
+    lock_name = hashlib.sha256(thread_id.encode("utf-8")).hexdigest() + ".approval.lock"
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(lock_root / lock_name, flags, 0o600)
+    try:
+        await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _bootstrap_oauth_token_store() -> None:
@@ -172,7 +454,9 @@ async def _pending_interrupt_payload(app: Any, config: dict[str, Any]) -> dict[s
 
     interrupts = getattr(snapshot, "interrupts", None) or ()
     if not interrupts:
-        raise RuntimeError("no pending interrupt found for this thread_id")
+        raise NoPendingApprovalError(
+            "no pending interrupt found for this thread_id"
+        )
 
     interrupt = interrupts[0]
     payload = getattr(interrupt, "value", interrupt)
@@ -194,68 +478,6 @@ def _thread_config(thread_id: str) -> dict[str, dict[str, str]]:
     return {"configurable": {"thread_id": thread_id}}
 
 
-def _record_quality_review(
-    interrupt_payload: dict[str, Any],
-    approved: bool,
-    audit: AuditService,
-    thread_id: str,
-) -> None:
-    """Persist a bounded calibration example without blocking graph resume."""
-
-    context = interrupt_payload.get("quality_context")
-    if not isinstance(context, dict):
-        return
-    score_payload = context.get("scores")
-    if not isinstance(score_payload, dict) or not score_payload:
-        return
-    try:
-        scores = tuple(
-            ComponentScore(QualityComponent(str(component)), float(score))
-            for component, score in score_payload.items()
-        )
-        decision = ReviewDecision.APPROVED if approved else ReviewDecision.REJECTED
-        reasons = () if approved else (
-            RejectionReason(
-                RejectionCode.OTHER,
-                detail="Human reviewer rejected the final edit; classify via review_quality.py.",
-            ),
-        )
-        published_at = context.get("published_at")
-        settings = get_settings()
-        store = QualityBenchmarkStore(
-            settings.quality_benchmark_path,
-            max_examples=settings.quality_benchmark_max_examples,
-            retention_days=settings.quality_benchmark_retention_days,
-        )
-        store.record(
-            QualityReview(
-                source=SourceExample(
-                    platform=str(context["platform"]),
-                    source_id=context.get("source_id"),
-                    source_url=context.get("source_url"),
-                    origin_account=context.get("origin_account"),
-                    published_at=(
-                        __import__("datetime").datetime.fromisoformat(published_at)
-                        if isinstance(published_at, str) and published_at
-                        else None
-                    ),
-                    duration_seconds=context.get("duration_seconds"),
-                    view_count=context.get("view_count"),
-                ),
-                decision=decision,
-                scores=scores,
-                rejection_reasons=reasons,
-            )
-        )
-    except Exception as exc:  # noqa: BLE001 - calibration must not block a reviewed run
-        audit.record_event(
-            thread_id=thread_id,
-            event_type="quality_review_record_failed",
-            stage="approved" if approved else "rejected",
-            payload={"error_type": exc.__class__.__name__},
-        )
-
-
 def _json_safe(value: Any) -> Any:
     """Convert common Pydantic and enum values for CLI JSON output."""
 
@@ -270,5 +492,12 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _stage_value(value: Any) -> str:
+    """Return a stable stage string for enum and serialized graph outputs."""
+
+    enum_value = getattr(value, "value", None)
+    return str(enum_value if enum_value is not None else value or "")
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
 
 import httpx
@@ -16,6 +17,16 @@ from services.oauth_tokens import (
 )
 from services.publisher import is_safe_visibility
 from services.rights_ledger import RightsLedger
+
+
+YOUTUBE_UPLOAD_SCOPES = frozenset(
+    {
+        "youtube.upload",
+        "https://www.googleapis.com/auth/youtube.upload",
+    }
+)
+TIKTOK_PUBLISH_SCOPE = "video.publish"
+TIKTOK_PUBLIC_QUERY_SCOPE = "video.list"
 
 
 class PreflightService:
@@ -45,9 +56,13 @@ class PreflightService:
 
         checks: list[str] = []
         if not self.settings.use_mock_scraper:
-            if not self.settings.scraper_api_key:
-                raise ValueError("live discovery requires SCRAPER_API_KEY")
-            checks.append("live scraper credentials present")
+            if self.settings.uses_local_youtube_discovery(state.source_platform):
+                self._validate_local_youtube_discovery()
+                checks.append("local YouTube discovery available")
+            if self.settings.discovery_may_use_paid_provider(state.source_platform):
+                if not self.settings.scraper_api_key:
+                    raise ValueError("paid discovery requires SCRAPER_API_KEY")
+                checks.append("paid scraper credentials present")
 
         if not self.settings.use_mock_strategist or not self.settings.use_mock_optimizer:
             await self._validate_llm()
@@ -72,6 +87,13 @@ class PreflightService:
             checks.append(f"live {state.destination_platform.value} publishing configured")
 
         return checks or ["all selected services are mocked"]
+
+    @staticmethod
+    def _validate_local_youtube_discovery() -> None:
+        """Require the pinned local extractor before entering live discovery."""
+
+        if importlib.util.find_spec("yt_dlp") is None:
+            raise ValueError("local YouTube discovery requires the yt-dlp package")
 
     async def _validate_llm(self) -> None:
         if self.settings.llm_provider == "openai":
@@ -120,6 +142,7 @@ class PreflightService:
         if not RightsLedger(self.settings.rights_ledger_path).has_any_active_route_grant(
             source_platform=state.source_platform,
             destination_platform=state.destination_platform,
+            destination_territory=self.settings.destination_territory,
         ):
             raise ValueError(
                 "live publishing requires an active permission record for this route"
@@ -154,6 +177,7 @@ class PreflightService:
                 raise ValueError(
                     f"OAUTH_REFRESH_ENABLED is set but no {provider} refresh token is bootstrapped"
                 )
+            self._validate_refresh_record_scopes(provider, record.scopes)
             creds_cls = (
                 YouTubeOAuthCredentials if provider == "youtube" else TikTokOAuthCredentials
             )
@@ -168,3 +192,27 @@ class PreflightService:
             else self.settings.tiktok_access_token
         )
         return bool(static)
+
+    def _validate_refresh_record_scopes(
+        self,
+        provider: str,
+        scopes: tuple[str, ...],
+    ) -> None:
+        """Fail on known-incomplete grants while allowing legacy scope-less records."""
+
+        if not scopes:
+            return
+        granted = {scope.casefold() for scope in scopes}
+        if provider == "youtube":
+            if granted.isdisjoint(scope.casefold() for scope in YOUTUBE_UPLOAD_SCOPES):
+                raise ValueError("YouTube OAuth refresh record lacks youtube.upload scope")
+            return
+        required = {TIKTOK_PUBLISH_SCOPE}
+        if self.settings.tiktok_privacy_level != "SELF_ONLY":
+            required.add(TIKTOK_PUBLIC_QUERY_SCOPE)
+        missing = required - granted
+        if missing:
+            raise ValueError(
+                "TikTok OAuth refresh record lacks required scope(s): "
+                + ", ".join(sorted(missing))
+            )

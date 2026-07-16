@@ -20,9 +20,12 @@ from config import Settings, get_settings
 from models import (
     OptimizedMetadata,
     Platform,
+    PublicationResult,
     RenderedAsset,
     TikTokCreatorOptions,
+    TikTokPostConsent,
     TikTokPrivacyLevel,
+    YouTubeChannelIdentity,
 )
 from services.media_integrity import require_matching_sha256
 from services.oauth_tokens import AccessTokenSource, build_access_token_source
@@ -34,6 +37,10 @@ TIKTOK_CAPTION_LIMIT = 2200
 TIKTOK_MAX_SINGLE_CHUNK_BYTES = 64 * 1024 * 1024
 
 YOUTUBE_SAFE_PRIVACY_STATUSES = frozenset({"private", "unlisted"})
+YOUTUBE_API_HOST = "www.googleapis.com"
+YOUTUBE_UPLOAD_HOST_SUFFIXES = frozenset({"googleapis.com"})
+TIKTOK_API_HOST = "open.tiktokapis.com"
+TIKTOK_UPLOAD_HOST_SUFFIXES = frozenset({"tiktokapis.com"})
 
 
 def is_safe_visibility(settings: Settings, platform: Platform) -> bool:
@@ -51,6 +58,7 @@ def enforce_visibility_policy(
     platform: Platform,
     *,
     is_first_post: bool,
+    tiktok_privacy_level: TikTokPrivacyLevel | None = None,
 ) -> None:
     """Fail closed unless the requested visibility is allowed for this post.
 
@@ -60,7 +68,10 @@ def enforce_visibility_policy(
     platform, so the first live post is never public.
     """
 
-    if is_safe_visibility(settings, platform):
+    safe_visibility = is_safe_visibility(settings, platform)
+    if platform == Platform.TIKTOK and tiktok_privacy_level is not None:
+        safe_visibility = tiktok_privacy_level == TikTokPrivacyLevel.SELF_ONLY
+    if safe_visibility:
         return
     if not settings.allow_public_posts:
         raise ValueError(
@@ -97,6 +108,25 @@ def _utf16_code_unit_length(value: str) -> int:
     """Count UTF-16 code units as required by TikTok's caption boundary."""
 
     return len(value.encode("utf-16-le")) // 2
+
+
+def _credential_api_url(
+    base_url: object,
+    path: str,
+    *,
+    official_host: str,
+    settings: Settings,
+) -> str:
+    """Build a bearer-bearing URL and pin it to the official API origin in live mode."""
+
+    url = httpx.URL(f"{str(base_url).rstrip('/')}/{path.lstrip('/')}")
+    if not settings.publisher_allow_test_endpoints and (
+        url.scheme != "https" or url.host != official_host
+    ):
+        raise ValueError("publisher credential request must use the official HTTPS API host")
+    if url.username or url.password:
+        raise ValueError("publisher API URL must not contain embedded credentials")
+    return str(url)
 
 
 class YouTubeShortsPublisher:
@@ -136,18 +166,29 @@ class YouTubeShortsPublisher:
         video_path: str,
         metadata: OptimizedMetadata,
         *,
+        approved_channel_identity: YouTubeChannelIdentity | None = None,
         is_first_post: bool = True,
         revalidate_rights: Callable[[], None] | None = None,
-    ) -> str:
-        """Publish a locally rendered video as a YouTube Short; return its permalink."""
+        claim_publication: Callable[[], None] | None = None,
+    ) -> PublicationResult:
+        """Publish a locally rendered video as a YouTube Short."""
 
         if metadata.platform != Platform.YOUTUBE_SHORTS:
             raise ValueError("YouTubeShortsPublisher requires youtube_shorts metadata")
 
         title, description = self._ensure_shorts_marker(metadata)
         if self.settings.use_mock_publisher:
+            if claim_publication is not None:
+                claim_publication()
             await asyncio.sleep(1)
-            return f"https://youtube.com/shorts/mock-{uuid4().hex[:12]}"
+            video_id = f"mock-{uuid4().hex[:12]}"
+            return PublicationResult(
+                platform=Platform.YOUTUBE_SHORTS,
+                visibility=self.settings.youtube_privacy_status,
+                publication_id=video_id,
+                post_id=video_id,
+                share_url=f"https://youtube.com/shorts/{video_id}",
+            )
 
         enforce_visibility_policy(
             self.settings,
@@ -157,6 +198,15 @@ class YouTubeShortsPublisher:
         source_path = validate_local_video_source(video_path, self.settings)
         if revalidate_rights is not None:
             revalidate_rights()
+        if approved_channel_identity is None:
+            raise ValueError("live YouTube publishing requires an approved channel identity")
+        latest_channel_identity = await self.fetch_channel_identity()
+        if latest_channel_identity != approved_channel_identity:
+            raise ValueError(
+                "YouTube channel identity changed after approval; review is required again"
+            )
+        if claim_publication is not None:
+            claim_publication()
         upload_url = await self._create_resumable_upload_session(
             title=title,
             description=description,
@@ -166,14 +216,55 @@ class YouTubeShortsPublisher:
         await validate_public_source_url(
             upload_url,
             resolve_dns=self.settings.provider_upload_dns_validation_enabled,
-            allowed_host_suffixes=self.settings.youtube_upload_host_suffixes,
+            allowed_host_suffixes=(
+                self.settings.youtube_upload_host_suffixes
+                if self.settings.publisher_allow_test_endpoints
+                else YOUTUBE_UPLOAD_HOST_SUFFIXES
+            ),
         )
         video_id = await self._upload_video_chunks(
             source_path=source_path,
             upload_url=upload_url,
         )
         await self._wait_for_youtube_processing(video_id)
-        return f"https://youtube.com/shorts/{video_id}"
+        return PublicationResult(
+            platform=Platform.YOUTUBE_SHORTS,
+            visibility=self.settings.youtube_privacy_status,
+            publication_id=video_id,
+            post_id=video_id,
+            share_url=f"https://youtube.com/shorts/{video_id}",
+        )
+
+    async def fetch_channel_identity(self) -> YouTubeChannelIdentity:
+        """Query the authenticated destination channel for approval and revalidation."""
+
+        if self.settings.use_mock_publisher:
+            return YouTubeChannelIdentity(
+                channel_id="mock-youtube-channel",
+                channel_title="Mock YouTube Channel",
+                custom_url="@mock",
+            )
+        token = await self._access_token()
+        response = await self._client.get(
+            self._youtube_api_url("/channels"),
+            params={"part": "id,snippet", "mine": "true"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        _raise_for_retryable_status(response)
+        response.raise_for_status()
+        payload = response.json()
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            raise ValueError("YouTube channel query did not return exactly one channel")
+        item = items[0]
+        snippet = item.get("snippet")
+        if not isinstance(snippet, dict):
+            raise ValueError("YouTube channel query did not return channel details")
+        return YouTubeChannelIdentity(
+            channel_id=item.get("id"),
+            channel_title=snippet.get("title"),
+            custom_url=snippet.get("customUrl"),
+        )
 
     def _ensure_shorts_marker(self, metadata: OptimizedMetadata) -> tuple[str, str]:
         """Ensure #Shorts appears in either title or description."""
@@ -349,7 +440,7 @@ class YouTubeShortsPublisher:
         while time.monotonic() < deadline:
             token = await self._access_token()
             response = await self._client.get(
-                f"{str(self.settings.youtube_api_base_url).rstrip('/')}/videos",
+                self._youtube_api_url("/videos"),
                 params={"part": "status,processingDetails", "id": video_id},
                 headers={"Authorization": f"Bearer {token}"},
             )
@@ -383,8 +474,20 @@ class YouTubeShortsPublisher:
             return default
 
     def _youtube_url(self, path: str) -> str:
-        base_url = str(self.settings.youtube_upload_base_url).rstrip("/")
-        return f"{base_url}/{path.lstrip('/')}"
+        return _credential_api_url(
+            self.settings.youtube_upload_base_url,
+            path,
+            official_host=YOUTUBE_API_HOST,
+            settings=self.settings,
+        )
+
+    def _youtube_api_url(self, path: str) -> str:
+        return _credential_api_url(
+            self.settings.youtube_api_base_url,
+            path,
+            official_host=YOUTUBE_API_HOST,
+            settings=self.settings,
+        )
 
     async def _access_token(self) -> str:
         if self._token_source is not None:
@@ -432,9 +535,11 @@ class TikTokPublisher:
         metadata: OptimizedMetadata,
         *,
         approved_creator_options: TikTokCreatorOptions | None = None,
+        approved_post_consent: TikTokPostConsent | None = None,
         is_first_post: bool = True,
         revalidate_rights: Callable[[], None] | None = None,
-    ) -> str:
+        claim_publication: Callable[[], None] | None = None,
+    ) -> PublicationResult:
         """Publish a locally rendered video to TikTok via FILE_UPLOAD."""
 
         if metadata.platform != Platform.TIKTOK:
@@ -445,21 +550,45 @@ class TikTokPublisher:
             raise ValueError("TikTok caption exceeds the 2,200 character limit")
 
         if self.settings.use_mock_publisher:
+            if claim_publication is not None:
+                claim_publication()
             await asyncio.sleep(1)
-            return f"https://www.tiktok.com/@mock/video/mock-{uuid4().hex[:12]}"
+            post_id = f"mock-{uuid4().hex[:12]}"
+            if self.settings.tiktok_privacy_level == TikTokPrivacyLevel.SELF_ONLY:
+                return PublicationResult(
+                    platform=Platform.TIKTOK,
+                    visibility=TikTokPrivacyLevel.SELF_ONLY.value,
+                    publication_id=f"mock-publish-{uuid4().hex[:12]}",
+                )
+            return PublicationResult(
+                platform=Platform.TIKTOK,
+                visibility=self.settings.tiktok_privacy_level.value,
+                publication_id=f"mock-publish-{uuid4().hex[:12]}",
+                post_id=post_id,
+                share_url=f"https://www.tiktok.com/@mock/video/{post_id}",
+            )
 
-        enforce_visibility_policy(
-            self.settings,
-            Platform.TIKTOK,
-            is_first_post=is_first_post,
-        )
         if not self.settings.tiktok_publish_enabled:
             raise ValueError(
                 "live TikTok publishing is disabled; set TIKTOK_PUBLISH_ENABLED=true "
                 "once the FILE_UPLOAD flow is verified with real credentials"
             )
+        if approved_post_consent is None or not approved_post_consent.confirmed:
+            raise ValueError("live TikTok publishing requires per-run approved post consent")
+
+        enforce_visibility_policy(
+            self.settings,
+            Platform.TIKTOK,
+            is_first_post=is_first_post,
+            tiktok_privacy_level=approved_post_consent.privacy_level,
+        )
         if approved_creator_options is None:
             raise ValueError("live TikTok publishing requires approved creator options")
+        if (
+            not self.settings.tiktok_client_audited
+            and approved_post_consent.privacy_level != TikTokPrivacyLevel.SELF_ONLY
+        ):
+            raise ValueError("unaudited TikTok clients may only publish with SELF_ONLY privacy")
 
         latest_creator_options = await self.fetch_creator_options()
         if latest_creator_options != approved_creator_options:
@@ -474,10 +603,16 @@ class TikTokPublisher:
 
         if revalidate_rights is not None:
             revalidate_rights()
+        post_info = self._approved_post_info(
+            latest_creator_options,
+            approved_post_consent,
+        )
+        if claim_publication is not None:
+            claim_publication()
         payload = await self._initialize_tiktok_upload(
             caption=caption,
             video_size=video_size,
-            post_info=self._approved_post_info(latest_creator_options),
+            post_info=post_info,
         )
         data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         upload_url = data.get("upload_url")
@@ -487,7 +622,11 @@ class TikTokPublisher:
         await validate_public_source_url(
             str(upload_url),
             resolve_dns=self.settings.provider_upload_dns_validation_enabled,
-            allowed_host_suffixes=self.settings.tiktok_upload_host_suffixes,
+            allowed_host_suffixes=(
+                self.settings.tiktok_upload_host_suffixes
+                if self.settings.publisher_allow_test_endpoints
+                else TIKTOK_UPLOAD_HOST_SUFFIXES
+            ),
         )
         await self._upload_tiktok_file(
             source_path,
@@ -495,7 +634,10 @@ class TikTokPublisher:
             video_size=video_size,
         )
         publish_id = self._parse_tiktok_publish_id(data)
-        return await self._wait_for_tiktok_permalink(publish_id)
+        return await self._wait_for_tiktok_result(
+            publish_id,
+            privacy_level=approved_post_consent.privacy_level,
+        )
 
     async def fetch_creator_options(self) -> TikTokCreatorOptions:
         """Fetch current account permissions that must be shown before consent."""
@@ -587,8 +729,9 @@ class TikTokPublisher:
     def _approved_post_info(
         self,
         creator_options: TikTokCreatorOptions,
+        consent: TikTokPostConsent,
     ) -> dict[str, Any]:
-        privacy_level = self.settings.tiktok_privacy_level
+        privacy_level = consent.privacy_level
         if privacy_level not in creator_options.privacy_level_options:
             raise ValueError(
                 "configured TikTok privacy level is not available for this account"
@@ -597,15 +740,17 @@ class TikTokPublisher:
             "privacy_level": privacy_level.value,
             "disable_comment": (
                 creator_options.comment_disabled
-                or not self.settings.tiktok_allow_comment
+                or not consent.allow_comment
             ),
             "disable_duet": (
-                creator_options.duet_disabled or not self.settings.tiktok_allow_duet
+                creator_options.duet_disabled or not consent.allow_duet
             ),
             "disable_stitch": (
                 creator_options.stitch_disabled
-                or not self.settings.tiktok_allow_stitch
+                or not consent.allow_stitch
             ),
+            "brand_organic_toggle": consent.brand_organic_toggle,
+            "brand_content_toggle": consent.brand_content_toggle,
         }
 
     @retry(
@@ -643,8 +788,13 @@ class TikTokPublisher:
 
         raise ValueError("TikTok publish response missing publish_id")
 
-    async def _wait_for_tiktok_permalink(self, publish_id: str) -> str:
-        """Wait for processing/moderation and resolve the platform's real share URL."""
+    async def _wait_for_tiktok_result(
+        self,
+        publish_id: str,
+        *,
+        privacy_level: TikTokPrivacyLevel,
+    ) -> PublicationResult:
+        """Wait for terminal processing; resolve a share URL only for public posts."""
 
         deadline = time.monotonic() + self.settings.tiktok_publish_status_timeout_seconds
         while time.monotonic() < deadline:
@@ -655,11 +805,29 @@ class TikTokPublisher:
                 reason = str(data.get("fail_reason") or "unknown")[:120]
                 raise RuntimeError(f"TikTok publication failed: {reason}")
 
+            if (
+                status == "PUBLISH_COMPLETE"
+                and privacy_level == TikTokPrivacyLevel.SELF_ONLY
+            ):
+                return PublicationResult(
+                    platform=Platform.TIKTOK,
+                    visibility=privacy_level.value,
+                    publication_id=publish_id,
+                )
+
             post_ids = data.get("publicaly_available_post_id")
             if not isinstance(post_ids, list):
                 post_ids = data.get("publicly_available_post_id")
             if isinstance(post_ids, list) and post_ids:
-                return await self._query_tiktok_share_url(str(post_ids[0]))
+                post_id = str(post_ids[0])
+                share_url = await self._query_tiktok_share_url(post_id)
+                return PublicationResult(
+                    platform=Platform.TIKTOK,
+                    visibility=privacy_level.value,
+                    publication_id=publish_id,
+                    post_id=post_id,
+                    share_url=share_url,
+                )
 
             await asyncio.sleep(self.settings.tiktok_publish_poll_interval_seconds)
 
@@ -727,8 +895,12 @@ class TikTokPublisher:
         return data
 
     def _tiktok_url(self, path: str) -> str:
-        base_url = str(self.settings.tiktok_api_base_url).rstrip("/")
-        return f"{base_url}/{path.lstrip('/')}"
+        return _credential_api_url(
+            self.settings.tiktok_api_base_url,
+            path,
+            official_host=TIKTOK_API_HOST,
+            settings=self.settings,
+        )
 
     async def _access_token(self) -> str:
         if self._token_source is not None:
@@ -769,9 +941,12 @@ class PublishingService:
         platforms: list[Platform],
         *,
         tiktok_creator_options: TikTokCreatorOptions | None = None,
+        tiktok_post_consent: TikTokPostConsent | None = None,
+        youtube_channel_identity: YouTubeChannelIdentity | None = None,
         is_first_post_for: Callable[[Platform], bool] | None = None,
         revalidate_rights: Callable[[], None] | None = None,
-    ) -> dict[Platform, str]:
+        before_external_side_effect: Callable[[Platform], None] | None = None,
+    ) -> dict[Platform, PublicationResult]:
         """Publish one locally rendered asset concurrently to the requested platforms."""
 
         if asset.output_path is None:
@@ -793,10 +968,13 @@ class PublishingService:
                 video_path=video_path,
                 metadata=metadata,
                 tiktok_creator_options=tiktok_creator_options,
+                tiktok_post_consent=tiktok_post_consent,
+                youtube_channel_identity=youtube_channel_identity,
                 is_first_post=(
                     True if is_first_post_for is None else is_first_post_for(platform)
                 ),
                 revalidate_rights=revalidate_rights,
+                before_external_side_effect=before_external_side_effect,
             )
             for platform in unique_platforms
         ]
@@ -809,10 +987,13 @@ class PublishingService:
         video_path: str,
         metadata: OptimizedMetadata,
         tiktok_creator_options: TikTokCreatorOptions | None,
+        tiktok_post_consent: TikTokPostConsent | None,
+        youtube_channel_identity: YouTubeChannelIdentity | None,
         *,
         is_first_post: bool = True,
         revalidate_rights: Callable[[], None] | None = None,
-    ) -> tuple[Platform, str]:
+        before_external_side_effect: Callable[[Platform], None] | None = None,
+    ) -> tuple[Platform, PublicationResult]:
         platform_metadata = metadata.model_copy(update={"platform": platform})
 
         if platform == Platform.YOUTUBE_SHORTS:
@@ -823,8 +1004,14 @@ class PublishingService:
             return platform, await publisher.publish_short(
                 video_path,
                 platform_metadata,
+                approved_channel_identity=youtube_channel_identity,
                 is_first_post=is_first_post,
                 revalidate_rights=revalidate_rights,
+                claim_publication=(
+                    None
+                    if before_external_side_effect is None
+                    else lambda: before_external_side_effect(platform)
+                ),
             )
 
         if platform == Platform.TIKTOK:
@@ -836,8 +1023,14 @@ class PublishingService:
                 video_path,
                 platform_metadata,
                 approved_creator_options=tiktok_creator_options,
+                approved_post_consent=tiktok_post_consent,
                 is_first_post=is_first_post,
                 revalidate_rights=revalidate_rights,
+                claim_publication=(
+                    None
+                    if before_external_side_effect is None
+                    else lambda: before_external_side_effect(platform)
+                ),
             )
 
         raise ValueError(f"unsupported publishing platform: {platform}")

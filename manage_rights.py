@@ -28,7 +28,12 @@ def parse_args() -> argparse.Namespace:
     add.add_argument("--evidence-reference", required=True)
     add.add_argument("--valid-from", required=True, help="ISO-8601 timestamp with timezone.")
     add.add_argument("--valid-until", required=True, help="ISO-8601 timestamp with timezone.")
-    add.add_argument("--territory", action="append", default=[])
+    add.add_argument(
+        "--territory",
+        required=True,
+        action="append",
+        help="Covered territory; repeat for multiple values or pass 'worldwide'.",
+    )
     add.add_argument("--derivative-edits-allowed", action="store_true")
     add.add_argument("--commercial-use-allowed", action="store_true")
     add.add_argument("--audio-cleared", action="store_true")
@@ -57,7 +62,7 @@ def main() -> None:
                 evidence_reference=args.evidence_reference,
                 valid_from=datetime.fromisoformat(args.valid_from),
                 valid_until=datetime.fromisoformat(args.valid_until),
-                territories=frozenset(args.territory or ["worldwide"]),
+                territories=frozenset(args.territory),
                 derivative_edits_allowed=args.derivative_edits_allowed,
                 commercial_use_allowed=args.commercial_use_allowed,
                 audio_cleared=args.audio_cleared,

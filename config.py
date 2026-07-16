@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import re
+from datetime import datetime, timezone
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -10,7 +13,8 @@ from typing import Annotated, Literal
 from pydantic import Field, HttpUrl, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from models import RenderProvider, TikTokPrivacyLevel
+from models import Platform, RenderProvider, TikTokPrivacyLevel
+from services.tennis_calendar import normalize_tournament_name
 
 
 class Settings(BaseSettings):
@@ -108,6 +112,22 @@ class Settings(BaseSettings):
         le=3650,
         description="Maximum age of locally retained quality reviews.",
     )
+    reviewer_feedback_path: Path = Field(
+        default=Path("runs/reviewer_feedback.sqlite"),
+        description="Private SQLite database of Telegram render-review feedback.",
+    )
+    reviewer_feedback_max_examples: int = Field(
+        default=1_000,
+        ge=10,
+        le=100_000,
+        description="Maximum number of Telegram review records retained for learning.",
+    )
+    reviewer_feedback_retention_days: int = Field(
+        default=365,
+        ge=1,
+        le=3650,
+        description="Maximum age of locally retained Telegram review feedback.",
+    )
     quality_benchmark_cases_dir: Path = Field(
         default=Path("runs/quality_benchmark_cases"),
         description="Local directory of labeled gate-benchmark cases used for calibration.",
@@ -194,6 +214,193 @@ class Settings(BaseSettings):
         default="/videos/recent",
         description="Endpoint path for recent account video discovery.",
     )
+    youtube_discovery_provider: Literal["yt_dlp", "configured"] = Field(
+        default="yt_dlp",
+        description=(
+            "Use free local yt-dlp channel discovery for YouTube Shorts, or route "
+            "YouTube through the configured scraping provider."
+        ),
+    )
+    youtube_apify_fallback_enabled: bool = Field(
+        default=False,
+        description=(
+            "Allow one charge-capped Apify fallback when local YouTube discovery "
+            "returns no usable metadata."
+        ),
+    )
+    youtube_local_max_items: int = Field(
+        default=40,
+        ge=1,
+        le=50,
+        description="Maximum recent Shorts inspected per YouTube profile with yt-dlp.",
+    )
+    youtube_local_discovery_timeout_seconds: float = Field(
+        default=120.0,
+        ge=10.0,
+        le=600.0,
+        description="Maximum wall-clock time for one local YouTube metadata request.",
+    )
+    youtube_local_discovery_concurrency: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        description="Maximum concurrent free yt-dlp profile metadata requests.",
+    )
+    youtube_search_fallback_enabled: bool = Field(
+        default=False,
+        description=(
+            "Search YouTube locally with yt-dlp only after configured profile "
+            "candidates fail every source-quality gate."
+        ),
+    )
+    youtube_search_queries: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(
+            "Carlos Alcaraz highlights rally point shorts",
+            "Jannik Sinner highlights rally point shorts",
+            "Alcaraz Sinner best point shorts",
+        ),
+        description=(
+            "Pipe-separated, operator-controlled YouTube fallback search queries."
+        ),
+    )
+    youtube_search_max_results_per_query: int = Field(
+        default=6,
+        ge=1,
+        le=10,
+        description="Maximum metadata results inspected for one fallback query.",
+    )
+    youtube_search_append_current_year: bool = Field(
+        default=True,
+        description=(
+            "Append the current UTC year when a fallback query has no explicit year."
+        ),
+    )
+    youtube_search_tournament_context_enabled: bool = Field(
+        default=True,
+        description=(
+            "Add one locally resolved marquee-tournament hint to fallback queries."
+        ),
+    )
+    youtube_search_tournament_override: str | None = Field(
+        default=None,
+        description=(
+            "Optional safe tournament label that replaces the local calendar hint."
+        ),
+    )
+    youtube_search_tournament_override_year: int | None = Field(
+        default=None,
+        ge=2020,
+        le=2100,
+        description="Season year for the time-bounded tournament override.",
+    )
+    youtube_search_tournament_override_expires_at: datetime | None = Field(
+        default=None,
+        description="Aware UTC expiry after which the tournament override is ignored.",
+    )
+    youtube_search_tournament_grace_days: int = Field(
+        default=7,
+        ge=0,
+        le=14,
+        description=(
+            "Days after a marquee event when its highlights remain search-relevant."
+        ),
+    )
+    youtube_search_max_total_results: int = Field(
+        default=12,
+        ge=1,
+        le=30,
+        description="Maximum unique metadata results returned by fallback search.",
+    )
+    youtube_search_allowed_accounts: Annotated[frozenset[str], NoDecode] = Field(
+        default_factory=frozenset,
+        description=(
+            "Optional comma-separated source-channel allowlist for YouTube fallback "
+            "review. Live publishing independently requires approved rights grants."
+        ),
+    )
+    youtube_clean_source_substitution_enabled: bool = Field(
+        default=False,
+        description=(
+            "Search locally for a metadata-matched clean copy when local vision "
+            "rejects a YouTube source for third-party creator branding."
+        ),
+    )
+    youtube_clean_replacement_max_sources: int = Field(
+        default=2,
+        ge=1,
+        le=3,
+        description=(
+            "Maximum creator-branded sources used to seed clean-copy searches per run."
+        ),
+    )
+    youtube_clean_replacement_allowed_accounts: Annotated[
+        frozenset[str], NoDecode
+    ] = Field(
+        default_factory=lambda: frozenset(
+            {
+                "atptour",
+                "australianopen",
+                "miamiopen",
+                "rolandgarros",
+                "tennistv",
+                "usopen",
+                "wimbledon",
+            }
+        ),
+        description=(
+            "Reviewed official YouTube channels eligible for clean-source discovery. "
+            "Discovery never grants reuse rights; live publishing still requires an "
+            "approved account and active rights-ledger grant."
+        ),
+    )
+    youtube_same_moment_match_enabled: bool = Field(
+        default=False,
+        description=(
+            "Require local frame-fingerprint verification before a reviewed "
+            "official result can replace a creator-branded YouTube source."
+        ),
+    )
+    youtube_official_alternative_enabled: bool = Field(
+        default=False,
+        description=(
+            "When no same-camera copy verifies, allow local highlight mining from "
+            "a metadata-matched reviewed official source. The result is treated as "
+            "a distinct point and still passes media, approval, and reuse-rights gates."
+        ),
+    )
+    youtube_same_moment_max_preview_candidates: int = Field(
+        default=3,
+        ge=1,
+        le=4,
+        description=(
+            "Maximum official low-resolution previews compared for one branded "
+            "source."
+        ),
+    )
+    youtube_same_moment_max_scan_seconds: float = Field(
+        default=900.0,
+        ge=30.0,
+        le=900.0,
+        description="Maximum duration fingerprinted from one official preview.",
+    )
+    youtube_same_moment_min_aligned_frames: int = Field(
+        default=12,
+        ge=6,
+        le=40,
+        description="Minimum contiguous 2fps frames required for a visual match.",
+    )
+    youtube_same_moment_min_source_coverage: float = Field(
+        default=0.35,
+        ge=0.2,
+        le=1.0,
+        description="Minimum fraction of the branded source window that must align.",
+    )
+    youtube_same_moment_min_similarity: float = Field(
+        default=0.80,
+        ge=0.6,
+        le=0.99,
+        description="Fail-closed visual similarity threshold for clean substitution.",
+    )
     apify_api_base_url: HttpUrl = Field(
         default="https://api.apify.com/v2",
         description="Base URL for the Apify API.",
@@ -250,9 +457,12 @@ class Settings(BaseSettings):
         description="Private local cache for normalized scraper results.",
     )
     min_source_view_count: int = Field(
-        default=100_000,
+        default=50_000,
         ge=0,
-        description="Minimum view count required before a source candidate can be selected.",
+        description=(
+            "Minimum view count required before local quality analysis; the vision "
+            "gate remains authoritative for final selection."
+        ),
     )
     preferred_source_view_count: int = Field(
         default=500_000,
@@ -284,8 +494,47 @@ class Settings(BaseSettings):
         gt=0,
         description="Maximum known source duration accepted for a candidate video.",
     )
+    source_segment_mining_enabled: bool = Field(
+        default=False,
+        description=(
+            "Allow local analysis to mine one continuous short-form window from a "
+            "longer source video."
+        ),
+    )
+    source_segment_max_duration_seconds: float = Field(
+        default=720.0,
+        gt=0,
+        le=1_800,
+        description="Maximum source duration accepted by the local highlight miner.",
+    )
+    source_segment_target_duration_seconds: float = Field(
+        default=36.0,
+        ge=30.0,
+        le=45.0,
+        description="Length of the continuous action window selected from a long source.",
+    )
+    source_segment_scan_stride_seconds: float = Field(
+        default=3.0,
+        gt=0,
+        le=45.0,
+        description="Spacing between deterministic highlight-window candidates.",
+    )
+    source_segment_candidate_limit: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="Maximum long sources downloaded and mined per discovery pool.",
+    )
+    source_segment_visual_candidate_count: int = Field(
+        default=2,
+        ge=1,
+        le=3,
+        description=(
+            "Maximum non-overlapping windows compared in one local vision request."
+        ),
+    )
     max_source_age_days: int = Field(
-        default=30,
+        default=90,
         ge=1,
         le=3650,
         description="Maximum known source age accepted for current-trend discovery.",
@@ -307,6 +556,33 @@ class Settings(BaseSettings):
         default=24 * 60 * 60,
         ge=0,
         description="Lifetime of a locally cached source media file.",
+    )
+    source_preview_enabled: bool = Field(
+        default=False,
+        description=(
+            "Mine known long-form sources from a private low-resolution preview "
+            "before acquiring the full-quality file."
+        ),
+    )
+    source_preview_cache_dir: Path = Field(
+        default=Path("runs/.cache/source-previews"),
+        description="Private temporary cache for bounded source-analysis previews.",
+    )
+    source_preview_cache_ttl_seconds: int = Field(
+        default=6 * 60 * 60,
+        ge=0,
+        description="Maximum lifetime of an abandoned source preview.",
+    )
+    source_preview_max_height: int = Field(
+        default=360,
+        ge=240,
+        le=720,
+        description="Maximum video height requested for source-analysis previews.",
+    )
+    source_preview_max_bytes: int = Field(
+        default=100 * 1024 * 1024,
+        ge=1024 * 1024,
+        description="Hard byte ceiling for one temporary source preview.",
     )
     source_url_dns_validation_enabled: bool = Field(
         default=True,
@@ -340,16 +616,41 @@ class Settings(BaseSettings):
         description="Probe top source candidates locally before strategy and rendering.",
     )
     source_analysis_candidate_limit: int = Field(
-        default=2,
+        default=10,
         ge=1,
         le=10,
-        description="Maximum metadata-ranked candidates downloaded for local analysis.",
+        description=(
+            "Maximum metadata-ranked candidates downloaded for local analysis; "
+            "processing stops after the accepted-candidate limit is reached."
+        ),
     )
     source_analysis_accepted_limit: int = Field(
         default=1,
         ge=1,
         le=5,
         description="Stop local analysis after this many candidates pass every quality gate.",
+    )
+    source_vision_candidate_limit: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description=(
+            "Maximum uncached requests sent to local vision per discovery cycle; "
+            "cheap deterministic and cached checks do not consume this ceiling."
+        ),
+    )
+    source_analysis_cache_enabled: bool = Field(
+        default=True,
+        description="Reuse private source-analysis verdicts for unchanged media and settings.",
+    )
+    source_analysis_cache_dir: Path = Field(
+        default=Path("runs/.cache/source-analysis"),
+        description="Private JSON cache for deterministic and local-vision analysis results.",
+    )
+    source_analysis_cache_ttl_seconds: int = Field(
+        default=7 * 24 * 60 * 60,
+        ge=0,
+        description="Lifetime of a source-analysis result before local recomputation.",
     )
     source_analysis_min_score: float = Field(
         default=55.0,
@@ -373,8 +674,8 @@ class Settings(BaseSettings):
         description="Minimum probed frame rate accepted by the local media gate.",
     )
     source_reject_ambiguous_aspect_ratios: bool = Field(
-        default=True,
-        description="Reject square and 3:4/4:5 social crops that may already distort match footage.",
+        default=False,
+        description="Reject square and 3:4/4:5 crops instead of containing them on the 9:16 canvas.",
     )
     source_vertical_max_aspect_ratio: float = Field(
         default=0.65,
@@ -407,6 +708,15 @@ class Settings(BaseSettings):
         gt=0,
         le=10,
         description="Low-resolution sample rate used for inexpensive motion analysis.",
+    )
+    source_max_scene_change_count: int = Field(
+        default=5,
+        ge=0,
+        le=20,
+        description=(
+            "Maximum major visual transitions allowed in a coherent short tennis "
+            "story; calibrated to the observed ceiling in approved AEP references."
+        ),
     )
     ffmpeg_bin: str = Field(
         default="ffmpeg",
@@ -445,9 +755,36 @@ class Settings(BaseSettings):
         le=32768,
         description="Ollama context window reserved for sampled frames and structured output.",
     )
+    source_vision_min_action_score: int = Field(
+        default=6,
+        ge=0,
+        le=10,
+        description="Minimum visible tennis-action score accepted by the vision gate.",
+    )
+    source_vision_min_vertical_fit_score: int = Field(
+        default=6,
+        ge=0,
+        le=10,
+        description=(
+            "Minimum safe vertical-framing score accepted by the vision gate; "
+            "rejects sources that already look zoomed, tightly cropped, or distorted."
+        ),
+    )
+    source_vision_min_viral_moment_score: int = Field(
+        default=6,
+        ge=0,
+        le=10,
+        description="Minimum complete-moment score accepted by the vision gate.",
+    )
     ytdlp_format: str = Field(
-        default="bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-        description="yt-dlp format selector used for source video downloads.",
+        default=(
+            "bv*[vcodec^=avc1][ext=mp4][height<=1920]+ba[ext=m4a]/"
+            "b[ext=mp4][height<=1920]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+        ),
+        description=(
+            "yt-dlp source selector preferring bounded H.264 MP4 for reliable, "
+            "fast local analysis and rendering."
+        ),
     )
 
     render_api_key: str | None = Field(
@@ -506,6 +843,40 @@ class Settings(BaseSettings):
         default=False,
         description="Burn strategist hook text into the video; disabled to keep match footage clean.",
     )
+    source_watermark_cleanup_accounts: Annotated[
+        frozenset[str], NoDecode
+    ] = Field(
+        default_factory=frozenset,
+        description=(
+            "Explicit source accounts whose known center-bottom editor mark is "
+            "cleaned during its learned rendered-timeline interval."
+        ),
+    )
+    render_audio_normalization_enabled: bool = Field(
+        default=True,
+        description=(
+            "Normalize final source audio locally after rendering for consistent "
+            "short-form playback volume."
+        ),
+    )
+    render_audio_target_lufs: float = Field(
+        default=-16.0,
+        ge=-24.0,
+        le=-12.0,
+        description="Integrated loudness target used by the local FFmpeg pass.",
+    )
+    render_audio_true_peak_db: float = Field(
+        default=-1.5,
+        ge=-3.0,
+        le=-0.1,
+        description="Maximum true peak used by the local FFmpeg loudness pass.",
+    )
+    render_audio_loudness_range: float = Field(
+        default=11.0,
+        ge=1.0,
+        le=20.0,
+        description="Target loudness range used by the local FFmpeg pass.",
+    )
 
     telegram_bot_token: str | None = Field(
         default=None,
@@ -553,6 +924,10 @@ class Settings(BaseSettings):
         default=500 * 1024 * 1024,
         ge=1_000_000,
         description="Maximum rendered video size accepted for approval and publishing.",
+    )
+    publisher_allow_test_endpoints: bool = Field(
+        default=False,
+        description="Allow explicit non-official publisher endpoints in hermetic tests only.",
     )
 
     oauth_refresh_enabled: bool = Field(
@@ -676,9 +1051,27 @@ class Settings(BaseSettings):
         default=False,
         description="Request Stitches when the current creator account allows them.",
     )
+    tiktok_commercial_content_disclosure: bool = Field(
+        default=False,
+        description="Declare that this run contains commercial content.",
+    )
+    tiktok_brand_organic_toggle: bool = Field(
+        default=False,
+        description="Declare promotional content for the publisher's own brand.",
+    )
+    tiktok_brand_content_toggle: bool = Field(
+        default=False,
+        description="Declare paid third-party branded content.",
+    )
     source_rights_confirmed: bool = Field(
         default=False,
         description="Explicit operator confirmation that source footage/audio may be republished.",
+    )
+    destination_territory: str = Field(
+        default="cyprus",
+        min_length=1,
+        max_length=100,
+        description="Territory where publication rights must be valid.",
     )
     approved_source_accounts: Annotated[frozenset[str], NoDecode] = Field(
         default_factory=frozenset,
@@ -728,6 +1121,21 @@ class Settings(BaseSettings):
 
         return self.mock_mode if self.mock_publisher is None else self.mock_publisher
 
+    def uses_local_youtube_discovery(self, platform: Platform) -> bool:
+        """Return whether this route discovers YouTube metadata with local yt-dlp."""
+
+        return (
+            platform == Platform.YOUTUBE_SHORTS
+            and self.youtube_discovery_provider == "yt_dlp"
+        )
+
+    def discovery_may_use_paid_provider(self, platform: Platform) -> bool:
+        """Return whether discovery can make a credentialed provider request."""
+
+        if self.uses_local_youtube_discovery(platform):
+            return self.youtube_apify_fallback_enabled
+        return True
+
     @field_validator("telegram_allowed_user_ids", mode="before")
     @classmethod
     def parse_telegram_allowed_user_ids(cls, value: object) -> object:
@@ -743,12 +1151,71 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("youtube_search_queries", mode="before")
+    @classmethod
+    def parse_youtube_search_queries(cls, value: object) -> object:
+        """Accept a pipe-separated query list without invoking JSON decoding."""
+
+        if isinstance(value, str):
+            return tuple(part.strip() for part in value.split("|") if part.strip())
+        return value
+
+    @field_validator("youtube_search_queries")
+    @classmethod
+    def validate_youtube_search_queries(
+        cls,
+        value: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Keep local search bounded and reject extractor-like or control input."""
+
+        if not 1 <= len(value) <= 3:
+            raise ValueError("YOUTUBE_SEARCH_QUERIES must contain one to three queries")
+        pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 &'.,+\-]{2,119}$")
+        normalized = tuple(dict.fromkeys(query.strip() for query in value))
+        if len(normalized) != len(value):
+            raise ValueError("YOUTUBE_SEARCH_QUERIES must not contain duplicates")
+        if any(pattern.fullmatch(query) is None for query in normalized):
+            raise ValueError(
+                "YOUTUBE_SEARCH_QUERIES must use 3-120 safe ASCII search characters"
+            )
+        return normalized
+
+    @field_validator(
+        "youtube_search_tournament_override",
+        "youtube_search_tournament_override_year",
+        "youtube_search_tournament_override_expires_at",
+        mode="before",
+    )
+    @classmethod
+    def validate_youtube_search_tournament_override(
+        cls,
+        value: object,
+    ) -> object:
+        """Normalize a safe optional override without allowing URL-like input."""
+
+        if value is None or value == "":
+            return None
+        return value
+
+    @field_validator("youtube_search_tournament_override")
+    @classmethod
+    def normalize_youtube_search_tournament_override(
+        cls,
+        value: str | None,
+    ) -> str | None:
+        if value is None:
+            return None
+        return normalize_tournament_name(value)
+
     @field_validator(
         "youtube_source_host_suffixes",
         "tiktok_source_host_suffixes",
         "youtube_upload_host_suffixes",
         "tiktok_upload_host_suffixes",
         "approved_source_accounts",
+        "youtube_search_allowed_accounts",
+        "youtube_clean_replacement_allowed_accounts",
+        "source_watermark_cleanup_accounts",
         mode="before",
     )
     @classmethod
@@ -763,7 +1230,12 @@ class Settings(BaseSettings):
             )
         return value
 
-    @field_validator("approved_source_accounts")
+    @field_validator(
+        "approved_source_accounts",
+        "youtube_search_allowed_accounts",
+        "youtube_clean_replacement_allowed_accounts",
+        "source_watermark_cleanup_accounts",
+    )
     @classmethod
     def normalize_approved_source_accounts(
         cls,
@@ -774,6 +1246,101 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_live_runtime_safety(self) -> "Settings":
         """Reject mock/live combinations that can bypass the human gate."""
+
+        if (
+            self.youtube_apify_fallback_enabled
+            and self.scraper_provider != "apify"
+        ):
+            raise ValueError(
+                "YOUTUBE_APIFY_FALLBACK_ENABLED=true requires SCRAPER_PROVIDER=apify"
+            )
+
+        if (
+            self.youtube_search_fallback_enabled
+            and self.youtube_discovery_provider != "yt_dlp"
+        ):
+            raise ValueError(
+                "YOUTUBE_SEARCH_FALLBACK_ENABLED=true requires "
+                "YOUTUBE_DISCOVERY_PROVIDER=yt_dlp"
+            )
+
+        if (
+            self.youtube_clean_source_substitution_enabled
+            and self.youtube_discovery_provider != "yt_dlp"
+        ):
+            raise ValueError(
+                "YOUTUBE_CLEAN_SOURCE_SUBSTITUTION_ENABLED=true requires "
+                "YOUTUBE_DISCOVERY_PROVIDER=yt_dlp"
+            )
+
+        if (
+            self.youtube_clean_source_substitution_enabled
+            and not self.youtube_clean_replacement_allowed_accounts
+        ):
+            raise ValueError(
+                "YOUTUBE_CLEAN_REPLACEMENT_ALLOWED_ACCOUNTS cannot be empty when "
+                "clean-source substitution is enabled"
+            )
+
+        if (
+            self.youtube_same_moment_match_enabled
+            and not self.youtube_clean_source_substitution_enabled
+        ):
+            raise ValueError(
+                "YOUTUBE_SAME_MOMENT_MATCH_ENABLED=true requires "
+                "YOUTUBE_CLEAN_SOURCE_SUBSTITUTION_ENABLED=true"
+            )
+
+        if (
+            self.youtube_official_alternative_enabled
+            and not self.youtube_same_moment_match_enabled
+        ):
+            raise ValueError(
+                "YOUTUBE_OFFICIAL_ALTERNATIVE_ENABLED=true requires "
+                "YOUTUBE_SAME_MOMENT_MATCH_ENABLED=true"
+            )
+
+        same_moment_required_frames = max(
+            self.youtube_same_moment_min_aligned_frames,
+            math.ceil(
+                self.max_source_duration_seconds
+                * 2
+                * self.youtube_same_moment_min_source_coverage
+            ),
+        )
+        same_moment_available_frames = math.floor(
+            self.youtube_same_moment_max_scan_seconds * 2
+        )
+        if (
+            self.youtube_same_moment_match_enabled
+            and same_moment_required_frames > same_moment_available_frames
+        ):
+            raise ValueError(
+                "YOUTUBE_SAME_MOMENT_MAX_SCAN_SECONDS is too short for the "
+                "configured alignment and source-coverage requirements"
+            )
+
+        override_values = (
+            self.youtube_search_tournament_override,
+            self.youtube_search_tournament_override_year,
+            self.youtube_search_tournament_override_expires_at,
+        )
+        if any(value is not None for value in override_values) and not all(
+            value is not None for value in override_values
+        ):
+            raise ValueError(
+                "YOUTUBE_SEARCH_TOURNAMENT_OVERRIDE requires matching "
+                "OVERRIDE_YEAR and OVERRIDE_EXPIRES_AT values"
+            )
+        if self.youtube_search_tournament_override_expires_at is not None:
+            expires_at = self.youtube_search_tournament_override_expires_at
+            if expires_at.tzinfo is None:
+                raise ValueError(
+                    "YOUTUBE_SEARCH_TOURNAMENT_OVERRIDE_EXPIRES_AT must include "
+                    "a timezone"
+                )
+            if expires_at <= datetime.now(timezone.utc):
+                raise ValueError("YOUTUBE_SEARCH_TOURNAMENT_OVERRIDE has expired")
 
         if self.use_mock_telegram and not self.use_mock_publisher:
             raise ValueError(
@@ -812,6 +1379,43 @@ class Settings(BaseSettings):
         ):
             raise ValueError("unaudited TikTok clients may only publish with SELF_ONLY privacy")
 
+        has_commercial_declaration = (
+            self.tiktok_brand_organic_toggle or self.tiktok_brand_content_toggle
+        )
+        if self.tiktok_commercial_content_disclosure != has_commercial_declaration:
+            raise ValueError(
+                "TIKTOK_COMMERCIAL_CONTENT_DISCLOSURE must match the selected "
+                "brand declaration"
+            )
+        if (
+            self.tiktok_brand_content_toggle
+            and self.tiktok_privacy_level != TikTokPrivacyLevel.PUBLIC_TO_EVERYONE
+        ):
+            raise ValueError(
+                "TikTok branded content requires PUBLIC_TO_EVERYONE privacy"
+            )
+
+        if not self.use_mock_publisher and not self.publisher_allow_test_endpoints:
+            official_api_hosts = {
+                "youtube_upload_base_url": "www.googleapis.com",
+                "youtube_api_base_url": "www.googleapis.com",
+                "tiktok_api_base_url": "open.tiktokapis.com",
+            }
+            for field_name, official_host in official_api_hosts.items():
+                endpoint = getattr(self, field_name)
+                if endpoint.scheme != "https" or endpoint.host != official_host:
+                    raise ValueError(
+                        f"{field_name.upper()} must use the official HTTPS API host"
+                    )
+            if self.youtube_upload_host_suffixes != frozenset({"googleapis.com"}):
+                raise ValueError(
+                    "YOUTUBE_UPLOAD_HOST_SUFFIXES is pinned in live publishing mode"
+                )
+            if self.tiktok_upload_host_suffixes != frozenset({"tiktokapis.com"}):
+                raise ValueError(
+                    "TIKTOK_UPLOAD_HOST_SUFFIXES is pinned in live publishing mode"
+                )
+
         if not self.use_mock_publisher and not self.allow_public_posts:
             if self.youtube_privacy_status == "public":
                 raise ValueError(
@@ -836,6 +1440,71 @@ class Settings(BaseSettings):
                 "MAX_SOURCE_DURATION_SECONDS must be greater than "
                 "MIN_SOURCE_DURATION_SECONDS"
             )
+        if (
+            self.source_segment_max_duration_seconds
+            <= self.max_source_duration_seconds
+        ):
+            raise ValueError(
+                "SOURCE_SEGMENT_MAX_DURATION_SECONDS must be greater than "
+                "MAX_SOURCE_DURATION_SECONDS"
+            )
+        if (
+            self.source_segment_scan_stride_seconds
+            > self.source_segment_target_duration_seconds
+        ):
+            raise ValueError(
+                "SOURCE_SEGMENT_SCAN_STRIDE_SECONDS cannot exceed "
+                "SOURCE_SEGMENT_TARGET_DURATION_SECONDS"
+            )
+        if self.source_segment_mining_enabled and not self.source_analysis_enabled:
+            raise ValueError(
+                "SOURCE_SEGMENT_MINING_ENABLED=true requires "
+                "SOURCE_ANALYSIS_ENABLED=true"
+            )
+        if self.source_preview_enabled and not self.source_segment_mining_enabled:
+            raise ValueError(
+                "SOURCE_PREVIEW_ENABLED=true requires "
+                "SOURCE_SEGMENT_MINING_ENABLED=true"
+            )
+        if (
+            self.source_preview_enabled
+            and self.source_preview_max_bytes > self.publisher_max_video_bytes
+        ):
+            raise ValueError(
+                "SOURCE_PREVIEW_MAX_BYTES cannot exceed "
+                "PUBLISHER_MAX_VIDEO_BYTES"
+            )
+        if (
+            self.source_preview_enabled
+            and self.source_vision_enabled
+            and self.source_vision_candidate_limit < 2
+        ):
+            raise ValueError(
+                "SOURCE_PREVIEW_ENABLED=true with local vision requires a "
+                "SOURCE_VISION_CANDIDATE_LIMIT of at least 2"
+            )
+        if (
+            self.source_preview_cache_dir.expanduser().resolve()
+            == self.source_cache_dir.expanduser().resolve()
+        ):
+            raise ValueError(
+                "SOURCE_PREVIEW_CACHE_DIR must differ from SOURCE_CACHE_DIR"
+            )
+        if self.source_segment_candidate_limit > self.source_analysis_candidate_limit:
+            raise ValueError(
+                "SOURCE_SEGMENT_CANDIDATE_LIMIT cannot exceed "
+                "SOURCE_ANALYSIS_CANDIDATE_LIMIT"
+            )
+        if (
+            self.source_segment_mining_enabled
+            and self.source_vision_enabled
+            and self.source_vision_frame_count
+            < self.source_segment_visual_candidate_count * 4
+        ):
+            raise ValueError(
+                "SOURCE_VISION_FRAME_COUNT must provide at least four frames per "
+                "SOURCE_SEGMENT_VISUAL_CANDIDATE"
+            )
 
         if self.source_vision_required and not self.source_vision_enabled:
             raise ValueError(
@@ -849,6 +1518,11 @@ class Settings(BaseSettings):
         if self.source_analysis_accepted_limit > self.source_analysis_candidate_limit:
             raise ValueError(
                 "SOURCE_ANALYSIS_ACCEPTED_LIMIT cannot exceed SOURCE_ANALYSIS_CANDIDATE_LIMIT"
+            )
+        if self.source_vision_candidate_limit > self.source_analysis_candidate_limit:
+            raise ValueError(
+                "SOURCE_VISION_CANDIDATE_LIMIT cannot exceed "
+                "SOURCE_ANALYSIS_CANDIDATE_LIMIT"
             )
 
         return self

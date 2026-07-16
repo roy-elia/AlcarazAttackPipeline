@@ -64,6 +64,25 @@ def test_commit_cannot_expand_past_ceiling(tmp_path) -> None:
     assert budget.reservation(reservation.reservation_id).state == "reserved"
 
 
+def test_committed_overreservation_correction_can_only_decrease(tmp_path) -> None:
+    budget = RunBudget(tmp_path / "budget.sqlite", _ceilings())
+    reservation = budget.reserve(scraper_runs=1, renders=1)
+    budget.commit(reservation.reservation_id)
+
+    corrected = budget.correct_committed_overreservation(
+        reservation.reservation_id,
+        BudgetAmounts(scraper_runs=1, renders=0),
+    )
+
+    assert corrected.amounts == BudgetAmounts(scraper_runs=1, renders=0)
+    assert budget.usage().available.renders == 3
+    with pytest.raises(ValueError, match="cannot increase"):
+        budget.correct_committed_overreservation(
+            reservation.reservation_id,
+            BudgetAmounts(scraper_runs=1, renders=1),
+        )
+
+
 def test_lowered_ceiling_fails_closed_for_existing_usage(tmp_path) -> None:
     path = tmp_path / "budget.sqlite"
     original = RunBudget(path, _ceilings(renders=2))
@@ -133,7 +152,11 @@ def test_scheduler_builds_fixed_command_and_sanitized_environment() -> None:
             "PATH": os.defpath,
             "HOME": "/tmp/home",
             "OPENAI_API_KEY": "test-only",
+            "FFMPEG_BIN": "/opt/media/ffmpeg",
+            "YOUTUBE_CLIENT_SECRET": "oauth-test-only",
+            "RUN_BUDGET_PARENT_RESERVED": "1",
             "PYTHONPATH": "/tmp/injected",
+            "PYTHONHOME": "/tmp/injected-home",
             "LD_PRELOAD": "/tmp/injected.so",
             "UNRELATED_SECRET": "drop-me",
         }
@@ -146,8 +169,12 @@ def test_scheduler_builds_fixed_command_and_sanitized_environment() -> None:
         "example_creator_a",
     ]
     assert environment["OPENAI_API_KEY"] == "test-only"
+    assert environment["FFMPEG_BIN"] == "/opt/media/ffmpeg"
+    assert environment["YOUTUBE_CLIENT_SECRET"] == "oauth-test-only"
     assert environment["LANGGRAPH_STRICT_MSGPACK"] == "true"
+    assert "RUN_BUDGET_PARENT_RESERVED" not in environment
     assert "PYTHONPATH" not in environment
+    assert "PYTHONHOME" not in environment
     assert "LD_PRELOAD" not in environment
     assert "UNRELATED_SECRET" not in environment
 
@@ -169,6 +196,15 @@ def test_scheduler_single_instance_lock_is_non_blocking(tmp_path) -> None:
 
     with scheduler.single_instance_lock(lock_path):
         assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+
+
+def test_scheduler_lock_does_not_chmod_existing_parent(tmp_path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+
+    with scheduler.single_instance_lock(shared / "scheduler.lock"):
+        assert stat.S_IMODE(shared.stat().st_mode) == 0o755
 
 
 def test_scheduler_dry_run_does_not_reserve_or_start_process(
@@ -196,7 +232,7 @@ def test_scheduler_dry_run_does_not_reserve_or_start_process(
     assert budget.usage().allocated == BudgetAmounts()
 
 
-def test_scheduler_launches_without_shell_and_commits_started_attempt(
+def test_scheduler_launches_without_shell_and_leaves_accounting_to_child(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     budget = RunBudget(tmp_path / "budget.sqlite", _ceilings())
@@ -232,7 +268,8 @@ def test_scheduler_launches_without_shell_and_commits_started_attempt(
     assert invocation["shell"] is False
     assert invocation["start_new_session"] is True
     assert invocation["command"] == scheduler.pipeline_command(config.pipeline_args)
-    assert budget.usage().committed == config.reservation
+    assert "RUN_BUDGET_PARENT_RESERVED" not in invocation["env"]
+    assert budget.usage().allocated == BudgetAmounts()
 
 
 def test_subprocess_timeout_triggers_process_group_cleanup(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -11,6 +10,12 @@ from typing import Any, Iterator
 
 from config import Settings, get_settings
 from models import Platform
+from services.checkpoint_security import (
+    dedicated_storage_path,
+    ensure_dedicated_storage_directory,
+    migrate_legacy_sqlite,
+    secure_private_file,
+)
 
 
 class PublishLedger:
@@ -31,9 +36,8 @@ class PublishLedger:
         # never poison the live source/content dedup gate (and vice versa).
         if self.settings.use_mock_publisher:
             raw_path = raw_path.with_name(f"{raw_path.stem}.mock{raw_path.suffix}")
-        if raw_path.is_symlink() or raw_path.parent.is_symlink():
-            raise ValueError("publish ledger path must not use a symlink")
-        self.path = raw_path.resolve()
+        self.requested_path = raw_path
+        self.path = dedicated_storage_path(raw_path, "ledgers")
         self._prepare_database()
 
     def record_for(
@@ -256,22 +260,13 @@ class PublishLedger:
             connection.commit()
 
     def _prepare_database(self) -> None:
-        if self.path.exists() and self.path.is_symlink():
-            raise ValueError("publish ledger cannot be a symlink")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.parent.is_symlink():
-            raise ValueError("publish ledger parent must not be a symlink")
-        if hasattr(os, "getuid") and self.path.parent.stat().st_uid != os.getuid():
-            raise PermissionError("publish ledger parent must be owned by the current user")
-        self.path.parent.chmod(0o700)
-        flags = os.O_RDWR | os.O_CREAT
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(self.path, flags, 0o600)
-        os.close(fd)
-        if hasattr(os, "getuid") and self.path.stat().st_uid != os.getuid():
-            raise PermissionError("publish ledger must be owned by the current user")
-        os.chmod(self.path, 0o600)
+        ensure_dedicated_storage_directory(self.requested_path.parent, "ledgers")
+        migrate_legacy_sqlite(
+            self.requested_path,
+            self.path,
+            category="ledgers",
+        )
+        secure_private_file(self.path, category="ledgers")
         with self._connection() as connection:
             connection.execute(
                 """
@@ -303,6 +298,7 @@ class PublishLedger:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        self._tighten_sidecar_permissions()
         connection = sqlite3.connect(
             self.path,
             timeout=30,
@@ -319,11 +315,9 @@ class PublishLedger:
             self._tighten_sidecar_permissions()
 
     def _tighten_sidecar_permissions(self) -> None:
-        os.chmod(self.path, 0o600)
+        secure_private_file(self.path, category="ledgers")
         for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{self.path}{suffix}")
-            if sidecar.exists():
-                os.chmod(sidecar, 0o600)
+            secure_private_file(Path(f"{self.path}{suffix}"), category="ledgers")
 
     @staticmethod
     def _record(row: sqlite3.Row | None) -> dict[str, Any] | None:

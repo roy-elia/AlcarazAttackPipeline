@@ -7,7 +7,7 @@ import os
 import pytest
 
 from config import Settings
-from services.publisher import validate_local_video_source
+from services.publisher import TikTokPublisher, validate_local_video_source
 
 
 def _settings(tmp_path, max_bytes: int = 500 * 1024 * 1024) -> Settings:
@@ -74,3 +74,36 @@ def test_rejects_non_mp4_suffix(tmp_path) -> None:
     other = _write_mp4(tmp_path / "render.mov")
     with pytest.raises(ValueError):
         validate_local_video_source(str(other), _settings(tmp_path))
+
+
+def test_live_settings_reject_nonofficial_credential_api_host(tmp_path) -> None:
+    with pytest.raises(ValueError, match="official HTTPS API host"):
+        Settings(
+            mock_mode=False,
+            mock_telegram=False,
+            telegram_allowed_user_ids={1},
+            source_rights_confirmed=True,
+            approved_source_accounts={"example_creator_e"},
+            tiktok_api_base_url="https://publisher-proxy.example/v2",
+            render_output_dir=tmp_path,
+            _env_file=None,
+        )
+
+
+def test_runtime_pin_rejects_tampered_credential_api_host(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=False,
+        mock_telegram=False,
+        telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts={"example_creator_e"},
+        render_output_dir=tmp_path,
+        _env_file=None,
+    ).model_copy(
+        update={"tiktok_api_base_url": "https://publisher-proxy.example/v2"}
+    )
+    publisher = object.__new__(TikTokPublisher)
+    publisher.settings = settings
+
+    with pytest.raises(ValueError, match="official HTTPS API host"):
+        publisher._tiktok_url("/v2/post/publish/status/fetch/")

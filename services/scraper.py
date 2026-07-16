@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
+import sys
 import time
-from datetime import datetime, timezone
+import unicodedata
+from datetime import date, datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
@@ -16,9 +19,139 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from config import Settings, get_settings
 from models import Platform, SourceVideoAsset
 from services.scrape_cache import ScrapeResultCache
+from services.subprocess_security import (
+    communicate_with_cleanup,
+    resolve_executable,
+    spawn_process,
+)
+from services.tennis_calendar import TournamentContext, resolve_tournament_context
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+YOUTUBE_HANDLE_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+YOUTUBE_VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
+YOUTUBE_SEARCH_QUERY_PATTERN = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9 &'.,+\-]{2,119}$"
+)
+YOUTUBE_DISCOVERY_CACHE_VERSION = "yt-dlp-youtube-v4"
+YOUTUBE_DISCOVERY_OUTPUT_TEMPLATE = (
+    "%(.{id,title,duration,view_count,like_count,comment_count,timestamp,"
+    "upload_date,width,height,uploader_id,uploader,channel,channel_id})j"
+)
+MAX_YOUTUBE_DISCOVERY_OUTPUT_BYTES = 512 * 1024
+YOUTUBE_REPLACEMENT_CACHE_VERSION = "yt-dlp-clean-replacement-v4-official-query"
+TENNIS_PLAYER_TERMS = frozenset(
+    {
+        "alcaraz",
+        "djokovic",
+        "draper",
+        "federer",
+        "fonseca",
+        "fritz",
+        "medvedev",
+        "murray",
+        "nadal",
+        "rune",
+        "ruud",
+        "shelton",
+        "sinner",
+        "tsitsipas",
+        "zverev",
+    }
+)
+TENNIS_ACTION_TERMS = frozenset(
+    {
+        "ace",
+        "backhand",
+        "breakpoint",
+        "championship",
+        "defence",
+        "defense",
+        "final",
+        "forehand",
+        "lob",
+        "matchpoint",
+        "passing",
+        "point",
+        "rally",
+        "reaction",
+        "return",
+        "serve",
+        "semifinal",
+        "slide",
+        "sliding",
+        "tiebreak",
+        "tweener",
+        "volley",
+        "winner",
+    }
+)
+TENNIS_EVENT_TERMS = frozenset(
+    {
+        "australianopen",
+        "indianwells",
+        "madridopen",
+        "miamiopen",
+        "montecarlo",
+        "rolandgarros",
+        "romeopen",
+        "usopen",
+        "wimbledon",
+    }
+)
+TENNIS_EVENT_ALIASES = {
+    "australianopen": ("australian open",),
+    "canadianopen": (
+        "canadian open",
+        "national bank open",
+        "rogers cup",
+        "toronto",
+        "montreal",
+    ),
+    "indianwells": ("indian wells",),
+    "madridopen": ("madrid open",),
+    "miamiopen": ("miami open",),
+    "montecarlo": ("monte carlo",),
+    "rolandgarros": ("roland garros", "french open"),
+    "romeopen": ("rome open", "italian open"),
+    "usopen": ("us open",),
+    "wimbledon": ("wimbledon",),
+}
+REPLACEMENT_MATCH_STOP_WORDS = frozenset(
+    {
+        "about",
+        "after",
+        "again",
+        "amazing",
+        "aura",
+        "aurafarming",
+        "best",
+        "bro",
+        "clip",
+        "edit",
+        "edits",
+        "from",
+        "great",
+        "highlight",
+        "highlights",
+        "insane",
+        "moment",
+        "moments",
+        "never",
+        "short",
+        "shorts",
+        "tennis",
+        "that",
+        "this",
+        "unbelievable",
+        "video",
+        "viral",
+        "watch",
+        "what",
+        "when",
+        "with",
+    }
+)
 
 
 def _is_retryable_exception(exc: BaseException) -> bool:
@@ -41,7 +174,7 @@ def _raise_for_retryable_status(response: httpx.Response) -> None:
 
 
 class ScraperService:
-    """Fetch recent un-watermarked videos from the configured scraping provider."""
+    """Fetch and normalize source candidates from configured providers."""
 
     def __init__(
         self,
@@ -76,6 +209,9 @@ class ScraperService:
             await asyncio.sleep(1)
             return [self._mock_source(account=account, platform=platform)]
 
+        if self.settings.uses_local_youtube_discovery(platform):
+            return await self._fetch_local_youtube_with_optional_fallback(account)
+
         if self.settings.scraper_provider == "apify":
             actor_id = (
                 self.settings.apify_tiktok_actor_id
@@ -105,13 +241,31 @@ class ScraperService:
                 self._cache.store(**cache_args, videos=videos)
                 return videos
 
-        response = await self._request_recent_videos(account=account, platform=platform)
-        payload = response.json()
-        return self._parse_recent_videos_payload(
-            payload=payload,
-            account=account,
-            platform=platform,
-        )
+        cache_args = {
+            "account": account,
+            "platform": platform,
+            "actor_id": (
+                "generic:"
+                f"{str(self.settings.scraper_base_url).rstrip('/')}"
+                f"/{self.settings.scraper_recent_videos_path.lstrip('/')}"
+            ),
+        }
+        async with self._cache.lock(**cache_args):
+            cached = self._cache.load(**cache_args)
+            if cached is not None:
+                return cached
+            response = await self._request_recent_videos(
+                account=account,
+                platform=platform,
+            )
+            payload = response.json()
+            videos = self._parse_recent_videos_payload(
+                payload=payload,
+                account=account,
+                platform=platform,
+            )
+            self._cache.store(**cache_args, videos=videos)
+            return videos
 
     async def fetch_recent_profiles(
         self,
@@ -133,6 +287,8 @@ class ScraperService:
                 self._mock_source(account=account, platform=platform)
                 for account in normalized_accounts
             ]
+        if self.settings.uses_local_youtube_discovery(platform):
+            return await self._fetch_local_youtube_profiles(normalized_accounts)
         if self.settings.scraper_provider != "apify":
             semaphore = asyncio.Semaphore(self.settings.scraper_max_concurrency)
 
@@ -183,6 +339,764 @@ class ScraperService:
             )
             self._cache.store(**cache_args, videos=videos)
             return videos
+
+    async def _fetch_local_youtube_with_optional_fallback(
+        self,
+        account: str,
+    ) -> list[SourceVideoAsset]:
+        """Use private local metadata cache, then yt-dlp, then explicit Apify fallback."""
+
+        videos = await self._fetch_local_youtube_cached(account)
+        if videos or not self.settings.youtube_apify_fallback_enabled:
+            return videos
+        return await self._fetch_apify_youtube_profiles_cached([account])
+
+    async def _fetch_local_youtube_profiles(
+        self,
+        accounts: list[str],
+    ) -> list[SourceVideoAsset]:
+        """Discover several YouTube profiles locally with bounded concurrency."""
+
+        semaphore = asyncio.Semaphore(
+            self.settings.youtube_local_discovery_concurrency
+        )
+
+        async def fetch_one(account: str) -> list[SourceVideoAsset]:
+            async with semaphore:
+                return await self._fetch_local_youtube_cached(account)
+
+        results = await asyncio.gather(
+            *(fetch_one(account) for account in accounts),
+            return_exceptions=True,
+        )
+        videos: list[SourceVideoAsset] = []
+        missing_accounts: list[str] = []
+        failed_accounts: list[str] = []
+        for account, result in zip(accounts, results):
+            if isinstance(result, list) and result:
+                videos.extend(result)
+            elif isinstance(result, list):
+                missing_accounts.append(account)
+            else:
+                failed_accounts.append(account)
+
+        if failed_accounts and not videos:
+            raise RuntimeError("local YouTube profile discovery failed")
+
+        if missing_accounts and self.settings.youtube_apify_fallback_enabled:
+            videos.extend(
+                await self._fetch_apify_youtube_profiles_cached(missing_accounts)
+            )
+        return videos
+
+    async def _fetch_local_youtube_cached(
+        self,
+        account: str,
+    ) -> list[SourceVideoAsset]:
+        """Load one YouTube profile from cache or perform free local discovery."""
+
+        normalized_account = self._normalize_youtube_handle(account)
+        cache_args = {
+            "account": normalized_account,
+            "platform": Platform.YOUTUBE_SHORTS,
+            "actor_id": (
+                f"{YOUTUBE_DISCOVERY_CACHE_VERSION}:"
+                f"{self.settings.youtube_local_max_items}"
+            ),
+        }
+        async with self._cache.lock(**cache_args):
+            cached = self._cache.load(**cache_args)
+            if cached is not None:
+                return cached
+            payload = await self._request_ytdlp_youtube_videos(normalized_account)
+            videos = self._parse_recent_videos_payload(
+                payload=payload,
+                account=normalized_account,
+                platform=Platform.YOUTUBE_SHORTS,
+                limit=self.settings.youtube_local_max_items,
+            )
+            self._cache.store(**cache_args, videos=videos)
+            return videos
+
+    async def search_youtube_fallback_videos(
+        self,
+        *,
+        as_of: datetime | None = None,
+        tournament_context: TournamentContext | None = None,
+    ) -> list[SourceVideoAsset]:
+        """Run bounded, credential-free YouTube search for review candidates."""
+
+        if not self.settings.youtube_search_fallback_enabled:
+            return []
+        if self.settings.youtube_discovery_provider != "yt_dlp":
+            raise ValueError("local YouTube fallback search requires yt-dlp discovery")
+        if self.settings.use_mock_scraper:
+            await asyncio.sleep(1)
+            return [
+                self._mock_source(
+                    account="youtube_search",
+                    platform=Platform.YOUTUBE_SHORTS,
+                )
+            ]
+
+        instant = as_of or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("YouTube fallback timestamp must include a timezone")
+        if tournament_context is None:
+            tournament_context = self.youtube_search_tournament_context(as_of=instant)
+        query_list: list[str] = []
+        seen_queries: set[str] = set()
+        for query in self.settings.youtube_search_queries:
+            effective_query = self._effective_youtube_search_query(
+                query,
+                on_date=instant.date(),
+                tournament_context=tournament_context,
+            )
+            canonical_query = effective_query.casefold()
+            if canonical_query in seen_queries:
+                continue
+            seen_queries.add(canonical_query)
+            query_list.append(effective_query)
+        queries = tuple(query_list)
+        cache_identity = "search:" + "|".join(queries)
+        context_fingerprint = (
+            tournament_context.cache_fingerprint
+            if tournament_context is not None
+            else "no-context"
+        )
+        cache_args = {
+            "account": cache_identity,
+            "platform": Platform.YOUTUBE_SHORTS,
+            "actor_id": (
+                f"{YOUTUBE_DISCOVERY_CACHE_VERSION}:search:"
+                f"{self.settings.youtube_search_max_results_per_query}:"
+                f"{self.settings.youtube_search_max_total_results}:"
+                f"{context_fingerprint}:"
+                + ",".join(sorted(self.settings.youtube_search_allowed_accounts))
+            ),
+        }
+        async with self._cache.lock(**cache_args):
+            cached = self._cache.load(**cache_args)
+            if cached is not None:
+                return cached
+
+            semaphore = asyncio.Semaphore(
+                self.settings.youtube_local_discovery_concurrency
+            )
+
+            async def search_one(query: str) -> dict[str, Any]:
+                async with semaphore:
+                    return await self._request_ytdlp_youtube_search(query)
+
+            results = await asyncio.gather(
+                *(search_one(query) for query in queries),
+                return_exceptions=True,
+            )
+            successful_payloads = [
+                payload for payload in results if isinstance(payload, dict)
+            ]
+            if not successful_payloads:
+                raise RuntimeError("every local YouTube fallback query failed")
+            videos: list[SourceVideoAsset] = []
+            seen_source_ids: set[str] = set()
+            for payload in successful_payloads:
+                parsed = self._parse_recent_videos_payload(
+                    payload=payload,
+                    account="youtube_search",
+                    platform=Platform.YOUTUBE_SHORTS,
+                    limit=self.settings.youtube_search_max_results_per_query,
+                )
+                for video in parsed:
+                    if video.origin_account == "youtube_search":
+                        continue
+                    source_key = video.source_id or str(video.video_url)
+                    normalized_key = source_key.casefold()
+                    if normalized_key in seen_source_ids:
+                        continue
+                    if not self._youtube_search_account_is_allowed(
+                        video.origin_account
+                    ):
+                        continue
+                    seen_source_ids.add(normalized_key)
+                    videos.append(video)
+                    if (
+                        len(videos)
+                        >= self.settings.youtube_search_max_total_results
+                    ):
+                        break
+                if len(videos) >= self.settings.youtube_search_max_total_results:
+                    break
+
+            if videos:
+                self._cache.store(**cache_args, videos=videos)
+            return videos
+
+    async def search_clean_youtube_replacements(
+        self,
+        source: SourceVideoAsset,
+        *,
+        as_of: datetime | None = None,
+    ) -> list[SourceVideoAsset]:
+        """Find a bounded metadata-matched copy on reviewed official channels."""
+
+        if not self.settings.youtube_clean_source_substitution_enabled:
+            return []
+        if source.platform != Platform.YOUTUBE_SHORTS:
+            return []
+        if self.settings.youtube_discovery_provider != "yt_dlp":
+            raise ValueError("clean-source substitution requires yt-dlp discovery")
+        if self.settings.use_mock_scraper:
+            return []
+
+        instant = as_of or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("clean-source search timestamp must include a timezone")
+        primary_query = self._clean_youtube_replacement_query(source, as_of=instant)
+        queries = [primary_query]
+        if self.settings.youtube_same_moment_match_enabled:
+            official_query = self._clean_youtube_official_replacement_query(
+                source,
+                as_of=instant,
+            )
+            if official_query != primary_query:
+                queries.append(official_query)
+        source_identity = source.source_id or str(source.video_url)
+        cache_args = {
+            "account": f"clean-replacement:{source_identity}",
+            "platform": Platform.YOUTUBE_SHORTS,
+            "actor_id": (
+                f"{YOUTUBE_REPLACEMENT_CACHE_VERSION}:"
+                f"{self.settings.youtube_search_max_results_per_query}:"
+                + ",".join(
+                    sorted(self.settings.youtube_clean_replacement_allowed_accounts)
+                )
+                + ":" + "|".join(queries)
+            ),
+        }
+        async with self._cache.lock(**cache_args):
+            cached = self._cache.load(**cache_args)
+            if cached is not None:
+                return cached
+
+            allowed_accounts = (
+                self.settings.youtube_clean_replacement_allowed_accounts
+            )
+            source_account = source.origin_account.casefold().lstrip("@")
+            ranked: list[tuple[float, SourceVideoAsset]] = []
+            seen_source_ids: set[str] = set()
+            for query in queries:
+                payload = await self._request_ytdlp_youtube_search(query)
+                parsed = self._parse_recent_videos_payload(
+                    payload=payload,
+                    account="youtube_clean_replacement",
+                    platform=Platform.YOUTUBE_SHORTS,
+                    limit=self.settings.youtube_search_max_results_per_query,
+                )
+                for candidate in parsed:
+                    candidate_account = candidate.origin_account.casefold().lstrip("@")
+                    candidate_identity = candidate.source_id or str(candidate.video_url)
+                    normalized_identity = candidate_identity.casefold()
+                    if (
+                        candidate.origin_account == "youtube_clean_replacement"
+                        or candidate_account == source_account
+                        or candidate_account not in allowed_accounts
+                        or normalized_identity == source_identity.casefold()
+                        or normalized_identity in seen_source_ids
+                    ):
+                        continue
+                    similarity = self._replacement_metadata_similarity(
+                        source,
+                        candidate,
+                    )
+                    if similarity <= 0:
+                        continue
+                    seen_source_ids.add(normalized_identity)
+                    ranked.append((similarity, candidate))
+
+            ranked.sort(
+                key=lambda item: (item[0], item[1].engagement_score),
+                reverse=True,
+            )
+            videos = [candidate for _score, candidate in ranked]
+            if videos:
+                self._cache.store(**cache_args, videos=videos)
+            return videos
+
+    async def _fetch_apify_youtube_profiles_cached(
+        self,
+        accounts: list[str],
+    ) -> list[SourceVideoAsset]:
+        """Run at most one cached, charge-capped Apify fallback for missing profiles."""
+
+        actor_id = self.settings.apify_youtube_shorts_actor_id
+        cache_identity = (
+            accounts[0]
+            if len(accounts) == 1
+            else "profiles:" + "|".join(sorted(accounts))
+        )
+        cache_args = {
+            "account": cache_identity,
+            "platform": Platform.YOUTUBE_SHORTS,
+            "actor_id": actor_id,
+        }
+        async with self._cache.lock(**cache_args):
+            cached = self._cache.load(**cache_args)
+            if cached is not None:
+                return cached
+            payload = await self._run_apify_actor(
+                actor_id=actor_id,
+                actor_input=self._apify_youtube_shorts_channels_input(accounts),
+            )
+            videos = self._parse_recent_videos_payload(
+                payload=payload,
+                account=accounts[0],
+                platform=Platform.YOUTUBE_SHORTS,
+            )
+            self._cache.store(**cache_args, videos=videos)
+            return videos
+
+    async def _request_ytdlp_youtube_videos(
+        self,
+        account: str,
+    ) -> dict[str, Any]:
+        """Extract bounded YouTube Shorts metadata with a credential-free subprocess."""
+
+        command = self._ytdlp_youtube_discovery_command(account)
+        process = await spawn_process(command, runtime="python")
+        stdout, _stderr = await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.youtube_local_discovery_timeout_seconds,
+            timeout_message="local YouTube discovery timed out",
+        )
+        if process.returncode != 0:
+            raise RuntimeError("local YouTube discovery failed")
+        if len(stdout) > MAX_YOUTUBE_DISCOVERY_OUTPUT_BYTES:
+            raise ValueError("local YouTube discovery output exceeded its safety limit")
+        return {
+            "items": self._parse_ytdlp_youtube_output(
+                stdout,
+                limit=self.settings.youtube_local_max_items,
+            )
+        }
+
+    async def _request_ytdlp_youtube_search(
+        self,
+        query: str,
+    ) -> dict[str, Any]:
+        """Extract a bounded metadata-only YouTube search result set."""
+
+        command = self._ytdlp_youtube_search_command(query)
+        process = await spawn_process(command, runtime="python")
+        stdout, _stderr = await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.youtube_local_discovery_timeout_seconds,
+            timeout_message="local YouTube fallback search timed out",
+        )
+        if process.returncode != 0:
+            raise RuntimeError("local YouTube fallback search failed")
+        if len(stdout) > MAX_YOUTUBE_DISCOVERY_OUTPUT_BYTES:
+            raise ValueError("local YouTube search output exceeded its safety limit")
+        return {
+            "items": self._parse_ytdlp_youtube_output(
+                stdout,
+                limit=self.settings.youtube_search_max_results_per_query,
+            )
+        }
+
+    def _ytdlp_youtube_discovery_command(self, account: str) -> list[str]:
+        """Build a shell-free yt-dlp command that emits only selected metadata."""
+
+        handle = self._normalize_youtube_handle(account)
+        channel_url = f"https://www.youtube.com/@{handle}/shorts"
+        socket_timeout = min(
+            30,
+            max(5, int(self.settings.youtube_local_discovery_timeout_seconds / 4)),
+        )
+        return [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--no-js-runtimes",
+            "--js-runtimes",
+            f"node:{resolve_executable(self.settings.remotion_node_bin)}",
+            "--ignore-errors",
+            "--skip-download",
+            "--no-warnings",
+            "--no-progress",
+            "--playlist-end",
+            str(self.settings.youtube_local_max_items),
+            "--socket-timeout",
+            str(socket_timeout),
+            "--retries",
+            "2",
+            "--extractor-retries",
+            "2",
+            "--print",
+            YOUTUBE_DISCOVERY_OUTPUT_TEMPLATE,
+            "--",
+            channel_url,
+        ]
+
+    def _ytdlp_youtube_search_command(self, query: str) -> list[str]:
+        """Build a shell-free, result-capped yt-dlp search command."""
+
+        normalized_query = self._normalize_youtube_search_query(query)
+        result_limit = self.settings.youtube_search_max_results_per_query
+        socket_timeout = min(
+            30,
+            max(5, int(self.settings.youtube_local_discovery_timeout_seconds / 4)),
+        )
+        return [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--no-js-runtimes",
+            "--js-runtimes",
+            f"node:{resolve_executable(self.settings.remotion_node_bin)}",
+            "--ignore-errors",
+            "--skip-download",
+            "--no-warnings",
+            "--no-progress",
+            "--playlist-end",
+            str(result_limit),
+            "--socket-timeout",
+            str(socket_timeout),
+            "--retries",
+            "2",
+            "--extractor-retries",
+            "2",
+            "--print",
+            YOUTUBE_DISCOVERY_OUTPUT_TEMPLATE,
+            "--",
+            f"ytsearch{result_limit}:{normalized_query}",
+        ]
+
+    @staticmethod
+    def _parse_ytdlp_youtube_output(
+        output: bytes,
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Normalize compact JSON-lines without retaining extractor URLs or formats."""
+
+        items: list[dict[str, Any]] = []
+        for raw_line in output.decode("utf-8", errors="strict").splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                entry = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            source_id = str(entry.get("id") or "").strip()
+            if not YOUTUBE_VIDEO_ID_PATTERN.fullmatch(source_id):
+                continue
+            items.append(
+                {
+                    "id": source_id,
+                    "url": f"https://www.youtube.com/shorts/{source_id}",
+                    "title": entry.get("title"),
+                    "duration": entry.get("duration"),
+                    "viewCount": entry.get("view_count"),
+                    "likeCount": entry.get("like_count"),
+                    "commentCount": entry.get("comment_count"),
+                    "timestamp": entry.get("timestamp") or entry.get("upload_date"),
+                    "width": entry.get("width"),
+                    "height": entry.get("height"),
+                    "origin_account": ScraperService._youtube_origin_account(entry),
+                }
+            )
+            if len(items) >= limit:
+                break
+        return items
+
+    @staticmethod
+    def _normalize_youtube_handle(account: str) -> str:
+        """Accept only plain YouTube handles before constructing the channel URL."""
+
+        handle = account.strip().lstrip("@")
+        if not YOUTUBE_HANDLE_PATTERN.fullmatch(handle):
+            raise ValueError("YouTube profile must be a plain ASCII channel handle")
+        return handle.casefold()
+
+    @staticmethod
+    def _normalize_youtube_search_query(query: str) -> str:
+        """Reject control characters, URLs, and extractor-like search values."""
+
+        normalized = " ".join(query.strip().split())
+        if YOUTUBE_SEARCH_QUERY_PATTERN.fullmatch(normalized) is None:
+            raise ValueError(
+                "YouTube fallback query must use 3-120 safe ASCII search characters"
+            )
+        return normalized
+
+    def _clean_youtube_replacement_query(
+        self,
+        source: SourceVideoAsset,
+        *,
+        as_of: datetime,
+    ) -> str:
+        """Build one safe query from the rejected source's public metadata."""
+
+        ordered_tokens = self._replacement_ordered_tokens(source.raw_transcript)
+        salient_tokens = []
+        for index, token in enumerate(ordered_tokens):
+            next_token = (
+                ordered_tokens[index + 1]
+                if index + 1 < len(ordered_tokens)
+                else ""
+            )
+            is_bounded_shot_count = bool(
+                token.isdigit()
+                and 2 <= len(token) <= 3
+                and next_token in {"shot", "shots", "stroke", "strokes"}
+            )
+            if (
+                token not in REPLACEMENT_MATCH_STOP_WORDS
+                and (len(token) >= 3 or is_bounded_shot_count)
+            ):
+                salient_tokens.append(token)
+        query_tokens = list(dict.fromkeys(salient_tokens))[:12]
+        if not query_tokens:
+            query_tokens = ["tennis", "rally", "point"]
+        elif not set(query_tokens).intersection(
+            TENNIS_PLAYER_TERMS | TENNIS_ACTION_TERMS
+        ):
+            query_tokens.extend(("tennis", "point"))
+        elif "tennis" not in query_tokens:
+            query_tokens.append("tennis")
+
+        query = " ".join(query_tokens)
+        if len(query) > 120:
+            query = query[:120].rstrip(" &'.,+-")
+        return self._normalize_youtube_search_query(query)
+
+    def _clean_youtube_official_replacement_query(
+        self,
+        source: SourceVideoAsset,
+        *,
+        as_of: datetime,
+    ) -> str:
+        """Build one bounded query biased toward reviewed broadcast channels."""
+
+        ordered_tokens = self._replacement_ordered_tokens(source.raw_transcript)
+        players = [token for token in ordered_tokens if token in TENNIS_PLAYER_TERMS]
+        events = self._replacement_event_terms(source.raw_transcript)
+        event_query_tokens = {
+            "australianopen": ("australian", "open"),
+            "canadianopen": ("toronto",),
+            "indianwells": ("indian", "wells"),
+            "madridopen": ("madrid", "open"),
+            "miamiopen": ("miami", "open"),
+            "montecarlo": ("monte", "carlo"),
+            "rolandgarros": ("roland", "garros"),
+            "romeopen": ("rome", "open"),
+            "usopen": ("us", "open"),
+            "wimbledon": ("wimbledon",),
+        }
+        event_tokens = next(
+            (
+                event_query_tokens[event]
+                for event in event_query_tokens
+                if event in events
+            ),
+            (),
+        )
+        distinctive_tokens: list[str] = []
+        for index, token in enumerate(ordered_tokens[:-1]):
+            if (
+                token.isdigit()
+                and 2 <= len(token) <= 3
+                and ordered_tokens[index + 1] in {"shot", "shots", "stroke", "strokes"}
+            ):
+                distinctive_tokens.extend((token, ordered_tokens[index + 1]))
+                if "rally" in ordered_tokens:
+                    distinctive_tokens.append("rally")
+                break
+        if players or event_tokens:
+            query_tokens = list(
+                dict.fromkeys(
+                    (
+                        *players[:2],
+                        *event_tokens,
+                        *distinctive_tokens,
+                        "tennis",
+                        "match",
+                        "highlights",
+                    )
+                )
+            )
+        else:
+            primary_tokens = self._clean_youtube_replacement_query(
+                source,
+                as_of=as_of,
+            ).split()
+            query_tokens = list(
+                dict.fromkeys(("tennis", "tv", *primary_tokens, "highlights"))
+            )
+        query = " ".join(query_tokens)
+        if len(query) > 120:
+            query = query[:120].rstrip(" &'.,+-")
+        return self._normalize_youtube_search_query(query)
+
+    @classmethod
+    def _replacement_metadata_similarity(
+        cls,
+        source: SourceVideoAsset,
+        candidate: SourceVideoAsset,
+    ) -> float:
+        """Return a conservative metadata match score, or zero when unrelated."""
+
+        source_tokens = cls._replacement_match_tokens(source.raw_transcript)
+        candidate_tokens = cls._replacement_match_tokens(candidate.raw_transcript)
+        if not source_tokens or not candidate_tokens:
+            return 0.0
+
+        source_players = source_tokens & TENNIS_PLAYER_TERMS
+        candidate_players = candidate_tokens & TENNIS_PLAYER_TERMS
+        if source_players and not source_players.intersection(candidate_players):
+            return 0.0
+        source_events = cls._replacement_event_terms(source.raw_transcript)
+        candidate_events = cls._replacement_event_terms(candidate.raw_transcript)
+        if (
+            source_events
+            and candidate_events
+            and not source_events.intersection(candidate_events)
+        ):
+            return 0.0
+        source_actions = source_tokens & TENNIS_ACTION_TERMS
+        candidate_actions = candidate_tokens & TENNIS_ACTION_TERMS
+        if (
+            source_actions
+            and candidate_actions
+            and not source_actions.intersection(candidate_actions)
+        ):
+            return 0.0
+
+        overlap = source_tokens.intersection(candidate_tokens)
+        required_overlap = 1 if min(len(source_tokens), len(candidate_tokens)) == 1 else 2
+        if len(overlap) < required_overlap:
+            return 0.0
+        denominator = max(2, min(len(source_tokens), len(candidate_tokens), 8))
+        score = len(overlap) / denominator
+        return score if score >= 0.25 else 0.0
+
+    @classmethod
+    def _replacement_event_terms(cls, value: str) -> set[str]:
+        """Return canonical tournament names from safe normalized metadata."""
+
+        normalized = " ".join(cls._replacement_ordered_tokens(value))
+        padded = f" {normalized} "
+        events = {
+            event
+            for event, aliases in TENNIS_EVENT_ALIASES.items()
+            if any(f" {alias} " in padded for alias in aliases)
+        }
+        tokens = set(normalized.split())
+        events.update(tokens & TENNIS_EVENT_TERMS)
+        return events
+
+    @classmethod
+    def _replacement_match_tokens(cls, value: str) -> set[str]:
+        return {
+            token
+            for token in cls._replacement_ordered_tokens(value)
+            if len(token) >= 3 and token not in REPLACEMENT_MATCH_STOP_WORDS
+        }
+
+    @staticmethod
+    def _replacement_ordered_tokens(value: str) -> list[str]:
+        ascii_value = unicodedata.normalize("NFKD", value).encode(
+            "ascii", errors="ignore"
+        ).decode("ascii")
+        compact = re.sub(r"[^A-Za-z0-9]+", " ", ascii_value).casefold()
+        return compact.split()
+
+    def youtube_search_tournament_context(
+        self,
+        *,
+        as_of: date | datetime | None = None,
+        on_date: date | None = None,
+    ) -> TournamentContext | None:
+        """Resolve the local tournament hint used by fallback discovery."""
+
+        if as_of is not None and on_date is not None:
+            raise ValueError("provide only one tournament context timestamp")
+        return resolve_tournament_context(
+            as_of or on_date or datetime.now(timezone.utc),
+            enabled=self.settings.youtube_search_tournament_context_enabled,
+            override=self.settings.youtube_search_tournament_override,
+            override_year=self.settings.youtube_search_tournament_override_year,
+            override_expires_at=(
+                self.settings.youtube_search_tournament_override_expires_at
+            ),
+            grace_days=self.settings.youtube_search_tournament_grace_days,
+        )
+
+    def _effective_youtube_search_query(
+        self,
+        query: str,
+        *,
+        on_date: date | None = None,
+        tournament_context: TournamentContext | None = None,
+    ) -> str:
+        """Bias fixed fallback queries toward the current event and season."""
+
+        base_query = self._normalize_youtube_search_query(query)
+        today = on_date or datetime.now(timezone.utc).date()
+        suffix_parts: list[str] = []
+        if (
+            tournament_context is not None
+            and tournament_context.name.casefold() not in base_query.casefold()
+        ):
+            suffix_parts.append(tournament_context.name)
+        if (
+            self.settings.youtube_search_append_current_year
+            and re.search(r"\b(?:19|20)\d{2}\b", base_query) is None
+        ):
+            suffix_parts.append(
+                str(
+                    tournament_context.year
+                    if tournament_context is not None
+                    else today.year
+                )
+            )
+        suffix = " ".join(suffix_parts)
+        if suffix:
+            max_base_length = 120 - len(suffix) - 1
+            if len(base_query) > max_base_length:
+                base_query = base_query[:max_base_length].rstrip(" &'.,+-")
+            normalized = f"{base_query} {suffix}"
+        else:
+            normalized = base_query
+        return self._normalize_youtube_search_query(normalized)
+
+    @staticmethod
+    def _youtube_origin_account(entry: dict[str, Any]) -> str | None:
+        """Choose a stable public channel identity without retaining extractor data."""
+
+        for key in ("uploader_id", "channel_id"):
+            value = entry.get(key)
+            if value is None:
+                continue
+            account = str(value).strip().lstrip("@")
+            if account and len(account) <= 200 and not any(
+                ord(character) < 32 for character in account
+            ):
+                return account
+        return None
+
+    def _youtube_search_account_is_allowed(self, account: str) -> bool:
+        allowed = self.settings.youtube_search_allowed_accounts
+        if not allowed:
+            return True
+        normalized = account.casefold().lstrip("@")
+        return normalized in allowed
 
     async def search_recent_videos(
         self,
@@ -495,6 +1409,8 @@ class ScraperService:
         payload: dict[str, Any],
         account: str,
         platform: Platform,
+        *,
+        limit: int | None = None,
     ) -> list[SourceVideoAsset]:
         """Convert provider JSON into SourceVideoAsset models.
 
@@ -510,8 +1426,9 @@ class ScraperService:
         if not isinstance(items, list):
             raise ValueError("scraper response must contain a list of videos")
 
+        item_limit = self.settings.apify_max_items if limit is None else limit
         assets: list[SourceVideoAsset] = []
-        for item in items[: self.settings.apify_max_items]:
+        for item in items[:item_limit]:
             if not isinstance(item, dict) or item.get("error"):
                 continue
             try:

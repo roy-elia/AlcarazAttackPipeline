@@ -10,6 +10,11 @@ import pytest
 from config import Settings
 from models import PipelineState, Platform
 from services.preflight import PreflightService
+from services.oauth_tokens import (
+    OAuthTokenStore,
+    TikTokTokenRecord,
+    YouTubeTokenRecord,
+)
 from services.rights_ledger import RightsGrant, RightsLedger
 
 
@@ -81,6 +86,36 @@ async def test_preflight_rejects_public_without_opt_in(tmp_path) -> None:
 @pytest.mark.asyncio
 async def test_missing_live_scraper_key_fails_before_discovery() -> None:
     settings = Settings(mock_mode=True, mock_scraper=False, _env_file=None)
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["licensed_tennis"],
+    )
+    async with PreflightService(settings=settings) as preflight:
+        with pytest.raises(ValueError, match="SCRAPER_API_KEY"):
+            await preflight.validate(state)
+
+
+@pytest.mark.asyncio
+async def test_local_youtube_discovery_needs_no_scraper_key() -> None:
+    settings = Settings(mock_mode=True, mock_scraper=False, _env_file=None)
+
+    async with PreflightService(settings=settings) as preflight:
+        checks = await preflight.validate(_state())
+
+    assert checks == ["local YouTube discovery available"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_youtube_apify_fallback_requires_key() -> None:
+    settings = Settings(
+        mock_mode=True,
+        mock_scraper=False,
+        scraper_provider="apify",
+        youtube_apify_fallback_enabled=True,
+        _env_file=None,
+    )
+
     async with PreflightService(settings=settings) as preflight:
         with pytest.raises(ValueError, match="SCRAPER_API_KEY"):
             await preflight.validate(_state())
@@ -107,3 +142,49 @@ async def test_local_ollama_model_is_checked_without_generation() -> None:
 
     assert checks == ["ollama text model available"]
 
+
+@pytest.mark.asyncio
+async def test_preflight_rejects_known_incomplete_youtube_scopes(tmp_path) -> None:
+    token_path = tmp_path / "oauth" / "tokens.json"
+    OAuthTokenStore(token_path).save(
+        YouTubeTokenRecord(
+            access_token="access",
+            refresh_token="refresh",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=("youtube.readonly",),
+        )
+    )
+    settings = Settings(
+        mock_mode=True,
+        oauth_refresh_enabled=True,
+        oauth_token_store_path=token_path,
+        _env_file=None,
+    )
+
+    async with PreflightService(settings=settings) as preflight:
+        with pytest.raises(ValueError, match="youtube.upload scope"):
+            preflight._provider_token_ready("youtube")
+
+
+@pytest.mark.asyncio
+async def test_public_tiktok_refresh_record_requires_video_list_scope(tmp_path) -> None:
+    token_path = tmp_path / "oauth" / "tokens.json"
+    OAuthTokenStore(token_path).save(
+        TikTokTokenRecord(
+            access_token="access",
+            refresh_token="refresh",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=("video.publish",),
+        )
+    )
+    settings = Settings(
+        mock_mode=True,
+        oauth_refresh_enabled=True,
+        oauth_token_store_path=token_path,
+        tiktok_privacy_level="PUBLIC_TO_EVERYONE",
+        _env_file=None,
+    )
+
+    async with PreflightService(settings=settings) as preflight:
+        with pytest.raises(ValueError, match="video.list"):
+            preflight._provider_token_ready("tiktok")

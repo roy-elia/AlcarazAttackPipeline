@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -14,6 +13,12 @@ from uuid import uuid4
 from pydantic import Field, field_validator, model_validator
 
 from models import Platform, StrictSchema
+from services.checkpoint_security import (
+    dedicated_storage_path,
+    ensure_dedicated_storage_directory,
+    migrate_legacy_sqlite,
+    secure_private_file,
+)
 
 
 class RightsGrant(StrictSchema):
@@ -61,7 +66,7 @@ class RightsGrant(StrictSchema):
         description="UTC-aware time at which the permission expires.",
     )
     territories: frozenset[str] = Field(
-        default_factory=lambda: frozenset({"worldwide"}),
+        ...,
         min_length=1,
         max_length=50,
         description="Territories covered by the permission.",
@@ -119,6 +124,7 @@ class RightsGrant(StrictSchema):
         self,
         destination_platform: Platform,
         *,
+        destination_territory: str,
         at: datetime | None = None,
     ) -> bool:
         """Return whether all required rights are active for the destination."""
@@ -126,10 +132,14 @@ class RightsGrant(StrictSchema):
         checked_at = at or datetime.now(timezone.utc)
         if checked_at.tzinfo is None:
             raise ValueError("rights check timestamp must include a timezone")
+        territory = destination_territory.strip().casefold()
+        if not territory:
+            raise ValueError("destination territory must be explicit")
         return (
             self.revoked_at is None
             and self.valid_from <= checked_at < self.valid_until
             and destination_platform in self.destination_platforms
+            and ("worldwide" in self.territories or territory in self.territories)
             and self.derivative_edits_allowed
             and self.commercial_use_allowed
             and self.audio_cleared
@@ -141,10 +151,8 @@ class RightsLedger:
     """Persist and verify explicit reuse permissions with fail-closed semantics."""
 
     def __init__(self, path: Path) -> None:
-        raw_path = path.expanduser()
-        if raw_path.is_symlink() or raw_path.parent.is_symlink():
-            raise ValueError("rights ledger path must not use a symlink")
-        self.path = raw_path.resolve()
+        self.requested_path = path.expanduser()
+        self.path = dedicated_storage_path(self.requested_path, "ledgers")
         self._prepare_database()
 
     def add(self, grant: RightsGrant) -> RightsGrant:
@@ -220,6 +228,7 @@ class RightsLedger:
         source_account: str,
         source_platform: Platform,
         destination_platform: Platform,
+        destination_territory: str,
         at: datetime | None = None,
     ) -> RightsGrant | None:
         """Return the first complete active grant for a route and source account."""
@@ -236,7 +245,11 @@ class RightsLedger:
             ).fetchall()
         for row in rows:
             grant = RightsGrant.model_validate_json(row["grant_json"])
-            if grant.is_active_for(destination_platform, at=at):
+            if grant.is_active_for(
+                destination_platform,
+                destination_territory=destination_territory,
+                at=at,
+            ):
                 return grant
         return None
 
@@ -246,6 +259,7 @@ class RightsLedger:
         source_account: str,
         source_platform: Platform,
         destination_platform: Platform,
+        destination_territory: str,
         at: datetime | None = None,
     ) -> RightsGrant:
         """Return a qualifying grant or fail before an external side effect."""
@@ -254,12 +268,13 @@ class RightsLedger:
             source_account=source_account,
             source_platform=source_platform,
             destination_platform=destination_platform,
+            destination_territory=destination_territory,
             at=at,
         )
         if grant is None:
             raise PermissionError(
-                "no active permission covers this source, destination, editing, "
-                "commercial use, audio, and graphics"
+                "no active permission covers this source, destination platform, "
+                "destination territory, editing, commercial use, audio, and graphics"
             )
         return grant
 
@@ -268,28 +283,29 @@ class RightsLedger:
         *,
         source_platform: Platform,
         destination_platform: Platform,
+        destination_territory: str,
         at: datetime | None = None,
     ) -> bool:
         """Return whether the ledger has at least one active grant for a route."""
 
         return any(
             grant.source_platform == source_platform
-            and grant.is_active_for(destination_platform, at=at)
+            and grant.is_active_for(
+                destination_platform,
+                destination_territory=destination_territory,
+                at=at,
+            )
             for grant in self.list_grants(include_revoked=False)
         )
 
     def _prepare_database(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.parent.is_symlink():
-            raise ValueError("rights ledger parent must not be a symlink")
-        if self.path.parent.stat().st_uid != os.getuid():
-            raise PermissionError("rights ledger parent must be owned by the current user")
-        self.path.parent.chmod(0o700)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
-        if self.path.stat().st_uid != os.getuid():
-            raise PermissionError("rights ledger must be owned by the current user")
-        os.chmod(self.path, 0o600)
+        ensure_dedicated_storage_directory(self.requested_path.parent, "ledgers")
+        migrate_legacy_sqlite(
+            self.requested_path,
+            self.path,
+            category="ledgers",
+        )
+        secure_private_file(self.path, category="ledgers")
         with self._connection() as connection:
             connection.execute(
                 """
@@ -314,6 +330,7 @@ class RightsLedger:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        self._secure_database_files()
         connection = sqlite3.connect(
             self.path,
             timeout=30,
@@ -328,3 +345,9 @@ class RightsLedger:
             yield connection
         finally:
             connection.close()
+            self._secure_database_files()
+
+    def _secure_database_files(self) -> None:
+        secure_private_file(self.path, category="ledgers")
+        secure_private_file(Path(f"{self.path}-wal"), category="ledgers")
+        secure_private_file(Path(f"{self.path}-shm"), category="ledgers")

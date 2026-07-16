@@ -9,7 +9,7 @@ import os
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Sequence
 from uuid import uuid4
 
 os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
@@ -57,7 +57,7 @@ YOUTUBE_PROFILE_ALIASES = {
 }
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse runner CLI arguments."""
 
     parser = argparse.ArgumentParser(description="Start the video pipeline graph.")
@@ -121,14 +121,44 @@ def parse_args() -> argparse.Namespace:
         default=str(DEFAULT_RUNS_DIR),
         help="Directory for small run metadata JSON files.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def _required_budget_amounts(
+    settings,
+    discovery_targets: list[str],
+    *,
+    source_platform: Platform,
+) -> BudgetAmounts:
+    """Return the exact worst-case resources used by one discovery invocation."""
+
+    local_youtube = settings.uses_local_youtube_discovery(source_platform)
+    request_count = (
+        1
+        if local_youtube or settings.scraper_provider == "apify"
+        else max(1, len(discovery_targets))
+    )
+    paid_discovery = settings.discovery_may_use_paid_provider(source_platform)
+    return BudgetAmounts(
+        # Decimal arithmetic avoids float drift that the ledger's 6-decimal cap rejects.
+        scraper_usd=(
+            Decimal(str(settings.apify_max_total_charge_usd)) * request_count
+            if paid_discovery
+            else Decimal("0")
+        ),
+        scraper_runs=request_count,
+        renders=0 if settings.use_mock_renderer else 1,
+        publish_attempts=0,
+    )
 
 
 def _acquire_run_budget(
-    settings, discovery_targets: list[str]
+    settings,
+    discovery_targets: list[str],
+    *,
+    source_platform: Platform,
 ) -> tuple[RunBudget | None, Reservation | None]:
-    if (not settings.run_budget_enabled or settings.use_mock_scraper
-            or os.environ.get("RUN_BUDGET_PARENT_RESERVED") == "1"):
+    if not settings.run_budget_enabled or settings.use_mock_scraper:
         return None, None
     ceilings = DailyCeilings(
         scraper_usd=settings.run_budget_max_daily_scraper_usd,
@@ -137,23 +167,29 @@ def _acquire_run_budget(
         publish_attempts=settings.run_budget_max_daily_publish_attempts,
     )
     budget = RunBudget(settings.run_budget_path, ceilings)
-    # The Apify path batches every target into ONE charge-capped Actor run; the
-    # generic provider fans out one uncapped request per target. Reserve (and thus
-    # cap) per target for generic so the daily USD/run ceiling stays honest.
-    request_count = (
-        1 if settings.scraper_provider == "apify" else max(1, len(discovery_targets))
-    )
-    amounts = BudgetAmounts(
-        # Decimal arithmetic avoids float drift that the ledger's 6-decimal cap rejects.
-        scraper_usd=Decimal(str(settings.apify_max_total_charge_usd)) * request_count,
-        scraper_runs=request_count,
-        renders=0 if settings.use_mock_renderer else 1,
-        publish_attempts=0,
+    amounts = _required_budget_amounts(
+        settings,
+        discovery_targets,
+        source_platform=source_platform,
     )
     try:
         return budget, budget.reserve(amounts)
     except BudgetExceeded:
         return budget, None
+
+
+def _actual_budget_amounts(
+    reserved: BudgetAmounts,
+    result: dict[str, Any],
+) -> BudgetAmounts:
+    """Reduce a worst-case reservation to resources proven to have run."""
+
+    return BudgetAmounts(
+        scraper_usd=reserved.scraper_usd,
+        scraper_runs=reserved.scraper_runs,
+        renders=reserved.renders if result.get("render_output") is not None else 0,
+        publish_attempts=reserved.publish_attempts,
+    )
 
 
 def _bootstrap_oauth_token_store() -> None:
@@ -175,17 +211,20 @@ def _bootstrap_oauth_token_store() -> None:
     bootstrap_tokens_from_environment(OAuthTokenStore(settings.oauth_token_store_path))
 
 
-async def main() -> int:
+async def main(argv: Sequence[str] | None = None) -> int:
     """Start the graph and stop cleanly when it reaches the approval interrupt."""
 
-    args = parse_args()
+    args = parse_args(argv)
     thread_id = args.thread_id or uuid4().hex
     checkpoint_db = Path(args.checkpoint_db)
-    runs_dir = Path(args.runs_dir)
+    runs_dir = _project_path(Path(args.runs_dir))
     os.environ["AUDIT_RUNS_DIR"] = str(runs_dir)
     os.environ["PUBLISH_LEDGER_PATH"] = str(runs_dir / "publish_ledger.sqlite")
     os.environ["RIGHTS_LEDGER_PATH"] = str(runs_dir / "rights_ledger.sqlite")
     os.environ["QUALITY_BENCHMARK_PATH"] = str(runs_dir / "quality_reviews.sqlite")
+    os.environ["REVIEWER_FEEDBACK_PATH"] = str(
+        runs_dir / "reviewer_feedback.sqlite"
+    )
     os.environ["RUN_BUDGET_PATH"] = str(runs_dir / "run_budget.sqlite")
     get_settings.cache_clear()
     source_platform, destination_platform = _resolve_platforms(args)
@@ -225,20 +264,33 @@ async def main() -> int:
         state=initial_state,
     )
 
-    budget, reservation = _acquire_run_budget(settings, discovery_targets)
+    budget, reservation = _acquire_run_budget(
+        settings,
+        discovery_targets,
+        source_platform=source_platform,
+    )
     if budget is not None and reservation is None:
         audit.record_event(thread_id=thread_id, event_type="run_budget_exhausted",
             stage=PipelineStage.DISCOVERY.value,
             payload={"budget_path": str(settings.run_budget_path)}, state=initial_state)
         print(json.dumps({"thread_id": thread_id, "run_budget_exhausted": True}, indent=2))
         return EXIT_BUDGET_EXHAUSTED
+    result: dict[str, Any] | None = None
     try:
         async with _sqlite_checkpointer(checkpoint_db) as checkpointer:
             app = build_graph(checkpointer=checkpointer)
             result = await app.ainvoke(initial_state.model_dump(mode="json"), config=config)
     finally:
         if budget is not None and reservation is not None:
-            budget.commit(reservation.reservation_id)
+            actual = (
+                reservation.amounts
+                if result is None
+                else _actual_budget_amounts(reservation.amounts, result)
+            )
+            budget.commit(reservation.reservation_id, actual)
+
+    if result is None:  # pragma: no cover - exceptions from ainvoke propagate first
+        raise RuntimeError("pipeline completed without a graph result")
 
     run_metadata = {
         "thread_id": thread_id,
@@ -302,6 +354,16 @@ def _normalize_accounts(raw_accounts: list[str]) -> list[str]:
     return accounts
 
 
+def _project_path(path: Path) -> Path:
+    expanded = path.expanduser()
+    project_path = (
+        expanded
+        if expanded.is_absolute()
+        else Path(__file__).resolve().parent / expanded
+    )
+    return project_path.resolve()
+
+
 def _resolve_platforms(args: argparse.Namespace) -> tuple[Platform, Platform]:
     """Resolve source/destination platforms from route plus explicit overrides."""
 
@@ -315,6 +377,14 @@ def _resolve_platforms(args: argparse.Namespace) -> tuple[Platform, Platform]:
     source_platform = (
         Platform(args.source_platform) if args.source_platform else route_source
     )
+    if (
+        args.destination_platform
+        and args.platform
+        and args.destination_platform != args.platform
+    ):
+        raise ValueError(
+            "--destination-platform and deprecated --platform must not disagree"
+        )
     destination_arg = args.destination_platform or args.platform
     destination_platform = (
         Platform(destination_arg) if destination_arg else route_destination

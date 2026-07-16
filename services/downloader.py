@@ -8,12 +8,11 @@ import hashlib
 import os
 import re
 import shutil
-import signal
 import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Awaitable, Callable
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -23,6 +22,11 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from config import Settings, get_settings
 from models import Platform, SourceVideoAsset
 from services.url_security import validate_public_source_url
+from services.subprocess_security import (
+    communicate_with_cleanup,
+    resolve_executable,
+    spawn_process,
+)
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
@@ -103,29 +107,169 @@ class SourceDownloadService:
         """Acquire a source once and return its private, reusable cache path."""
 
         await self._validate_source_url(source)
+        return await self._download_cached(
+            source,
+            cache_path=self._cache_path(source),
+            ttl_seconds=self.settings.source_cache_ttl_seconds,
+            max_bytes=self.settings.publisher_max_video_bytes,
+            download=self._download_uncached,
+            approval_marker=self._approval_marker_path(source),
+        )
+
+    async def download_preview_to_cache(self, source: SourceVideoAsset) -> Path:
+        """Acquire a bounded low-resolution preview without touching the source cache."""
+
+        await self._validate_source_url(source)
+        if self._looks_like_direct_media_url(str(source.video_url)):
+            raise ValueError("source previews require an extractor page URL")
+        try:
+            return await self._download_cached(
+                source,
+                cache_path=self._preview_cache_path(source),
+                ttl_seconds=self.settings.source_preview_cache_ttl_seconds,
+                max_bytes=self.settings.source_preview_max_bytes,
+                download=self._download_preview_uncached,
+            )
+        except Exception:
+            await self.discard_preview(source)
+            raise
+
+    def has_fresh_cached_source(self, source: SourceVideoAsset) -> bool:
+        """Return whether a valid full-quality source is already cached."""
+
+        path = self._cache_path(source)
+        if not self._cache_entry_is_fresh(
+            path,
+            ttl_seconds=self.settings.source_cache_ttl_seconds,
+        ):
+            return False
+        try:
+            self._validate_downloaded_file(
+                path,
+                max_bytes=self.settings.publisher_max_video_bytes,
+            )
+        except ValueError:
+            return False
+        return True
+
+    def has_approved_cached_source(self, source: SourceVideoAsset) -> bool:
+        """Return whether the fresh full source passed final media analysis."""
+
+        marker = self._approval_marker_path(source)
+        return bool(
+            self.has_fresh_cached_source(source)
+            and marker.exists()
+            and marker.is_file()
+            and not marker.is_symlink()
+        )
+
+    async def mark_cached_source_approved(self, source: SourceVideoAsset) -> None:
+        """Persist a private success marker only after every final media gate passes."""
+
         cache_path = self._cache_path(source)
+        marker = self._approval_marker_path(source)
+        cache_key = str(cache_path)
+        lock = self._cache_locks.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            async with self._cache_file_lock(cache_path):
+                self._validate_downloaded_file(cache_path)
+                if marker.is_symlink():
+                    raise ValueError("source approval marker must not be a symlink")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(marker, flags, 0o600)
+                try:
+                    os.write(fd, b"approved\n")
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                marker.chmod(0o600)
+
+    def supports_preview(self, source: SourceVideoAsset) -> bool:
+        """Return whether yt-dlp can request a lower-quality variant of this source."""
+
+        return not self._looks_like_direct_media_url(str(source.video_url))
+
+    async def discard_preview(self, source: SourceVideoAsset) -> None:
+        """Delete a temporary preview under the same locks used for acquisition."""
+
+        await self._discard_cache_entry(self._preview_cache_path(source))
+
+    async def discard_cached_source(self, source: SourceVideoAsset) -> None:
+        """Delete a failed full-quality candidate from the private source cache."""
+
+        await self._discard_cache_entry(
+            self._cache_path(source),
+            companion_path=self._approval_marker_path(source),
+        )
+
+    async def _download_cached(
+        self,
+        source: SourceVideoAsset,
+        *,
+        cache_path: Path,
+        ttl_seconds: int,
+        max_bytes: int,
+        download: Callable[[str, Path], Awaitable[Path]],
+        approval_marker: Path | None = None,
+    ) -> Path:
+        """Atomically acquire one private cache payload under process and file locks."""
+
         if cache_path.is_symlink():
             raise ValueError("source cache entry must not be a symlink")
         cache_key = str(cache_path)
         lock = self._cache_locks.setdefault(cache_key, asyncio.Lock())
         async with lock:
             async with self._cache_file_lock(cache_path):
-                if self._cache_entry_is_fresh(cache_path):
-                    return self._validate_downloaded_file(cache_path)
+                if self._cache_entry_is_fresh(
+                    cache_path,
+                    ttl_seconds=ttl_seconds,
+                ):
+                    return self._validate_downloaded_file(
+                        cache_path,
+                        max_bytes=max_bytes,
+                    )
 
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.parent.chmod(0o700)
+                if approval_marker is not None:
+                    if approval_marker.is_symlink():
+                        raise ValueError("source approval marker must not be a symlink")
+                    approval_marker.unlink(missing_ok=True)
                 temp_path = cache_path.with_name(
                     f".{cache_path.stem}-{uuid4().hex}.tmp.mp4"
                 )
                 try:
-                    await self._download_uncached(str(source.video_url), temp_path)
+                    await download(str(source.video_url), temp_path)
+                    self._validate_downloaded_file(temp_path, max_bytes=max_bytes)
                     temp_path.chmod(0o600)
                     temp_path.replace(cache_path)
                     cache_path.chmod(0o600)
                 finally:
                     temp_path.unlink(missing_ok=True)
-                return self._validate_downloaded_file(cache_path)
+                return self._validate_downloaded_file(
+                    cache_path,
+                    max_bytes=max_bytes,
+                )
+
+    async def _discard_cache_entry(
+        self,
+        cache_path: Path,
+        *,
+        companion_path: Path | None = None,
+    ) -> None:
+        if cache_path.is_symlink():
+            raise ValueError("source cache entry must not be a symlink")
+        if companion_path is not None and companion_path.is_symlink():
+            raise ValueError("source cache companion must not be a symlink")
+        cache_key = str(cache_path)
+        lock = self._cache_locks.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            async with self._cache_file_lock(cache_path):
+                cache_path.unlink(missing_ok=True)
+                if companion_path is not None:
+                    companion_path.unlink(missing_ok=True)
 
     async def _download_uncached(self, url: str, dest: Path) -> Path:
         """Download a source without consulting the persistent media cache."""
@@ -137,6 +281,23 @@ class SourceDownloadService:
                 dest.unlink(missing_ok=True)
 
         return await self._download_with_ytdlp(url, dest)
+
+    async def _download_preview_uncached(self, url: str, dest: Path) -> Path:
+        """Acquire a low-bandwidth analysis copy through yt-dlp."""
+
+        height = self.settings.source_preview_max_height
+        preview_format = (
+            f"bv*[height<={height}][vcodec^=avc1]+ba[abr<=64]/"
+            f"bv*[height<={height}][vcodec^=avc1]+ba/"
+            f"b[height<={height}][vcodec^=avc1]/"
+            f"bv*[height<={height}]+ba[abr<=64]/b[height<={height}]"
+        )
+        return await self._download_with_ytdlp(
+            url,
+            dest,
+            format_selector=preview_format,
+            max_bytes=self.settings.source_preview_max_bytes,
+        )
 
     async def has_video_stream(self, source: SourceVideoAsset) -> bool:
         """Return True when yt-dlp can resolve a video stream for this source."""
@@ -164,24 +325,18 @@ class SourceDownloadService:
             "--print",
             "%(vcodec)s",
         ]
-        ffmpeg_path = shutil.which(self.settings.ffmpeg_bin)
-        if ffmpeg_path:
-            command.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
+        ffmpeg_dir = self._ffmpeg_directory()
+        if ffmpeg_dir is not None:
+            command.extend(["--ffmpeg-location", ffmpeg_dir])
         command.append(url)
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        process = await spawn_process(command, runtime="python")
         try:
-            stdout, _stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=self.settings.source_download_timeout_seconds,
+            stdout, _stderr = await communicate_with_cleanup(
+                process,
+                timeout_seconds=self.settings.source_download_timeout_seconds,
+                timeout_message="yt-dlp stream probe timed out",
             )
-        except asyncio.TimeoutError:
-            self._kill_process_group(process)
-            await process.wait()
+        except TimeoutError:
             return False
 
         if process.returncode != 0:
@@ -226,34 +381,44 @@ class SourceDownloadService:
 
         return self._validate_downloaded_file(dest)
 
-    async def _download_with_ytdlp(self, url: str, dest: Path) -> Path:
+    async def _download_with_ytdlp(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        format_selector: str | None = None,
+        max_bytes: int | None = None,
+    ) -> Path:
         """Download a page URL using the local yt-dlp module."""
 
-        command = self._yt_dlp_command(url=url, dest=dest)
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+        command = self._yt_dlp_command(
+            url=url,
+            dest=dest,
+            format_selector=format_selector,
+            max_bytes=max_bytes,
         )
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=self.settings.source_download_timeout_seconds,
-            )
-        except asyncio.TimeoutError:
-            self._kill_process_group(process)
-            await process.wait()
-            raise TimeoutError("yt-dlp source download timed out") from None
+        process = await spawn_process(command, runtime="python")
+        stdout, stderr = await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.source_download_timeout_seconds,
+            timeout_message="yt-dlp source download timed out",
+        )
 
         if process.returncode != 0:
             message = self._safe_process_error(stderr or stdout)
             raise RuntimeError(f"yt-dlp source download failed: {message}")
 
         downloaded = self._resolve_ytdlp_output(dest)
-        return self._validate_downloaded_file(downloaded)
+        return self._validate_downloaded_file(downloaded, max_bytes=max_bytes)
 
-    def _yt_dlp_command(self, url: str, dest: Path) -> list[str]:
+    def _yt_dlp_command(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        format_selector: str | None = None,
+        max_bytes: int | None = None,
+    ) -> list[str]:
         """Build a shell-free yt-dlp command for one URL."""
 
         output_template = str(dest.with_suffix(".%(ext)s"))
@@ -263,9 +428,12 @@ class SourceDownloadService:
             "yt_dlp",
             "--ignore-config",
             "--no-plugin-dirs",
+            "--no-js-runtimes",
+            "--js-runtimes",
+            f"node:{resolve_executable(self.settings.remotion_node_bin)}",
             "--no-playlist",
             "--format",
-            self.settings.ytdlp_format,
+            format_selector or self.settings.ytdlp_format,
             "--merge-output-format",
             "mp4",
             "--remux-video",
@@ -273,15 +441,21 @@ class SourceDownloadService:
             "--match-filter",
             "vcodec!=none",
             "--max-filesize",
-            str(self.settings.publisher_max_video_bytes),
+            str(max_bytes or self.settings.publisher_max_video_bytes),
             "--output",
             output_template,
         ]
-        ffmpeg_path = shutil.which(self.settings.ffmpeg_bin)
-        if ffmpeg_path:
-            command.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
+        ffmpeg_dir = self._ffmpeg_directory()
+        if ffmpeg_dir is not None:
+            command.extend(["--ffmpeg-location", ffmpeg_dir])
         command.append(url)
         return command
+
+    def _ffmpeg_directory(self) -> str | None:
+        try:
+            return str(Path(resolve_executable(self.settings.ffmpeg_bin)).parent)
+        except FileNotFoundError:
+            return None
 
     def _resolve_ytdlp_output(self, dest: Path) -> Path:
         """Find the MP4 created by yt-dlp and normalize it to dest."""
@@ -299,7 +473,12 @@ class SourceDownloadService:
             source_path.replace(dest)
         return dest
 
-    def _validate_downloaded_file(self, path: Path) -> Path:
+    def _validate_downloaded_file(
+        self,
+        path: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> Path:
         """Validate a downloaded source file before handing it to Remotion."""
 
         if path.is_symlink():
@@ -309,7 +488,7 @@ class SourceDownloadService:
         size = path.stat().st_size
         if size == 0:
             raise ValueError("downloaded source video is empty")
-        if size > self.settings.publisher_max_video_bytes:
+        if size > (max_bytes or self.settings.publisher_max_video_bytes):
             raise ValueError("downloaded source video exceeds configured maximum size")
         if path.suffix.lower() != ".mp4":
             raise ValueError("downloaded source video must be an .mp4 file")
@@ -327,19 +506,38 @@ class SourceDownloadService:
         )
 
     def _cache_path(self, source: SourceVideoAsset) -> Path:
+        return self._cache_path_in_root(source, self.settings.source_cache_dir)
+
+    def _preview_cache_path(self, source: SourceVideoAsset) -> Path:
+        return self._cache_path_in_root(source, self.settings.source_preview_cache_dir)
+
+    def _approval_marker_path(self, source: SourceVideoAsset) -> Path:
+        return self._cache_path(source).with_suffix(".approved")
+
+    @staticmethod
+    def _cache_path_in_root(source: SourceVideoAsset, cache_dir: Path) -> Path:
         stable_identity = source.source_id or str(source.video_url)
         digest = hashlib.sha256(
             f"{source.platform.value}:{stable_identity}".encode("utf-8")
         ).hexdigest()
-        cache_root = self.settings.source_cache_dir.expanduser()
+        cache_root = cache_dir.expanduser()
         if cache_root.is_symlink():
             raise ValueError("source cache directory must not be a symlink")
         return cache_root.resolve() / f"{digest}.mp4"
 
-    def _cache_entry_is_fresh(self, path: Path) -> bool:
+    def _cache_entry_is_fresh(
+        self,
+        path: Path,
+        *,
+        ttl_seconds: int | None = None,
+    ) -> bool:
         if path.is_symlink() or not path.exists() or not path.is_file():
             return False
-        ttl = self.settings.source_cache_ttl_seconds
+        ttl = (
+            self.settings.source_cache_ttl_seconds
+            if ttl_seconds is None
+            else ttl_seconds
+        )
         if ttl <= 0:
             return False
         return (time.time() - path.stat().st_mtime) <= ttl
@@ -368,13 +566,6 @@ class SourceDownloadService:
         text = output.decode("utf-8", errors="replace").strip()
         text = re.sub(r"https?://\S+", "[redacted-url]", text)
         return text[-500:] or "unknown extractor error"
-
-    @staticmethod
-    def _kill_process_group(process: asyncio.subprocess.Process) -> None:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            process.kill()
 
     @staticmethod
     def _looks_like_direct_media_url(url: str) -> bool:

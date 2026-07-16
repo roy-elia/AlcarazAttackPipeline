@@ -59,3 +59,166 @@ def test_live_publisher_validates_without_host_allowlist() -> None:
 
     assert settings.use_mock_publisher is False
     assert settings.use_mock_telegram is False
+
+
+def test_tournament_override_requires_complete_lifecycle_metadata() -> None:
+    with pytest.raises(ValueError, match="requires matching"):
+        Settings(
+            youtube_search_tournament_override="Wimbledon",
+            _env_file=None,
+        )
+
+    settings = Settings(
+        youtube_search_tournament_override="  Queen's   Club  ",
+        youtube_search_tournament_override_year=2026,
+        youtube_search_tournament_override_expires_at="2099-07-31T00:00:00Z",
+        _env_file=None,
+    )
+
+    assert settings.youtube_search_tournament_override == "Queen's Club"
+    assert settings.youtube_search_tournament_override_year == 2026
+
+
+def test_tournament_override_rejects_unsafe_or_expired_values() -> None:
+    with pytest.raises(ValueError, match="safe ASCII"):
+        Settings(
+            youtube_search_tournament_override="Wimbledon; whoami",
+            youtube_search_tournament_override_year=2026,
+            youtube_search_tournament_override_expires_at="2099-07-31T00:00:00Z",
+            _env_file=None,
+        )
+
+
+def test_clean_source_substitution_requires_local_discovery_and_accounts() -> None:
+    with pytest.raises(ValueError, match="requires YOUTUBE_DISCOVERY_PROVIDER=yt_dlp"):
+        Settings(
+            youtube_discovery_provider="configured",
+            youtube_clean_source_substitution_enabled=True,
+            _env_file=None,
+        )
+    with pytest.raises(ValueError, match="cannot be empty"):
+        Settings(
+            youtube_clean_source_substitution_enabled=True,
+            youtube_clean_replacement_allowed_accounts="",
+            _env_file=None,
+        )
+
+
+def test_clean_replacement_accounts_are_normalized_from_csv() -> None:
+    settings = Settings(
+        youtube_clean_source_substitution_enabled=True,
+        youtube_clean_replacement_allowed_accounts="@TennisTV, ATPTOUR",
+        _env_file=None,
+    )
+
+    assert settings.youtube_clean_replacement_allowed_accounts == frozenset(
+        {"tennistv", "atptour"}
+    )
+    with pytest.raises(ValueError, match="has expired"):
+        Settings(
+            youtube_search_tournament_override="Wimbledon",
+            youtube_search_tournament_override_year=2026,
+            youtube_search_tournament_override_expires_at="2020-07-31T00:00:00Z",
+            _env_file=None,
+        )
+
+
+def test_source_watermark_cleanup_accounts_are_explicit_and_normalized() -> None:
+    settings = Settings(
+        source_watermark_cleanup_accounts="@example_creator_b, example_creator_e",
+        _env_file=None,
+    )
+
+    assert settings.source_watermark_cleanup_accounts == frozenset(
+        {"example_creator_b", "example_creator_e"}
+    )
+
+
+def test_same_moment_matching_requires_clean_substitution() -> None:
+    with pytest.raises(
+        ValueError,
+        match="requires YOUTUBE_CLEAN_SOURCE_SUBSTITUTION_ENABLED",
+    ):
+        Settings(
+            youtube_same_moment_match_enabled=True,
+            _env_file=None,
+        )
+
+
+def test_official_alternative_requires_same_moment_matching() -> None:
+    with pytest.raises(
+        ValueError,
+        match="requires YOUTUBE_SAME_MOMENT_MATCH_ENABLED",
+    ):
+        Settings(
+            youtube_official_alternative_enabled=True,
+            _env_file=None,
+        )
+
+
+def test_same_moment_matching_rejects_impossible_scan_window() -> None:
+    with pytest.raises(ValueError, match="MAX_SCAN_SECONDS is too short"):
+        Settings(
+            youtube_clean_source_substitution_enabled=True,
+            youtube_same_moment_match_enabled=True,
+            youtube_same_moment_max_scan_seconds=30,
+            youtube_same_moment_min_source_coverage=1.0,
+            _env_file=None,
+        )
+
+
+def test_segment_mining_requires_analysis_and_bounded_settings() -> None:
+    with pytest.raises(ValueError, match="requires SOURCE_ANALYSIS_ENABLED"):
+        Settings(
+            source_segment_mining_enabled=True,
+            source_analysis_enabled=False,
+            _env_file=None,
+        )
+    with pytest.raises(ValueError, match="greater than MAX_SOURCE_DURATION_SECONDS"):
+        Settings(
+            source_segment_max_duration_seconds=90,
+            _env_file=None,
+        )
+    with pytest.raises(ValueError, match="cannot exceed"):
+        Settings(
+            source_segment_target_duration_seconds=30,
+            source_segment_scan_stride_seconds=31,
+            _env_file=None,
+        )
+    with pytest.raises(ValueError, match="CANDIDATE_LIMIT cannot exceed"):
+        Settings(
+            source_analysis_candidate_limit=1,
+            source_segment_candidate_limit=2,
+            _env_file=None,
+        )
+    with pytest.raises(ValueError, match="at least four frames"):
+        Settings(
+            source_segment_mining_enabled=True,
+            source_vision_enabled=True,
+            source_vision_frame_count=7,
+            source_segment_visual_candidate_count=2,
+            _env_file=None,
+        )
+
+
+def test_preview_gate_requires_mining_and_two_stage_vision_capacity(tmp_path) -> None:
+    with pytest.raises(ValueError, match="requires SOURCE_SEGMENT_MINING_ENABLED"):
+        Settings(source_preview_enabled=True, _env_file=None)
+
+    with pytest.raises(ValueError, match="at least 2"):
+        Settings(
+            source_preview_enabled=True,
+            source_segment_mining_enabled=True,
+            source_vision_enabled=True,
+            source_vision_candidate_limit=1,
+            _env_file=None,
+        )
+
+    with pytest.raises(ValueError, match="must differ"):
+        Settings(
+            source_preview_enabled=True,
+            source_segment_mining_enabled=True,
+            source_preview_cache_dir=tmp_path,
+            source_cache_dir=tmp_path,
+            _env_file=None,
+        )

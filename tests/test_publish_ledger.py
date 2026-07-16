@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import shutil
+import sqlite3
+import stat
 
 import pytest
 
@@ -137,3 +140,42 @@ def test_concurrent_publish_claim_has_exactly_one_winner(tmp_path) -> None:
 
     assert sum(record["claimed"] is True for record in records) == 1
 
+
+def test_publish_ledger_does_not_chmod_shared_parent(tmp_path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    ledger = PublishLedger(settings=_settings(shared))
+
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+    assert ledger.path.parent != shared
+    assert stat.S_IMODE(ledger.path.parent.stat().st_mode) == 0o700
+
+
+def test_legacy_publish_ledger_is_copied_without_removal(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    original = PublishLedger(settings=settings)
+    _claim(original, thread_id="legacy", digest="d" * 64)
+    legacy_path = original.requested_path
+    with sqlite3.connect(original.path) as source:
+        with sqlite3.connect(legacy_path) as destination:
+            source.backup(destination)
+    shutil.rmtree(original.path.parent)
+
+    migrated = PublishLedger(settings=settings)
+
+    assert legacy_path.exists()
+    assert migrated.record_for(
+        "legacy",
+        Platform.YOUTUBE_SHORTS,
+        "render-legacy",
+    ) is not None
+
+
+def test_publish_ledger_rejects_symlinked_legacy_path(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    effective_path = settings.publish_ledger_path.with_name("publish-ledger.mock.sqlite")
+    effective_path.symlink_to(tmp_path / "target.sqlite")
+
+    with pytest.raises(ValueError, match="symlink"):
+        PublishLedger(settings=settings)

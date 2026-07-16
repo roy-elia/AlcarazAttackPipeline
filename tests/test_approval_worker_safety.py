@@ -1,0 +1,292 @@
+"""Focused safety tests for approval-worker locking and publication budgets."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import pytest
+
+import approval_worker
+from config import Settings
+from services.reviewer_feedback import (
+    FeedbackCategory,
+    FeedbackStore,
+    TelegramReviewOutcome,
+)
+from services.run_budget import BudgetExceeded, DailyCeilings, RunBudget
+
+
+def _live_settings(tmp_path, *, max_attempts: int = 1) -> Settings:
+    return Settings(
+        mock_mode=False,
+        mock_scraper=True,
+        mock_strategist=True,
+        mock_renderer=False,
+        mock_telegram=False,
+        mock_optimizer=True,
+        mock_publisher=False,
+        telegram_bot_token="test-token",
+        telegram_chat_id="1",
+        telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts={"authorized"},
+        youtube_access_token="test-access-token",
+        run_budget_path=tmp_path / "budget" / "run_budget.sqlite",
+        run_budget_max_daily_publish_attempts=max_attempts,
+        _env_file=None,
+    )
+
+
+def test_live_approval_consumes_one_publish_attempt(tmp_path, monkeypatch) -> None:
+    settings = _live_settings(tmp_path)
+    monkeypatch.setattr(approval_worker, "get_settings", lambda: settings)
+
+    approval_worker._reserve_publish_attempt(
+        thread_id="thread-1",
+        content_sha256="a" * 64,
+        approved=True,
+    )
+
+    snapshot = RunBudget(
+        settings.run_budget_path,
+        DailyCeilings(
+            scraper_usd=settings.run_budget_max_daily_scraper_usd,
+            scraper_runs=settings.run_budget_max_daily_scraper_runs,
+            renders=settings.run_budget_max_daily_renders,
+            publish_attempts=1,
+        ),
+    ).usage()
+    assert snapshot.committed.publish_attempts == 1
+
+
+def test_duplicate_approved_resume_cannot_consume_twice(tmp_path, monkeypatch) -> None:
+    settings = _live_settings(tmp_path, max_attempts=2)
+    monkeypatch.setattr(approval_worker, "get_settings", lambda: settings)
+    kwargs = {
+        "thread_id": "thread-1",
+        "content_sha256": "b" * 64,
+        "approved": True,
+    }
+
+    approval_worker._reserve_publish_attempt(**kwargs)
+    with pytest.raises(RuntimeError, match="already consumed"):
+        approval_worker._reserve_publish_attempt(**kwargs)
+
+
+def test_publish_budget_fails_closed(tmp_path, monkeypatch) -> None:
+    settings = _live_settings(tmp_path, max_attempts=0)
+    monkeypatch.setattr(approval_worker, "get_settings", lambda: settings)
+
+    with pytest.raises(BudgetExceeded):
+        approval_worker._reserve_publish_attempt(
+            thread_id="thread-1",
+            content_sha256="c" * 64,
+            approved=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_thread_lock_serializes_workers(tmp_path) -> None:
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    order: list[str] = []
+
+    async def first() -> None:
+        async with approval_worker._approval_thread_lock(tmp_path, "same-thread"):
+            order.append("first-enter")
+            first_entered.set()
+            await release_first.wait()
+            order.append("first-exit")
+
+    async def second() -> None:
+        await first_entered.wait()
+        async with approval_worker._approval_thread_lock(tmp_path, "same-thread"):
+            order.append("second-enter")
+
+    first_task = asyncio.create_task(first())
+    second_task = asyncio.create_task(second())
+    await first_entered.wait()
+    await asyncio.sleep(0.05)
+    assert order == ["first-enter"]
+    release_first.set()
+    await asyncio.gather(first_task, second_task)
+    assert order == ["first-enter", "first-exit", "second-enter"]
+
+
+def test_rejected_or_mocked_decision_uses_no_budget(tmp_path, monkeypatch) -> None:
+    settings = Settings(
+        mock_mode=True,
+        run_budget_path=tmp_path / "budget.sqlite",
+        _env_file=None,
+    )
+    monkeypatch.setattr(approval_worker, "get_settings", lambda: settings)
+
+    approval_worker._reserve_publish_attempt(
+        thread_id="thread-1",
+        content_sha256="d" * 64,
+        approved=False,
+    )
+    assert not settings.run_budget_path.exists()
+
+
+def test_worker_persists_feedback_before_resume(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    review = TelegramReviewOutcome(
+        approved=False,
+        feedback_text="The video is squished.",
+        categories=[FeedbackCategory.SQUISHED_VIDEO],
+    )
+
+    record_id = approval_worker._record_review_feedback(
+        settings=settings,
+        thread_id="thread-1",
+        interrupt_payload={
+            "render_id": "render-1",
+            "content_sha256": "e" * 64,
+            "source_platform": "youtube_shorts",
+            "destination_platform": "tiktok",
+            "origin_account": "example_creator_a",
+            "source_id": "source-1",
+        },
+        review=review,
+    )
+
+    assert record_id > 0
+    assert FeedbackStore.from_settings(settings).category_counts() == {
+        FeedbackCategory.SQUISHED_VIDEO: 1
+    }
+
+
+def test_approval_with_watermark_feedback_fails_closed() -> None:
+    review = TelegramReviewOutcome(
+        approved=True,
+        feedback_text=(
+            "Perfect concept, but there is a watermakr by Sinner AEP that needs "
+            "a clean replacement."
+        ),
+        categories=[FeedbackCategory.AEP_STYLE_MISMATCH],
+    )
+
+    resolved = approval_worker._reject_blocking_feedback(review)
+
+    assert resolved.approved is False
+    assert FeedbackCategory.SOURCE_WATERMARK in resolved.categories
+
+
+def test_nonblocking_feedback_preserves_explicit_approval() -> None:
+    review = TelegramReviewOutcome(
+        approved=True,
+        feedback_text="Perfect, this is the AEP style we want.",
+        categories=[FeedbackCategory.AEP_STYLE_MISMATCH],
+    )
+
+    resolved = approval_worker._reject_blocking_feedback(review)
+
+    assert resolved.approved is True
+
+
+@pytest.mark.asyncio
+async def test_status_notification_failure_is_nonfatal(tmp_path, monkeypatch) -> None:
+    class BrokenApprovalService:
+        def __init__(self, *, settings) -> None:
+            del settings
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def send_status_update(self, _message: str) -> None:
+            raise RuntimeError("Telegram unavailable")
+
+    monkeypatch.setattr(approval_worker, "HumanApprovalService", BrokenApprovalService)
+
+    sent = await approval_worker._send_status_update(
+        Settings(mock_mode=True, _env_file=None),
+        "done",
+    )
+
+    assert sent is False
+
+
+@pytest.mark.asyncio
+async def test_approval_timeout_leaves_thread_pending(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = Settings(mock_mode=True, _env_file=None)
+
+    def fake_get_settings() -> Settings:
+        return settings
+
+    fake_get_settings.cache_clear = lambda: None  # type: ignore[attr-defined]
+
+    @asynccontextmanager
+    async def fake_context(*_args, **_kwargs):
+        yield object()
+
+    class TimeoutApprovalService:
+        def __init__(self, *, settings) -> None:
+            del settings
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def send_for_review(self, **_kwargs):
+            raise TimeoutError("review expired")
+
+    events: list[dict] = []
+
+    class FakeAuditService:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def record_event(self, **kwargs) -> None:
+            events.append(kwargs)
+
+    async def pending_payload(_app, _config):
+        return {
+            "output_path": str(tmp_path / "render.mp4"),
+            "render_id": "render-1",
+            "content_sha256": "a" * 64,
+            "approval_sha256": "b" * 64,
+            "source_platform": "youtube_shorts",
+            "destination_platform": "tiktok",
+        }
+
+    monkeypatch.setattr(
+        approval_worker,
+        "parse_args",
+        lambda: SimpleNamespace(
+            thread_id="thread-timeout",
+            checkpoint_db=str(tmp_path / "checkpoints.sqlite"),
+            runs_dir=str(tmp_path / "runs"),
+            if_pending=False,
+        ),
+    )
+    monkeypatch.setattr(approval_worker, "get_settings", fake_get_settings)
+    monkeypatch.setattr(approval_worker, "_bootstrap_oauth_token_store", lambda: None)
+    monkeypatch.setattr(approval_worker, "_approval_thread_lock", fake_context)
+    monkeypatch.setattr(approval_worker, "_sqlite_checkpointer", fake_context)
+    monkeypatch.setattr(approval_worker, "build_graph", lambda **_kwargs: object())
+    monkeypatch.setattr(approval_worker, "_pending_interrupt_payload", pending_payload)
+    monkeypatch.setattr(approval_worker, "HumanApprovalService", TimeoutApprovalService)
+    monkeypatch.setattr(approval_worker, "AuditService", FakeAuditService)
+
+    exit_code = await approval_worker.main()
+
+    assert exit_code == approval_worker.EXIT_APPROVAL_TIMEOUT
+    assert events[0]["event_type"] == "approval_worker_timeout"
+    assert '"pending_approval": true' in capsys.readouterr().out

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Mapping
 
 from pydantic import Field
 
@@ -13,12 +14,51 @@ from models import (
     MIN_TARGET_RENDER_SECONDS,
     PipelineStage,
     PipelineState,
+    SOURCE_END_TOLERANCE_SECONDS,
     SourceVideoAsset,
     StrictSchema,
     VideoEditClip,
+    VideoEditRole,
 )
 from services.llm import create_structured_llm, structured_output_instructions
+from services.reviewer_feedback import (
+    FeedbackCategory,
+    feedback_source_priority,
+    learned_preference_instructions,
+    load_feedback_account_scores,
+    load_feedback_category_counts,
+)
 from services.source_quality import source_quality_sort_key
+
+
+_KNOWN_PLAYER_NAMES = (
+    "Alcaraz",
+    "Sinner",
+    "Djokovic",
+    "Nadal",
+    "Federer",
+    "Medvedev",
+    "Zverev",
+    "Fritz",
+    "Shelton",
+    "Kyrgios",
+    "De Minaur",
+    "Paul",
+)
+_GENERIC_HYPE_TERMS = ("epic", "insane", "unbelievable", "watch this", "wait for it")
+_OUTCOME_TERMS = (
+    "winner",
+    "wins",
+    "won",
+    "net",
+    "volley",
+    "ace",
+    "match point",
+    "championship point",
+)
+_SCORE_CLAIM_TERMS = ("leads", "leading", "score is", "set point", "break point")
+_EDITORIAL_REPLAY_SOURCE_SECONDS = 2.0
+_EDITORIAL_REPLAY_RATE = 0.8
 
 
 class StrategistDirection(StrictSchema):
@@ -38,9 +78,19 @@ def _best_source_video(videos: list[SourceVideoAsset]) -> SourceVideoAsset:
     if not videos:
         raise ValueError("run_strategist requires at least one scouted video")
     settings = get_settings()
+    feedback_counts = load_feedback_category_counts(settings)
+    account_scores = load_feedback_account_scores(settings)
+
+    def ranking_key(video: SourceVideoAsset) -> tuple[float, ...]:
+        baseline = list(source_quality_sort_key(video, settings=settings))
+        account = video.origin_account.casefold().lstrip("@")
+        # The capped bonus cannot bypass analysis-presence or duration-fit gates.
+        baseline[2] += float(account_scores.get(account, 0))
+        return (*feedback_source_priority(video, feedback_counts), *baseline)
+
     return max(
         videos,
-        key=lambda video: source_quality_sort_key(video, settings=settings),
+        key=ranking_key,
     )
 
 
@@ -50,7 +100,10 @@ async def run_strategist(state: PipelineState) -> dict:
     state = PipelineState.model_validate(state)
     settings = get_settings()
     selected_video = _best_source_video(state.scouted_videos)
-    planned_clips = _planned_clips(selected_video)
+    planned_clips = _planned_clips(
+        selected_video,
+        feedback_counts=load_feedback_category_counts(settings),
+    )
     if settings.use_mock_strategist:
         generated_brief = CreativeBrief(
             source=selected_video,
@@ -74,6 +127,12 @@ async def run_strategist(state: PipelineState) -> dict:
         }
 
     structured_llm = create_structured_llm(StrategistDirection, settings=settings)
+    preference_instructions = learned_preference_instructions(settings)
+    preference_block = (
+        " Learned operator preferences: " + " ".join(preference_instructions)
+        if preference_instructions
+        else ""
+    )
     schema_instructions = (
         "\n\n" + structured_output_instructions(StrategistDirection)
         if settings.llm_provider == "ollama"
@@ -85,6 +144,22 @@ async def run_strategist(state: PipelineState) -> dict:
         and selected_video.media_analysis.visual_assessment is not None
         else "No local semantic vision summary is available."
     )
+    visual_assessment = (
+        selected_video.media_analysis.visual_assessment
+        if selected_video.media_analysis is not None
+        else None
+    )
+    source_analysis = selected_video.media_analysis
+    visible_players = (
+        ", ".join(source_analysis.visible_player_names)
+        if source_analysis is not None and source_analysis.visible_player_names
+        else "None readable"
+    )
+    visible_event = (
+        source_analysis.visible_event_text
+        if source_analysis is not None and source_analysis.visible_event_text
+        else "None readable"
+    )
     direction = await structured_llm.ainvoke(
         [
             (
@@ -95,6 +170,7 @@ async def run_strategist(state: PipelineState) -> dict:
                 "name the exact visible tennis action, and avoid generic hype such "
                 "as insane, unbelievable, watch this, or wait for it. Do not invent "
                 "scores, tournaments, records, quotes, or player statistics."
+                f"{preference_block}"
                 f"{schema_instructions}",
             ),
             (
@@ -104,6 +180,8 @@ async def run_strategist(state: PipelineState) -> dict:
                 f"Destination platform: {state.destination_platform.value}\n"
                 f"Account: {selected_video.origin_account[:200]}\n"
                 f"Provider description: {selected_video.raw_transcript[:1200]}\n"
+                f"Exact visible player labels: {visible_players[:300]}\n"
+                f"Exact visible event/location text: {visible_event[:120]}\n"
                 f"Local visual summary: {visual_summary[:500]}",
             ),
         ]
@@ -112,7 +190,7 @@ async def run_strategist(state: PipelineState) -> dict:
         direction = StrategistDirection.model_validate(direction)
     generated_brief = CreativeBrief(
         source=selected_video,
-        hook_text=direction.hook_text,
+        hook_text=_grounded_hook_text(direction.hook_text, selected_video),
         clips=planned_clips,
         fact_checks=[],
     )
@@ -145,26 +223,181 @@ def _mock_hook_text(selected_video: SourceVideoAsset) -> str:
     return "Tennis rally point"
 
 
-def _planned_clips(selected_video: SourceVideoAsset) -> list[VideoEditClip]:
-    """Use the local action window and preserve it as one continuous sequence."""
+def _grounded_hook_text(candidate: str, source: SourceVideoAsset) -> str:
+    """Reject generic hype and unsupported tennis outcomes from local LLM output."""
+
+    normalized_candidate = candidate.casefold()
+    factual_evidence = _source_factual_evidence(source).casefold()
+    has_generic_hype = any(term in normalized_candidate for term in _GENERIC_HYPE_TERMS)
+    has_unsupported_outcome = any(
+        term in normalized_candidate and term not in factual_evidence
+        for term in _OUTCOME_TERMS
+    )
+    has_unsupported_score_claim = any(
+        term in normalized_candidate and term not in factual_evidence
+        for term in _SCORE_CLAIM_TERMS
+    )
+    candidate_players = {
+        name.casefold()
+        for name in _KNOWN_PLAYER_NAMES
+        if name.casefold() in normalized_candidate
+    }
+    factual_players = {
+        name.casefold()
+        for name in _KNOWN_PLAYER_NAMES
+        if name.casefold() in factual_evidence
+    }
+    has_unsupported_player = not candidate_players.issubset(factual_players)
+    if (
+        has_generic_hype
+        or has_unsupported_outcome
+        or has_unsupported_score_claim
+        or has_unsupported_player
+    ):
+        return _source_context_hook(source)
+    return candidate
+
+
+def _source_factual_evidence(source: SourceVideoAsset) -> str:
+    """Return only provider text and exact visible labels for factual grounding."""
+
+    analysis = source.media_analysis
+    players = " ".join(analysis.visible_player_names) if analysis is not None else ""
+    event = analysis.visible_event_text if analysis is not None else ""
+    return f"{source.raw_transcript} {players} {event or ''}".strip()
+
+
+def _source_action_evidence(source: SourceVideoAsset) -> str:
+    assessment = (
+        source.media_analysis.visual_assessment
+        if source.media_analysis is not None
+        else None
+    )
+    summary = assessment.summary if assessment is not None else ""
+    return f"{source.raw_transcript} {summary}".strip()
+
+
+def _source_context_hook(source: SourceVideoAsset) -> str:
+    """Build a conservative matchup label solely from source and vision evidence."""
+
+    factual_evidence = _source_factual_evidence(source)
+    normalized_facts = factual_evidence.casefold()
+    players = [
+        name for name in _KNOWN_PLAYER_NAMES if name.casefold() in normalized_facts
+    ]
+    normalized_action = _source_action_evidence(source).casefold()
+    rally_terms = (
+        "rally",
+        "returns it",
+        "returns again",
+        "shot exchange",
+        "exchanging shots",
+        "exchange shots",
+        "back and forth",
+    )
+    action = (
+        "rally" if any(term in normalized_action for term in rally_terms) else "point"
+    )
+    if len(players) >= 2:
+        return f"{players[0]} vs {players[1]} {action}"[:56]
+    if players:
+        return f"{players[0]} {action}"[:56]
+    return f"Tennis {action}"
+
+
+def _planned_clips(
+    selected_video: SourceVideoAsset,
+    *,
+    feedback_counts: Mapping[FeedbackCategory, int] | None = None,
+) -> list[VideoEditClip]:
+    """Use only the locally approved action window as one continuous sequence."""
 
     analysis = selected_video.media_analysis
     if analysis is not None:
-        start_time = analysis.recommended_start_time
-        end_time = analysis.recommended_end_time
+        approved_start_time = analysis.recommended_start_time
+        approved_end_time = analysis.recommended_end_time
     else:
-        start_time = 0.0
+        approved_start_time = 0.0
         known_duration = selected_video.duration_seconds or MIN_TARGET_RENDER_SECONDS
-        end_time = min(known_duration, MAX_TARGET_RENDER_SECONDS)
+        approved_end_time = known_duration
+
+    start_time = approved_start_time
+    end_time = min(
+        approved_end_time,
+        approved_start_time + MAX_TARGET_RENDER_SECONDS,
+    )
 
     if end_time - start_time < MIN_TARGET_RENDER_SECONDS:
-        start_time = max(0.0, end_time - MIN_TARGET_RENDER_SECONDS)
+        shortfall = MIN_TARGET_RENDER_SECONDS - (end_time - start_time)
+        if 0 < shortfall <= SOURCE_END_TOLERANCE_SECONDS:
+            end_time += shortfall
     if end_time - start_time > MAX_TARGET_RENDER_SECONDS:
         end_time = start_time + MAX_TARGET_RENDER_SECONDS
-    return [
-        VideoEditClip(
-            start_time=round(start_time, 3),
-            end_time=round(end_time, 3),
-            overlay_text=None,
+
+    counts = (
+        feedback_counts
+        if feedback_counts is not None
+        else load_feedback_category_counts(get_settings())
+    )
+    too_short_count = counts.get(FeedbackCategory.TOO_SHORT, 0)
+    too_long_count = counts.get(FeedbackCategory.TOO_LONG, 0)
+    approved_duration = approved_end_time - approved_start_time
+    if approved_duration >= MIN_TARGET_RENDER_SECONDS and too_short_count != too_long_count:
+        desired_duration = (
+            min(MAX_TARGET_RENDER_SECONDS, approved_duration)
+            if too_short_count > too_long_count
+            else MIN_TARGET_RENDER_SECONDS
         )
-    ]
+        if desired_duration >= MIN_TARGET_RENDER_SECONDS:
+            midpoint = (start_time + end_time) / 2
+            start_time = max(
+                approved_start_time,
+                min(
+                    midpoint - (desired_duration / 2),
+                    approved_end_time - desired_duration,
+                ),
+            )
+            end_time = start_time + desired_duration
+    primary = VideoEditClip(
+        start_time=round(start_time, 3),
+        end_time=round(end_time, 3),
+        overlay_text=None,
+        role=VideoEditRole.PRIMARY,
+    )
+    if any(
+        counts.get(category, 0) > 0
+        for category in (
+            FeedbackCategory.NEEDS_MEANINGFUL_EDIT,
+            FeedbackCategory.AEP_STYLE_MISMATCH,
+        )
+    ):
+        return _with_payoff_replay(primary)
+    return [primary]
+
+
+def _with_payoff_replay(primary: VideoEditClip) -> list[VideoEditClip]:
+    """Append one slow payoff replay while keeping output inside 30-45 seconds."""
+
+    replay_source_duration = min(
+        _EDITORIAL_REPLAY_SOURCE_SECONDS,
+        primary.end_time - primary.start_time,
+    )
+    replay_output_duration = replay_source_duration / _EDITORIAL_REPLAY_RATE
+    trim_for_headroom = max(
+        0.0,
+        primary.duration_seconds + replay_output_duration - MAX_TARGET_RENDER_SECONDS,
+    )
+    adjusted_primary = VideoEditClip(
+        start_time=round(primary.start_time + trim_for_headroom, 3),
+        end_time=primary.end_time,
+        overlay_text=primary.overlay_text,
+        role=VideoEditRole.PRIMARY,
+    )
+    replay = VideoEditClip(
+        start_time=round(primary.end_time - replay_source_duration, 3),
+        end_time=primary.end_time,
+        overlay_text=None,
+        role=VideoEditRole.REPLAY,
+        playback_rate=_EDITORIAL_REPLAY_RATE,
+    )
+    return [adjusted_primary, replay]

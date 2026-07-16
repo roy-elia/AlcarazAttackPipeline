@@ -9,15 +9,17 @@ import os
 import random
 import shlex
 import signal
+import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from models import Platform
 from services.run_budget import (
@@ -39,29 +41,6 @@ EXIT_PIPELINE_ERROR = 21
 
 # (kind, human_message) -> None. Best-effort; must never raise into the scheduler.
 NotifyHook = Callable[[str, str], None]
-_APP_ENV_PREFIXES = (
-    "APIFY_",
-    "AUDIT_",
-    "LLM_",
-    "MIN_",
-    "MOCK_",
-    "OLLAMA_",
-    "OPENAI_",
-    "PREFERRED_",
-    "PREFLIGHT_",
-    "PUBLISH_",
-    "REJECT_",
-    "REMOTION_",
-    "RENDER_",
-    "REQUEST_",
-    "RUN_BUDGET_",
-    "SCRAPER_",
-    "SOURCE_",
-    "TELEGRAM_",
-    "TIKTOK_",
-    "YOUTUBE_",
-    "YTDLP_",
-)
 _BASE_ENV_KEYS = {
     "HOME",
     "LANG",
@@ -80,7 +59,27 @@ _BASE_ENV_KEYS = {
     "HTTP_PROXY",
     "HTTPS_PROXY",
 }
-_APP_ENV_KEYS = {"ENVIRONMENT", "PUBLISHER_MAX_VIDEO_BYTES"}
+_DIRECT_LIVE_ENV_KEYS = {
+    "TIKTOK_CLIENT_KEY",
+    "TIKTOK_CLIENT_SECRET",
+    "TIKTOK_OPEN_ID",
+    "TIKTOK_REFRESH_EXPIRES_AT",
+    "TIKTOK_REFRESH_EXPIRES_IN",
+    "TIKTOK_REFRESH_TOKEN",
+    "TIKTOK_SCOPES",
+    "TIKTOK_TOKEN_EXPIRES_AT",
+    "TIKTOK_TOKEN_EXPIRES_IN",
+    "TIKTOK_TOKEN_TYPE",
+    "TIKTOK_TOKEN_URL",
+    "YOUTUBE_CLIENT_ID",
+    "YOUTUBE_CLIENT_SECRET",
+    "YOUTUBE_REFRESH_TOKEN",
+    "YOUTUBE_SCOPES",
+    "YOUTUBE_TOKEN_EXPIRES_AT",
+    "YOUTUBE_TOKEN_EXPIRES_IN",
+    "YOUTUBE_TOKEN_TYPE",
+    "YOUTUBE_TOKEN_URL",
+}
 _FORBIDDEN_PIPELINE_FLAGS = {
     "--approve",
     "--approved",
@@ -109,6 +108,19 @@ class SchedulerConfig:
     max_posts_per_destination: int = 2
     post_destination: Platform = Platform.TIKTOK
     budget_db_path: Path = PROJECT_DIR / "runs" / "run_budget.sqlite"
+    runs_dir: Path = PROJECT_DIR / "runs"
+
+
+@dataclass(frozen=True)
+class PipelineInvocation:
+    """Normalized child arguments that affect scheduling and budget gates."""
+
+    pipeline_args: tuple[str, ...]
+    discovery_targets: tuple[str, ...]
+    source: Platform
+    destination: Platform
+    runs_dir: Path
+    budget_db_path: Path
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -134,57 +146,60 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--lock-path", type=Path, default=Path("runs/scheduler.lock")
     )
     parser.add_argument(
-        "--budget-db", type=Path, default=Path("runs/run_budget.sqlite")
+        "--budget-db",
+        type=Path,
+        default=None,
+        help="Optional assertion; must match CHILD --runs-dir/run_budget.sqlite.",
     )
     parser.add_argument(
         "--max-daily-scraper-usd",
         type=Decimal,
-        default=Decimal(os.environ.get("RUN_BUDGET_MAX_DAILY_SCRAPER_USD", "1.00")),
+        default=None,
     )
     parser.add_argument(
         "--max-daily-scraper-runs",
         type=int,
-        default=int(os.environ.get("RUN_BUDGET_MAX_DAILY_SCRAPER_RUNS", "20")),
+        default=None,
     )
     parser.add_argument(
         "--max-daily-renders",
         type=int,
-        default=int(os.environ.get("RUN_BUDGET_MAX_DAILY_RENDERS", "10")),
+        default=None,
     )
     parser.add_argument(
         "--max-daily-publish-attempts",
         type=int,
-        default=int(os.environ.get("RUN_BUDGET_MAX_DAILY_PUBLISH_ATTEMPTS", "10")),
+        default=None,
     )
     parser.add_argument(
         "--reserve-scraper-usd",
         type=Decimal,
-        default=Decimal(os.environ.get("APIFY_MAX_TOTAL_CHARGE_USD", "0.05")),
+        default=None,
     )
-    parser.add_argument("--reserve-scraper-runs", type=int, default=1)
-    parser.add_argument("--reserve-renders", type=int, default=1)
+    parser.add_argument("--reserve-scraper-runs", type=int, default=None)
+    parser.add_argument("--reserve-renders", type=int, default=None)
     parser.add_argument(
         "--reserve-publish-attempts",
         type=int,
-        default=0,
-        help="Defaults to zero because this scheduler never resumes approval interrupts.",
+        default=None,
+        help="Optional assertion; discovery always reserves zero publish attempts.",
     )
     parser.add_argument(
         "--runs-per-day",
         type=int,
         choices=(1, 2),
-        default=int(os.environ.get("SCHEDULER_RUNS_PER_DAY", "1")),
+        default=None,
         help="Discovery cycles to run per UTC day (once or twice daily).",
     )
     parser.add_argument(
         "--max-posts-per-destination",
         type=int,
-        default=int(os.environ.get("RUN_BUDGET_MAX_DAILY_POSTS_PER_DESTINATION", "2")),
+        default=None,
         help="Skip paid discovery once the destination already hit this many posts today (0 disables).",
     )
     parser.add_argument(
         "--post-destination",
-        default=os.environ.get("SCHEDULER_POST_DESTINATION", Platform.TIKTOK.value),
+        default=None,
         choices=[platform.value for platform in Platform],
         help="Destination platform whose daily post cap gates discovery.",
     )
@@ -200,17 +215,15 @@ def sanitized_environment(
 ) -> dict[str, str]:
     """Build an allowlisted child environment without interpreter injection hooks."""
 
-    source = source or os.environ
+    source = os.environ if source is None else source
+    application_keys = _application_environment_keys()
     environment = {
         key: value
         for key, value in source.items()
-        if key in _BASE_ENV_KEYS
-        or key in _APP_ENV_KEYS
-        or key.startswith(_APP_ENV_PREFIXES)
+        if key in _BASE_ENV_KEYS or key.upper() in application_keys
     }
     environment["PATH"] = _sanitized_path(source.get("PATH", os.defpath))
     environment["LANGGRAPH_STRICT_MSGPACK"] = "true"
-    environment["RUN_BUDGET_PARENT_RESERVED"] = "1"
     return environment
 
 
@@ -249,7 +262,7 @@ def run_subprocess(
 
 
 def run_cycle(config: SchedulerConfig, budget: RunBudget) -> int:
-    """Reserve one attempt and launch the existing graph runner."""
+    """Launch the graph runner; the child authoritatively owns budget accounting."""
 
     command = pipeline_command(config.pipeline_args)
     if config.dry_run:
@@ -266,7 +279,6 @@ def run_cycle(config: SchedulerConfig, budget: RunBudget) -> int:
         )
         return 0
 
-    reservation = budget.reserve(config.reservation)
     try:
         process = subprocess.Popen(
             command,
@@ -277,15 +289,6 @@ def run_cycle(config: SchedulerConfig, budget: RunBudget) -> int:
             shell=False,
         )
     except Exception:
-        budget.release(reservation.reservation_id)
-        raise
-
-    # Starting the graph can incur scraper cost even if a later stage fails, so the
-    # conservative accounting point is successful child creation rather than exit 0.
-    try:
-        budget.commit(reservation.reservation_id)
-    except Exception:
-        _stop_process_group(process, config.terminate_grace_seconds)
         raise
     try:
         return process.wait(timeout=config.timeout_seconds)
@@ -329,6 +332,17 @@ def evaluate_cycle(
                 False,
                 f"Discovery already ran {config.runs_per_day} time(s) today; "
                 "skipping to hold the daily cadence.",
+                0,
+            )
+        if config.runs_per_day > 1 and _scraper_runs_in_current_slot(
+            budget, now=now, runs_per_day=config.runs_per_day
+        ) >= per_run_scrapes:
+            return CycleDecision(
+                False,
+                "cadence_met",
+                False,
+                "Discovery already ran in the current UTC cadence slot; "
+                "waiting for the next slot.",
                 0,
             )
 
@@ -406,6 +420,13 @@ def run_scheduled_cycle(
 def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
     if return_code == 0:
         return
+    if return_code == EXIT_BUDGET_EXHAUSTED:
+        _emit_notification(
+            notify,
+            "budget_exhausted",
+            "The child rejected discovery because the daily budget was exhausted.",
+        )
+        return
     if return_code == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
         _emit_notification(
             notify,
@@ -441,12 +462,14 @@ def default_notifier(settings: object | None = None) -> NotifyHook:
     return default_scheduler_notifier(settings)
 
 
-def default_posts_counter() -> Callable[[Platform, datetime], int]:
+def default_posts_counter(
+    runs_dir: Path = PROJECT_DIR / "runs",
+) -> Callable[[Platform, datetime], int]:
     """Count today's successful posts per destination from the shared publish ledger."""
 
     from services.publish_ledger import PublishLedger
 
-    ledger = PublishLedger(runs_dir=PROJECT_DIR / "runs")
+    ledger = PublishLedger(runs_dir=runs_dir)
 
     def counter(destination: Platform, since: datetime) -> int:
         return ledger.successful_publish_count(
@@ -456,21 +479,185 @@ def default_posts_counter() -> Callable[[Platform, datetime], int]:
     return counter
 
 
+def resolve_pipeline_invocation(pipeline_args: Sequence[str]) -> PipelineInvocation:
+    """Parse the real child CLI once so every scheduler gate uses its semantics."""
+
+    from run_pipeline import (
+        _resolve_discovery_targets,
+        _resolve_platforms,
+        parse_args as parse_pipeline_args,
+    )
+
+    normalized = tuple(_normalize_pipeline_args(pipeline_args))
+    child_args = parse_pipeline_args(normalized)
+    source, destination = _resolve_platforms(child_args)
+    _, targets = _resolve_discovery_targets(child_args, source_platform=source)
+    runs_dir = _project_path(Path(child_args.runs_dir)).resolve()
+    return PipelineInvocation(
+        pipeline_args=normalized,
+        discovery_targets=tuple(targets),
+        source=source,
+        destination=destination,
+        runs_dir=runs_dir,
+        budget_db_path=runs_dir / "run_budget.sqlite",
+    )
+
+
+def _validate_derived_configuration(
+    args: argparse.Namespace,
+    *,
+    invocation: PipelineInvocation,
+    ceilings: DailyCeilings,
+    reservation: BudgetAmounts,
+) -> None:
+    if args.budget_db is not None:
+        asserted_path = _project_path(args.budget_db).resolve()
+        if asserted_path != invocation.budget_db_path:
+            raise ValueError(
+                "--budget-db contradicts the child --runs-dir; expected "
+                f"{invocation.budget_db_path}"
+            )
+    if (
+        args.post_destination is not None
+        and Platform(args.post_destination) != invocation.destination
+    ):
+        raise ValueError(
+            "--post-destination contradicts the child route/destination; expected "
+            f"{invocation.destination.value}"
+        )
+
+    assertions = {
+        "--max-daily-scraper-usd": (
+            args.max_daily_scraper_usd,
+            ceilings.scraper_usd,
+        ),
+        "--max-daily-scraper-runs": (
+            args.max_daily_scraper_runs,
+            ceilings.scraper_runs,
+        ),
+        "--max-daily-renders": (args.max_daily_renders, ceilings.renders),
+        "--max-daily-publish-attempts": (
+            args.max_daily_publish_attempts,
+            ceilings.publish_attempts,
+        ),
+        "--reserve-scraper-usd": (
+            args.reserve_scraper_usd,
+            reservation.scraper_usd,
+        ),
+        "--reserve-scraper-runs": (
+            args.reserve_scraper_runs,
+            reservation.scraper_runs,
+        ),
+        "--reserve-renders": (args.reserve_renders, reservation.renders),
+        "--reserve-publish-attempts": (
+            args.reserve_publish_attempts,
+            reservation.publish_attempts,
+        ),
+    }
+    for option, (asserted, derived) in assertions.items():
+        if asserted is not None and asserted != derived:
+            raise ValueError(
+                f"{option}={asserted} contradicts the child-derived value {derived}"
+            )
+
+
+def _derive_budget_configuration(
+    settings: Any,
+    discovery_targets: Sequence[str],
+    *,
+    source_platform: Platform,
+) -> tuple[DailyCeilings, BudgetAmounts]:
+    from run_pipeline import _required_budget_amounts
+
+    ceilings = DailyCeilings(
+        scraper_usd=settings.run_budget_max_daily_scraper_usd,
+        scraper_runs=settings.run_budget_max_daily_scraper_runs,
+        renders=settings.run_budget_max_daily_renders,
+        publish_attempts=settings.run_budget_max_daily_publish_attempts,
+    )
+    reservation = (
+        _required_budget_amounts(
+            settings,
+            list(discovery_targets),
+            source_platform=source_platform,
+        )
+        if settings.run_budget_enabled and not settings.use_mock_scraper
+        else BudgetAmounts()
+    )
+    return ceilings, reservation
+
+
+def _set_child_artifact_environment(runs_dir: Path) -> None:
+    os.environ.update(
+        {
+            "AUDIT_RUNS_DIR": str(runs_dir),
+            "PUBLISH_LEDGER_PATH": str(runs_dir / "publish_ledger.sqlite"),
+            "RIGHTS_LEDGER_PATH": str(runs_dir / "rights_ledger.sqlite"),
+            "QUALITY_BENCHMARK_PATH": str(runs_dir / "quality_reviews.sqlite"),
+            "REVIEWER_FEEDBACK_PATH": str(runs_dir / "reviewer_feedback.sqlite"),
+            "RUN_BUDGET_PATH": str(runs_dir / "run_budget.sqlite"),
+        }
+    )
+
+
+def _scraper_runs_in_current_slot(
+    budget: RunBudget, *, now: datetime, runs_per_day: int
+) -> int:
+    utc_now = now.astimezone(timezone.utc)
+    day_start = datetime(
+        utc_now.year, utc_now.month, utc_now.day, tzinfo=timezone.utc
+    )
+    slot_seconds = 86_400 / runs_per_day
+    slot_index = min(
+        int((utc_now - day_start).total_seconds() // slot_seconds), runs_per_day - 1
+    )
+    slot_start = day_start + timedelta(seconds=slot_index * slot_seconds)
+    slot_end = slot_start + timedelta(seconds=slot_seconds)
+    with sqlite3.connect(budget.path) as connection:
+        row = connection.execute(
+            """
+            SELECT COALESCE(SUM(scraper_runs), 0)
+            FROM reservations
+            WHERE state IN ('reserved', 'committed')
+              AND created_at >= ? AND created_at < ?
+            """,
+            (slot_start.isoformat(), slot_end.isoformat()),
+        ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def _application_environment_keys() -> frozenset[str]:
+    from config import Settings
+
+    return frozenset(
+        {name.upper() for name in Settings.model_fields} | _DIRECT_LIVE_ENV_KEYS
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    ceilings = DailyCeilings(
-        scraper_usd=args.max_daily_scraper_usd,
-        scraper_runs=args.max_daily_scraper_runs,
-        renders=args.max_daily_renders,
-        publish_attempts=args.max_daily_publish_attempts,
+    invocation = resolve_pipeline_invocation(args.pipeline_args)
+
+    _set_child_artifact_environment(invocation.runs_dir)
+    from config import get_settings
+
+    get_settings.cache_clear()
+    settings = get_settings()
+    ceilings, reservation = _derive_budget_configuration(
+        settings,
+        invocation.discovery_targets,
+        source_platform=invocation.source,
     )
-    reservation = BudgetAmounts(
-        scraper_usd=args.reserve_scraper_usd,
-        scraper_runs=args.reserve_scraper_runs,
-        renders=args.reserve_renders,
-        publish_attempts=args.reserve_publish_attempts,
-    )
-    budget_db_path = _project_path(args.budget_db)
+    try:
+        _validate_derived_configuration(
+            args,
+            invocation=invocation,
+            ceilings=ceilings,
+            reservation=reservation,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     config = SchedulerConfig(
         once=args.once,
         dry_run=args.dry_run,
@@ -479,24 +666,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         timeout_seconds=args.timeout,
         terminate_grace_seconds=args.terminate_grace,
         lock_path=_project_path(args.lock_path),
-        pipeline_args=tuple(args.pipeline_args),
+        pipeline_args=invocation.pipeline_args,
         reservation=reservation,
-        runs_per_day=args.runs_per_day,
-        max_posts_per_destination=args.max_posts_per_destination,
-        post_destination=Platform(args.post_destination),
-        budget_db_path=budget_db_path,
+        runs_per_day=args.runs_per_day or settings.scheduler_runs_per_day,
+        max_posts_per_destination=(
+            settings.max_daily_posts_per_destination
+            if args.max_posts_per_destination is None
+            else args.max_posts_per_destination
+        ),
+        post_destination=invocation.destination,
+        budget_db_path=invocation.budget_db_path,
+        runs_dir=invocation.runs_dir,
     )
-    # Share one ledger with the in-graph paid-call gate (findings track), which
-    # reads settings.run_budget_path / env RUN_BUDGET_PATH.
-    os.environ["RUN_BUDGET_PATH"] = str(budget_db_path)
-
-    from config import get_settings
 
     clock = lambda: datetime.now(timezone.utc)  # noqa: E731
-    budget = RunBudget(budget_db_path, ceilings, clock=clock)
-    settings = get_settings()
+    budget = RunBudget(invocation.budget_db_path, ceilings, clock=clock)
     notify = default_notifier(settings)
-    posts_today = default_posts_counter()
+    posts_today = default_posts_counter(invocation.runs_dir)
 
     try:
         with single_instance_lock(config.lock_path):
@@ -535,8 +721,15 @@ def single_instance_lock(path: Path) -> Iterator[None]:
     if expanded.is_symlink() or expanded.parent.is_symlink():
         raise ValueError("scheduler lock path must not use a symlink")
     parent = expanded.parent.resolve()
+    parent_existed = parent.exists()
     parent.mkdir(parents=True, exist_ok=True)
-    parent.chmod(0o700)
+    metadata = parent.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ValueError("scheduler lock parent must be a directory")
+    if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+        raise PermissionError("scheduler lock parent must be owned by the current user")
+    if not parent_existed:
+        parent.chmod(0o700)
     lock_path = parent / expanded.name
     flags = os.O_RDWR | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
@@ -591,11 +784,20 @@ def _validate_numeric_args(
         "reserve_renders",
         "reserve_publish_attempts",
     )
-    if any(getattr(args, name) < 0 for name in count_names):
+    if any(
+        getattr(args, name) is not None and getattr(args, name) < 0
+        for name in count_names
+    ):
         parser.error("daily ceilings and reservations must be non-negative")
-    if args.max_daily_scraper_usd < 0 or args.reserve_scraper_usd < 0:
+    if (
+        args.max_daily_scraper_usd is not None
+        and args.max_daily_scraper_usd < 0
+    ) or (args.reserve_scraper_usd is not None and args.reserve_scraper_usd < 0):
         parser.error("scraper USD ceilings and reservations must be non-negative")
-    if args.max_posts_per_destination < 0:
+    if (
+        args.max_posts_per_destination is not None
+        and args.max_posts_per_destination < 0
+    ):
         parser.error("--max-posts-per-destination must be non-negative")
 
 

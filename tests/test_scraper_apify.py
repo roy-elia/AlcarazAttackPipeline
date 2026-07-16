@@ -17,6 +17,7 @@ def _settings() -> Settings:
         mock_mode=True,
         mock_scraper=False,
         scraper_provider="apify",
+        youtube_discovery_provider="configured",
         scraper_api_key="apify-secret",
         apify_max_items=3,
         scraper_cache_enabled=False,

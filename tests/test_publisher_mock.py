@@ -24,16 +24,22 @@ async def test_publishing_service_mock_mode_returns_platform_urls() -> None:
         hashtags=["#tennis", "#alcaraz"],
     )
 
+    claimed: list[Platform] = []
     async with PublishingService(settings=settings) as service:
         result = await service.dispatch_to_platforms(
             asset=asset,
             metadata=metadata,
             platforms=[Platform.YOUTUBE_SHORTS, Platform.TIKTOK],
+            before_external_side_effect=claimed.append,
         )
 
     assert set(result) == {Platform.YOUTUBE_SHORTS, Platform.TIKTOK}
-    assert result[Platform.YOUTUBE_SHORTS].startswith("https://youtube.com/shorts/mock-")
-    assert result[Platform.TIKTOK].startswith("https://www.tiktok.com/@mock/video/mock-")
+    assert str(result[Platform.YOUTUBE_SHORTS].share_url).startswith(
+        "https://youtube.com/shorts/mock-"
+    )
+    assert result[Platform.TIKTOK].visibility == "SELF_ONLY"
+    assert result[Platform.TIKTOK].share_url is None
+    assert claimed == [Platform.YOUTUBE_SHORTS, Platform.TIKTOK]
 
 
 @pytest.mark.asyncio

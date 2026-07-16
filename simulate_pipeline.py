@@ -24,7 +24,13 @@ def parse_args() -> argparse.Namespace:
 async def main() -> None:
     args = parse_args()
     with tempfile.TemporaryDirectory(prefix="alcaraz-pipeline-simulation-") as temp_dir:
-        _force_isolated_mock_environment(Path(temp_dir), local_llm=args.local_llm)
+        # macOS exposes its temporary directory through /var -> /private/var.
+        # Canonicalize the trusted, freshly-created root before secure storage
+        # rejects symlinked path components.
+        _force_isolated_mock_environment(
+            Path(temp_dir).resolve(),
+            local_llm=args.local_llm,
+        )
 
         from langgraph.types import Command
 
@@ -60,7 +66,7 @@ async def main() -> None:
                     "current_stage": str(result["current_stage"]),
                     "published_platforms": [
                         getattr(platform, "value", str(platform))
-                        for platform in result.get("published_urls", {})
+                        for platform in result.get("publication_results", {})
                     ],
                     "local_llm": args.local_llm,
                 },

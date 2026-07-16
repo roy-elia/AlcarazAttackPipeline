@@ -1,0 +1,202 @@
+"""Hermetic Telegram conversation tests for the phone feedback loop."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import pytest
+
+from config import Settings
+from services.reviewer_feedback import FeedbackCategory
+from services.telegram import HumanApprovalService
+
+
+def _settings(tmp_path) -> Settings:
+    return Settings(
+        mock_mode=False,
+        mock_telegram=False,
+        mock_publisher=True,
+        telegram_bot_token="123:secret",
+        telegram_chat_id="555000111",
+        telegram_allowed_user_ids={555000111},
+        telegram_approval_timeout_seconds=5,
+        telegram_poll_lock_path=tmp_path / "poll.lock",
+        _env_file=None,
+    )
+
+
+def _callback(action: str, *, user_id: int = 555000111) -> dict[str, Any]:
+    return {
+        "callback_query": {
+            "id": f"callback-{action}",
+            "data": f"{action}:approval-1",
+            "from": {"id": user_id},
+            "message": {
+                "message_id": 10,
+                "chat": {"id": 555000111},
+            },
+        }
+    }
+
+
+def _reply(
+    text: str,
+    *,
+    reply_to: int = 11,
+    user_id: int = 555000111,
+) -> dict[str, Any]:
+    return {
+        "message": {
+            "message_id": 20,
+            "chat": {"id": 555000111},
+            "from": {"id": user_id},
+            "text": text,
+            "reply_to_message": {"message_id": reply_to},
+        }
+    }
+
+
+async def _service_with_updates(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    updates: list[dict[str, Any]],
+) -> tuple[HumanApprovalService, list[str]]:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: None))
+    service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+    queue = list(updates)
+    answers: list[str] = []
+
+    async def get_updates(*, offset: int | None, timeout: int) -> list[dict[str, Any]]:
+        del offset, timeout
+        update = queue.pop(0)
+        update["update_id"] = len(updates) - len(queue)
+        return [update]
+
+    async def answer(*, callback_query_id: str, text: str) -> None:
+        del callback_query_id
+        answers.append(text)
+
+    async def prompt(_details_message_id: int | None) -> int:
+        return 11
+
+    async def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "_get_updates", get_updates)
+    monkeypatch.setattr(service, "_answer_callback_query", answer)
+    monkeypatch.setattr(service, "_send_feedback_prompt", prompt)
+    monkeypatch.setattr(service, "_send_feedback_acknowledgement", noop)
+    monkeypatch.setattr(service, "_clear_inline_keyboard", noop)
+    return service, answers
+
+
+@pytest.mark.asyncio
+async def test_feedback_reply_then_reject_returns_typed_review(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, answers = await _service_with_updates(
+        tmp_path,
+        monkeypatch,
+        [
+            _callback("feedback"),
+            _reply("The video is squished and text covers the shots."),
+            _callback("reject"),
+        ],
+    )
+    try:
+        outcome = await service._wait_for_review(
+            "approval-1",
+            details_message_id=10,
+        )
+    finally:
+        await service.aclose()
+
+    assert outcome.approved is False
+    assert outcome.feedback_text == "The video is squished and text covers the shots."
+    assert outcome.categories == [
+        FeedbackCategory.SQUISHED_VIDEO,
+        FeedbackCategory.TEXT_OBSTRUCTS_ACTION,
+    ]
+    assert answers == ["Reply with your feedback", "Rejected"]
+
+
+@pytest.mark.asyncio
+async def test_reject_without_feedback_prompts_and_does_not_finish(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, answers = await _service_with_updates(
+        tmp_path,
+        monkeypatch,
+        [
+            _callback("reject"),
+            _reply("There is no rally and nothing interesting happens."),
+            _callback("reject"),
+        ],
+    )
+    try:
+        outcome = await service._wait_for_review(
+            "approval-1",
+            details_message_id=10,
+        )
+    finally:
+        await service.aclose()
+
+    assert outcome.approved is False
+    assert FeedbackCategory.NO_TENNIS_ACTION in outcome.categories
+    assert answers == ["Add feedback before rejecting", "Rejected"]
+
+
+@pytest.mark.asyncio
+async def test_unscoped_and_unauthorized_text_cannot_be_learned_or_decide(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _answers = await _service_with_updates(
+        tmp_path,
+        monkeypatch,
+        [
+            _reply("bad crop", reply_to=999),
+            _reply("squished", user_id=99),
+            _callback("approve"),
+        ],
+    )
+    try:
+        outcome = await service._wait_for_review(
+            "approval-1",
+            details_message_id=10,
+        )
+    finally:
+        await service.aclose()
+
+    assert outcome.approved is True
+    assert outcome.feedback_text is None
+    assert outcome.categories == []
+
+
+@pytest.mark.asyncio
+async def test_feedback_text_alone_never_approves_publication(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, answers = await _service_with_updates(
+        tmp_path,
+        monkeypatch,
+        [
+            _reply("The title is bad", reply_to=10),
+            _callback("approve"),
+        ],
+    )
+    try:
+        outcome = await service._wait_for_review(
+            "approval-1",
+            details_message_id=10,
+        )
+    finally:
+        await service.aclose()
+
+    assert outcome.approved is True
+    assert outcome.categories == [FeedbackCategory.BAD_METADATA]
+    assert answers == ["Approved"]

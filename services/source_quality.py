@@ -11,6 +11,7 @@ from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_ACCEPTABLE_SOURCE_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
+    SOURCE_END_TOLERANCE_SECONDS,
     SourceVideoAsset,
 )
 
@@ -154,6 +155,8 @@ def filter_source_quality(
     videos: Sequence[SourceVideoAsset],
     *,
     settings: Any,
+    allow_mineable_long_sources: bool = False,
+    allow_stale_sources: bool = False,
 ) -> tuple[list[SourceVideoAsset], list[str]]:
     """Drop source candidates that are known to be too weak for auto-posting."""
 
@@ -172,7 +175,13 @@ def filter_source_quality(
                 f"{min_views:,} views."
             )
 
-    min_action_score = int(settings.min_source_action_score)
+    # Sparse social titles are weak evidence. When frame-level vision is required,
+    # let that hard gate decide instead of discarding valid points by title alone.
+    min_action_score = (
+        0
+        if settings.source_vision_required
+        else int(settings.min_source_action_score)
+    )
     if min_action_score > 0:
         before_action_count = len(filtered)
         filtered = [
@@ -213,36 +222,43 @@ def filter_source_quality(
             )
 
     before_duration_count = len(filtered)
+    maximum_duration = (
+        float(settings.source_segment_max_duration_seconds)
+        if allow_mineable_long_sources
+        else float(settings.max_source_duration_seconds)
+    )
     filtered = [
         video
         for video in filtered
         if _duration_is_allowed(
             video.duration_seconds,
             min_seconds=float(settings.min_source_duration_seconds),
-            max_seconds=float(settings.max_source_duration_seconds),
+            max_seconds=maximum_duration,
         )
     ]
     if before_duration_count != len(filtered):
         logs.append(
             f"Filtered {before_duration_count - len(filtered)} candidates outside "
             f"{settings.min_source_duration_seconds:g}-"
-            f"{settings.max_source_duration_seconds:g}s source duration."
+            f"{maximum_duration:g}s "
+            f"{'mineable' if allow_mineable_long_sources else 'source'} duration."
         )
 
-    before_age_count = len(filtered)
-    filtered = [
-        video
-        for video in filtered
-        if _publication_age_is_allowed(
-            video.published_at,
-            max_age_days=int(settings.max_source_age_days),
-        )
-    ]
-    if before_age_count != len(filtered):
-        logs.append(
-            f"Filtered {before_age_count - len(filtered)} candidates older than "
-            f"{settings.max_source_age_days} days or future-dated."
-        )
+    if not allow_stale_sources:
+        before_age_count = len(filtered)
+        filtered = [
+            video
+            for video in filtered
+            if _publication_age_is_allowed(
+                video.published_at,
+                max_age_days=int(settings.max_source_age_days),
+            )
+        ]
+        if before_age_count != len(filtered):
+            logs.append(
+                f"Filtered {before_age_count - len(filtered)} candidates older than "
+                f"{settings.max_source_age_days} days or future-dated."
+            )
 
     analyzed_count = len(filtered)
     filtered = [
@@ -291,10 +307,16 @@ def source_quality_sort_key(
         if video.media_analysis is not None
         else 0.0
     )
+    known_renderable_duration = float(
+        video.duration_seconds is not None
+        and video.duration_seconds
+        >= MIN_TARGET_RENDER_SECONDS - SOURCE_END_TOLERANCE_SECONDS
+    )
     return (
         analysis_present,
-        float(_duration_fit_rank(video.duration_seconds)),
+        known_renderable_duration,
         source_viral_potential_score(video, settings=settings),
+        float(_duration_fit_rank(video.duration_seconds)),
         media_quality,
         min(video.weighted_engagement_rate, 1.0),
         _view_velocity_rank(video),
@@ -482,7 +504,11 @@ def _duration_is_allowed(
 
     if duration_seconds is None:
         return True
-    return min_seconds <= duration_seconds <= max_seconds
+    return (
+        min_seconds - SOURCE_END_TOLERANCE_SECONDS
+        <= duration_seconds
+        <= max_seconds + SOURCE_END_TOLERANCE_SECONDS
+    )
 
 
 def _publication_age_is_allowed(

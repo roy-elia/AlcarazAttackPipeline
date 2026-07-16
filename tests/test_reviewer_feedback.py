@@ -1,0 +1,570 @@
+"""Typed learning and private-storage tests for Telegram reviewer feedback."""
+
+from __future__ import annotations
+
+import json
+import stat
+from collections import Counter
+
+import pytest
+from pydantic import ValidationError
+
+import agents.strategist as strategist
+from config import Settings
+from models import (
+    Platform,
+    SourceMediaAnalysis,
+    SourceVideoAsset,
+    SourceVisualAssessment,
+)
+from services.reviewer_feedback import (
+    FeedbackCategory,
+    FeedbackStore,
+    ReviewerFeedback,
+    TelegramReviewOutcome,
+    classify_feedback,
+    extract_feedback_watermark_intervals,
+    feedback_requests_editorial_edit,
+    feedback_requires_watermark_scan,
+    feedback_source_priority,
+    learned_preference_instructions,
+    load_feedback_watermarked_accounts,
+    load_feedback_watermarked_source_keys,
+    load_feedback_watermark_intervals,
+    sanitize_feedback_text,
+)
+
+
+def _review(**overrides: object) -> ReviewerFeedback:
+    values: dict[str, object] = {
+        "thread_id": "thread-1",
+        "render_id": "render-1",
+        "content_sha256": "a" * 64,
+        "approved": False,
+        "feedback_text": "The video is squished and the text covers the shots.",
+        "categories": [
+            FeedbackCategory.SQUISHED_VIDEO,
+            FeedbackCategory.TEXT_OBSTRUCTS_ACTION,
+        ],
+        "source_platform": Platform.YOUTUBE_SHORTS,
+        "destination_platform": Platform.TIKTOK,
+        "origin_account": "example_creator_a",
+        "source_id": "source-1",
+    }
+    values.update(overrides)
+    return ReviewerFeedback(**values)
+
+
+def _analysis_for_feedback(
+    *,
+    shot_exchange_visible: bool,
+    point_payoff_visible: bool,
+    viral_moment_score: int,
+) -> SourceMediaAnalysis:
+    return SourceMediaAnalysis(
+        duration_seconds=36,
+        width=1920,
+        height=1080,
+        fps=30,
+        has_audio=True,
+        mean_motion_score=12,
+        peak_motion_score=30,
+        recommended_start_time=0,
+        recommended_end_time=36,
+        technical_quality_score=90,
+        visual_assessment=SourceVisualAssessment(
+            content_type="live_match",
+            tennis_court_visible=True,
+            active_point_visible=True,
+            multiple_players_visible=True,
+            shot_exchange_visible=shot_exchange_visible,
+            point_payoff_visible=point_payoff_visible,
+            scoreboard_or_match_context_visible=True,
+            large_obstructive_text=False,
+            ranking_or_list_format=False,
+            persistent_decorative_text=False,
+            foreign_watermark_visible=False,
+            video_quality_score=8,
+            action_score=8,
+            vertical_fit_score=8,
+            viral_moment_score=viral_moment_score,
+            summary="A complete competitive tennis point.",
+        ),
+    )
+
+
+def test_classifier_maps_known_quality_problems() -> None:
+    categories = classify_feedback(
+        "Nothing interesting happens, there is no rally. It looks cropped and "
+        "squished, text covers the shots, the colours are tacky, and titles stay "
+        "on screen too long. It won't go viral."
+    )
+
+    assert set(categories) == {
+        FeedbackCategory.BORING_SOURCE,
+        FeedbackCategory.NO_TENNIS_ACTION,
+        FeedbackCategory.WEAK_MOMENT,
+        FeedbackCategory.BAD_CROP,
+        FeedbackCategory.SQUISHED_VIDEO,
+        FeedbackCategory.TEXT_OBSTRUCTS_ACTION,
+        FeedbackCategory.TEXT_STYLE,
+        FeedbackCategory.TEXT_TOO_LONG,
+    }
+
+
+def test_unknown_feedback_is_kept_as_other() -> None:
+    assert classify_feedback("Please try a completely different creative direction") == [
+        FeedbackCategory.OTHER
+    ]
+
+
+def test_make_it_longer_maps_to_too_short() -> None:
+    assert classify_feedback("We need to make it longer") == [
+        FeedbackCategory.TOO_SHORT
+    ]
+
+
+def test_raw_clip_needing_edits_maps_to_meaningful_edit() -> None:
+    assert classify_feedback(
+        "This is a good raw clip but it needs edits otherwise it will get copyright striked"
+    ) == [FeedbackCategory.NEEDS_MEANINGFUL_EDIT]
+
+
+def test_reference_channel_feedback_maps_to_aep_style_mismatch() -> None:
+    categories = classify_feedback(
+        "The edit should be like those of Sinner AEP or Alcaraz AEP on YouTube"
+    )
+
+    assert categories == [FeedbackCategory.AEP_STYLE_MISMATCH]
+
+
+def test_transient_creator_mark_maps_to_source_watermark() -> None:
+    categories = classify_feedback(
+        "At 20 to 25 seconds a watermark pops up and we want clean footage"
+    )
+
+    assert categories == [FeedbackCategory.SOURCE_WATERMARK]
+
+
+def test_watermark_intervals_are_extracted_and_bounded() -> None:
+    assert extract_feedback_watermark_intervals(
+        "The mark appears from 16 to 21 seconds and again at 40-44 seconds."
+    ) == ((16.0, 21.0), (40.0, 44.0))
+    assert extract_feedback_watermark_intervals(
+        "Ignore malformed windows 21-16 and 10-99 seconds."
+    ) == ()
+
+
+def test_watermark_typo_still_maps_to_source_watermark() -> None:
+    categories = classify_feedback(
+        "There is a watermakr by Sinner AEP and it needs a clean replacement."
+    )
+
+    assert FeedbackCategory.SOURCE_WATERMARK in categories
+    assert FeedbackCategory.AEP_STYLE_MISMATCH in categories
+
+
+def test_watermark_feedback_enables_focused_source_scan(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        _env_file=None,
+    )
+    store = FeedbackStore.from_settings(settings)
+    store.record(
+        _review(
+            approved=True,
+            feedback_text="A creator watermark appears briefly.",
+            categories=[],
+        )
+    )
+
+    assert feedback_requires_watermark_scan(settings)
+
+
+def test_watermark_feedback_persists_exact_source_rejection_key(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        _env_file=None,
+    )
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            feedback_text="A creator watermark appears from 16 to 21 seconds.",
+            categories=[FeedbackCategory.SOURCE_WATERMARK],
+            source_id="video-watermarked",
+        )
+    )
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            thread_id="thread-clean",
+            render_id="render-clean",
+            approved=True,
+            feedback_text="Perfect rally.",
+            categories=[FeedbackCategory.OTHER],
+            source_id="video-clean",
+        )
+    )
+
+    assert load_feedback_watermarked_source_keys(settings) == frozenset(
+        {(Platform.YOUTUBE_SHORTS.value, "video-watermarked")}
+    )
+    assert load_feedback_watermarked_accounts(settings) == frozenset()
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_a",
+        video_url="https://youtube.com/shorts/video-watermarked",
+        source_id="video-watermarked",
+        view_count=1,
+        comment_count=0,
+        save_count=0,
+        audio_id="source-audio",
+        raw_transcript="Tennis point",
+    )
+    assert load_feedback_watermark_intervals(source, settings) == ((16.0, 21.0),)
+
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            thread_id="thread-watermarked-2",
+            render_id="render-watermarked-2",
+            feedback_text="The same account watermark appears again.",
+            categories=[FeedbackCategory.SOURCE_WATERMARK],
+            source_id="video-watermarked-2",
+        )
+    )
+
+    assert load_feedback_watermarked_accounts(settings) == frozenset(
+        {"example_creator_a"}
+    )
+
+
+def test_feedback_redacts_secrets_and_url_queries() -> None:
+    sanitized = sanitize_feedback_text(
+        "token: 1234567890:ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcd12345678 "
+        "https://example.com/watch?v=secret#fragment password=hunter2"
+    )
+
+    assert "ABCDEFGHIJKLMNOPQRSTUVWXYZ" not in sanitized
+    assert "v=secret" not in sanitized
+    assert "fragment" not in sanitized
+    assert "hunter2" not in sanitized
+    assert "https://example.com/watch" in sanitized
+
+
+def test_reject_requires_written_feedback() -> None:
+    with pytest.raises(ValidationError, match="written feedback"):
+        TelegramReviewOutcome(approved=False)
+
+
+def test_feedback_store_is_private_and_does_not_chmod_shared_parent(tmp_path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    requested = shared / "reviewer_feedback.sqlite"
+    store = FeedbackStore(requested, max_examples=10)
+
+    record_id = store.record(_review())
+
+    assert record_id > 0
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+    assert stat.S_IMODE(store.path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
+    assert store.category_counts() == Counter(
+        {
+            FeedbackCategory.SQUISHED_VIDEO: 1,
+            FeedbackCategory.TEXT_OBSTRUCTS_ACTION: 1,
+        }
+    )
+
+
+def test_feedback_store_upserts_one_render_and_sanitizes_text(tmp_path) -> None:
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    store.record(_review())
+    store.record(
+        _review(
+            approved=True,
+            feedback_text="Better, but bad title api_key=super-secret",
+            categories=[FeedbackCategory.BAD_METADATA],
+        )
+    )
+
+    with store._connection() as connection:
+        rows = connection.execute(
+            "SELECT approved, feedback_text, categories_json FROM reviewer_feedback"
+        ).fetchall()
+
+    assert len(rows) == 1
+    assert rows[0]["approved"] == 1
+    assert "super-secret" not in rows[0]["feedback_text"]
+    assert json.loads(rows[0]["categories_json"]) == ["bad_metadata"]
+
+
+def test_feedback_store_reclassifies_existing_other_records(tmp_path) -> None:
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    store.record(
+        _review(
+            feedback_text="We need to make it longer",
+            categories=[FeedbackCategory.OTHER],
+        )
+    )
+    with store._connection() as connection:
+        connection.execute(
+            "UPDATE reviewer_feedback SET categories_json = ?",
+            ('["other"]',),
+        )
+
+    assert store.refresh_classifications() == 1
+    assert store.category_counts() == {FeedbackCategory.TOO_SHORT: 1}
+
+
+def test_approved_reviews_create_a_capped_positive_account_signal(tmp_path) -> None:
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    for index in range(8):
+        store.record(
+            _review(
+                thread_id=f"thread-{index}",
+                render_id=f"render-{index}",
+                approved=True,
+                feedback_text=None,
+                categories=[],
+                origin_account="@example_creator_a",
+            )
+        )
+
+    assert store.account_scores() == {"example_creator_a": 5}
+
+
+def test_strategist_uses_approved_account_as_a_small_tiebreaker(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            approved=True,
+            feedback_text=None,
+            categories=[],
+            origin_account="preferred",
+        )
+    )
+    monkeypatch.setattr(strategist, "get_settings", lambda: settings)
+    common = {
+        "platform": Platform.YOUTUBE_SHORTS,
+        "view_count": 500_000,
+        "comment_count": 100,
+        "save_count": 20,
+        "audio_id": "point",
+        "raw_transcript": "Alcaraz match point rally winner",
+        "duration_seconds": 35,
+    }
+    preferred = SourceVideoAsset(
+        origin_account="preferred",
+        video_url="https://youtube.com/shorts/preferred",
+        **common,
+    )
+    unreviewed = SourceVideoAsset(
+        origin_account="unreviewed",
+        video_url="https://youtube.com/shorts/unreviewed",
+        **common,
+    )
+
+    assert strategist._best_source_video([unreviewed, preferred]) is preferred
+
+
+def test_too_short_feedback_never_expands_past_analyzed_action_window() -> None:
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_a",
+        video_url="https://youtube.com/shorts/action",
+        duration_seconds=60,
+        view_count=500_000,
+        comment_count=100,
+        save_count=20,
+        audio_id="point",
+        raw_transcript="Alcaraz match point rally winner",
+        media_analysis=SourceMediaAnalysis(
+            duration_seconds=60,
+            width=1920,
+            height=1080,
+            fps=30,
+            has_audio=True,
+            mean_motion_score=12,
+            peak_motion_score=30,
+            recommended_start_time=10,
+            recommended_end_time=40,
+            technical_quality_score=80,
+        ),
+    )
+
+    clips = strategist._planned_clips(
+        source,
+        feedback_counts={FeedbackCategory.TOO_SHORT: 1},
+    )
+
+    assert clips[0].duration_seconds == 30
+    assert clips[0].start_time == 10
+    assert clips[0].end_time == 40
+
+
+def test_learned_instructions_never_include_raw_feedback(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    store = FeedbackStore.from_settings(settings)
+    store.record(
+        _review(
+            feedback_text="Private prose: text covers the shots",
+            categories=[FeedbackCategory.TEXT_OBSTRUCTS_ACTION],
+        )
+    )
+
+    instructions = learned_preference_instructions(settings)
+
+    assert any("burned-in text" in instruction for instruction in instructions)
+    assert "Private prose" not in " ".join(instructions)
+
+
+def test_meaningful_edit_feedback_activates_fixed_instruction(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            feedback_text="This good raw clip needs edits",
+            categories=[FeedbackCategory.NEEDS_MEANINGFUL_EDIT],
+        )
+    )
+
+    instructions = learned_preference_instructions(settings)
+
+    assert feedback_requests_editorial_edit(settings) is True
+    assert any("payoff replay" in instruction for instruction in instructions)
+    assert any("reuse permission" in instruction for instruction in instructions)
+
+
+def test_aep_feedback_activates_original_story_grammar(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            feedback_text="The edits should look like Alcaraz AEP",
+            categories=[FeedbackCategory.AEP_STYLE_MISMATCH],
+        )
+    )
+
+    instructions = learned_preference_instructions(settings)
+
+    assert any("complete point" in instruction for instruction in instructions)
+    assert any("Do not copy" in instruction for instruction in instructions)
+
+
+def test_watermark_feedback_requests_clean_substitution_not_erasure(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            feedback_text="A creator watermark appears briefly.",
+            categories=[FeedbackCategory.SOURCE_WATERMARK],
+        )
+    )
+
+    instructions = learned_preference_instructions(settings)
+    combined = " ".join(instructions)
+
+    assert "substitute a clean metadata-matched copy" in combined
+    assert "Never remove" in combined
+
+
+def test_action_feedback_prioritizes_actual_tennis_action() -> None:
+    weak = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="account",
+        video_url="https://youtube.com/shorts/weak",
+        view_count=2_000_000,
+        comment_count=10,
+        save_count=10,
+        audio_id="weak",
+        raw_transcript="Training montage edit",
+    )
+    action = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="account",
+        video_url="https://youtube.com/shorts/action",
+        view_count=100_000,
+        comment_count=10,
+        save_count=10,
+        audio_id="action",
+        raw_transcript="Alcaraz saves match point with a passing shot rally",
+    )
+    counts = Counter({FeedbackCategory.NO_TENNIS_ACTION: 1})
+
+    assert feedback_source_priority(action, counts) > feedback_source_priority(
+        weak,
+        counts,
+    )
+
+
+def test_aep_feedback_prioritizes_complete_point_with_payoff() -> None:
+    incomplete_analysis = _analysis_for_feedback(
+        shot_exchange_visible=True,
+        point_payoff_visible=False,
+        viral_moment_score=9,
+    )
+    complete_analysis = _analysis_for_feedback(
+        shot_exchange_visible=True,
+        point_payoff_visible=True,
+        viral_moment_score=8,
+    )
+    common = {
+        "platform": Platform.YOUTUBE_SHORTS,
+        "origin_account": "account",
+        "view_count": 500_000,
+        "comment_count": 10,
+        "save_count": 10,
+        "audio_id": "point",
+        "raw_transcript": "Alcaraz and Sinner rally",
+    }
+    incomplete = SourceVideoAsset(
+        video_url="https://youtube.com/shorts/incomplete",
+        media_analysis=incomplete_analysis,
+        **common,
+    )
+    complete = SourceVideoAsset(
+        video_url="https://youtube.com/shorts/complete",
+        media_analysis=complete_analysis,
+        **common,
+    )
+    counts = Counter({FeedbackCategory.AEP_STYLE_MISMATCH: 1})
+
+    assert feedback_source_priority(complete, counts) > feedback_source_priority(
+        incomplete,
+        counts,
+    )
+
+
+def test_feedback_database_rejects_symlink(tmp_path) -> None:
+    target = tmp_path / "target.sqlite"
+    target.write_bytes(b"")
+    requested = tmp_path / "reviewer_feedback.sqlite"
+    requested.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symlink"):
+        FeedbackStore(requested, max_examples=10)

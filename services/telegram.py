@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import math
 import os
 import time
 from contextlib import asynccontextmanager
@@ -15,8 +16,20 @@ import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import Settings, get_settings
-from services.media_integrity import require_matching_sha256
+from services.checkpoint_security import (
+    dedicated_storage_path,
+    ensure_dedicated_storage_directory,
+    open_private_file,
+)
+from services.media_integrity import probe_media_file, require_matching_sha256
 from services.publisher import validate_local_video_source
+from services.reviewer_feedback import (
+    MAX_FEEDBACK_TEXT_LENGTH,
+    FeedbackCategory,
+    TelegramReviewOutcome,
+    classify_feedback,
+    sanitize_feedback_text,
+)
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
@@ -89,7 +102,22 @@ class HumanApprovalService:
         brief_summary: str,
         expected_sha256: str | None = None,
     ) -> bool:
-        """Send a Telegram approval request and wait for an inline-button decision."""
+        """Compatibility wrapper returning only the explicit review decision."""
+
+        outcome = await self.send_for_review(
+            video_path=video_path,
+            brief_summary=brief_summary,
+            expected_sha256=expected_sha256,
+        )
+        return outcome.approved
+
+    async def send_for_review(
+        self,
+        video_path: str,
+        brief_summary: str,
+        expected_sha256: str | None = None,
+    ) -> TelegramReviewOutcome:
+        """Send a video and wait for scoped feedback plus an explicit decision."""
 
         resolved = validate_local_video_source(video_path, self.settings)
         if expected_sha256 is not None:
@@ -99,17 +127,23 @@ class HumanApprovalService:
 
         if self.settings.use_mock_telegram:
             await asyncio.sleep(1)
-            return True
+            return TelegramReviewOutcome(approved=True)
 
         async with self._poller_lock():
             approval_id = uuid4().hex
-            await self._send_approval_video(
+            details_message = await self._send_approval_video(
                 video_path=video_path,
                 brief_summary=brief_summary,
                 approval_id=approval_id,
                 expected_sha256=expected_sha256,
             )
-            return await self._wait_for_callback_decision(approval_id)
+            details_message_id = details_message.get("message_id")
+            if not isinstance(details_message_id, int):
+                raise ValueError("Telegram approval details are missing message_id")
+            return await self._wait_for_review(
+                approval_id,
+                details_message_id=details_message_id,
+            )
 
     async def _send_approval_video(
         self,
@@ -131,6 +165,19 @@ class HumanApprovalService:
 
         chat_id = self._require_chat_id()
         caption = self._build_approval_caption(brief_summary)
+        video_metadata: dict[str, str] = {}
+        try:
+            media_info = await probe_media_file(resolved, self.settings)
+        except (OSError, ValueError):
+            # Rendered pipeline assets were already probed. Keeping this best-effort
+            # preserves the service's small-file request-shape tests and callers.
+            pass
+        else:
+            video_metadata = {
+                "width": str(media_info.width),
+                "height": str(media_info.height),
+                "duration": str(max(1, math.ceil(media_info.duration_seconds))),
+            }
         with resolved.open("rb") as handle:
             response = await self._post_telegram(
                 self._telegram_method_url("sendVideo"),
@@ -138,6 +185,7 @@ class HumanApprovalService:
                     "chat_id": chat_id,
                     "caption": caption,
                     "supports_streaming": "true",
+                    **video_metadata,
                 },
                 files={"video": (resolved.name, handle, "video/mp4")},
             )
@@ -159,22 +207,36 @@ class HumanApprovalService:
 
     @staticmethod
     def _reply_markup(approval_id: str) -> dict[str, Any]:
-        """Inline Approve/Reject keyboard keyed by the approval id."""
+        """Inline review keyboard keyed by the unguessable approval id."""
 
         return {
             "inline_keyboard": [
                 [
                     {"text": "Approve", "callback_data": f"approve:{approval_id}"},
                     {"text": "Reject", "callback_data": f"reject:{approval_id}"},
-                ]
+                ],
+                [
+                    {
+                        "text": "Add feedback",
+                        "callback_data": f"feedback:{approval_id}",
+                    }
+                ],
             ]
         }
 
-    async def _wait_for_callback_decision(self, approval_id: str) -> bool:
-        """Long-poll Telegram updates until the matching callback query arrives."""
+    async def _wait_for_review(
+        self,
+        approval_id: str,
+        *,
+        details_message_id: int | None,
+    ) -> TelegramReviewOutcome:
+        """Wait for scoped text feedback and a matching terminal button press."""
 
         deadline = time.monotonic() + self.settings.telegram_approval_timeout_seconds
         offset: int | None = None
+        feedback_text: str | None = None
+        categories: list[FeedbackCategory] = []
+        feedback_prompt_ids: set[int] = set()
 
         while time.monotonic() < deadline:
             remaining = max(1, int(deadline - time.monotonic()))
@@ -186,12 +248,36 @@ class HumanApprovalService:
                 if isinstance(update_id, int):
                     offset = max(offset or 0, update_id + 1)
 
+                message = update.get("message")
+                if isinstance(message, dict):
+                    allowed_reply_ids = set(feedback_prompt_ids)
+                    if details_message_id is not None:
+                        allowed_reply_ids.add(details_message_id)
+                    if (
+                        self._message_is_authorized(message)
+                        and self._message_replies_to(message, allowed_reply_ids)
+                    ):
+                        submitted = sanitize_feedback_text(str(message.get("text") or ""))
+                        if submitted:
+                            feedback_text = self._merge_feedback(feedback_text, submitted)
+                            categories = list(
+                                dict.fromkeys(
+                                    [*categories, *classify_feedback(submitted)]
+                                )
+                            )[:8]
+                            await self._send_feedback_acknowledgement(categories)
+
                 callback_query = update.get("callback_query")
                 if not isinstance(callback_query, dict):
                     continue
 
                 data = str(callback_query.get("data") or "")
-                if data not in {f"approve:{approval_id}", f"reject:{approval_id}"}:
+                expected_actions = {
+                    f"approve:{approval_id}",
+                    f"reject:{approval_id}",
+                    f"feedback:{approval_id}",
+                }
+                if data not in expected_actions:
                     continue
                 if not self._callback_is_authorized(callback_query):
                     callback_query_id = callback_query.get("id")
@@ -201,22 +287,60 @@ class HumanApprovalService:
                             text="Unauthorized",
                         )
                     continue
+                callback_message = callback_query.get("message")
+                if not self._callback_matches_details(
+                    callback_message,
+                    details_message_id=details_message_id,
+                ):
+                    continue
+
+                callback_query_id = callback_query.get("id")
+                if data.startswith("feedback:"):
+                    if callback_query_id:
+                        await self._answer_callback_query(
+                            callback_query_id=str(callback_query_id),
+                            text="Reply with your feedback",
+                        )
+                    prompt_id = await self._send_feedback_prompt(details_message_id)
+                    feedback_prompt_ids.add(prompt_id)
+                    continue
 
                 approved = data.startswith("approve:")
-                callback_query_id = callback_query.get("id")
+                if not approved and feedback_text is None:
+                    if callback_query_id:
+                        await self._answer_callback_query(
+                            callback_query_id=str(callback_query_id),
+                            text="Add feedback before rejecting",
+                        )
+                    prompt_id = await self._send_feedback_prompt(details_message_id)
+                    feedback_prompt_ids.add(prompt_id)
+                    continue
+
                 if callback_query_id:
                     await self._answer_callback_query(
                         callback_query_id=str(callback_query_id),
                         text="Approved" if approved else "Rejected",
                     )
 
-                message = callback_query.get("message")
-                if isinstance(message, dict):
-                    await self._clear_inline_keyboard(message)
+                if isinstance(callback_message, dict):
+                    await self._clear_inline_keyboard(callback_message)
 
-                return approved
+                return TelegramReviewOutcome(
+                    approved=approved,
+                    feedback_text=feedback_text,
+                    categories=categories,
+                )
 
         raise TimeoutError("timed out waiting for Telegram approval callback")
+
+    async def _wait_for_callback_decision(self, approval_id: str) -> bool:
+        """Backward-compatible callback helper retained for service callers."""
+
+        outcome = await self._wait_for_review(
+            approval_id,
+            details_message_id=None,
+        )
+        return outcome.approved
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),
@@ -225,11 +349,11 @@ class HumanApprovalService:
         reraise=True,
     )
     async def _get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]:
-        """Poll Telegram for callback-query updates."""
+        """Poll Telegram for callback-query and reply-message updates."""
 
         payload: dict[str, Any] = {
             "timeout": timeout,
-            "allowed_updates": ["callback_query"],
+            "allowed_updates": ["callback_query", "message"],
         }
         if offset is not None:
             payload["offset"] = offset
@@ -293,6 +417,75 @@ class HumanApprovalService:
         _raise_for_telegram_status(response)
         self._telegram_result(response.json())
 
+    @retry(
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=1, max=30),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def _send_text(
+        self,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Send a bounded plain-text Telegram message and return its result."""
+
+        normalized = text.strip()
+        if not normalized or len(normalized) > TELEGRAM_MESSAGE_LIMIT:
+            raise ValueError("Telegram message must fit the platform limit")
+        payload: dict[str, Any] = {
+            "chat_id": self._require_chat_id(),
+            "text": normalized,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if reply_to_message_id is not None:
+            payload["reply_parameters"] = {"message_id": reply_to_message_id}
+        response = await self._post_telegram(
+            self._telegram_method_url("sendMessage"),
+            json=payload,
+        )
+        _raise_for_retryable_status(response)
+        _raise_for_telegram_status(response)
+        result = self._telegram_result(response.json())
+        if not isinstance(result, dict):
+            raise ValueError("Telegram sendMessage result must be an object")
+        return result
+
+    async def _send_feedback_prompt(self, details_message_id: int | None) -> int:
+        """Request a reply that Telegram ties to this exact review conversation."""
+
+        result = await self._send_text(
+            "Reply to this message with what should improve. After I record it, "
+            "tap Approve or Reject on the review above.",
+            reply_markup={"force_reply": True, "selective": True},
+            reply_to_message_id=details_message_id,
+        )
+        message_id = result.get("message_id")
+        if not isinstance(message_id, int):
+            raise ValueError("Telegram feedback prompt is missing message_id")
+        return message_id
+
+    async def _send_feedback_acknowledgement(
+        self,
+        categories: list[FeedbackCategory],
+    ) -> None:
+        """Confirm locally recognized categories without echoing private prose."""
+
+        labels = ", ".join(category.value.replace("_", " ") for category in categories)
+        await self._send_text(
+            f"Feedback recorded: {labels}. Now tap Approve or Reject on the review."
+        )
+
+    async def send_status_update(self, message: str) -> None:
+        """Send a bounded pipeline status update; mock mode remains network-free."""
+
+        if self.settings.use_mock_telegram:
+            return
+        await self._send_text(message[:TELEGRAM_MESSAGE_LIMIT])
+
     async def _post_telegram(self, url: str, **kwargs: Any) -> httpx.Response:
         """POST to Telegram while redacting token-bearing transport errors."""
 
@@ -316,10 +509,13 @@ class HumanApprovalService:
         raw_lock_path = self.settings.telegram_poll_lock_path.expanduser()
         if raw_lock_path.is_symlink() or raw_lock_path.parent.is_symlink():
             raise ValueError("Telegram poll lock cannot be a symlink")
-        lock_path = raw_lock_path.resolve()
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.parent.chmod(0o700)
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        ensure_dedicated_storage_directory(raw_lock_path.parent, "locks")
+        lock_path = dedicated_storage_path(raw_lock_path, "locks")
+        fd = open_private_file(
+            lock_path,
+            os.O_RDWR | os.O_CREAT,
+            category="locks",
+        )
         try:
             await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
             yield
@@ -355,6 +551,47 @@ class HumanApprovalService:
 
         return parsed_user_id in self.settings.telegram_allowed_user_ids
 
+    def _message_is_authorized(self, message: dict[str, Any]) -> bool:
+        """Accept feedback only from the configured chat and reviewer identity."""
+
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        if str(chat.get("id")) != self._require_chat_id():
+            return False
+        user = message.get("from") if isinstance(message.get("from"), dict) else {}
+        try:
+            user_id = int(user.get("id"))
+        except (TypeError, ValueError):
+            return False
+        return user_id in self.settings.telegram_allowed_user_ids
+
+    @staticmethod
+    def _message_replies_to(message: dict[str, Any], allowed_ids: set[int]) -> bool:
+        """Require feedback to be a Telegram reply to this review or its prompt."""
+
+        if not allowed_ids:
+            return False
+        replied = message.get("reply_to_message")
+        reply_id = replied.get("message_id") if isinstance(replied, dict) else None
+        return isinstance(reply_id, int) and reply_id in allowed_ids
+
+    @staticmethod
+    def _callback_matches_details(
+        message: object,
+        *,
+        details_message_id: int | None,
+    ) -> bool:
+        if details_message_id is None:
+            return True
+        return (
+            isinstance(message, dict)
+            and message.get("message_id") == details_message_id
+        )
+
+    @staticmethod
+    def _merge_feedback(existing: str | None, submitted: str) -> str:
+        merged = submitted if existing is None else f"{existing}\n{submitted}"
+        return merged[:MAX_FEEDBACK_TEXT_LENGTH].strip()
+
     @staticmethod
     def _build_approval_caption(brief_summary: str) -> str:
         del brief_summary
@@ -365,7 +602,12 @@ class HumanApprovalService:
 
     @staticmethod
     def _build_approval_text(brief_summary: str) -> str:
-        text = f"Approve these exact post details?\n\n{brief_summary}"
+        text = (
+            "Review these exact post details. Reply to this message or tap "
+            "Add feedback to describe improvements. Publishing still requires an "
+            "explicit Approve button press. Reject requires written feedback.\n\n"
+            f"{brief_summary}"
+        )
         if len(text) > TELEGRAM_MESSAGE_LIMIT:
             raise ValueError("approval details exceed Telegram's message limit")
         return text

@@ -38,6 +38,7 @@ def test_active_grant_is_normalized_and_found(tmp_path) -> None:
         source_account="example_creator_a",
         source_platform=Platform.YOUTUBE_SHORTS,
         destination_platform=Platform.TIKTOK,
+        destination_territory="Cyprus",
     )
 
     assert found.grant_id == grant.grant_id
@@ -66,6 +67,7 @@ def test_incomplete_or_expired_grant_fails_closed(tmp_path, updates) -> None:
             source_account="example_creator_a",
             source_platform=Platform.YOUTUBE_SHORTS,
             destination_platform=Platform.TIKTOK,
+            destination_territory="cyprus",
         )
 
 
@@ -81,6 +83,7 @@ def test_revocation_is_auditable_and_blocks_use(tmp_path) -> None:
             source_account="example_creator_a",
             source_platform=Platform.YOUTUBE_SHORTS,
             destination_platform=Platform.TIKTOK,
+            destination_territory="cyprus",
         )
 
 
@@ -91,7 +94,61 @@ def test_wrong_route_is_not_covered(tmp_path) -> None:
     assert not ledger.has_any_active_route_grant(
         source_platform=Platform.TIKTOK,
         destination_platform=Platform.YOUTUBE_SHORTS,
+        destination_territory="cyprus",
     )
+
+
+def test_specific_territory_does_not_cover_another_territory(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    ledger.add(_grant(territories=frozenset({"Cyprus"})))
+
+    assert ledger.active_grant_for(
+        source_account="example_creator_a",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        destination_territory=" cyprus ",
+    ) is not None
+    with pytest.raises(PermissionError, match="destination territory"):
+        ledger.require_active_grant(
+            source_account="example_creator_a",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            destination_territory="spain",
+        )
+
+
+def test_destination_territory_must_be_nonempty(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    ledger.add(_grant())
+
+    with pytest.raises(ValueError, match="territory must be explicit"):
+        ledger.require_active_grant(
+            source_account="example_creator_a",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            destination_territory="  ",
+        )
+
+
+def test_grant_territories_must_be_explicit() -> None:
+    values = _grant().model_dump()
+    values.pop("territories")
+
+    with pytest.raises(ValueError):
+        RightsGrant(**values)
+
+
+def test_ledger_uses_dedicated_leaf_without_chmodding_configured_parent(tmp_path) -> None:
+    configured_parent = tmp_path / "shared-runs"
+    configured_parent.mkdir(mode=0o755)
+    configured_parent.chmod(0o755)
+
+    ledger = RightsLedger(configured_parent / "rights.sqlite")
+
+    assert configured_parent.stat().st_mode & 0o777 == 0o755
+    assert ledger.path.parent != configured_parent
+    assert ledger.path.parent.stat().st_mode & 0o777 == 0o700
+    assert (ledger.path.parent / ".app-storage").is_file()
 
 
 def test_symlink_path_is_rejected(tmp_path) -> None:
@@ -102,3 +159,12 @@ def test_symlink_path_is_rejected(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="symlink"):
         RightsLedger(link)
+
+
+def test_symlinked_sqlite_sidecar_is_rejected_before_connection(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    sidecar = ledger.path.with_name(f"{ledger.path.name}-wal")
+    sidecar.symlink_to(tmp_path / "outside-wal")
+
+    with pytest.raises(ValueError, match="symlink"):
+        ledger.list_grants()

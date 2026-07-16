@@ -1,0 +1,116 @@
+"""Tests for the private source-analysis TTL cache."""
+
+from __future__ import annotations
+
+import stat
+
+from config import Settings
+from models import Platform, SourceMediaAnalysis, SourceVideoAsset
+from services.media_analysis_cache import SourceMediaAnalysisCache
+
+
+def _settings(tmp_path, **overrides: object) -> Settings:
+    payload: dict[str, object] = {
+        "mock_mode": True,
+        "source_analysis_cache_dir": tmp_path / "analysis-cache",
+        "source_analysis_cache_ttl_seconds": 3_600,
+        "_env_file": None,
+    }
+    payload.update(overrides)
+    return Settings(**payload)
+
+
+def _source() -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_b",
+        video_url="https://www.youtube.com/shorts/cache123",
+        source_id="cache123",
+        view_count=500_000,
+        comment_count=1_000,
+        save_count=2_000,
+        audio_id="audio-cache",
+        raw_transcript="Sinner finishes a long rally.",
+    )
+
+
+def _analysis() -> SourceMediaAnalysis:
+    return SourceMediaAnalysis(
+        duration_seconds=36,
+        width=1080,
+        height=1920,
+        fps=30,
+        bitrate_bps=4_000_000,
+        has_audio=True,
+        mean_audio_db=-14,
+        mean_motion_score=10,
+        peak_motion_score=30,
+        scene_change_count=1,
+        recommended_start_time=2,
+        recommended_end_time=34,
+        technical_quality_score=90,
+    )
+
+
+def test_analysis_cache_reuses_identical_media_and_settings(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    cache = SourceMediaAnalysisCache(settings)
+    media_path = tmp_path / "source.mp4"
+    media_path.write_bytes(b"stable-media")
+
+    cache.store(_source(), media_path, _analysis())
+    loaded = cache.load(_source(), media_path)
+
+    assert loaded == _analysis()
+    cache_files = list(settings.source_analysis_cache_dir.glob("*.json"))
+    assert len(cache_files) == 1
+    assert stat.S_IMODE(cache_files[0].stat().st_mode) == 0o600
+    assert stat.S_IMODE(cache_files[0].parent.stat().st_mode) == 0o700
+
+
+def test_analysis_cache_rejects_changed_media_bytes(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    cache = SourceMediaAnalysisCache(settings)
+    media_path = tmp_path / "source.mp4"
+    media_path.write_bytes(b"first-version")
+    cache.store(_source(), media_path, _analysis())
+
+    media_path.write_bytes(b"changed-version")
+
+    assert cache.load(_source(), media_path) is None
+
+
+def test_analysis_cache_rejects_changed_vision_settings(tmp_path) -> None:
+    media_path = tmp_path / "source.mp4"
+    media_path.write_bytes(b"stable-media")
+    SourceMediaAnalysisCache(_settings(tmp_path)).store(
+        _source(),
+        media_path,
+        _analysis(),
+    )
+
+    changed = SourceMediaAnalysisCache(
+        _settings(tmp_path, source_vision_min_vertical_fit_score=8)
+    )
+
+    assert changed.load(_source(), media_path) is None
+
+
+def test_analysis_cache_rejects_changed_segment_mining_settings(tmp_path) -> None:
+    media_path = tmp_path / "source.mp4"
+    media_path.write_bytes(b"stable-media")
+    SourceMediaAnalysisCache(_settings(tmp_path)).store(
+        _source(),
+        media_path,
+        _analysis(),
+    )
+
+    changed = SourceMediaAnalysisCache(
+        _settings(
+            tmp_path,
+            source_segment_mining_enabled=True,
+            source_segment_target_duration_seconds=39,
+        )
+    )
+
+    assert changed.load(_source(), media_path) is None
