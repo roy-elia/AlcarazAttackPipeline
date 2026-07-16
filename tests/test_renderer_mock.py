@@ -141,6 +141,21 @@ async def test_watermark_cleanup_uses_timed_feathered_court_reconstruction(
     async def fake_communicate(*_args: object, **_kwargs: object) -> tuple[bytes, bytes]:
         return b"", b""
 
+    async def fake_detect(
+        _self: VideoRenderService,
+        _output_path: Path,
+        *,
+        duration_seconds: float,
+    ) -> tuple[renderer_module._WatermarkCleanupRegion, ...]:
+        assert duration_seconds == 30
+        return (
+            renderer_module._WatermarkCleanupRegion(
+                start=15.5,
+                end=21.5,
+                y_position=1490,
+            ),
+        )
+
     monkeypatch.setattr(
         renderer_module,
         "load_feedback_watermark_intervals",
@@ -152,6 +167,11 @@ async def test_watermark_cleanup_uses_timed_feathered_court_reconstruction(
         "communicate_with_cleanup",
         fake_communicate,
     )
+    monkeypatch.setattr(
+        VideoRenderService,
+        "_detect_watermark_cleanup_regions",
+        fake_detect,
+    )
 
     await VideoRenderService(settings=settings)._clean_configured_source_watermark(
         output_path,
@@ -160,11 +180,65 @@ async def test_watermark_cleanup_uses_timed_feathered_court_reconstruction(
 
     assert output_path.read_bytes() == b"cleaned"
     filter_graph = observed_command[observed_command.index("-filter_complex") + 1]
-    assert "xmedian=inputs=3" in filter_graph
+    assert "blend=all_expr='A*(1-X/W)+B*X/W'" in filter_graph
     assert "maskedmerge" in filter_graph
-    assert "overlay=380:1530" in filter_graph
-    assert "between(t,16.000,21.000)" in filter_graph
+    assert "overlay=380:1490" in filter_graph
+    assert "between(t,15.500,21.500)" in filter_graph
     assert "delogo" not in filter_graph
+
+
+def test_mask_detector_finds_short_mark_animation_and_ignores_single_frame() -> None:
+    frame_size = 330 * 260
+    frames = [bytearray(frame_size) for _ in range(40)]
+    for frame_index in range(8, 11):
+        frame = frames[frame_index]
+        for y_position in range(80, 150):
+            for x_position in range(60, 100):
+                frame[y_position * 330 + x_position] = 255
+        for y_position in range(70, 160):
+            for x_position in range(270, 277):
+                frame[y_position * 330 + x_position] = 255
+
+    # A single lookalike frame must not create a destructive cleanup interval.
+    for y_position in range(80, 150):
+        for x_position in range(60, 100):
+            frames[30][y_position * 330 + x_position] = 255
+    for y_position in range(70, 160):
+        for x_position in range(270, 277):
+            frames[30][y_position * 330 + x_position] = 255
+
+    regions = VideoRenderService._watermark_regions_from_mask_bytes(
+        b"".join(frames),
+        duration_seconds=10,
+    )
+
+    assert regions == (
+        renderer_module._WatermarkCleanupRegion(
+            start=1.0,
+            end=5.5,
+            y_position=1419,
+        ),
+    )
+
+
+def test_mask_detector_rejects_long_bottom_overlay() -> None:
+    frame_size = 330 * 260
+    frames = [bytearray(frame_size) for _ in range(40)]
+    for frame_index in range(4, 33):
+        frame = frames[frame_index]
+        for y_position in range(80, 150):
+            for x_position in range(60, 100):
+                frame[y_position * 330 + x_position] = 255
+        for y_position in range(70, 160):
+            for x_position in range(270, 277):
+                frame[y_position * 330 + x_position] = 255
+
+    regions = VideoRenderService._watermark_regions_from_mask_bytes(
+        b"".join(frames),
+        duration_seconds=10,
+    )
+
+    assert regions == ()
 
 
 def test_learned_text_complaints_suppress_all_overlays(
