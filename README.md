@@ -110,6 +110,25 @@ RUN_RENDER_INTEGRATION=1 .venv/bin/python -m pytest -q \
   tests/test_renderer_integration.py
 ```
 
+The real ProPainter path is separately opt-in and uses only a five-second
+synthetic FFmpeg fixture. The repository, dependencies, and weights must already
+be installed; the test performs no network downloads:
+
+```bash
+RUN_PROPAINTER_INTEGRATION=1 \
+PROPAINTER_REPO_DIR=/absolute/path/to/ProPainter \
+PROPAINTER_PYTHON_BIN=/absolute/path/to/propainter/python \
+.venv/bin/python -m pytest -q tests/test_video_inpainting_integration.py
+```
+
+On a Mac, `VIDEO_INPAINTING_BACKEND=propainter_remote` keeps CUDA inference on a
+dedicated GPU host. The pipeline sends only bounded crop and mask PNG sequences
+through a private SSH tunnel after the renderer verifies the active rights grant.
+The worker requires that grant reference, rejects replayed or oversized archives,
+and returns signed repaired frames. Any tunnel, worker, GPU, timeout, or
+output-validation failure falls back to clean source windows without publishing a
+partially repaired asset.
+
 See [GO_LIVE.md](GO_LIVE.md) for the staged mock-to-live procedure and
 [.env.example](.env.example) for safe configuration defaults.
 

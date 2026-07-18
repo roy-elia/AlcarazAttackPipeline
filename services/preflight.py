@@ -17,6 +17,7 @@ from services.oauth_tokens import (
 )
 from services.publisher import is_safe_visibility
 from services.rights_ledger import RightsLedger
+from services.gpu_tunnel import GpuTunnelError, GpuTunnelService
 
 
 YOUTUBE_UPLOAD_SCOPES = frozenset(
@@ -71,6 +72,15 @@ class PreflightService:
         if not self.settings.use_mock_renderer:
             self._validate_local_renderer()
             checks.append("local media and Remotion executables available")
+            if self.settings.gpu_tunnel_enabled:
+                tunnel = GpuTunnelService(self.settings)
+                try:
+                    await tunnel.ensure_running()
+                except GpuTunnelError as exc:
+                    raise ValueError(str(exc)) from None
+                finally:
+                    await tunnel.aclose()
+                checks.append("private GPU SSH tunnel available")
             if self.settings.source_vision_enabled:
                 await self._validate_ollama_model(self.settings.source_vision_model)
                 checks.append("local tennis vision model available")
@@ -182,7 +192,10 @@ class PreflightService:
                 YouTubeOAuthCredentials if provider == "youtube" else TikTokOAuthCredentials
             )
             try:
-                creds_cls.from_environment()
+                if provider == "tiktok":
+                    TikTokOAuthCredentials.from_settings(self.settings)
+                else:
+                    creds_cls.from_environment()
             except OAuthTokenError as exc:
                 raise ValueError(str(exc)) from None
             return True

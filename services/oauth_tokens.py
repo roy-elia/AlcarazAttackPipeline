@@ -188,6 +188,16 @@ class TikTokOAuthCredentials:
             token_url=values.get("TIKTOK_TOKEN_URL", TIKTOK_TOKEN_URL),
         )
 
+    @classmethod
+    def from_settings(cls, settings: Any) -> "TikTokOAuthCredentials":
+        """Load credentials parsed by pydantic-settings from the local env file."""
+
+        client_key = getattr(settings, "tiktok_client_key", None)
+        client_secret = getattr(settings, "tiktok_client_secret", None)
+        if not client_key or not client_secret:
+            raise OAuthTokenError("TikTok OAuth client configuration is incomplete")
+        return cls(client_key=client_key, client_secret=client_secret)
+
 
 OAuthCredentials: TypeAlias = YouTubeOAuthCredentials | TikTokOAuthCredentials
 
@@ -476,6 +486,69 @@ class OAuthTokenManager:
         record = await self._get_valid_token("tiktok", credentials)
         return cast(TikTokTokenRecord, record)
 
+    async def exchange_tiktok_authorization_code(
+        self,
+        credentials: TikTokOAuthCredentials,
+        *,
+        code: str,
+        redirect_uri: str,
+        code_verifier: str,
+    ) -> TikTokTokenRecord:
+        """Exchange one desktop PKCE code and persist the refreshable token pair."""
+
+        _require_secret(code, "TikTok authorization code")
+        _require_secret(redirect_uri, "TikTok redirect URI")
+        _require_secret(code_verifier, "TikTok PKCE verifier")
+        payload: dict[str, Any] | None = None
+        try:
+            async for attempt in self._transient_retrying():
+                with attempt:
+                    response = await self._client.post(
+                        credentials.token_url,
+                        data={
+                            "client_key": credentials.client_key,
+                            "client_secret": credentials.client_secret,
+                            "code": code,
+                            "grant_type": "authorization_code",
+                            "redirect_uri": redirect_uri,
+                            "code_verifier": code_verifier,
+                        },
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Cache-Control": "no-cache",
+                        },
+                    )
+                    payload = _response_payload(response, "tiktok")
+        except (httpx.TransportError, _TransientOAuthError):
+            raise OAuthTokenError(
+                "TikTok OAuth code exchange failed after transient errors"
+            ) from None
+        if payload is None:
+            raise OAuthTokenError("TikTok OAuth code exchange failed")
+        if isinstance(payload.get("data"), dict):
+            payload = cast(dict[str, Any], payload["data"])
+        now = self._now()
+        refresh_lifetime = _response_lifetime(
+            payload,
+            "refresh_expires_in",
+            "tiktok",
+        )
+        record = TikTokTokenRecord(
+            access_token=_required_response_secret(payload, "access_token", "tiktok"),
+            refresh_token=_required_response_secret(payload, "refresh_token", "tiktok"),
+            expires_at=now + _response_lifetime(payload, "expires_in", "tiktok"),
+            refresh_expires_at=now + refresh_lifetime,
+            token_type=_optional_string(payload, "token_type") or "Bearer",
+            scopes=_response_scopes(payload, ()),
+            open_id=_optional_string(payload, "open_id"),
+        )
+        if "video.publish" not in {scope.casefold() for scope in record.scopes}:
+            raise OAuthTokenError(
+                "TikTok authorization did not grant the video.publish scope"
+            )
+        self.store.save(record)
+        return record
+
     async def get_youtube_access_token(self, credentials: YouTubeOAuthCredentials) -> str:
         return (await self.get_youtube_token(credentials)).access_token
 
@@ -518,16 +591,7 @@ class OAuthTokenManager:
         record: TokenRecord,
         credentials: OAuthCredentials,
     ) -> TokenRecord:
-        retrying = AsyncRetrying(
-            retry=retry_if_exception(_is_transient_refresh_failure),
-            stop=stop_after_attempt(self.max_refresh_attempts),
-            wait=wait_exponential(
-                multiplier=self.retry_wait_seconds,
-                min=self.retry_wait_seconds,
-                max=max(self.retry_wait_seconds, 30.0),
-            ),
-            reraise=True,
-        )
+        retrying = self._transient_retrying()
         try:
             async for attempt in retrying:
                 with attempt:
@@ -549,6 +613,20 @@ class OAuthTokenManager:
                 f"{provider} OAuth refresh failed after transient errors"
             ) from None
         raise OAuthRefreshError(f"{provider} OAuth refresh failed")
+
+    def _transient_retrying(self) -> AsyncRetrying:
+        """Build the bounded retry policy shared by token endpoint calls."""
+
+        return AsyncRetrying(
+            retry=retry_if_exception(_is_transient_refresh_failure),
+            stop=stop_after_attempt(self.max_refresh_attempts),
+            wait=wait_exponential(
+                multiplier=self.retry_wait_seconds,
+                min=self.retry_wait_seconds,
+                max=max(self.retry_wait_seconds, 30.0),
+            ),
+            reraise=True,
+        )
 
     async def _refresh_youtube(
         self,
@@ -989,7 +1067,11 @@ def build_access_token_source(
     if provider == "youtube":
         credentials: OAuthCredentials = YouTubeOAuthCredentials.from_environment(environ)
     else:
-        credentials = TikTokOAuthCredentials.from_environment(environ)
+        credentials = (
+            TikTokOAuthCredentials.from_settings(settings)
+            if environ is None
+            else TikTokOAuthCredentials.from_environment(environ)
+        )
     manager = OAuthTokenManager(
         store,
         client=client,

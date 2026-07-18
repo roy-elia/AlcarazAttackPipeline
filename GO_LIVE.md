@@ -203,6 +203,83 @@ This rejects talking heads, slideshows, non-point footage, obstructive text, and
 foreign social watermarks using sampled local frames. It costs no API credits but
 uses additional disk, memory, and compute.
 
+### Optional licensed-asset inpainting
+
+The default renderer preserves the timeline by selecting clean source windows.
+For an exact source account with an active rights-ledger grant covering derivative
+edits and graphics, a separately installed ProPainter environment can instead
+repair a bounded animated overlay region before Remotion renders the short:
+
+```dotenv
+SOURCE_RIGHTS_CONFIRMED=true
+APPROVED_SOURCE_ACCOUNTS=rights_cleared_account
+SOURCE_WATERMARK_CLEANUP_ACCOUNTS=rights_cleared_account
+VIDEO_INPAINTING_BACKEND=propainter_local
+PROPAINTER_REPO_DIR=/absolute/path/to/ProPainter
+PROPAINTER_PYTHON_BIN=/absolute/path/to/propainter/python
+PROPAINTER_NONCOMMERCIAL_USE_CONFIRMED=true
+```
+
+Install the official repository, dependencies, and the three inference weights in
+that isolated environment. The pipeline does not download or execute missing model
+files automatically. ProPainter uses the NTU S-Lab License 1.0 and is restricted to
+non-commercial use; live publishing additionally requires
+`PROPAINTER_COMMERCIAL_LICENSE_REFERENCE` to identify separately obtained written
+permission. No CUDA GPU, missing files, timeout, incomplete output, or CUDA OOM all
+fall back to the existing clean timeline cut plan.
+
+To keep CUDA off the Mac, run the same model on a dedicated GPU host. Long GPU
+requests exceed common hosted HTTPS-proxy timeouts, so the supported Pod route is
+full SSH over an exposed TCP port with a private local forward. The inference port
+itself stays bound to GPU-host loopback.
+
+After the host key is pinned in `~/.ssh/known_hosts`, deploy the private bundle:
+
+```bash
+.venv/bin/python deploy_gpu_worker.py \
+  --host <pod-public-ip> \
+  --port <pod-external-ssh-port> \
+  --identity ~/.ssh/id_ed25519
+```
+
+The deployer generates the HMAC secret, uploads only the worker modules, pins the
+official ProPainter v0.1.0 commit and model hashes, and writes the Mac-side staging
+configuration to mode-0600 `runs/gpu-worker-connection.env`. It does not modify the
+main `.env`. Verify real CUDA with synthetic media only:
+
+```bash
+.venv/bin/python smoke_remote_gpu.py
+```
+
+Equivalent client settings are:
+
+```dotenv
+VIDEO_INPAINTING_BACKEND=propainter_remote
+PROPAINTER_REMOTE_URL=http://127.0.0.1:8765/v1/inpaint
+PROPAINTER_REMOTE_SHARED_SECRET=<same-random-64-hex-value>
+GPU_TUNNEL_ENABLED=true
+GPU_TUNNEL_SSH_HOST=<pod-public-ip>
+GPU_TUNNEL_SSH_PORT=<pod-external-ssh-port>
+GPU_TUNNEL_IDENTITY_FILE=~/.ssh/id_ed25519
+```
+
+Configure the GPU host with the same secret plus its local model installation:
+
+```dotenv
+GPU_WORKER_SHARED_SECRET=<same-random-64-hex-value>
+GPU_WORKER_BIND_HOST=127.0.0.1
+GPU_WORKER_PORT=8765
+PROPAINTER_REPO_DIR=/opt/ProPainter
+PROPAINTER_PYTHON_BIN=/opt/propainter/bin/python
+PROPAINTER_NONCOMMERCIAL_USE_CONFIRMED=true
+```
+
+The worker refuses non-loopback binding, unsigned/stale/replayed jobs, unsafe ZIP
+entries, oversized archives, and missing rights-grant references. The Mac sends
+only bounded crop PNGs and masks through SSH; source audio, full videos, platform
+tokens, Telegram credentials, and publishing credentials remain local. Identical
+retries reuse a short-lived signed result instead of repeating GPU inference.
+
 ## Rung 4: One authorized live destination
 
 Live publishing is deliberately locked behind all of these controls:
@@ -229,11 +306,22 @@ YOUTUBE_ACCESS_TOKEN=...
 or:
 
 ```dotenv
-TIKTOK_ACCESS_TOKEN=...
+TIKTOK_CLIENT_KEY=...
+TIKTOK_CLIENT_SECRET=...
+TIKTOK_OAUTH_REDIRECT_URI=http://127.0.0.1:3455/callback/
+OAUTH_REFRESH_ENABLED=true
 TIKTOK_PUBLISH_ENABLED=true
 TIKTOK_POST_OPTIONS_CONFIRMED=true
 TIKTOK_PRIVACY_LEVEL=SELF_ONLY
 ```
+
+For TikTok, add Login Kit for Desktop and the Content Posting API to the
+developer app, request the `video.publish` scope, and register the redirect URI
+above exactly. Leave `OAUTH_REFRESH_ENABLED=false` for the first authorization,
+run `.venv/bin/python authorize_tiktok.py`, approve the account in the browser,
+then set `OAUTH_REFRESH_ENABLED=true`. The command uses PKCE and stores the
+access and refresh tokens in the private `0600` token store; do not paste those
+tokens into `.env`.
 
 Keep the first authorized post private. Public visibility additionally requires
 an audited TikTok client and `ALLOW_PUBLIC_POSTS=true`; even then, the ledger

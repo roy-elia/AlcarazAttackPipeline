@@ -9,8 +9,9 @@ from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, HttpUrl, field_validator, model_validator
+from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from models import Platform, RenderProvider, TikTokPrivacyLevel
@@ -852,6 +853,184 @@ class Settings(BaseSettings):
             "cleaned during its learned rendered-timeline interval."
         ),
     )
+    video_inpainting_backend: Literal[
+        "disabled", "propainter_local", "propainter_remote"
+    ] = Field(
+        default="disabled",
+        description=(
+            "Optional local or remote video-inpainting backend. It remains disabled unless "
+            "the operator explicitly enables it for rights-cleared source accounts."
+        ),
+    )
+    propainter_repo_dir: Path = Field(
+        default=Path("third_party/ProPainter"),
+        description="Path to a trusted checkout of the official S-Lab ProPainter repository.",
+    )
+    propainter_python_bin: str = Field(
+        default="python",
+        min_length=1,
+        description="Python interpreter belonging to the isolated ProPainter environment.",
+    )
+    propainter_timeout_seconds: float = Field(
+        default=1_800.0,
+        ge=30.0,
+        le=14_400.0,
+        description="Maximum wall-clock time for one bounded ProPainter inference pass.",
+    )
+    propainter_gpu_probe_timeout_seconds: float = Field(
+        default=20.0,
+        ge=1.0,
+        le=120.0,
+        description="Maximum time allowed for the isolated PyTorch CUDA capability probe.",
+    )
+    propainter_subvideo_length: int = Field(
+        default=80,
+        ge=20,
+        le=160,
+        description="Maximum ProPainter sub-video frame count before VRAM-aware reduction.",
+    )
+    propainter_neighbor_length: int = Field(
+        default=10,
+        ge=2,
+        le=20,
+        description="Even-sized local temporal neighborhood passed to ProPainter.",
+    )
+    propainter_ref_stride: int = Field(
+        default=10,
+        ge=1,
+        le=40,
+        description="Global reference-frame stride passed to ProPainter.",
+    )
+    propainter_context_seconds: float = Field(
+        default=1.0,
+        ge=0.25,
+        le=3.0,
+        description="Clean temporal context retained before and after each masked interval.",
+    )
+    propainter_crop_margin_pixels: int = Field(
+        default=48,
+        ge=8,
+        le=256,
+        description="Spatial context added around each detected object-removal mask.",
+    )
+    propainter_fp16: bool = Field(
+        default=True,
+        description="Use half precision on CUDA to reduce inference time and VRAM pressure.",
+    )
+    propainter_noncommercial_use_confirmed: bool = Field(
+        default=False,
+        description=(
+            "Operator acknowledgement that the S-Lab model is being used only under "
+            "its non-commercial license when no commercial permission is recorded."
+        ),
+    )
+    propainter_commercial_license_reference: str | None = Field(
+        default=None,
+        max_length=1_000,
+        description=(
+            "Non-secret reference to separate ProPainter commercial permission, when held."
+        ),
+    )
+    propainter_remote_url: HttpUrl | None = Field(
+        default=None,
+        description="Exact HTTPS /v1/inpaint endpoint for the trusted CUDA worker.",
+    )
+    propainter_remote_shared_secret: SecretStr | None = Field(
+        default=None,
+        description="HMAC secret used by the pipeline client to authenticate GPU jobs.",
+    )
+    propainter_remote_timeout_seconds: float = Field(
+        default=1_900.0,
+        ge=30.0,
+        le=14_500.0,
+        description="End-to-end timeout for one signed remote inpainting request.",
+    )
+    propainter_remote_max_archive_bytes: int = Field(
+        default=128 * 1024 * 1024,
+        ge=1 * 1024 * 1024,
+        le=512 * 1024 * 1024,
+        description="Maximum compressed request or response archive size.",
+    )
+    propainter_remote_clock_skew_seconds: int = Field(
+        default=300,
+        ge=30,
+        le=900,
+        description="Maximum accepted HMAC timestamp age on the GPU worker.",
+    )
+    gpu_tunnel_enabled: bool = Field(
+        default=False,
+        description=(
+            "Reach a loopback remote-inpainting URL through a managed SSH local forward."
+        ),
+    )
+    gpu_tunnel_ssh_bin: str = Field(
+        default="ssh",
+        min_length=1,
+        description="OpenSSH client executable used for the managed GPU tunnel.",
+    )
+    gpu_tunnel_ssh_host: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        description="Trusted GPU host name or public IP used by the SSH tunnel.",
+    )
+    gpu_tunnel_ssh_port: int = Field(
+        default=22,
+        ge=1,
+        le=65_535,
+        description="External SSH port assigned to the GPU host.",
+    )
+    gpu_tunnel_ssh_user: str = Field(
+        default="root",
+        pattern=r"^[a-z_][a-z0-9_-]{0,31}$",
+        description="Remote operating-system account used for SSH forwarding.",
+    )
+    gpu_tunnel_identity_file: Path | None = Field(
+        default=None,
+        description="Private SSH identity dedicated to the GPU host.",
+    )
+    gpu_tunnel_known_hosts_file: Path = Field(
+        default=Path("~/.ssh/known_hosts"),
+        description="Pinned OpenSSH known-hosts database used by the GPU tunnel.",
+    )
+    gpu_tunnel_local_port: int = Field(
+        default=8765,
+        ge=1,
+        le=65_535,
+        description="Mac loopback port forwarded to the private GPU worker.",
+    )
+    gpu_tunnel_remote_port: int = Field(
+        default=8765,
+        ge=1,
+        le=65_535,
+        description="GPU-host loopback port where gpu_worker.py listens.",
+    )
+    gpu_tunnel_startup_timeout_seconds: float = Field(
+        default=20.0,
+        ge=2.0,
+        le=120.0,
+        description="Maximum time allowed for SSH authentication and port forwarding.",
+    )
+    gpu_worker_shared_secret: SecretStr | None = Field(
+        default=None,
+        description="HMAC secret accepted by the standalone GPU worker server.",
+    )
+    gpu_worker_work_dir: Path = Field(
+        default=Path("runs/gpu-worker"),
+        description="Private temporary root used for one GPU inference job at a time.",
+    )
+    gpu_worker_bind_host: str = Field(
+        default="127.0.0.1",
+        min_length=1,
+        max_length=255,
+        description="Worker bind address; use a TLS reverse proxy for remote access.",
+    )
+    gpu_worker_port: int = Field(
+        default=8765,
+        ge=1,
+        le=65_535,
+        description="TCP port for the standalone GPU worker HTTP server.",
+    )
     render_audio_normalization_enabled: bool = Field(
         default=True,
         description=(
@@ -986,6 +1165,24 @@ class Settings(BaseSettings):
     tiktok_access_token: str | None = Field(
         default=None,
         description="OAuth access token for TikTok Content Posting API.",
+    )
+    tiktok_client_key: str | None = Field(
+        default=None,
+        description="TikTok developer app client key used for desktop OAuth.",
+    )
+    tiktok_client_secret: str | None = Field(
+        default=None,
+        description="TikTok developer app client secret used for desktop OAuth.",
+    )
+    tiktok_oauth_redirect_uri: str = Field(
+        default="http://127.0.0.1:3455/callback/",
+        description="Registered loopback redirect URI for TikTok desktop OAuth.",
+    )
+    tiktok_oauth_callback_timeout_seconds: float = Field(
+        default=300.0,
+        ge=30.0,
+        le=900.0,
+        description="Maximum time to wait for the local TikTok OAuth callback.",
     )
     tiktok_api_base_url: HttpUrl = Field(
         default="https://open.tiktokapis.com",
@@ -1243,6 +1440,54 @@ class Settings(BaseSettings):
     ) -> frozenset[str]:
         return frozenset(account.casefold().lstrip("@") for account in value)
 
+    @field_validator("propainter_commercial_license_reference", mode="before")
+    @classmethod
+    def normalize_propainter_license_reference(cls, value: object) -> object:
+        if value is None:
+            return None
+        normalized = str(value).strip()
+        return normalized or None
+
+    @field_validator(
+        "propainter_remote_url",
+        "propainter_remote_shared_secret",
+        "gpu_tunnel_ssh_host",
+        "gpu_tunnel_identity_file",
+        "gpu_worker_shared_secret",
+        mode="before",
+    )
+    @classmethod
+    def normalize_optional_gpu_worker_values(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("tiktok_oauth_redirect_uri")
+    @classmethod
+    def validate_tiktok_oauth_redirect_uri(cls, value: str) -> str:
+        """Constrain desktop OAuth callbacks to one explicit loopback endpoint."""
+
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except (TypeError, ValueError):
+            raise ValueError("TIKTOK_OAUTH_REDIRECT_URI is invalid") from None
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or parsed.username is not None
+            or parsed.password is not None
+            or port is None
+            or parsed.path != "/callback/"
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "TIKTOK_OAUTH_REDIRECT_URI must be an exact "
+                "http://127.0.0.1:<port>/callback/ URL"
+            )
+        return value
+
     @model_validator(mode="after")
     def validate_live_runtime_safety(self) -> "Settings":
         """Reject mock/live combinations that can bypass the human gate."""
@@ -1362,6 +1607,103 @@ class Settings(BaseSettings):
             raise ValueError(
                 "APPROVED_SOURCE_ACCOUNTS is required before live publishing"
             )
+
+        if self.video_inpainting_backend in {
+            "propainter_local",
+            "propainter_remote",
+        }:
+            if not self.source_rights_confirmed:
+                raise ValueError(
+                    "SOURCE_RIGHTS_CONFIRMED=true is required for video inpainting"
+                )
+            if not self.source_watermark_cleanup_accounts:
+                raise ValueError(
+                    "SOURCE_WATERMARK_CLEANUP_ACCOUNTS is required for video inpainting"
+                )
+            if self.propainter_neighbor_length % 2:
+                raise ValueError("PROPAINTER_NEIGHBOR_LENGTH must be even")
+            if (
+                not self.propainter_noncommercial_use_confirmed
+                and not self.propainter_commercial_license_reference
+            ):
+                raise ValueError(
+                    "acknowledge non-commercial ProPainter use or configure a commercial "
+                    "license reference"
+                )
+            if (
+                not self.use_mock_publisher
+                and not self.propainter_commercial_license_reference
+            ):
+                raise ValueError(
+                    "live publishing with ProPainter requires a commercial license reference"
+                )
+
+        if self.video_inpainting_backend == "propainter_remote":
+            if self.propainter_remote_url is None:
+                raise ValueError(
+                    "PROPAINTER_REMOTE_URL is required for remote video inpainting"
+                )
+            if self.propainter_remote_shared_secret is None:
+                raise ValueError(
+                    "PROPAINTER_REMOTE_SHARED_SECRET is required for remote video inpainting"
+                )
+            remote_secret = (
+                self.propainter_remote_shared_secret.get_secret_value().encode("utf-8")
+            )
+            if len(remote_secret) < 32:
+                raise ValueError(
+                    "PROPAINTER_REMOTE_SHARED_SECRET must contain at least 32 bytes"
+                )
+            parsed_remote = urlsplit(str(self.propainter_remote_url))
+            is_loopback_http = (
+                parsed_remote.scheme == "http"
+                and parsed_remote.hostname in {"127.0.0.1", "::1"}
+            )
+            loopback_http_allowed = is_loopback_http and (
+                self.environment == "development" or self.gpu_tunnel_enabled
+            )
+            if parsed_remote.scheme != "https" and not loopback_http_allowed:
+                raise ValueError("PROPAINTER_REMOTE_URL must use HTTPS")
+            if (
+                parsed_remote.username is not None
+                or parsed_remote.password is not None
+                or parsed_remote.path != "/v1/inpaint"
+                or parsed_remote.query
+                or parsed_remote.fragment
+            ):
+                raise ValueError(
+                    "PROPAINTER_REMOTE_URL must be an exact /v1/inpaint endpoint"
+                )
+
+            if self.gpu_tunnel_enabled:
+                if not is_loopback_http:
+                    raise ValueError(
+                        "GPU_TUNNEL_ENABLED requires a loopback HTTP "
+                        "PROPAINTER_REMOTE_URL"
+                    )
+                if self.gpu_tunnel_ssh_host is None:
+                    raise ValueError(
+                        "GPU_TUNNEL_SSH_HOST is required for the managed GPU tunnel"
+                    )
+                if self.gpu_tunnel_identity_file is None:
+                    raise ValueError(
+                        "GPU_TUNNEL_IDENTITY_FILE is required for the managed GPU tunnel"
+                    )
+                if parsed_remote.port != self.gpu_tunnel_local_port:
+                    raise ValueError(
+                        "PROPAINTER_REMOTE_URL port must match GPU_TUNNEL_LOCAL_PORT"
+                    )
+
+        if self.gpu_tunnel_enabled and self.video_inpainting_backend != "propainter_remote":
+            raise ValueError(
+                "GPU_TUNNEL_ENABLED requires VIDEO_INPAINTING_BACKEND=propainter_remote"
+            )
+
+        if (
+            self.gpu_worker_shared_secret is not None
+            and len(self.gpu_worker_shared_secret.get_secret_value().encode("utf-8")) < 32
+        ):
+            raise ValueError("GPU_WORKER_SHARED_SECRET must contain at least 32 bytes")
 
         if not self.use_mock_telegram and not self.telegram_allowed_user_ids:
             raise ValueError(

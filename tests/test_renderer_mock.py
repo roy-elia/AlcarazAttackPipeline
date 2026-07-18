@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from models import (
 )
 from services.publisher import validate_local_video_source
 from services.renderer import VideoRenderService
+from services.rights_ledger import RightsGrant, RightsLedger
 
 
 def _brief() -> CreativeBrief:
@@ -112,7 +114,7 @@ def test_unconfigured_source_account_skips_watermark_cleanup(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_watermark_cleanup_uses_timed_feathered_court_reconstruction(
+async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -127,7 +129,12 @@ async def test_watermark_cleanup_uses_timed_feathered_court_reconstruction(
     source = _brief().source.model_copy(
         update={"origin_account": "example_creator_b", "source_id": "video-1"}
     )
-    brief = _brief().model_copy(update={"source": source})
+    brief = _brief().model_copy(
+        update={
+            "source": source,
+            "clips": [VideoEditClip(start_time=0, end_time=36)],
+        }
+    )
     observed_command: list[str] = []
 
     class FakeProcess:
@@ -147,11 +154,11 @@ async def test_watermark_cleanup_uses_timed_feathered_court_reconstruction(
         *,
         duration_seconds: float,
     ) -> tuple[renderer_module._WatermarkCleanupRegion, ...]:
-        assert duration_seconds == 30
+        assert duration_seconds == 36
         return (
             renderer_module._WatermarkCleanupRegion(
                 start=15.5,
-                end=21.5,
+                end=18.0,
                 y_position=1490,
             ),
         )
@@ -159,7 +166,7 @@ async def test_watermark_cleanup_uses_timed_feathered_court_reconstruction(
     monkeypatch.setattr(
         renderer_module,
         "load_feedback_watermark_intervals",
-        lambda _source, _settings: ((16.0, 21.0),),
+        lambda _source, _settings: (),
     )
     monkeypatch.setattr(renderer_module, "spawn_process", fake_spawn)
     monkeypatch.setattr(
@@ -180,10 +187,11 @@ async def test_watermark_cleanup_uses_timed_feathered_court_reconstruction(
 
     assert output_path.read_bytes() == b"cleaned"
     filter_graph = observed_command[observed_command.index("-filter_complex") + 1]
-    assert "blend=all_expr='A*(1-X/W)+B*X/W'" in filter_graph
-    assert "maskedmerge" in filter_graph
-    assert "overlay=380:1490" in filter_graph
-    assert "between(t,15.500,21.500)" in filter_graph
+    assert "trim=start=0.000:end=15.500" in filter_graph
+    assert "trim=start=18.000:end=36.000" in filter_graph
+    assert "atrim=start=0.000:end=15.500" in filter_graph
+    assert "concat=n=2:v=1:a=1[outv][outa]" in filter_graph
+    assert "maskedmerge" not in filter_graph
     assert "delogo" not in filter_graph
 
 
@@ -214,11 +222,132 @@ def test_mask_detector_finds_short_mark_animation_and_ignores_single_frame() -> 
 
     assert regions == (
         renderer_module._WatermarkCleanupRegion(
-            start=1.0,
-            end=5.5,
-            y_position=1419,
+            start=0.0,
+            end=5.75,
+            y_position=1435,
         ),
     )
+
+
+def test_watermark_free_clip_plan_fills_duration_from_clean_source_windows() -> None:
+    source = _brief().source.model_copy(update={"duration_seconds": 62.5})
+    brief = _brief().model_copy(
+        update={
+            "source": source,
+            "clips": [VideoEditClip(start_time=12.0, end_time=48.0)],
+        }
+    )
+    regions = (
+        renderer_module._WatermarkCleanupRegion(
+            start=17.75,
+            end=23.5,
+            y_position=1435,
+        ),
+        renderer_module._WatermarkCleanupRegion(
+            start=39.0,
+            end=44.75,
+            y_position=1435,
+        ),
+    )
+
+    clips = VideoRenderService._watermark_free_clip_plan(
+        brief,
+        regions,
+        source_duration_seconds=62.5,
+    )
+
+    assert [(clip.start_time, clip.end_time) for clip in clips] == [
+        (12.0, 17.75),
+        (23.5, 39.0),
+        (44.75, 59.5),
+    ]
+    assert sum(clip.duration_seconds for clip in clips) == 36.0
+    assert all(clip.overlay_text is None for clip in clips)
+
+
+def test_source_inpainting_region_mapping_preserves_vertical_source_coordinates() -> None:
+    regions = (
+        renderer_module._WatermarkCleanupRegion(
+            start=17.75,
+            end=23.5,
+            y_position=1435,
+        ),
+    )
+
+    mapped = VideoRenderService._source_inpainting_regions(
+        regions,
+        source_width=1080,
+        source_height=1920,
+    )
+
+    assert len(mapped) == 1
+    assert mapped[0].start_time == 17.75
+    assert mapped[0].end_time == 23.5
+    assert (mapped[0].x, mapped[0].y) == (380, 1435)
+    assert (mapped[0].width, mapped[0].height) == (330, 160)
+
+
+def test_source_inpainting_requires_exact_active_rights_grant(tmp_path: Path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        video_inpainting_backend="propainter_local",
+        source_rights_confirmed=True,
+        approved_source_accounts={"licensed_source"},
+        source_watermark_cleanup_accounts={"licensed_source"},
+        propainter_noncommercial_use_confirmed=True,
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        destination_territory="cyprus",
+        _env_file=None,
+    )
+    source = _brief().source.model_copy(
+        update={"origin_account": "licensed_source"}
+    )
+    brief = _brief().model_copy(update={"source": source})
+    renderer = VideoRenderService(settings=settings)
+
+    assert renderer._source_inpainting_grant(
+        brief,
+        destination_platform=Platform.TIKTOK,
+    ) is None
+
+    now = datetime.now(timezone.utc)
+    RightsLedger(settings.rights_ledger_path).add(
+        RightsGrant(
+            source_account="licensed_source",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platforms={Platform.TIKTOK},
+            licensor="Rights owner",
+            evidence_reference="contract-2026-07",
+            valid_from=now - timedelta(minutes=1),
+            valid_until=now + timedelta(days=30),
+            territories={"cyprus"},
+            derivative_edits_allowed=True,
+            commercial_use_allowed=True,
+            audio_cleared=True,
+            graphics_cleared=True,
+        )
+    )
+
+    grant = renderer._source_inpainting_grant(
+        brief,
+        destination_platform=Platform.TIKTOK,
+    )
+    assert grant is not None
+    assert grant.evidence_reference == "contract-2026-07"
+
+
+def test_watermark_excision_fails_closed_when_clean_result_is_too_short() -> None:
+    with pytest.raises(RuntimeError, match="too short"):
+        VideoRenderService._watermark_excision_filter_graph(
+            (
+                renderer_module._WatermarkCleanupRegion(
+                    start=10.0,
+                    end=16.0,
+                    y_position=1435,
+                ),
+            ),
+            duration_seconds=35.0,
+        )
 
 
 def test_mask_detector_rejects_long_bottom_overlay() -> None:

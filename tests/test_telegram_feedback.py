@@ -200,3 +200,18 @@ async def test_feedback_text_alone_never_approves_publication(
     assert outcome.approved is True
     assert outcome.categories == [FeedbackCategory.BAD_METADATA]
     assert answers == ["Approved"]
+
+
+@pytest.mark.asyncio
+async def test_expired_callback_acknowledgement_does_not_discard_decision(
+    tmp_path,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"ok": False})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+        await service._answer_callback_query("expired-query", "Approved")
+        await service._clear_inline_keyboard(
+            {"message_id": 10, "chat": {"id": 555000111}}
+        )

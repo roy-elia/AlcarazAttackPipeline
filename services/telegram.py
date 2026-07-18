@@ -387,6 +387,11 @@ class HumanApprovalService:
             },
         )
         _raise_for_retryable_status(response)
+        if response.status_code == 400:
+            # Telegram can expire callback acknowledgements before a valid,
+            # authorized update is processed. The acknowledgement is cosmetic;
+            # the scoped button decision remains authoritative.
+            return
         _raise_for_telegram_status(response)
         self._telegram_result(response.json())
 
@@ -414,6 +419,10 @@ class HumanApprovalService:
             },
         )
         _raise_for_retryable_status(response)
+        if response.status_code == 400:
+            # Keyboard cleanup is best-effort after the scoped decision has
+            # already been authenticated and accepted locally.
+            return
         _raise_for_telegram_status(response)
         self._telegram_result(response.json())
 

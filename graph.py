@@ -709,6 +709,7 @@ async def render_node(state: PipelineState) -> dict:
         rendered_asset = await renderer.render_video(
             state.active_brief,
             run_dir=render_parent,
+            destination_platform=state.destination_platform,
         )
 
     current_stage = (
@@ -726,6 +727,7 @@ async def render_node(state: PipelineState) -> dict:
             *state.logs,
             f"Renderer submitted job {rendered_asset.render_id} via "
             f"{rendered_asset.provider.value}.",
+            *rendered_asset.processing_notes,
             *(
                 [
                     "Renderer cleaned the configured center-bottom source mark for "

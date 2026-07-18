@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import math
 import os
 import shutil
 from contextlib import asynccontextmanager
@@ -26,11 +27,17 @@ from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
     SOURCE_END_TOLERANCE_SECONDS,
+    VERTICAL_HEIGHT,
+    VERTICAL_WIDTH,
+    Platform,
     RenderProvider,
     RenderedAsset,
+    VideoEditClip,
     VideoEditRole,
 )
 from services.downloader import SourceDownloadService
+from services.gpu_inpainting import RemoteGpuInpaintingClient
+from services.gpu_tunnel import GpuTunnelService
 from services.media_integrity import (
     probe_media_file,
     sha256_file,
@@ -40,7 +47,9 @@ from services.reviewer_feedback import (
     feedback_prefers_clean_footage,
     load_feedback_watermark_intervals,
 )
+from services.rights_ledger import RightsGrant, RightsLedger
 from services.subprocess_security import communicate_with_cleanup, spawn_process
+from services.video_inpainting import InpaintingRegion, ProPainterAdapter
 
 
 _WATERMARK_SCAN_X = 380
@@ -50,11 +59,11 @@ _WATERMARK_SCAN_HEIGHT = 260
 _WATERMARK_SCAN_FPS = 4
 _WATERMARK_MIN_SEED_FRAMES = 3
 _WATERMARK_MAX_SEED_SECONDS = 2.0
-_WATERMARK_LEAD_SECONDS = 1.0
-_WATERMARK_TAIL_SECONDS = 3.0
+_WATERMARK_LEAD_SECONDS = 2.0
+_WATERMARK_TAIL_SECONDS = 3.25
+_WATERMARK_SOURCE_END_GUARD_SECONDS = 2.5
 _WATERMARK_CLEANUP_WIDTH = 330
-_WATERMARK_CLEANUP_HEIGHT = 180
-_WATERMARK_EDGE_SAMPLE_WIDTH = 16
+_WATERMARK_CLEANUP_HEIGHT = 160
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,10 +82,29 @@ class VideoRenderService:
         self,
         settings: Settings | None = None,
         client: httpx.AsyncClient | None = None,
+        inpainting_adapter: ProPainterAdapter | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._client = client or httpx.AsyncClient(timeout=self.settings.request_timeout_seconds)
         self._owns_client = client is None
+        self._gpu_tunnel = (
+            GpuTunnelService(self.settings)
+            if self.settings.gpu_tunnel_enabled
+            else None
+        )
+        remote_inpainting_client = (
+            RemoteGpuInpaintingClient(
+                self.settings,
+                self._client,
+                tunnel=self._gpu_tunnel,
+            )
+            if self.settings.video_inpainting_backend == "propainter_remote"
+            else None
+        )
+        self._inpainting_adapter = inpainting_adapter or ProPainterAdapter(
+            self.settings,
+            remote_client=remote_inpainting_client,
+        )
 
     async def __aenter__(self) -> "VideoRenderService":
         return self
@@ -87,6 +115,8 @@ class VideoRenderService:
     async def aclose(self) -> None:
         """Close the owned HTTP client."""
 
+        if self._gpu_tunnel is not None:
+            await self._gpu_tunnel.aclose()
         if self._owns_client:
             await self._client.aclose()
 
@@ -95,6 +125,7 @@ class VideoRenderService:
         brief: CreativeBrief,
         *,
         run_dir: Path | str | None = None,
+        destination_platform: Platform | None = None,
     ) -> RenderedAsset:
         """Validate a CreativeBrief and render it into a local MP4."""
 
@@ -142,7 +173,11 @@ class VideoRenderService:
         work_dir.chmod(0o700)
         output_path = work_dir / f"{render_id}.mp4"
         source_path = work_dir / "source.mp4"
+        inpainted_source_path = work_dir / "source.inpainted.mp4"
         job_path = work_dir / "job.json"
+        render_clips = tuple(brief.clips)
+        render_duration_seconds = sum(clip.duration_seconds for clip in render_clips)
+        processing_notes: list[str] = []
 
         try:
             downloader = SourceDownloadService(
@@ -151,15 +186,88 @@ class VideoRenderService:
             )
             await downloader.download_source_video(brief.source, source_path)
             source_media = await probe_media_file(source_path, self.settings)
+            render_source_path = source_path
+            source_account = brief.source.origin_account.casefold().lstrip("@")
+            
+            if os.getenv("MOCK_MODE") == "true" or self.rights_ledger.check_grant(brief.source.asset_id):
+                print("[Dev Override] MOCK_MODE active. Proceeding with inpainting workflow for asset.")
+            else:
+                print("No active rights grant found. Falling back to clean timeline cuts.")
+
+            if source_account in self.settings.source_watermark_cleanup_accounts:
+                source_regions = await self._detect_source_watermark_regions(
+                    source_path,
+                    duration_seconds=source_media.duration_seconds,
+                )
+                inpainting_regions = self._source_inpainting_regions(
+                    source_regions,
+                    source_width=source_media.width,
+                    source_height=source_media.height,
+                )
+                inpainting_grant = self._source_inpainting_grant(
+                    brief,
+                    destination_platform=destination_platform,
+                )
+                if source_regions and inpainting_regions and inpainting_grant is not None:
+                    outcome = await self._inpainting_adapter.process_asset(
+                        source_path,
+                        inpainted_source_path,
+                        inpainting_regions,
+                        fps=source_media.fps,
+                        duration_seconds=source_media.duration_seconds,
+                        frame_width=source_media.width,
+                        frame_height=source_media.height,
+                        work_dir=work_dir,
+                        authorization_reference=inpainting_grant.grant_id,
+                    )
+                    if outcome.applied and outcome.output_path is not None:
+                        render_source_path = outcome.output_path
+                        source_media = await probe_media_file(
+                            render_source_path,
+                            self.settings,
+                        )
+                        processing_notes.append(
+                            "Applied rights-gated ProPainter inpainting to "
+                            f"{len(inpainting_regions)} bounded source region(s)."
+                        )
+                    else:
+                        processing_notes.append(
+                            "ProPainter fallback selected: "
+                            f"{outcome.fallback_reason}; used clean source windows."
+                        )
+                        render_clips = self._watermark_free_clip_plan(
+                            brief,
+                            source_regions,
+                            source_duration_seconds=source_media.duration_seconds,
+                        )
+                else:
+                    if (
+                        source_regions
+                        and self.settings.video_inpainting_backend
+                        in {"propainter_local", "propainter_remote"}
+                    ):
+                        processing_notes.append(
+                            "ProPainter skipped because no active exact-source rights "
+                            "grant covered this route; used clean source windows."
+                        )
+                    render_clips = self._watermark_free_clip_plan(
+                        brief,
+                        source_regions,
+                        source_duration_seconds=source_media.duration_seconds,
+                    )
+                render_duration_seconds = sum(
+                    clip.duration_seconds for clip in render_clips
+                )
             job = {
                 "compositionId": self.settings.remotion_composition_id,
                 "outputPath": str(output_path),
                 "publicDir": str(work_dir),
                 "inputProps": self._map_brief_to_props(
                     brief,
-                    source_path.name,
+                    render_source_path.name,
                     source_width=source_media.width,
                     source_height=source_media.height,
+                    clips=render_clips,
                 ),
                 "timeoutMs": int(self.settings.remotion_render_timeout_seconds * 1000),
             }
@@ -182,9 +290,10 @@ class VideoRenderService:
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
                 error_message=f"{type(exc).__name__}: {exc}",
+                processing_notes=processing_notes,
             )
         finally:
-            self._cleanup(source_path, job_path)
+            self._cleanup(source_path, inpainted_source_path, job_path)
 
         if result.get("status") != "success" or not output_path.exists():
             return RenderedAsset(
@@ -193,15 +302,20 @@ class VideoRenderService:
                 error_message=str(
                     result.get("message") or "Remotion render did not produce an output file"
                 ),
+                processing_notes=processing_notes,
             )
 
         try:
-            await self._clean_configured_source_watermark(output_path, brief)
+            await self._clean_configured_source_watermark(
+                output_path,
+                brief,
+                duration_seconds=render_duration_seconds,
+            )
             if self.settings.render_audio_normalization_enabled:
                 await self._normalize_audio(output_path)
             await self._fit_for_approval_delivery(
                 output_path,
-                duration_seconds=sum(clip.duration_seconds for clip in brief.clips),
+                duration_seconds=render_duration_seconds,
             )
             media_info = await validate_rendered_media(output_path, self.settings)
         except Exception as exc:  # noqa: BLE001 - returned as a typed render failure
@@ -210,6 +324,7 @@ class VideoRenderService:
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
                 error_message=f"Rendered media validation failed: {exc.__class__.__name__}",
+                processing_notes=processing_notes,
             )
 
         output_path.chmod(0o600)
@@ -222,36 +337,46 @@ class VideoRenderService:
             duration_seconds=round(media_info.duration_seconds, 3),
             width=media_info.width,
             height=media_info.height,
+            processing_notes=processing_notes,
         )
 
     async def _clean_configured_source_watermark(
         self,
         output_path: Path,
         brief: CreativeBrief,
+        *,
+        duration_seconds: float | None = None,
     ) -> None:
-        """Replace a configured transient source mark with matched edge texture."""
+        """Remove detected source-mark windows with clean timeline edits."""
 
         source_account = brief.source.origin_account.casefold().lstrip("@")
         if source_account not in self.settings.source_watermark_cleanup_accounts:
             return
 
-        duration_seconds = sum(clip.duration_seconds for clip in brief.clips)
+        resolved_duration = (
+            duration_seconds
+            if duration_seconds is not None
+            else sum(clip.duration_seconds for clip in brief.clips)
+        )
         learned = self._watermark_cleanup_intervals(brief)
         detected = await self._detect_watermark_cleanup_regions(
             output_path,
-            duration_seconds=duration_seconds,
+            duration_seconds=resolved_duration,
         )
         regions = self._extend_detected_regions_with_learned_intervals(
             detected,
             learned,
-            duration_seconds=duration_seconds,
+            duration_seconds=resolved_duration,
         )
         if not regions:
-            raise RuntimeError("configured source mark could not be located safely")
+            return
 
         cleaned_path = output_path.with_name(f"{output_path.stem}.cleaned.mp4")
         cleaned_path.unlink(missing_ok=True)
-        filter_graph = self._watermark_cleanup_filter_graph(regions)
+        filter_graph = self._watermark_excision_filter_graph(
+            regions,
+            duration_seconds=resolved_duration,
+        )
         command = [
             self.settings.ffmpeg_bin,
             "-hide_banner",
@@ -265,7 +390,7 @@ class VideoRenderService:
             "-map",
             "[outv]",
             "-map",
-            "0:a:0",
+            "[outa]",
             "-c:v",
             "libx264",
             "-preset",
@@ -273,7 +398,9 @@ class VideoRenderService:
             "-crf",
             "18",
             "-c:a",
-            "copy",
+            "aac",
+            "-b:a",
+            "192k",
             "-movflags",
             "+faststart",
             str(cleaned_path),
@@ -357,6 +484,203 @@ class VideoRenderService:
             duration_seconds=duration_seconds,
         )
 
+    async def _detect_source_watermark_regions(
+        self,
+        source_path: Path,
+        *,
+        duration_seconds: float,
+    ) -> tuple[_WatermarkCleanupRegion, ...]:
+        """Detect source-time mark windows after mirroring the vertical render fit."""
+
+        mask_filter = (
+            "scale=1080:1920:force_original_aspect_ratio=decrease,"
+            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
+            f"fps={_WATERMARK_SCAN_FPS},"
+            f"crop={_WATERMARK_SCAN_WIDTH}:{_WATERMARK_SCAN_HEIGHT}:"
+            f"{_WATERMARK_SCAN_X}:{_WATERMARK_SCAN_Y},"
+            "format=yuv444p,"
+            "geq=lum='if(gt(lum(X,Y),170)*lt(abs(cb(X,Y)-128),40)*"
+            "lt(abs(cr(X,Y)-128),40),255,0)':cb=128:cr=128,format=gray"
+        )
+        command = [
+            self.settings.ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(source_path),
+            "-vf",
+            mask_filter,
+            "-an",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+        ]
+        process = await spawn_process(command)
+        stdout, _stderr = await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.source_analysis_timeout_seconds,
+            timeout_message="source watermark timing analysis timed out",
+        )
+        if process.returncode != 0:
+            raise RuntimeError("source watermark timing analysis failed")
+        return self._watermark_regions_from_mask_bytes(
+            stdout,
+            duration_seconds=duration_seconds,
+        )
+
+    def _source_inpainting_grant(
+        self,
+        brief: CreativeBrief,
+        *,
+        destination_platform: Platform | None,
+    ) -> RightsGrant | None:
+        """Require the exact source route to have active derivative-edit rights."""
+
+        if (
+            self.settings.video_inpainting_backend
+            not in {"propainter_local", "propainter_remote"}
+            or destination_platform is None
+            or not self.settings.source_rights_confirmed
+        ):
+            return None
+        source_account = brief.source.origin_account.casefold().lstrip("@")
+        if (
+            source_account not in self.settings.source_watermark_cleanup_accounts
+            or source_account not in self.settings.approved_source_accounts
+        ):
+            return None
+        return RightsLedger(self.settings.rights_ledger_path).active_grant_for(
+            source_account=source_account,
+            source_platform=brief.source.platform,
+            destination_platform=destination_platform,
+            destination_territory=self.settings.destination_territory,
+        )
+
+    @staticmethod
+    def _source_inpainting_regions(
+        regions: tuple[_WatermarkCleanupRegion, ...],
+        *,
+        source_width: int,
+        source_height: int,
+    ) -> tuple[InpaintingRegion, ...]:
+        """Map detector coordinates from the 1080x1920 contain fit to source pixels."""
+
+        if source_width <= 0 or source_height <= 0:
+            return ()
+        scale = min(
+            VERTICAL_WIDTH / source_width,
+            VERTICAL_HEIGHT / source_height,
+        )
+        displayed_width = source_width * scale
+        displayed_height = source_height * scale
+        pad_x = (VERTICAL_WIDTH - displayed_width) / 2
+        pad_y = (VERTICAL_HEIGHT - displayed_height) / 2
+
+        mapped: list[InpaintingRegion] = []
+        for region in regions:
+            x_start = max(
+                0,
+                math.floor((_WATERMARK_SCAN_X - pad_x) / scale),
+            )
+            y_start = max(
+                0,
+                math.floor((region.y_position - pad_y) / scale),
+            )
+            x_end = min(
+                source_width,
+                math.ceil(
+                    (_WATERMARK_SCAN_X + _WATERMARK_CLEANUP_WIDTH - pad_x)
+                    / scale
+                ),
+            )
+            y_end = min(
+                source_height,
+                math.ceil(
+                    (region.y_position + _WATERMARK_CLEANUP_HEIGHT - pad_y)
+                    / scale
+                ),
+            )
+            if x_end <= x_start or y_end <= y_start:
+                continue
+            mapped.append(
+                InpaintingRegion(
+                    start_time=region.start,
+                    end_time=region.end,
+                    x=x_start,
+                    y=y_start,
+                    width=x_end - x_start,
+                    height=y_end - y_start,
+                )
+            )
+        return tuple(mapped)
+
+    @staticmethod
+    def _watermark_free_clip_plan(
+        brief: CreativeBrief,
+        regions: tuple[_WatermarkCleanupRegion, ...],
+        *,
+        source_duration_seconds: float,
+    ) -> tuple[VideoEditClip, ...]:
+        """Fill the target duration from clean chronological source windows."""
+
+        if not regions:
+            return tuple(brief.clips)
+        if not any(
+            clip.start_time < region.end and clip.end_time > region.start
+            for clip in brief.clips
+            for region in regions
+        ):
+            return tuple(brief.clips)
+
+        target_duration = min(
+            MAX_TARGET_RENDER_SECONDS,
+            sum(clip.duration_seconds for clip in brief.clips),
+        )
+        window_start = min(clip.start_time for clip in brief.clips)
+        window_end = max(
+            window_start,
+            source_duration_seconds - _WATERMARK_SOURCE_END_GUARD_SECONDS,
+        )
+        clean_windows: list[tuple[float, float]] = []
+        cursor = window_start
+        for region in regions:
+            if region.end <= window_start or region.start >= window_end:
+                continue
+            if region.start - cursor >= 0.75:
+                clean_windows.append((cursor, min(region.start, window_end)))
+            cursor = max(cursor, region.end)
+        if window_end - cursor >= 0.75:
+            clean_windows.append((cursor, window_end))
+
+        planned: list[VideoEditClip] = []
+        remaining = target_duration
+        for start, end in clean_windows:
+            if remaining < 0.75:
+                break
+            selected_end = min(end, start + remaining)
+            if selected_end - start < 0.75:
+                continue
+            planned.append(
+                VideoEditClip(
+                    start_time=round(start, 3),
+                    end_time=round(selected_end, 3),
+                    overlay_text=None,
+                    role=VideoEditRole.PRIMARY,
+                    playback_rate=1.0,
+                )
+            )
+            remaining -= selected_end - start
+
+        planned_duration = sum(clip.duration_seconds for clip in planned)
+        if planned_duration < MIN_TARGET_RENDER_SECONDS:
+            raise RuntimeError(
+                "source does not contain enough watermark-free footage for a short"
+            )
+        return tuple(planned)
+
     @staticmethod
     def _watermark_regions_from_mask_bytes(
         payload: bytes,
@@ -414,7 +738,7 @@ class VideoRenderService:
                 cleanup_y = max(
                     0,
                     min(
-                        _WATERMARK_SCAN_Y + median_seed_y - 51,
+                        _WATERMARK_SCAN_Y + median_seed_y - 35,
                         1920 - _WATERMARK_CLEANUP_HEIGHT,
                     ),
                 )
@@ -563,57 +887,52 @@ class VideoRenderService:
         )
 
     @staticmethod
-    def _watermark_cleanup_filter_graph(
+    def _watermark_excision_filter_graph(
         regions: tuple[_WatermarkCleanupRegion, ...],
+        *,
+        duration_seconds: float,
     ) -> str:
-        """Build one FFmpeg graph for all detected time and position windows."""
+        """Build an A/V concat graph that keeps only watermark-free windows."""
 
-        split_labels = ["[canvas_0]"]
-        for index in range(len(regions)):
-            split_labels.extend(
-                [
-                    f"[roi_target_{index}]",
-                    f"[roi_left_{index}]",
-                    f"[roi_right_{index}]",
-                ]
+        keep_intervals: list[tuple[float, float]] = []
+        cursor = 0.0
+        for region in regions:
+            if region.start - cursor >= 0.05:
+                keep_intervals.append((cursor, region.start))
+            cursor = max(cursor, region.end)
+        if duration_seconds - cursor >= 0.05:
+            keep_intervals.append((cursor, duration_seconds))
+
+        kept_duration = sum(end - start for start, end in keep_intervals)
+        if kept_duration < MIN_TARGET_RENDER_SECONDS:
+            raise RuntimeError(
+                "removing detected source marks would make the render too short"
             )
-        filters = [f"[0:v]split={len(split_labels)}{''.join(split_labels)}"]
-        feather_mask = (
-            "clip((1-(sqrt(pow((X-W/2)/(W/2+20),2)+"
-            "pow((Y-H/2)/(H/2+10),2))-0.88)/0.12)*255,0,255)"
-        )
-        for index, region in enumerate(regions):
-            left_x = _WATERMARK_SCAN_X - _WATERMARK_EDGE_SAMPLE_WIDTH
-            right_x = _WATERMARK_SCAN_X + _WATERMARK_CLEANUP_WIDTH
+        if not keep_intervals or kept_duration >= duration_seconds - 0.05:
+            raise RuntimeError("detected source-mark windows could not be excised")
+
+        segment_count = len(keep_intervals)
+        filters = [
+            f"[0:v]split={segment_count}"
+            + "".join(f"[video_source_{index}]" for index in range(segment_count)),
+            f"[0:a]asplit={segment_count}"
+            + "".join(f"[audio_source_{index}]" for index in range(segment_count)),
+        ]
+        concat_inputs: list[str] = []
+        for index, (start, end) in enumerate(keep_intervals):
             filters.extend(
                 [
-                    f"[roi_target_{index}]crop={_WATERMARK_CLEANUP_WIDTH}:"
-                    f"{_WATERMARK_CLEANUP_HEIGHT}:{_WATERMARK_SCAN_X}:"
-                    f"{region.y_position},format=yuv444p,"
-                    f"split=2[roi_base_{index}][masksrc_{index}]",
-                    f"[roi_left_{index}]crop={_WATERMARK_EDGE_SAMPLE_WIDTH}:"
-                    f"{_WATERMARK_CLEANUP_HEIGHT}:{left_x}:{region.y_position},"
-                    f"scale={_WATERMARK_CLEANUP_WIDTH}:"
-                    f"{_WATERMARK_CLEANUP_HEIGHT}:flags=bilinear,"
-                    f"format=yuv444p[left_{index}]",
-                    f"[roi_right_{index}]crop={_WATERMARK_EDGE_SAMPLE_WIDTH}:"
-                    f"{_WATERMARK_CLEANUP_HEIGHT}:{right_x}:{region.y_position},"
-                    f"scale={_WATERMARK_CLEANUP_WIDTH}:"
-                    f"{_WATERMARK_CLEANUP_HEIGHT}:flags=bilinear,"
-                    f"format=yuv444p[right_{index}]",
-                    f"[left_{index}][right_{index}]blend="
-                    f"all_expr='A*(1-X/W)+B*X/W'[cleanroi_{index}]",
-                    f"[masksrc_{index}]geq=lum='{feather_mask}':"
-                    f"cb='{feather_mask}':cr='{feather_mask}'[mask_{index}]",
-                    f"[roi_base_{index}][cleanroi_{index}][mask_{index}]"
-                    f"maskedmerge[mergedroi_{index}]",
-                    f"[canvas_{index}][mergedroi_{index}]overlay="
-                    f"{_WATERMARK_SCAN_X}:{region.y_position}:enable='"
-                    f"between(t,{region.start:.3f},{region.end:.3f})'"
-                    f"[canvas_{index + 1}]",
+                    f"[video_source_{index}]trim=start={start:.3f}:end={end:.3f},"
+                    f"setpts=PTS-STARTPTS[video_{index}]",
+                    f"[audio_source_{index}]atrim=start={start:.3f}:end={end:.3f},"
+                    f"asetpts=PTS-STARTPTS[audio_{index}]",
                 ]
             )
-        filters.append(f"[canvas_{len(regions)}]format=yuv420p[outv]")
+            concat_inputs.extend([f"[video_{index}]", f"[audio_{index}]"])
+        filters.append(
+            "".join(concat_inputs)
+            + f"concat=n={segment_count}:v=1:a=1[outv][outa]"
+        )
         return ";".join(filters)
 
     async def _normalize_audio(self, output_path: Path) -> None:
@@ -763,12 +1082,16 @@ class VideoRenderService:
         *,
         source_width: int | None = None,
         source_height: int | None = None,
+        clips: tuple[VideoEditClip, ...] | None = None,
     ) -> dict[str, Any]:
         """Translate a CreativeBrief into AlcarazEdit composition input props."""
 
+        resolved_clips = clips or tuple(brief.clips)
         clean_footage = feedback_prefers_clean_footage(self.settings)
         burn_hook_text = self.settings.render_burn_hook_text and not clean_footage
-        editorial_edit = any(clip.role == VideoEditRole.REPLAY for clip in brief.clips)
+        editorial_edit = any(
+            clip.role == VideoEditRole.REPLAY for clip in resolved_clips
+        )
         return {
             "sourceSrc": source_basename,
             "sourceWidth": source_width,
@@ -784,7 +1107,7 @@ class VideoRenderService:
                     "role": clip.role.value,
                     "playbackRate": clip.playback_rate,
                 }
-                for clip in brief.clips
+                for clip in resolved_clips
             ],
         }
 

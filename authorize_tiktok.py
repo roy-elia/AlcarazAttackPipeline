@@ -1,0 +1,73 @@
+"""One-time local TikTok desktop OAuth bootstrap command."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from collections.abc import Sequence
+
+from config import get_settings
+from services.oauth_tokens import OAuthTokenError
+from services.tiktok_oauth import (
+    DEFAULT_TIKTOK_OAUTH_SCOPES,
+    TikTokDesktopOAuthService,
+)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Authorize this Mac to publish private TikTok test posts.",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Print the authorization URL without opening the default browser.",
+    )
+    parser.add_argument(
+        "--scopes",
+        nargs="+",
+        default=list(DEFAULT_TIKTOK_OAUTH_SCOPES),
+        help="TikTok OAuth scopes; video.publish is always required.",
+    )
+    return parser.parse_args(argv)
+
+
+async def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    settings = get_settings()
+    try:
+        async with TikTokDesktopOAuthService(settings=settings) as service:
+            request = service.create_authorization_request(args.scopes)
+            print("Open this temporary TikTok authorization URL:")
+            print(request.url)
+            token = await service.authorize(
+                request,
+                launch_browser=not args.no_browser,
+            )
+    except (OAuthTokenError, ValueError) as exc:
+        print(json.dumps({"authorized": False, "error": str(exc)}, indent=2))
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "authorized": True,
+                "scopes": list(token.scopes),
+                "access_token_expires_at": token.expires_at.isoformat(),
+                "refresh_token_expires_at": (
+                    token.refresh_expires_at.isoformat()
+                    if token.refresh_expires_at is not None
+                    else None
+                ),
+                "token_store": str(settings.oauth_token_store_path),
+                "next_setting": "OAUTH_REFRESH_ENABLED=true",
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))

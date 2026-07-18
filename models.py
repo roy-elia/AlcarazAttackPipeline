@@ -713,6 +713,14 @@ class RenderedAsset(StrictSchema):
         max_length=1_000,
         description="Provider error details when rendering fails.",
     )
+    processing_notes: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description=(
+            "Non-secret renderer decisions such as licensed inpainting application "
+            "or deterministic fallback selection."
+        ),
+    )
 
 
 class OptimizedMetadata(StrictSchema):

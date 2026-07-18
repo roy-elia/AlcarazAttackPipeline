@@ -222,3 +222,60 @@ def test_preview_gate_requires_mining_and_two_stage_vision_capacity(tmp_path) ->
             source_cache_dir=tmp_path,
             _env_file=None,
         )
+
+
+def test_remote_inpainting_requires_signed_exact_https_endpoint() -> None:
+    common = {
+        "video_inpainting_backend": "propainter_remote",
+        "source_rights_confirmed": True,
+        "source_watermark_cleanup_accounts": {"licensed_source"},
+        "propainter_noncommercial_use_confirmed": True,
+        "propainter_remote_shared_secret": "s" * 32,
+    }
+    with pytest.raises(ValueError, match="REMOTE_URL is required"):
+        Settings(**common, _env_file=None)
+    with pytest.raises(ValueError, match="must use HTTPS"):
+        Settings(
+            **common,
+            propainter_remote_url="http://gpu.example/v1/inpaint",
+            _env_file=None,
+        )
+    with pytest.raises(ValueError, match="exact /v1/inpaint"):
+        Settings(
+            **common,
+            propainter_remote_url="https://gpu.example/v1/inpaint?debug=true",
+            _env_file=None,
+        )
+
+    settings = Settings(
+        **common,
+        propainter_remote_url="https://gpu.example/v1/inpaint",
+        _env_file=None,
+    )
+    assert settings.video_inpainting_backend == "propainter_remote"
+
+
+def test_remote_inpainting_allows_loopback_http_only_in_development() -> None:
+    values = {
+        "video_inpainting_backend": "propainter_remote",
+        "source_rights_confirmed": True,
+        "source_watermark_cleanup_accounts": {"licensed_source"},
+        "propainter_noncommercial_use_confirmed": True,
+        "propainter_remote_url": "http://127.0.0.1:8765/v1/inpaint",
+        "propainter_remote_shared_secret": "s" * 32,
+    }
+    assert Settings(**values, _env_file=None).environment == "development"
+    with pytest.raises(ValueError, match="must use HTTPS"):
+        Settings(**values, environment="production", _env_file=None)
+
+
+def test_blank_optional_gpu_worker_values_remain_disabled() -> None:
+    settings = Settings(
+        propainter_remote_url="",
+        propainter_remote_shared_secret="",
+        gpu_worker_shared_secret="",
+        _env_file=None,
+    )
+    assert settings.propainter_remote_url is None
+    assert settings.propainter_remote_shared_secret is None
+    assert settings.gpu_worker_shared_secret is None

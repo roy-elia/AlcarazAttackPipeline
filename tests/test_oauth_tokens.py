@@ -422,6 +422,49 @@ async def test_retries_only_transport_429_and_5xx_failures(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+async def test_tiktok_code_exchange_retries_transient_rate_limit(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429)
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "authorized-access",
+                "refresh_token": "authorized-refresh",
+                "expires_in": 86400,
+                "refresh_expires_in": 31536000,
+                "scope": "video.publish",
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        manager = OAuthTokenManager(
+            store,
+            client=client,
+            clock=lambda: NOW,
+            max_refresh_attempts=2,
+            retry_wait_seconds=0,
+        )
+        token = await manager.exchange_tiktok_authorization_code(
+            _tiktok_credentials(),
+            code="temporary-code",
+            redirect_uri="http://127.0.0.1:3455/callback/",
+            code_verifier="v" * 64,
+        )
+
+    assert calls == 2
+    assert token.access_token == "authorized-access"
+    assert store.load("tiktok") == token
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [400, 401, 408])
 async def test_non_transient_http_failures_are_not_retried(
     tmp_path: Path,

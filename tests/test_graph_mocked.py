@@ -1616,8 +1616,10 @@ async def test_graph_interrupts_and_resumes_with_mocks(
             brief: CreativeBrief,
             *,
             run_dir: object = None,
+            destination_platform: Platform | None = None,
         ) -> RenderedAsset:
             assert brief == creative_brief
+            assert destination_platform == Platform.TIKTOK
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id="render-1",
@@ -1796,6 +1798,7 @@ async def test_graph_stops_cleanly_when_render_fails(
             brief: CreativeBrief,
             *,
             run_dir: object = None,
+            destination_platform: Platform | None = None,
         ) -> RenderedAsset:
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
