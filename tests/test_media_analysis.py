@@ -1659,6 +1659,84 @@ async def test_analyze_file_limits_vision_to_top_mined_window(
     assert analysis.recommended_end_time == 66
 
 
+@pytest.mark.asyncio
+async def test_analyze_file_preserves_detector_cut_count_when_montage_skips_vision(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_vision_enabled=True,
+        source_vision_required=True,
+        source_max_scene_change_count=5,
+        source_analysis_cache_enabled=False,
+        source_min_mean_motion=0,
+        source_min_short_edge_pixels=240,
+        source_min_long_edge_pixels=320,
+        _env_file=None,
+    )
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = settings
+    service._vision_candidate_count = 0
+    service._analysis_cache = SourceMediaAnalysisCache(settings)
+    source = SourceVideoAsset(
+        platform="tiktok",
+        origin_account="example_creator_c",
+        video_url="https://www.tiktok.com/@example_creator_c/video/123456789",
+        source_id="123456789",
+        duration_seconds=36,
+        view_count=100_000,
+        comment_count=100,
+        save_count=0,
+        audio_id="123456789",
+        raw_transcript="A rapid tennis montage.",
+    )
+    montage_window = HighlightWindow(0, 36, 10, 8, 12, -20, -10, 28)
+
+    async def fake_probe(_path: object) -> dict[str, object]:
+        return {
+            "duration_seconds": 36.0,
+            "width": 1080,
+            "height": 1540,
+            "fps": 60.0,
+            "bitrate_bps": 4_000_000,
+            "has_audio": True,
+        }
+
+    async def fake_video_signal(
+        _path: object,
+        _duration: float,
+    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[float], None]:
+        return [(float(second), 10.0) for second in range(36)], [], [], None
+
+    async def fake_audio_signal(
+        _path: object,
+    ) -> tuple[float, list[tuple[float, float]]]:
+        return -20.0, [(float(second), -20.0) for second in range(36)]
+
+    monkeypatch.setattr(service, "_probe", fake_probe)
+    monkeypatch.setattr(service, "_analyze_video_signal", fake_video_signal)
+    monkeypatch.setattr(service, "_analyze_audio_signal", fake_audio_signal)
+    monkeypatch.setattr(
+        service,
+        "_select_highlight_windows",
+        lambda **_kwargs: [montage_window],
+    )
+    monkeypatch.setattr(
+        service,
+        "_window_passes_deterministic_gates",
+        lambda *_args, **_kwargs: True,
+    )
+
+    analysis = await service.analyze_file(tmp_path / "source.mp4", source)
+
+    assert analysis.scene_change_count == 28
+    assert analysis.visual_assessment is None
+    assert service._rejection_reason(analysis) == (
+        "source contains too many transitions for one coherent tennis story"
+    )
+
+
 def test_sparse_frame_exchange_signal_is_not_the_sole_rejection_reason() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(

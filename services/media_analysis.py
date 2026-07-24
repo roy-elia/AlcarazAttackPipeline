@@ -881,7 +881,11 @@ class SourceMediaAnalysisService:
             motion_samples=window_motion_samples,
             black_ratio=black_ratio,
         )
-        scene_change_count = self._approximate_scene_change_count(motion_values)
+        # Preserve the detector-backed cut count used to choose the window. The
+        # motion-only approximation can substantially undercount fast montages,
+        # which made the rejection audit claim vision was unavailable instead
+        # of reporting the actual continuity failure.
+        scene_change_count = selected_window.scene_change_count
         visible_player_names: list[str] = []
         visible_event_text: str | None = None
         if visual_assessment is not None:
