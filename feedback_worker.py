@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+from collections.abc import Awaitable, Callable
 from typing import Any, Sequence
 
 from config import get_settings
@@ -13,8 +15,11 @@ from services.reviewer_feedback import (
     classify_feedback,
     sanitize_feedback_text,
 )
-from services.telegram import HumanApprovalService
+from services.telegram import HumanApprovalService, RetryableTelegramError
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
+
+
+EXIT_RETRYABLE_TELEGRAM = 75
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -112,11 +117,53 @@ async def main(argv: Sequence[str] | None = None) -> int:
     settings = get_settings()
     registry = TelegramReviewRegistry.from_settings(settings)
     async with HumanApprovalService(settings=settings) as service:
-        while True:
-            await poll_once(settings=settings, service=service, registry=registry)
+        return await run_feedback_loop(
+            args=args,
+            settings=settings,
+            service=service,
+            registry=registry,
+        )
+
+
+async def run_feedback_loop(
+    *,
+    args: argparse.Namespace,
+    settings: Any,
+    service: HumanApprovalService,
+    registry: TelegramReviewRegistry,
+    poller: Callable[..., Awaitable[int]] = poll_once,
+    sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> int:
+    """Keep transient Telegram transport failures from terminating the worker."""
+
+    consecutive_failures = 0
+    while True:
+        try:
+            await poller(settings=settings, service=service, registry=registry)
+        except RetryableTelegramError as exc:
+            consecutive_failures += 1
+            print(
+                json.dumps(
+                    {
+                        "feedback_worker": "telegram_transport_retry",
+                        "error": exc.__class__.__name__,
+                        "attempt": consecutive_failures,
+                    }
+                ),
+                flush=True,
+            )
             if args.once:
-                return 0
-            await asyncio.sleep(args.interval)
+                return EXIT_RETRYABLE_TELEGRAM
+            delay = min(
+                30.0,
+                max(args.interval, float(2 ** min(consecutive_failures, 4))),
+            )
+            await sleeper(delay)
+            continue
+        consecutive_failures = 0
+        if args.once:
+            return 0
+        await sleeper(args.interval)
 
 
 if __name__ == "__main__":

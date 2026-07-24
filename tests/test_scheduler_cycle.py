@@ -64,6 +64,20 @@ def _fail_run(_config, _budget) -> int:
     raise AssertionError("run must not be called when the pre-gate blocks the cycle")
 
 
+def test_sleep_resistant_command_wraps_active_cycle_on_macos(tmp_path) -> None:
+    caffeinate = tmp_path / "caffeinate"
+    caffeinate.write_text("#!/bin/sh\n", encoding="utf-8")
+    caffeinate.chmod(0o700)
+
+    command = scheduler.sleep_resistant_command(
+        ["python", "run_pipeline.py"],
+        platform="darwin",
+        caffeinate_path=caffeinate,
+    )
+
+    assert command == [str(caffeinate), "-i", "python", "run_pipeline.py"]
+
+
 # --------------------------------------------------------------------------- #
 # evaluate_cycle (the free local pre-gate)
 # --------------------------------------------------------------------------- #

@@ -239,6 +239,25 @@ def pipeline_command(pipeline_args: Sequence[str]) -> list[str]:
     return [sys.executable, str(PIPELINE_SCRIPT), *normalized]
 
 
+def sleep_resistant_command(
+    command: Sequence[str],
+    *,
+    platform: str | None = None,
+    caffeinate_path: Path = Path("/usr/bin/caffeinate"),
+) -> list[str]:
+    """Prevent idle macOS sleep only while one paid pipeline child is active."""
+
+    target_platform = sys.platform if platform is None else platform
+    normalized = list(command)
+    if (
+        target_platform == "darwin"
+        and caffeinate_path.is_file()
+        and os.access(caffeinate_path, os.X_OK)
+    ):
+        return [str(caffeinate_path), "-i", *normalized]
+    return normalized
+
+
 def run_subprocess(
     command: Sequence[str],
     *,
@@ -249,7 +268,7 @@ def run_subprocess(
     """Run one isolated child and clean up its process group on timeout or interrupt."""
 
     process = subprocess.Popen(
-        list(command),
+        sleep_resistant_command(command),
         cwd=PROJECT_DIR,
         env=dict(sanitized_environment() if environment is None else environment),
         stdin=subprocess.DEVNULL,
@@ -286,7 +305,7 @@ def run_cycle(config: SchedulerConfig, budget: RunBudget) -> int:
 
     try:
         process = subprocess.Popen(
-            command,
+            sleep_resistant_command(command),
             cwd=PROJECT_DIR,
             env=sanitized_environment(),
             stdin=subprocess.DEVNULL,

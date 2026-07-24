@@ -1321,14 +1321,14 @@ class ScraperService:
         encoded_actor_id: str,
         actor_input: dict[str, Any],
     ) -> httpx.Response:
-        """Start once; retry only an explicit 429 that confirms no usable response."""
+        """Start once and return immediately so polling owns completion recovery."""
 
         for attempt in range(3):
             response = await self._client.post(
                 self._apify_url(f"/actors/{encoded_actor_id}/runs"),
                 params={
                     "timeout": self.settings.apify_run_timeout_seconds,
-                    "waitForFinish": min(60, self.settings.apify_run_timeout_seconds),
+                    "waitForFinish": 0,
                     "maxItems": self.settings.apify_max_items,
                     "maxTotalChargeUsd": self.settings.apify_max_total_charge_usd,
                     "restartOnError": "false",
@@ -1340,7 +1340,7 @@ class ScraperService:
                 json=actor_input,
                 timeout=httpx.Timeout(
                     connect=self.settings.request_timeout_seconds,
-                    read=min(75.0, self.settings.apify_run_timeout_seconds + 15.0),
+                    read=self.settings.request_timeout_seconds,
                     write=self.settings.request_timeout_seconds,
                     pool=self.settings.request_timeout_seconds,
                 ),
@@ -1359,14 +1359,38 @@ class ScraperService:
         terminal_statuses = {"SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"}
         deadline = time.monotonic() + self.settings.apify_run_timeout_seconds + 30
         current = run
+        run_id = str(current["id"])
         while str(current.get("status") or "").upper() not in terminal_statuses:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Apify actor run did not finish before the local deadline")
-            current = await self._fetch_apify_run(
-                str(current["id"]),
-                wait_seconds=min(30, max(1, int(remaining))),
-            )
+                return await self._final_apify_run_reconciliation(run_id)
+            try:
+                current = await self._fetch_apify_run(
+                    run_id,
+                    wait_seconds=min(30, max(1, int(remaining))),
+                )
+            except Exception as exc:
+                if not _is_retryable_exception(exc):
+                    raise
+                if time.monotonic() >= deadline:
+                    return await self._final_apify_run_reconciliation(run_id)
+                await asyncio.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+        return current
+
+    async def _final_apify_run_reconciliation(self, run_id: str) -> dict[str, Any]:
+        """Check the known run once more after a sleep or transient poll failure."""
+
+        try:
+            current = await self._fetch_apify_run(run_id, wait_seconds=0)
+        except Exception as exc:
+            if _is_retryable_exception(exc):
+                raise TimeoutError(
+                    "Apify actor status could not be reconciled after the local deadline"
+                ) from None
+            raise
+        status = str(current.get("status") or "").upper()
+        if status not in {"SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"}:
+            raise TimeoutError("Apify actor run did not finish before the local deadline")
         return current
 
     @retry(

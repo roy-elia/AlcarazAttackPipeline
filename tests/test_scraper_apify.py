@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -37,6 +38,7 @@ async def test_apify_tiktok_fetch_builds_actor_run_and_parses_items() -> None:
             assert body["resultsPerPage"] == 3
             assert request.url.params["maxItems"] == "3"
             assert request.url.params["maxTotalChargeUsd"] == "0.5"
+            assert request.url.params["waitForFinish"] == "0"
             return httpx.Response(
                 201,
                 json={
@@ -283,3 +285,31 @@ async def test_ambiguous_actor_start_timeout_is_not_retried() -> None:
     await service.aclose()
 
     assert call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_actor_poll_recovers_after_transient_transport_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScraperService(settings=_settings())
+    request = httpx.Request("GET", "https://api.apify.com/v2/actor-runs/run-1")
+    responses: list[dict] = [
+        {"id": "run-1", "status": "SUCCEEDED", "defaultDatasetId": "dataset-1"}
+    ]
+
+    async def fetch_run(_run_id: str, *, wait_seconds: int) -> dict:
+        if not getattr(fetch_run, "failed_once", False):
+            fetch_run.failed_once = True
+            raise httpx.ReadTimeout("temporary disconnect", request=request)
+        assert wait_seconds > 0
+        return responses.pop()
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(service, "_fetch_apify_run", fetch_run)
+    monkeypatch.setattr("services.scraper.asyncio.sleep", sleep)
+
+    result = await service._wait_for_apify_run({"id": "run-1", "status": "RUNNING"})
+    await service.aclose()
+
+    assert result["status"] == "SUCCEEDED"
+    sleep.assert_awaited_once()

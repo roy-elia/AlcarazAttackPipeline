@@ -267,7 +267,9 @@ def test_scheduler_launches_without_shell_and_leaves_accounting_to_child(
     assert scheduler.run_cycle(config, budget) == 0
     assert invocation["shell"] is False
     assert invocation["start_new_session"] is True
-    assert invocation["command"] == scheduler.pipeline_command(config.pipeline_args)
+    assert invocation["command"] == scheduler.sleep_resistant_command(
+        scheduler.pipeline_command(config.pipeline_args)
+    )
     assert "RUN_BUDGET_PARENT_RESERVED" not in invocation["env"]
     assert budget.usage().allocated == BudgetAmounts()
 

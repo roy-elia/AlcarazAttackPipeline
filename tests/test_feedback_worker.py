@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import argparse
+
 import httpx
+import pytest
 
 from config import Settings
-from feedback_worker import feedback_from_update
+from feedback_worker import (
+    EXIT_RETRYABLE_TELEGRAM,
+    feedback_from_update,
+    run_feedback_loop,
+)
 from models import Platform
-from services.telegram import HumanApprovalService
+from services.telegram import HumanApprovalService, RetryableTelegramError
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 
 
@@ -61,3 +68,51 @@ def test_feedback_worker_scopes_replies_to_completed_review(tmp_path) -> None:
         "squished_video",
         "text_obstructs_action",
     }
+
+
+@pytest.mark.asyncio
+async def test_once_worker_reports_retryable_telegram_timeout_without_traceback() -> None:
+    async def failing_poller(**_kwargs) -> int:
+        raise RetryableTelegramError(None, "temporary Telegram timeout")
+
+    result = await run_feedback_loop(
+        args=argparse.Namespace(once=True, interval=0.01),
+        settings=object(),
+        service=object(),
+        registry=object(),
+        poller=failing_poller,
+    )
+
+    assert result == EXIT_RETRYABLE_TELEGRAM
+
+
+@pytest.mark.asyncio
+async def test_continuous_worker_recovers_after_retryable_telegram_timeout() -> None:
+    calls = 0
+    delays: list[float] = []
+
+    class StopWorker(Exception):
+        pass
+
+    async def poller(**_kwargs) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RetryableTelegramError(None, "temporary Telegram timeout")
+        raise StopWorker
+
+    async def sleeper(delay: float) -> None:
+        delays.append(delay)
+
+    with pytest.raises(StopWorker):
+        await run_feedback_loop(
+            args=argparse.Namespace(once=False, interval=0.01),
+            settings=object(),
+            service=object(),
+            registry=object(),
+            poller=poller,
+            sleeper=sleeper,
+        )
+
+    assert calls == 2
+    assert delays == [2.0]
