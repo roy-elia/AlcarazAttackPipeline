@@ -271,7 +271,8 @@ Set `SCHEDULER_YOUTUBE_DAILY_POST_GOAL_ENABLED=true` to keep this local route
 searching during the configured posting window until one YouTube Short succeeds.
 The successful publication ledger stops further attempts for the day; the shared
 run budget still caps total attempts, and startup rejects this mode if discovery
-could reach a paid provider.
+could reach a paid provider. This daily goal also requires
+`YOUTUBE_PRIVACY_STATUS=public` and `ALLOW_PUBLIC_POSTS=true`.
 
 The installer runs route preflight first, writes no credentials to the plist,
 starts the supervisor at login, restarts it after crashes, and keeps launch and

@@ -160,13 +160,18 @@ def test_youtube_daily_post_goal_requires_free_local_discovery(tmp_path) -> None
         mock_mode=True,
         scheduler_youtube_daily_post_goal_enabled=True,
         tiktok_discovery_provider="yt_dlp",
+        youtube_privacy_status="public",
+        allow_public_posts=True,
         _env_file=None,
     )
     paid = local.model_copy(update={"tiktok_discovery_provider": "configured"})
+    private = local.model_copy(update={"youtube_privacy_status": "private"})
 
     assert scheduler._youtube_daily_post_goal_enabled(local, invocation) is True
     with pytest.raises(ValueError, match="paid fallback disabled"):
         scheduler._youtube_daily_post_goal_enabled(paid, invocation)
+    with pytest.raises(ValueError, match="YOUTUBE_PRIVACY_STATUS=public"):
+        scheduler._youtube_daily_post_goal_enabled(private, invocation)
 
 
 def test_evaluate_cycle_runs_inside_local_audience_window(tmp_path) -> None:

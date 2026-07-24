@@ -657,6 +657,14 @@ def _youtube_daily_post_goal_enabled(
         settings.scheduler_youtube_daily_post_goal_enabled
         and invocation.destination == Platform.YOUTUBE_SHORTS
     )
+    if enabled and (
+        settings.youtube_privacy_status != "public"
+        or not settings.allow_public_posts
+    ):
+        raise ValueError(
+            "the YouTube daily post goal requires YOUTUBE_PRIVACY_STATUS=public "
+            "and ALLOW_PUBLIC_POSTS=true"
+        )
     if enabled and settings.discovery_may_use_paid_provider(invocation.source):
         raise ValueError(
             "the YouTube daily post goal requires local discovery with paid "
