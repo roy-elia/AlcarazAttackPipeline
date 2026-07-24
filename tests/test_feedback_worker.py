@@ -1,0 +1,63 @@
+"""Hermetic tests for post-publication Telegram feedback capture."""
+
+from __future__ import annotations
+
+import httpx
+
+from config import Settings
+from feedback_worker import feedback_from_update
+from models import Platform
+from services.telegram import HumanApprovalService
+from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
+
+
+def test_feedback_worker_scopes_replies_to_completed_review(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=False,
+        mock_telegram=False,
+        mock_publisher=True,
+        telegram_bot_token="123:secret",
+        telegram_chat_id="555000111",
+        telegram_allowed_user_ids={555000111},
+        telegram_review_registry_path=tmp_path / "telegram-reviews.sqlite",
+        _env_file=None,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: None))
+    service = HumanApprovalService(settings=settings, client=client)
+    registry = TelegramReviewRegistry.from_settings(settings)
+    registry.register(
+        TelegramReviewLink(
+            message_id=152,
+            thread_id="thread-1",
+            render_id="render-1",
+            content_sha256="a" * 64,
+            approved=True,
+            status="published",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            origin_account="example_creator_a",
+            source_id="source-1",
+        )
+    )
+
+    update = {
+        "message": {
+            "message_id": 153,
+            "chat": {"id": 555000111},
+            "from": {"id": 555000111},
+            "text": "The video is squished and the text covers the shots.",
+            "reply_to_message": {"message_id": 152},
+        }
+    }
+    link, feedback = feedback_from_update(
+        update,
+        service=service,
+        registry=registry,
+    )
+
+    assert link.message_id == 152
+    assert feedback.approved is True
+    assert {category.value for category in feedback.categories} == {
+        "squished_video",
+        "text_obstructs_action",
+    }

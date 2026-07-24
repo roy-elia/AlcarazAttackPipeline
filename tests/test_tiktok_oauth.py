@@ -23,12 +23,23 @@ def _available_loopback_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def _settings(tmp_path: Path, port: int = 3455) -> Settings:
+def _settings(
+    tmp_path: Path,
+    port: int = 3455,
+    *,
+    tunneled: bool = False,
+) -> Settings:
+    redirect_uri = (
+        "https://unit-test.trycloudflare.com/callback/"
+        if tunneled
+        else f"http://127.0.0.1:{port}/callback/"
+    )
     return Settings(
         mock_mode=True,
         tiktok_client_key="test-client-key",
         tiktok_client_secret="test-client-secret",
-        tiktok_oauth_redirect_uri=f"http://127.0.0.1:{port}/callback/",
+        tiktok_oauth_redirect_uri=redirect_uri,
+        tiktok_oauth_callback_port=port,
         oauth_token_store_path=tmp_path / "oauth" / "tokens.json",
         _env_file=None,
     )
@@ -57,11 +68,13 @@ async def test_authorization_request_uses_state_and_tiktok_desktop_pkce(
 
 
 @pytest.mark.asyncio
-async def test_loopback_callback_exchanges_and_privately_stores_token(
+@pytest.mark.parametrize("tunneled", [False, True])
+async def test_callback_exchanges_and_privately_stores_token(
     tmp_path,
+    tunneled: bool,
 ) -> None:
     port = _available_loopback_port()
-    settings = _settings(tmp_path, port)
+    settings = _settings(tmp_path, port, tunneled=tunneled)
     observed_form: dict[str, list[str]] = {}
 
     def exchange(request: httpx.Request) -> httpx.Response:
@@ -122,7 +135,7 @@ async def test_loopback_callback_exchanges_and_privately_stores_token(
 
 
 def test_settings_reject_non_loopback_tiktok_callback(tmp_path) -> None:
-    with pytest.raises(ValueError, match="exact http://127.0.0.1"):
+    with pytest.raises(ValueError, match="exact loopback callback or trusted"):
         Settings(
             mock_mode=True,
             tiktok_oauth_redirect_uri="https://example.com/callback/",

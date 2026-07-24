@@ -2,9 +2,37 @@
 
 from __future__ import annotations
 
+from datetime import time
+
 import pytest
 
 from config import Settings
+
+
+def test_scheduler_audience_window_parses_local_time_and_timezone() -> None:
+    settings = Settings(
+        scheduler_posting_window_enabled=True,
+        scheduler_timezone="Asia/Nicosia",
+        scheduler_posting_window_start="17:00",
+        scheduler_posting_window_end="20:00",
+        _env_file=None,
+    )
+
+    assert settings.scheduler_posting_window_start == time(17, 0)
+    assert settings.scheduler_posting_window_end == time(20, 0)
+
+
+def test_scheduler_audience_window_rejects_invalid_configuration() -> None:
+    with pytest.raises(ValueError, match="valid IANA timezone"):
+        Settings(scheduler_timezone="Mars/Olympus", _env_file=None)
+
+    with pytest.raises(ValueError, match="must differ"):
+        Settings(
+            scheduler_posting_window_enabled=True,
+            scheduler_posting_window_start="18:00",
+            scheduler_posting_window_end="18:00",
+            _env_file=None,
+        )
 
 
 def test_global_mock_mode_defaults_every_service_to_mock() -> None:
@@ -37,6 +65,21 @@ def test_service_override_can_keep_publisher_mocked_when_global_live() -> None:
     assert settings.use_mock_scraper is False
     assert settings.use_mock_renderer is False
     assert settings.use_mock_publisher is True
+
+
+def test_production_rejects_global_mock_mode() -> None:
+    with pytest.raises(ValueError, match="ENVIRONMENT=production requires"):
+        Settings(environment="production", mock_mode=True, _env_file=None)
+
+
+def test_production_rejects_any_service_mock_override() -> None:
+    with pytest.raises(ValueError, match="mocked services: publisher"):
+        Settings(
+            environment="production",
+            mock_mode=False,
+            mock_publisher=True,
+            _env_file=None,
+        )
 
 
 def test_mock_telegram_cannot_feed_live_publisher() -> None:
@@ -102,6 +145,47 @@ def test_clean_source_substitution_requires_local_discovery_and_accounts() -> No
             youtube_clean_replacement_allowed_accounts="",
             _env_file=None,
         )
+
+
+def test_primary_youtube_search_requires_bounded_search() -> None:
+    with pytest.raises(ValueError, match="YOUTUBE_SEARCH_FALLBACK_ENABLED"):
+        Settings(
+            youtube_search_primary_enabled=True,
+            youtube_search_fallback_enabled=False,
+            _env_file=None,
+        )
+
+    settings = Settings(
+        youtube_search_primary_enabled=True,
+        youtube_search_fallback_enabled=True,
+        _env_file=None,
+    )
+    assert settings.youtube_search_primary_enabled is True
+
+
+def test_trend_external_search_is_opt_in_and_provider_bound() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.trend_intelligence_enabled is True
+    assert settings.trend_intelligence_external_search_enabled is False
+
+    with pytest.raises(ValueError, match="requires YOUTUBE_DISCOVERY_PROVIDER=yt_dlp"):
+        Settings(
+            trend_intelligence_external_search_enabled=True,
+            youtube_discovery_provider="configured",
+            _env_file=None,
+        )
+
+    settings = Settings(
+        youtube_discovery_provider="yt_dlp",
+        trend_intelligence_external_search_enabled=True,
+        trend_intelligence_queries="tennis match point|tennis hot shot",
+        _env_file=None,
+    )
+    assert settings.trend_intelligence_queries == (
+        "tennis match point",
+        "tennis hot shot",
+    )
 
 
 def test_clean_replacement_accounts_are_normalized_from_csv() -> None:
@@ -259,10 +343,13 @@ def test_remote_inpainting_allows_loopback_http_only_in_development() -> None:
     values = {
         "video_inpainting_backend": "propainter_remote",
         "source_rights_confirmed": True,
+        "approved_source_accounts": {"licensed_source"},
         "source_watermark_cleanup_accounts": {"licensed_source"},
-        "propainter_noncommercial_use_confirmed": True,
+        "propainter_commercial_license_reference": "commercial-license",
         "propainter_remote_url": "http://127.0.0.1:8765/v1/inpaint",
         "propainter_remote_shared_secret": "s" * 32,
+        "telegram_allowed_user_ids": {12345},
+        "mock_mode": False,
     }
     assert Settings(**values, _env_file=None).environment == "development"
     with pytest.raises(ValueError, match="must use HTTPS"):

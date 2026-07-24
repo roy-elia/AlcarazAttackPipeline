@@ -104,6 +104,26 @@ async def test_python_runtime_preserves_current_virtualenv() -> None:
 
 
 @pytest.mark.asyncio
+async def test_python_runtime_preserves_configured_virtualenv_path(
+    tmp_path: Path,
+) -> None:
+    configured_python = tmp_path / "python"
+    configured_python.symlink_to(sys.executable)
+
+    process = await spawn_process(
+        [str(configured_python), "-c", "import sys; print(sys.executable)"],
+        runtime="python",
+    )
+    stdout, _stderr = await communicate_with_cleanup(
+        process,
+        timeout_seconds=5,
+        timeout_message="configured Python probe timed out",
+    )
+
+    assert Path(stdout.decode().strip()) == configured_python
+
+
+@pytest.mark.asyncio
 async def test_cancellation_terminates_and_reaps_child_tree(tmp_path) -> None:
     grandchild_pid_path = tmp_path / "grandchild.pid"
     child_script = (

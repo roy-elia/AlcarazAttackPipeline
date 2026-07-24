@@ -62,8 +62,75 @@ After repeated private canaries, keep it running on the configured cadence:
 Keep that terminal process running. Every cycle gets a fresh thread ID; a
 cadence or budget skip sends no approval request. When `MOCK_SCRAPER=false`, an
 authorized cycle may spend up to the configured Apify per-run ceiling. The
-supervisor never bypasses daily budgets, reuse rights, private-first publishing,
-or Telegram approval.
+supervisor also owns the post-publication Telegram feedback listener in this
+continuous mode and restarts it if it exits. Its private combined output is
+written to `runs/telegram_feedback_worker.log`. Pass `--no-feedback-worker` only
+when a separate process manager owns that listener. The supervisor never bypasses
+daily budgets, reuse rights, private-first publishing, or Telegram approval.
+
+For an analytics-based schedule, configure a local audience window before
+starting the supervisor:
+
+```dotenv
+SCHEDULER_POSTING_WINDOW_ENABLED=true
+SCHEDULER_TIMEZONE=Asia/Nicosia
+SCHEDULER_POSTING_WINDOW_START=17:00
+SCHEDULER_POSTING_WINDOW_END=20:00
+```
+
+The pre-gate uses timezone database rules, including daylight-saving changes.
+Checks outside the window do not call a scraper, renderer, LLM, or publisher.
+This schedules preparation and Telegram review around the audience peak; it
+does not bypass the creator-facing approval required before publication.
+
+For configuration, use `.env.staging.example` while validating live integrations
+with private outputs. Use `.env.production.example` only after the staging rung
+is repeatable. Production settings fail closed unless `ENVIRONMENT=production`
+and every service mock is disabled; public posting remains disabled by default.
+Neither template contains credentials:
+
+```bash
+cp .env.staging.example .env
+# Fill the local secrets, then run the staged checks below.
+```
+
+Do not copy the production template into an active deployment until all required
+OAuth, Telegram, scraper, rights-ledger, and local worker settings have been
+verified.
+
+### macOS login service
+
+After the continuous supervisor command passes locally, install it as a
+credential-free user LaunchAgent:
+
+```bash
+.venv/bin/python manage_launch_agent.py install
+.venv/bin/python manage_launch_agent.py status
+```
+
+To schedule bounded TikTok search for a public YouTube destination instead:
+
+```bash
+.venv/bin/python manage_launch_agent.py \
+  --label com.alcarazattack.pipeline.tiktok-to-youtube \
+  install --route tiktok_to_youtube --discovery-mode search \
+  --interval 900 --jitter 60
+```
+
+The installer reruns the exact route preflight, loads the service into the
+current macOS GUI session, and configures crash restart. Credentials remain in
+the local `0600` `.env`; the plist contains only fixed executable paths and
+route arguments. Standard output, standard error, and feedback-listener logs
+remain under the ignored `runs/` directory with private permissions.
+
+The service starts when this user logs in, not before login. Keep Ollama
+available at login when local text or vision agents are live. Restart or remove
+the service without deleting run history:
+
+```bash
+.venv/bin/python manage_launch_agent.py restart
+.venv/bin/python manage_launch_agent.py uninstall
+```
 
 ## Rung 1: Telegram only
 
@@ -228,6 +295,32 @@ non-commercial use; live publishing additionally requires
 permission. No CUDA GPU, missing files, timeout, incomplete output, or CUDA OOM all
 fall back to the existing clean timeline cut plan.
 
+#### Local VSR/STTN alternative
+
+When ProPainter's non-commercial license is not suitable, the pipeline also
+supports the opt-in `vsr_local` backend. It targets the MIT
+`SysAdminDoc/VideoSubtitleRemover` checkout and runs its STTN/TBE path with
+manual timed regions. The default `VSR_GPU_INDEX=-1` keeps processing on the
+local CPU, so this route has no RunPod charge, but it can be substantially
+slower than CUDA. Review the VSR wrapper, STTN/LaMa backend, and any downloaded
+checkpoint terms before using it for monetized output; `VSR_LICENSE_REFERENCE`
+is required as an explicit audit record.
+
+```dotenv
+VIDEO_INPAINTING_BACKEND=vsr_local
+VSR_REPO_DIR=/absolute/path/to/VideoSubtitleRemover
+VSR_PYTHON_BIN=/absolute/path/to/vsr/python
+VSR_GPU_INDEX=-1
+VSR_MODE=sttn
+VSR_LICENSE_REFERENCE=reviewed-vsr-and-backend-license-record
+```
+
+The adapter is bounded to detected overlay regions, passes a manual mask to
+VSR, verifies the output, and returns to clean timeline windows after any
+missing-installation, timeout, memory, or encoding failure. It is covered by
+`tests/test_vsr_local_inpainting.py`; no third-party checkout or model files are
+downloaded by the test suite.
+
 To keep CUDA off the Mac, run the same model on a dedicated GPU host. Long GPU
 requests exceed common hosted HTTPS-proxy timeouts, so the supported Pod route is
 full SSH over an exposed TCP port with a private local forward. The inference port
@@ -315,6 +408,23 @@ TIKTOK_POST_OPTIONS_CONFIRMED=true
 TIKTOK_PRIVACY_LEVEL=SELF_ONLY
 ```
 
+For YouTube, `.venv/bin/python authorize_youtube.py` requests upload, channel
+read-only, and Analytics read-only access by default. The read-only scopes power
+the optional owned-post learning loop and do not grant monetary-report access.
+After authorization succeeds, enable it with:
+
+```dotenv
+YOUTUBE_PERFORMANCE_ENABLED=true
+YOUTUBE_PERFORMANCE_LEDGER_PATH=runs/youtube_performance.sqlite
+YOUTUBE_PERFORMANCE_POLL_INTERVAL_SECONDS=3600
+YOUTUBE_PERFORMANCE_MAX_ITEMS_PER_POLL=20
+```
+
+The supervisor checks local state on each cycle but contacts Google only when a
+pipeline-published Short is inside its 24-hour or 72-hour observation window.
+Collection failures alert through Telegram and never block discovery, approval,
+or publication.
+
 For TikTok, add Login Kit for Desktop and the Content Posting API to the
 developer app, request the `video.publish` scope, and register the redirect URI
 above exactly. Leave `OAUTH_REFRESH_ENABLED=false` for the first authorization,
@@ -323,10 +433,13 @@ then set `OAUTH_REFRESH_ENABLED=true`. The command uses PKCE and stores the
 access and refresh tokens in the private `0600` token store; do not paste those
 tokens into `.env`.
 
-Keep the first authorized post private. Public visibility additionally requires
-an audited TikTok client and `ALLOW_PUBLIC_POSTS=true`; even then, the ledger
-forces the first post to remain private. Commercial-content and brand toggles
-must truthfully match the exact post and are included in the approval digest.
+Keep the first authorized post private for a new destination. Public visibility
+additionally requires `ALLOW_PUBLIC_POSTS=true`; TikTok also requires an audited
+client and a provider-returned public privacy option. Only an established,
+separately verified destination may set
+`PUBLISHER_REQUIRE_PRIVATE_FIRST_POST=false`. Commercial-content and brand
+toggles must truthfully match the exact post and are included in the approval
+digest.
 
 Only list accounts for which you have documented permission covering the video,
 audio, commentary, graphics, territory, and redistribution. Approval does not

@@ -1,0 +1,210 @@
+"""Hermetic tests for owned YouTube post-performance learning."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+from config import Settings
+from models import Platform
+from services.publish_ledger import PublishLedger
+from services.youtube_performance import (
+    YouTubePerformanceService,
+    YouTubePerformanceSnapshot,
+    YouTubePerformanceStore,
+)
+
+
+def _settings(tmp_path: Path, **overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "mock_mode": False,
+        "mock_scraper": True,
+        "mock_strategist": True,
+        "mock_renderer": True,
+        "mock_telegram": True,
+        "mock_optimizer": True,
+        "mock_publisher": True,
+        "youtube_performance_enabled": True,
+        "youtube_access_token": "test-access-token",
+        "publish_ledger_path": tmp_path / "publish.sqlite",
+        "youtube_performance_ledger_path": tmp_path / "performance.sqlite",
+        "publisher_allow_test_endpoints": True,
+    }
+    values.update(overrides)
+    return Settings(**values, _env_file=None)
+
+
+def _published_record(
+    ledger: PublishLedger,
+    *,
+    thread_id: str = "thread-one",
+    video_id: str = "VideoId1234",
+    account: str = "tenniscreator",
+    duration_seconds: float = 36.0,
+) -> dict[str, object]:
+    ledger.claim(
+        thread_id=thread_id,
+        source_platform=Platform.TIKTOK,
+        source_key=f"tiktok:{thread_id}",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id=f"render-{thread_id}",
+        content_sha256=(thread_id[0] * 64),
+        origin_account=account,
+        source_id=f"source-{thread_id}",
+        hook_text="A rally turns at full stretch",
+        metadata_title="Alcaraz turns defense into attack",
+        duration_seconds=duration_seconds,
+    )
+    ledger.mark_success(
+        thread_id=thread_id,
+        platform=Platform.YOUTUBE_SHORTS,
+        render_id=f"render-{thread_id}",
+        url=f"https://youtube.com/shorts/{video_id}",
+        publication_id=video_id,
+    )
+    return ledger.successful_publications(
+        destination_platform=Platform.YOUTUBE_SHORTS
+    )[0]
+
+
+@pytest.mark.asyncio
+async def test_collect_due_batches_statistics_and_records_analytics(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    record = _published_record(ledger)
+    published_at = datetime.fromisoformat(str(record["updated_at"]))
+    observed_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed_requests.append(request)
+        assert request.headers["Authorization"] == "Bearer test-access-token"
+        if request.url.path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "VideoId1234",
+                            "statistics": {
+                                "viewCount": "1500",
+                                "likeCount": "120",
+                                "commentCount": "18",
+                            },
+                        }
+                    ]
+                },
+            )
+        assert request.url.path.endswith("/reports")
+        assert request.url.params["filters"] == "video==VideoId1234"
+        return httpx.Response(
+            200,
+            json={
+                "columnHeaders": [
+                    {"name": "views"},
+                    {"name": "estimatedMinutesWatched"},
+                    {"name": "averageViewDuration"},
+                    {"name": "averageViewPercentage"},
+                    {"name": "likes"},
+                    {"name": "comments"},
+                    {"name": "subscribersGained"},
+                ],
+                "rows": [[1400, 620.5, 24.8, 68.9, 115, 17, 4]],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with YouTubePerformanceService(
+            settings=settings,
+            client=client,
+            publish_ledger=ledger,
+        ) as service:
+            summary = await service.collect_due(
+                now=published_at + timedelta(hours=25)
+            )
+
+    assert summary.due == 1
+    assert summary.collected == 1
+    assert summary.missing == 0
+    assert len(observed_requests) == 2
+    snapshot = YouTubePerformanceStore(settings=settings).snapshots()[0]
+    assert snapshot.window_hours == 24
+    assert snapshot.views == 1500
+    assert snapshot.average_view_percentage == 68.9
+    assert snapshot.subscribers_gained == 4
+    assert snapshot.origin_account == "tenniscreator"
+
+
+@pytest.mark.asyncio
+async def test_collect_due_makes_no_request_outside_observation_window(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    record = _published_record(ledger)
+    published_at = datetime.fromisoformat(str(record["updated_at"]))
+
+    def forbidden(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("collector made a network request before an observation was due")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+        async with YouTubePerformanceService(
+            settings=settings,
+            client=client,
+            publish_ledger=ledger,
+        ) as service:
+            summary = await service.collect_due(
+                now=published_at + timedelta(hours=12)
+            )
+
+    assert summary.due == 0
+    assert summary.collected == 0
+
+
+def test_mature_snapshots_generate_capped_account_learning(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = YouTubePerformanceStore(settings=settings)
+    instant = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    samples = (
+        ("VideoA12345", "strong", 9000, 700, 65.0, 8, 35.0),
+        ("VideoB12345", "strong", 7000, 500, 58.0, 5, 37.0),
+        ("VideoC12345", "weak", 500, 12, 20.0, 0, 44.0),
+    )
+    for index, (video_id, account, views, likes, retention, subs, duration) in enumerate(
+        samples
+    ):
+        store.record(
+            YouTubePerformanceSnapshot(
+                video_id=video_id,
+                thread_id=f"thread-{index}",
+                source_platform=Platform.TIKTOK,
+                source_key=f"tiktok:{index}",
+                origin_account=account,
+                source_id=f"source-{index}",
+                hook_text="Grounded hook",
+                metadata_title="A concise tennis title",
+                duration_seconds=duration,
+                window_hours=72,
+                published_at=instant,
+                fetched_at=instant + timedelta(hours=72),
+                views=views,
+                likes=likes,
+                comments=index,
+                analytics_views=views,
+                estimated_minutes_watched=100.0,
+                average_view_duration_seconds=24.0,
+                average_view_percentage=retention,
+                subscribers_gained=subs,
+            )
+        )
+
+    scores = store.account_scores()
+    assert 0 < scores["strong"] <= 4
+    assert -4 <= scores["weak"] < 0
+    instructions = store.learned_instructions()
+    assert any("seconds" in instruction for instruction in instructions)
+    assert any("title words" in instruction for instruction in instructions)

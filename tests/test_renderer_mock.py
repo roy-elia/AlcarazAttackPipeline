@@ -12,7 +12,9 @@ from config import Settings
 from models import (
     CreativeBrief,
     Platform,
+    SourceMediaAnalysis,
     SourceVideoAsset,
+    SourceVisualAssessment,
     VideoEditClip,
     VideoEditRole,
 )
@@ -85,6 +87,7 @@ def test_configured_source_account_gets_bounded_cleanup_interval(
         mock_mode=True,
         render_output_dir=tmp_path,
         source_watermark_cleanup_accounts={"example_creator_b"},
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
         _env_file=None,
     )
     source = _brief().source.model_copy(update={"origin_account": "@example_creator_b"})
@@ -113,6 +116,66 @@ def test_unconfigured_source_account_skips_watermark_cleanup(tmp_path) -> None:
     assert intervals == ()
 
 
+def test_clean_vision_assessment_blocks_destructive_watermark_cleanup(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_cleanup_accounts={"example_creator_a"},
+        _env_file=None,
+    )
+    visual_assessment = SourceVisualAssessment(
+        content_type="live_match",
+        tennis_court_visible=True,
+        active_point_visible=True,
+        multiple_players_visible=True,
+        scoreboard_or_match_context_visible=True,
+        large_obstructive_text=False,
+        ranking_or_list_format=False,
+        persistent_decorative_text=False,
+        foreign_watermark_visible=False,
+        video_quality_score=9,
+        action_score=9,
+        vertical_fit_score=8,
+        viral_moment_score=9,
+        summary="A clean tennis point with no foreign creator mark.",
+    )
+    analysis = SourceMediaAnalysis(
+        duration_seconds=36,
+        width=1080,
+        height=1350,
+        fps=60,
+        has_audio=True,
+        mean_motion_score=10,
+        peak_motion_score=30,
+        recommended_start_time=0,
+        recommended_end_time=36,
+        technical_quality_score=90,
+        visual_assessment=visual_assessment,
+    )
+    source = _brief().source.model_copy(update={"media_analysis": analysis})
+    brief = _brief().model_copy(update={"source": source})
+
+    assert VideoRenderService(settings=settings)._should_clean_source_watermark(brief) is False
+
+
+def test_watermark_feedback_disables_inpainting_cleanup(tmp_path, monkeypatch) -> None:
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_cleanup_accounts={"example_creator_a"},
+        _env_file=None,
+    )
+    monkeypatch.setattr(
+        renderer_module,
+        "feedback_requires_clean_source_substitution",
+        lambda _settings: True,
+    )
+
+    assert VideoRenderService(settings=settings)._should_clean_source_watermark(
+        _brief()
+    ) is False
+
+
 @pytest.mark.asyncio
 async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
     tmp_path,
@@ -124,6 +187,7 @@ async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
         mock_mode=True,
         render_output_dir=tmp_path,
         source_watermark_cleanup_accounts={"example_creator_b"},
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
         _env_file=None,
     )
     source = _brief().source.model_copy(

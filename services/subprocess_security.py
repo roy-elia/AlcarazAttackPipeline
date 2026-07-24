@@ -267,13 +267,17 @@ def _resolve_runtime_executable(
     configured = Path(executable).expanduser()
     configured_absolute = Path(os.path.abspath(os.fspath(configured)))
     current_python = Path(os.path.abspath(sys.executable))
-    if runtime != "python" or configured_absolute != current_python:
+    if runtime != "python" or not configured.is_absolute():
         return resolve_executable(executable)
 
     try:
         target = configured_absolute.resolve(strict=True)
     except OSError as exc:
-        raise FileNotFoundError("current Python interpreter is unavailable") from exc
+        raise FileNotFoundError("configured Python interpreter is unavailable") from exc
     if not target.is_file() or not os.access(target, os.X_OK):
-        raise PermissionError("current Python interpreter is not executable")
+        raise PermissionError("configured Python interpreter is not executable")
+
+    # Keep the configured path for Python launches. Python uses the path it was
+    # invoked with to discover a neighboring pyvenv.cfg; resolving a venv
+    # symlink here would silently switch the child to the system interpreter.
     return str(configured_absolute)

@@ -8,7 +8,7 @@ import shutil
 import httpx
 
 from config import Settings, get_settings
-from models import PipelineState, Platform
+from models import DiscoveryMode, PipelineState, Platform
 from services.oauth_tokens import (
     OAuthTokenError,
     OAuthTokenStore,
@@ -16,6 +16,7 @@ from services.oauth_tokens import (
     YouTubeOAuthCredentials,
 )
 from services.publisher import is_safe_visibility
+from services.youtube_performance import REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
 from services.rights_ledger import RightsLedger
 from services.gpu_tunnel import GpuTunnelError, GpuTunnelService
 
@@ -56,6 +57,8 @@ class PreflightService:
             raise ValueError("source and destination platforms must be different")
 
         checks: list[str] = []
+        if not self.settings.use_mock_publisher:
+            checks.append(self._validate_named_source_profiles(state))
         if not self.settings.use_mock_scraper:
             if self.settings.uses_local_youtube_discovery(state.source_platform):
                 self._validate_local_youtube_discovery()
@@ -97,6 +100,54 @@ class PreflightService:
             checks.append(f"live {state.destination_platform.value} publishing configured")
 
         return checks or ["all selected services are mocked"]
+
+    def _validate_named_source_profiles(self, state: PipelineState) -> str:
+        """Reject named profiles whose rights do not cover this exact route.
+
+        Search discovery cannot know the originating account until results arrive,
+        so it is still filtered in the Scout node. Named profile discovery is
+        different: checking it here prevents a live provider request that could
+        never produce a publishable asset.
+        """
+
+        if state.discovery_mode != DiscoveryMode.PROFILES or not state.target_accounts:
+            return "source profile rights deferred until discovered assets are known"
+
+        ledger = RightsLedger(self.settings.rights_ledger_path)
+        missing_allowlist: list[str] = []
+        missing_route: list[str] = []
+        for account in state.target_accounts:
+            normalized = account.casefold().lstrip("@")
+            if normalized not in self.settings.approved_source_accounts:
+                missing_allowlist.append(normalized)
+                continue
+            if (
+                ledger.active_grant_for(
+                    source_account=normalized,
+                    source_platform=state.source_platform,
+                    destination_platform=state.destination_platform,
+                    destination_territory=self.settings.destination_territory,
+                )
+                is None
+            ):
+                missing_route.append(normalized)
+
+        if missing_allowlist:
+            raise ValueError(
+                "named source profile(s) are not in APPROVED_SOURCE_ACCOUNTS: "
+                + ", ".join(sorted(set(missing_allowlist)))
+            )
+        if missing_route:
+            raise ValueError(
+                "named source profile(s) lack an active rights grant for route "
+                f"{state.source_platform.value} -> {state.destination_platform.value}: "
+                + ", ".join(sorted(set(missing_route)))
+                + ". No discovery request was started."
+            )
+        return (
+            f"active rights cover {len(state.target_accounts)} named source profile(s) "
+            f"for {state.source_platform.value} -> {state.destination_platform.value}"
+        )
 
     @staticmethod
     def _validate_local_youtube_discovery() -> None:
@@ -195,7 +246,7 @@ class PreflightService:
                 if provider == "tiktok":
                     TikTokOAuthCredentials.from_settings(self.settings)
                 else:
-                    creds_cls.from_environment()
+                    YouTubeOAuthCredentials.from_settings(self.settings)
             except OAuthTokenError as exc:
                 raise ValueError(str(exc)) from None
             return True
@@ -219,6 +270,17 @@ class PreflightService:
         if provider == "youtube":
             if granted.isdisjoint(scope.casefold() for scope in YOUTUBE_UPLOAD_SCOPES):
                 raise ValueError("YouTube OAuth refresh record lacks youtube.upload scope")
+            if self.settings.youtube_performance_enabled:
+                missing = {
+                    scope
+                    for scope in REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
+                    if scope.casefold() not in granted
+                }
+                if missing:
+                    raise ValueError(
+                        "YouTube OAuth refresh record lacks performance scope(s): "
+                        + ", ".join(sorted(missing))
+                    )
             return
         required = {TIKTOK_PUBLISH_SCOPE}
         if self.settings.tiktok_privacy_level != "SELF_ONLY":

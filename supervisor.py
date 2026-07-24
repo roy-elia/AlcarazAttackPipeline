@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import shlex
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 from uuid import uuid4
 
 from scheduler import (
@@ -26,14 +28,18 @@ from scheduler import (
     PROJECT_DIR,
     default_notifier,
     run_subprocess,
+    sanitized_environment,
     single_instance_lock,
 )
 
 
 SCHEDULER_SCRIPT = PROJECT_DIR / "scheduler.py"
 APPROVAL_WORKER_SCRIPT = PROJECT_DIR / "approval_worker.py"
+FEEDBACK_WORKER_SCRIPT = PROJECT_DIR / "feedback_worker.py"
+PERFORMANCE_WORKER_SCRIPT = PROJECT_DIR / "performance_worker.py"
 DEFAULT_SUPERVISOR_LOCK = PROJECT_DIR / "runs" / "supervisor.lock"
 DEFAULT_SCHEDULER_LOCK = PROJECT_DIR / "runs" / "scheduler.lock"
+DEFAULT_FEEDBACK_LOG = PROJECT_DIR / "runs" / "telegram_feedback_worker.log"
 EXIT_NO_PENDING_APPROVAL = 22
 
 NotifyHook = Callable[[str, str], None]
@@ -54,6 +60,31 @@ class SupervisorConfig:
     lock_path: Path
     scheduler_lock_path: Path
     pipeline_args: tuple[str, ...]
+    feedback_worker_enabled: bool = True
+    performance_worker_enabled: bool = False
+    performance_timeout_seconds: float = 120.0
+
+
+@dataclass
+class ManagedWorker:
+    """A long-running child and its private output file descriptor."""
+
+    process: subprocess.Popen[Any]
+    log_handle: Any
+
+    def stop(self, terminate_grace_seconds: float) -> None:
+        """Stop the worker and always close the supervisor-owned log handle."""
+
+        try:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=terminate_grace_seconds)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+        finally:
+            self.log_handle.close()
 
 
 @dataclass(frozen=True)
@@ -63,6 +94,7 @@ class CycleCommands:
     thread_id: str
     scheduler: tuple[str, ...]
     approval: tuple[str, ...]
+    performance: tuple[str, ...] | None = None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -96,6 +128,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lock-path", type=Path, default=DEFAULT_SUPERVISOR_LOCK)
     parser.add_argument(
         "--scheduler-lock-path", type=Path, default=DEFAULT_SCHEDULER_LOCK
+    )
+    parser.add_argument(
+        "--no-feedback-worker",
+        action="store_true",
+        help="Do not manage the continuous Telegram feedback listener.",
     )
     parser.add_argument("pipeline_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -166,10 +203,21 @@ def build_cycle_commands(
         str(runs_dir),
         "--if-pending",
     )
+    performance_command = (
+        (
+            sys.executable,
+            str(PERFORMANCE_WORKER_SCRIPT),
+            "--once",
+            "--no-alert",
+        )
+        if config.performance_worker_enabled
+        else None
+    )
     return CycleCommands(
         thread_id=cycle_thread_id,
         scheduler=scheduler_command,
         approval=approval_command,
+        performance=performance_command,
     )
 
 
@@ -191,6 +239,11 @@ def run_supervised_cycle(
                     "thread_id": commands.thread_id,
                     "scheduler_command": shlex.join(commands.scheduler),
                     "approval_command": shlex.join(commands.approval),
+                    "performance_command": (
+                        shlex.join(commands.performance)
+                        if commands.performance is not None
+                        else None
+                    ),
                 },
                 sort_keys=True,
             )
@@ -198,6 +251,19 @@ def run_supervised_cycle(
         return 0
 
     runner = run or _default_runner
+    if commands.performance is not None:
+        performance_result = runner(
+            commands.performance,
+            config.performance_timeout_seconds,
+            config.terminate_grace_seconds,
+        )
+        if performance_result != 0:
+            _notify(
+                notify,
+                "error",
+                "YouTube performance collection failed; the publishing cycle "
+                "will continue without learned metrics.",
+            )
     scheduler_result = runner(
         commands.scheduler,
         config.pipeline_timeout_seconds + config.terminate_grace_seconds + 30,
@@ -265,6 +331,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         lock_path=_project_path(args.lock_path),
         scheduler_lock_path=_project_path(args.scheduler_lock_path),
         pipeline_args=tuple(args.pipeline_args),
+        feedback_worker_enabled=not args.no_feedback_worker and not settings.use_mock_telegram,
+        performance_worker_enabled=settings.youtube_performance_enabled,
+        performance_timeout_seconds=max(
+            120.0,
+            settings.request_timeout_seconds
+            * settings.youtube_performance_max_items_per_poll,
+        ),
     )
     notify = default_notifier(settings)
 
@@ -274,9 +347,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
+    feedback_worker: ManagedWorker | None = None
     try:
         with single_instance_lock(config.lock_path):
+            if should_start_feedback_worker(config):
+                feedback_worker = start_feedback_worker(DEFAULT_FEEDBACK_LOG)
             while True:
+                if should_start_feedback_worker(config):
+                    feedback_worker = ensure_feedback_worker(
+                        feedback_worker,
+                        log_path=DEFAULT_FEEDBACK_LOG,
+                        terminate_grace_seconds=config.terminate_grace_seconds,
+                    )
                 result = run_supervised_cycle(config, notify=notify)
                 if config.once or config.dry_run:
                     return result
@@ -300,6 +382,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 73
     except KeyboardInterrupt:
         return 130
+    finally:
+        if feedback_worker is not None:
+            feedback_worker.stop(config.terminate_grace_seconds)
 
 
 def _default_runner(
@@ -355,6 +440,66 @@ def _canonical_file_request(path: Path) -> Path:
 
     absolute = _project_path(path.expanduser())
     return absolute.parent.resolve() / absolute.name
+
+
+def should_start_feedback_worker(config: SupervisorConfig) -> bool:
+    """Return whether this supervisor instance should own the feedback listener."""
+
+    return config.feedback_worker_enabled and not config.once and not config.dry_run
+
+
+def start_feedback_worker(log_path: Path) -> ManagedWorker:
+    """Start the Telegram feedback listener with a shell-free, allowlisted environment."""
+
+    resolved_log_path = _project_path(log_path).expanduser().resolve()
+    resolved_log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(resolved_log_path.parent, 0o700)
+    flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(resolved_log_path, flags | nofollow, 0o600)
+    log_handle = os.fdopen(fd, "ab", buffering=0)
+    os.chmod(resolved_log_path, 0o600)
+    try:
+        process = subprocess.Popen(
+            [sys.executable, str(FEEDBACK_WORKER_SCRIPT)],
+            cwd=PROJECT_DIR,
+            env=sanitized_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            shell=False,
+        )
+    except Exception:
+        log_handle.close()
+        raise
+    print(
+        json.dumps(
+            {
+                "feedback_worker": "started",
+                "pid": process.pid,
+                "log": str(resolved_log_path),
+            },
+            sort_keys=True,
+        )
+    )
+    return ManagedWorker(process=process, log_handle=log_handle)
+
+
+def ensure_feedback_worker(
+    worker: ManagedWorker | None,
+    *,
+    log_path: Path,
+    terminate_grace_seconds: float,
+) -> ManagedWorker:
+    """Keep one feedback listener alive, replacing a child that exited unexpectedly."""
+
+    if worker is not None and worker.process.poll() is None:
+        return worker
+    if worker is not None:
+        worker.stop(terminate_grace_seconds)
+        print(json.dumps({"feedback_worker": "restarting"}, sort_keys=True))
+    return start_feedback_worker(log_path)
 
 
 if __name__ == "__main__":

@@ -155,6 +155,20 @@ class YouTubeOAuthCredentials:
             token_url=values.get("YOUTUBE_TOKEN_URL", YOUTUBE_TOKEN_URL),
         )
 
+    @classmethod
+    def from_settings(cls, settings: Any) -> "YouTubeOAuthCredentials":
+        """Load credentials parsed by pydantic-settings without exposing them."""
+
+        client_id = getattr(settings, "youtube_client_id", None)
+        client_secret = getattr(settings, "youtube_client_secret", None)
+        if not client_id or not client_secret:
+            raise OAuthTokenError("YouTube OAuth client configuration is incomplete")
+        return cls(
+            client_id=client_id,
+            client_secret=client_secret,
+            token_url=getattr(settings, "youtube_token_url", YOUTUBE_TOKEN_URL),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class TikTokOAuthCredentials:
@@ -546,6 +560,68 @@ class OAuthTokenManager:
             raise OAuthTokenError(
                 "TikTok authorization did not grant the video.publish scope"
             )
+        self.store.save(record)
+        return record
+
+    async def exchange_youtube_authorization_code(
+        self,
+        credentials: YouTubeOAuthCredentials,
+        *,
+        code: str,
+        redirect_uri: str,
+        code_verifier: str,
+        scopes: tuple[str, ...],
+    ) -> YouTubeTokenRecord:
+        """Exchange one desktop PKCE code and persist a refreshable token pair."""
+
+        _require_secret(code, "YouTube authorization code")
+        _require_secret(redirect_uri, "YouTube redirect URI")
+        _require_secret(code_verifier, "YouTube PKCE verifier")
+        if not scopes:
+            raise OAuthTokenError("YouTube authorization scopes must not be empty")
+
+        payload: dict[str, Any] | None = None
+        try:
+            async for attempt in self._transient_retrying():
+                with attempt:
+                    response = await self._client.post(
+                        credentials.token_url,
+                        data={
+                            "client_id": credentials.client_id,
+                            "client_secret": credentials.client_secret,
+                            "code": code,
+                            "grant_type": "authorization_code",
+                            "redirect_uri": redirect_uri,
+                            "code_verifier": code_verifier,
+                        },
+                        headers={
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Cache-Control": "no-cache",
+                        },
+                    )
+                    payload = _response_payload(response, "youtube")
+        except (httpx.TransportError, _TransientOAuthError):
+            raise OAuthTokenError(
+                "YouTube OAuth code exchange failed after transient errors"
+            ) from None
+
+        if payload is None:
+            raise OAuthTokenError("YouTube OAuth code exchange failed")
+
+        requested_scopes = tuple(scope.strip() for scope in scopes if scope.strip())
+        granted_scopes = _response_scopes(payload, requested_scopes)
+        granted_scope_set = {scope.casefold() for scope in granted_scopes}
+        if not all(scope.casefold() in granted_scope_set for scope in requested_scopes):
+            raise OAuthTokenError("YouTube authorization did not grant the requested scopes")
+
+        now = self._now()
+        record = YouTubeTokenRecord(
+            access_token=_required_response_secret(payload, "access_token", "youtube"),
+            refresh_token=_required_response_secret(payload, "refresh_token", "youtube"),
+            expires_at=now + _response_lifetime(payload, "expires_in", "youtube"),
+            token_type=_optional_string(payload, "token_type") or "Bearer",
+            scopes=granted_scopes,
+        )
         self.store.save(record)
         return record
 
@@ -1065,7 +1141,11 @@ def build_access_token_source(
             f"{provider} OAuth refresh is enabled but no bootstrapped refresh token exists"
         )
     if provider == "youtube":
-        credentials: OAuthCredentials = YouTubeOAuthCredentials.from_environment(environ)
+        credentials = (
+            YouTubeOAuthCredentials.from_settings(settings)
+            if environ is None
+            else YouTubeOAuthCredentials.from_environment(environ)
+        )
     else:
         credentials = (
             TikTokOAuthCredentials.from_settings(settings)

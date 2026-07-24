@@ -44,12 +44,17 @@ from services.media_integrity import (
     validate_rendered_media,
 )
 from services.reviewer_feedback import (
+    feedback_requires_clean_source_substitution,
     feedback_prefers_clean_footage,
     load_feedback_watermark_intervals,
 )
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.subprocess_security import communicate_with_cleanup, spawn_process
-from services.video_inpainting import InpaintingRegion, ProPainterAdapter
+from services.video_inpainting import (
+    InpaintingRegion,
+    ProPainterAdapter,
+    VsrLocalAdapter,
+)
 
 
 _WATERMARK_SCAN_X = 380
@@ -101,10 +106,15 @@ class VideoRenderService:
             if self.settings.video_inpainting_backend == "propainter_remote"
             else None
         )
-        self._inpainting_adapter = inpainting_adapter or ProPainterAdapter(
-            self.settings,
-            remote_client=remote_inpainting_client,
-        )
+        if inpainting_adapter is not None:
+            self._inpainting_adapter = inpainting_adapter
+        elif self.settings.video_inpainting_backend == "vsr_local":
+            self._inpainting_adapter = VsrLocalAdapter(self.settings)
+        else:
+            self._inpainting_adapter = ProPainterAdapter(
+                self.settings,
+                remote_client=remote_inpainting_client,
+            )
 
     async def __aenter__(self) -> "VideoRenderService":
         return self
@@ -187,14 +197,13 @@ class VideoRenderService:
             await downloader.download_source_video(brief.source, source_path)
             source_media = await probe_media_file(source_path, self.settings)
             render_source_path = source_path
-            source_account = brief.source.origin_account.casefold().lstrip("@")
             
             if os.getenv("MOCK_MODE") == "true" or self.rights_ledger.check_grant(brief.source.asset_id):
                 print("[Dev Override] MOCK_MODE active. Proceeding with inpainting workflow for asset.")
             else:
                 print("No active rights grant found. Falling back to clean timeline cuts.")
 
-            if source_account in self.settings.source_watermark_cleanup_accounts:
+            if self._should_clean_source_watermark(brief):
                 source_regions = await self._detect_source_watermark_regions(
                     source_path,
                     duration_seconds=source_media.duration_seconds,
@@ -209,6 +218,10 @@ class VideoRenderService:
                     destination_platform=destination_platform,
                 )
                 if source_regions and inpainting_regions and inpainting_grant is not None:
+                    inpainting_backend_label = (
+                        "VSR" if self.settings.video_inpainting_backend == "vsr_local"
+                        else "ProPainter"
+                    )
                     outcome = await self._inpainting_adapter.process_asset(
                         source_path,
                         inpainted_source_path,
@@ -227,12 +240,12 @@ class VideoRenderService:
                             self.settings,
                         )
                         processing_notes.append(
-                            "Applied rights-gated ProPainter inpainting to "
+                            f"Applied rights-gated {inpainting_backend_label} inpainting to "
                             f"{len(inpainting_regions)} bounded source region(s)."
                         )
                     else:
                         processing_notes.append(
-                            "ProPainter fallback selected: "
+                            f"{inpainting_backend_label} fallback selected: "
                             f"{outcome.fallback_reason}; used clean source windows."
                         )
                         render_clips = self._watermark_free_clip_plan(
@@ -244,10 +257,10 @@ class VideoRenderService:
                     if (
                         source_regions
                         and self.settings.video_inpainting_backend
-                        in {"propainter_local", "propainter_remote"}
+                        in {"propainter_local", "propainter_remote", "vsr_local"}
                     ):
                         processing_notes.append(
-                            "ProPainter skipped because no active exact-source rights "
+                            "AI inpainting skipped because no active exact-source rights "
                             "grant covered this route; used clean source windows."
                         )
                     render_clips = self._watermark_free_clip_plan(
@@ -350,7 +363,7 @@ class VideoRenderService:
         """Remove detected source-mark windows with clean timeline edits."""
 
         source_account = brief.source.origin_account.casefold().lstrip("@")
-        if source_account not in self.settings.source_watermark_cleanup_accounts:
+        if not self._should_clean_source_watermark(brief):
             return
 
         resolved_duration = (
@@ -418,6 +431,31 @@ class VideoRenderService:
             output_path.chmod(0o600)
         finally:
             cleaned_path.unlink(missing_ok=True)
+
+    def _should_clean_source_watermark(self, brief: CreativeBrief) -> bool:
+        """Require evidence before applying destructive source-mark cleanup.
+
+        The account allowlist enables a focused scan, but it is not proof that
+        every video from that account contains a removable mark. A bright
+        scoreboard, audience area, or editorial graphic can otherwise be
+        mistaken for a watermark and permanently damage clean footage. Vision
+        confirmation or explicit reviewer feedback is required when analysis is
+        available; older briefs without analysis retain the historical behavior.
+        """
+
+        source_account = brief.source.origin_account.casefold().lstrip("@")
+        if source_account not in self.settings.source_watermark_cleanup_accounts:
+            return False
+        if feedback_requires_clean_source_substitution(self.settings):
+            return False
+
+        analysis = brief.source.media_analysis
+        assessment = analysis.visual_assessment if analysis is not None else None
+        if assessment is None:
+            return True
+        if assessment.foreign_watermark_visible:
+            return True
+        return bool(load_feedback_watermark_intervals(brief.source, self.settings))
 
     def _watermark_cleanup_intervals(
         self,
@@ -541,7 +579,7 @@ class VideoRenderService:
 
         if (
             self.settings.video_inpainting_backend
-            not in {"propainter_local", "propainter_remote"}
+            not in {"propainter_local", "propainter_remote", "vsr_local"}
             or destination_platform is None
             or not self.settings.source_rights_confirmed
         ):

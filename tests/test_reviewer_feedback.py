@@ -7,7 +7,6 @@ import stat
 from collections import Counter
 
 import pytest
-from pydantic import ValidationError
 
 import agents.strategist as strategist
 from config import Settings
@@ -24,6 +23,7 @@ from services.reviewer_feedback import (
     TelegramReviewOutcome,
     classify_feedback,
     extract_feedback_watermark_intervals,
+    feedback_requires_clean_source_substitution,
     feedback_requests_editorial_edit,
     feedback_requires_watermark_scan,
     feedback_source_priority,
@@ -180,6 +180,7 @@ def test_watermark_feedback_enables_focused_source_scan(tmp_path) -> None:
     )
 
     assert feedback_requires_watermark_scan(settings)
+    assert feedback_requires_clean_source_substitution(settings)
 
 
 def test_watermark_feedback_persists_exact_source_rejection_key(tmp_path) -> None:
@@ -251,9 +252,11 @@ def test_feedback_redacts_secrets_and_url_queries() -> None:
     assert "https://example.com/watch" in sanitized
 
 
-def test_reject_requires_written_feedback() -> None:
-    with pytest.raises(ValidationError, match="written feedback"):
-        TelegramReviewOutcome(approved=False)
+def test_reject_may_omit_feedback() -> None:
+    outcome = TelegramReviewOutcome(approved=False)
+
+    assert outcome.feedback_text is None
+    assert outcome.categories == []
 
 
 def test_feedback_store_is_private_and_does_not_chmod_shared_parent(tmp_path) -> None:
@@ -491,6 +494,27 @@ def test_watermark_feedback_requests_clean_substitution_not_erasure(tmp_path) ->
 
     assert "substitute a clean metadata-matched copy" in combined
     assert "Never remove" in combined
+
+
+def test_watermark_feedback_allows_configured_rights_gated_repair(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        source_rights_confirmed=True,
+        video_inpainting_backend="vsr_local",
+        source_watermark_cleanup_accounts={"example_creator_b"},
+        vsr_license_reference="reviewed-test-license",
+        _env_file=None,
+    )
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            feedback_text="A creator watermark appears briefly.",
+            categories=[FeedbackCategory.SOURCE_WATERMARK],
+            origin_account="example_creator_b",
+        )
+    )
+
+    assert feedback_requires_clean_source_substitution(settings) is False
 
 
 def test_action_feedback_prioritizes_actual_tennis_action() -> None:

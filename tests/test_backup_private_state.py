@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from backup_private_state import (
+    create_backup,
+    extract_backup,
+    initialize_key,
+    load_key,
+    verify_backup,
+)
+
+
+def _create_sqlite(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, value TEXT)")
+        connection.execute("INSERT INTO events (value) VALUES ('approved')")
+
+
+def test_create_verify_and_extract_private_state(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    runs = project / "runs"
+    token_path = runs / ".secrets" / "oauth_tokens.json"
+    token_path.parent.mkdir(parents=True)
+    token_path.write_text('{"youtube":{"refresh_token":"private"}}', encoding="utf-8")
+    os.chmod(token_path, 0o600)
+    (project / ".env").parent.mkdir(parents=True, exist_ok=True)
+    (project / ".env").write_text("MOCK_MODE=true\n", encoding="utf-8")
+    _create_sqlite(runs / ".alcaraz-attack-pipeline-ledgers" / "rights.sqlite")
+
+    key_path = runs / ".secrets" / "private-backup.key"
+    assert initialize_key(key_path) is True
+    assert initialize_key(key_path) is False
+    assert len(load_key(key_path)) == 32
+
+    backup, manifest = create_backup(
+        project_root=project,
+        key_path=key_path,
+        output_dir=runs / "backups",
+        now=datetime(2026, 7, 24, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert backup.exists()
+    assert backup.stat().st_mode & 0o777 == 0o600
+    assert backup.read_bytes()[:1] != b"{"
+    assert len(manifest["entries"]) == 3
+    verified = verify_backup(backup, key_path)
+    assert verified == manifest
+
+    restored = tmp_path / "restored"
+    extract_backup(backup, key_path, restored)
+    assert (restored / ".env").read_text(encoding="utf-8") == "MOCK_MODE=true\n"
+    assert (
+        restored / "runs" / ".secrets" / "oauth_tokens.json"
+    ).read_text(encoding="utf-8") == '{"youtube":{"refresh_token":"private"}}'
+    with sqlite3.connect(
+        restored
+        / "runs"
+        / ".alcaraz-attack-pipeline-ledgers"
+        / "rights.sqlite"
+    ) as connection:
+        assert connection.execute("SELECT value FROM events").fetchone() == ("approved",)
+
+
+def test_tampered_backup_is_rejected(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text("MOCK_MODE=true\n", encoding="utf-8")
+    key_path = tmp_path / "key"
+    initialize_key(key_path)
+    backup, _ = create_backup(
+        project_root=project,
+        key_path=key_path,
+        output_dir=tmp_path / "backups",
+    )
+    payload = bytearray(backup.read_bytes())
+    payload[-1] ^= 1
+    backup.write_bytes(payload)
+
+    with pytest.raises(ValueError, match="authentication failed"):
+        verify_backup(backup, key_path)
+
+
+def test_key_permissions_are_enforced(tmp_path: Path) -> None:
+    key_path = tmp_path / "key"
+    initialize_key(key_path)
+    os.chmod(key_path, 0o644)
+
+    with pytest.raises(PermissionError, match="0600"):
+        load_key(key_path)
+
+
+def test_symlinked_state_file_is_rejected(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    target = tmp_path / "outside-env"
+    target.write_text("SECRET=value\n", encoding="utf-8")
+    (project / ".env").symlink_to(target)
+    key_path = tmp_path / "key"
+    initialize_key(key_path)
+
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        create_backup(
+            project_root=project,
+            key_path=key_path,
+            output_dir=tmp_path / "backups",
+        )

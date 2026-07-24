@@ -104,13 +104,6 @@ class TelegramReviewOutcome(StrictSchema):
     ) -> list[FeedbackCategory]:
         return list(dict.fromkeys(value))
 
-    @model_validator(mode="after")
-    def rejected_reviews_require_feedback(self) -> "TelegramReviewOutcome":
-        if not self.approved and not self.feedback_text:
-            raise ValueError("rejected reviews require written feedback")
-        return self
-
-
 class ReviewerFeedback(StrictSchema):
     """Persisted human review associated with one rendered pipeline asset."""
 
@@ -154,8 +147,6 @@ class ReviewerFeedback(StrictSchema):
     def validate_review(self) -> "ReviewerFeedback":
         if self.created_at.tzinfo is None:
             raise ValueError("created_at must include a timezone")
-        if not self.approved and not self.feedback_text:
-            raise ValueError("rejected reviews require written feedback")
         return self
 
 
@@ -535,6 +526,21 @@ def feedback_requires_watermark_scan(settings: Settings | None = None) -> bool:
 
     counts = load_feedback_category_counts(settings)
     return counts.get(FeedbackCategory.SOURCE_WATERMARK, 0) > 0
+
+
+def feedback_requires_clean_source_substitution(
+    settings: Settings | None = None,
+) -> bool:
+    """Return whether watermarked sources must be replaced instead of repaired."""
+
+    resolved = settings or get_settings()
+    if (
+        resolved.source_rights_confirmed
+        and resolved.video_inpainting_backend
+        in {"propainter_local", "propainter_remote", "vsr_local"}
+    ):
+        return False
+    return feedback_requires_watermark_scan(resolved)
 
 
 def load_feedback_watermarked_source_keys(

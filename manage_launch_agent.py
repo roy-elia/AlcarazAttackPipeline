@@ -1,0 +1,534 @@
+"""Install and inspect the private macOS LaunchAgent for this pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+PYTHON_BIN = PROJECT_DIR / ".venv" / "bin" / "python"
+SUPERVISOR_SCRIPT = PROJECT_DIR / "supervisor.py"
+PIPELINE_SCRIPT = PROJECT_DIR / "run_pipeline.py"
+RUNS_DIR = PROJECT_DIR / "runs"
+DEFAULT_LABEL = "com.alcarazattack.pipeline.youtube-to-tiktok"
+DEFAULT_INTERVAL_SECONDS = 3600
+DEFAULT_JITTER_SECONDS = 300
+LAUNCHCTL_BIN = Path("/bin/launchctl")
+PLUTIL_BIN = Path("/usr/bin/plutil")
+_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{2,127}$")
+_ACCOUNT_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+class LaunchAgentError(RuntimeError):
+    """Raised when a LaunchAgent operation cannot complete safely."""
+
+
+@dataclass(frozen=True)
+class LaunchAgentSpec:
+    """Validated, non-secret LaunchAgent configuration."""
+
+    label: str = DEFAULT_LABEL
+    route: str = "youtube_to_tiktok"
+    accounts: tuple[str, ...] = ("example_creator_a", "example_creator_b")
+    discovery_mode: str = "profiles"
+    interval_seconds: int = DEFAULT_INTERVAL_SECONDS
+    jitter_seconds: int = DEFAULT_JITTER_SECONDS
+
+    def validate(self) -> None:
+        if _LABEL_PATTERN.fullmatch(self.label) is None:
+            raise LaunchAgentError("launch agent label is invalid")
+        if self.route not in {"youtube_to_tiktok", "tiktok_to_youtube"}:
+            raise LaunchAgentError("pipeline route is invalid")
+        if self.discovery_mode not in {"profiles", "search"}:
+            raise LaunchAgentError("discovery mode is invalid")
+        if self.discovery_mode == "search":
+            if self.route != "tiktok_to_youtube":
+                raise LaunchAgentError(
+                    "search discovery is supported only for tiktok_to_youtube"
+                )
+            if self.accounts:
+                raise LaunchAgentError(
+                    "search discovery cannot include source accounts"
+                )
+        elif not self.accounts:
+            raise LaunchAgentError("profile discovery requires source accounts")
+        if any(_ACCOUNT_PATTERN.fullmatch(account) is None for account in self.accounts):
+            raise LaunchAgentError("source account list is invalid")
+        if self.interval_seconds < 300:
+            raise LaunchAgentError("launch interval must be at least 300 seconds")
+        if self.jitter_seconds < 0 or self.jitter_seconds >= self.interval_seconds:
+            raise LaunchAgentError(
+                "launch jitter must be non-negative and below the interval"
+            )
+
+    @property
+    def supervisor_lock_path(self) -> Path:
+        return RUNS_DIR / f"{self.label}.supervisor.lock"
+
+    @property
+    def stdout_log_path(self) -> Path:
+        return RUNS_DIR / f"{self.label}.stdout.log"
+
+    @property
+    def stderr_log_path(self) -> Path:
+        return RUNS_DIR / f"{self.label}.stderr.log"
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Manage the private macOS LaunchAgent for the video pipeline."
+    )
+    parser.add_argument("--label", default=DEFAULT_LABEL)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    install = commands.add_parser(
+        "install",
+        help="Run preflight, install the LaunchAgent, and start the supervisor.",
+    )
+    install.add_argument(
+        "--route",
+        choices=("youtube_to_tiktok", "tiktok_to_youtube"),
+        default="youtube_to_tiktok",
+    )
+    install.add_argument(
+        "--accounts",
+        nargs="+",
+        default=None,
+    )
+    install.add_argument(
+        "--discovery-mode",
+        choices=("profiles", "search"),
+        default=None,
+        help=(
+            "Use named profiles or bounded TikTok search. Defaults to search for "
+            "tiktok_to_youtube without accounts, otherwise profiles."
+        ),
+    )
+    install.add_argument(
+        "--interval",
+        type=int,
+        default=DEFAULT_INTERVAL_SECONDS,
+        metavar="SECONDS",
+    )
+    install.add_argument(
+        "--jitter",
+        type=int,
+        default=DEFAULT_JITTER_SECONDS,
+        metavar="SECONDS",
+    )
+    commands.add_parser("status", help="Report the installed service health.")
+    commands.add_parser("restart", help="Restart the installed service.")
+    commands.add_parser(
+        "uninstall",
+        help="Unload the service and remove its plist without deleting run data.",
+    )
+    return parser.parse_args(argv)
+
+
+def build_program_arguments(spec: LaunchAgentSpec) -> list[str]:
+    """Return the shell-free supervisor command stored in the plist."""
+
+    spec.validate()
+    pipeline_arguments = [
+        "--route",
+        spec.route,
+        "--discovery-mode",
+        spec.discovery_mode,
+    ]
+    if spec.accounts:
+        pipeline_arguments.extend(["--accounts", *spec.accounts])
+    return [
+        str(PYTHON_BIN),
+        "-u",
+        str(SUPERVISOR_SCRIPT.resolve()),
+        "--interval",
+        str(spec.interval_seconds),
+        "--jitter",
+        str(spec.jitter_seconds),
+        "--lock-path",
+        str(spec.supervisor_lock_path),
+        "--scheduler-lock-path",
+        str(RUNS_DIR / "scheduler.lock"),
+        "--",
+        *pipeline_arguments,
+    ]
+
+
+def build_plist(
+    spec: LaunchAgentSpec,
+    *,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build a credential-free LaunchAgent property list."""
+
+    spec.validate()
+    resolved_home = (home_dir or Path.home()).expanduser().resolve()
+    return {
+        "Label": spec.label,
+        "ProgramArguments": build_program_arguments(spec),
+        "WorkingDirectory": str(PROJECT_DIR),
+        "EnvironmentVariables": {
+            "HOME": str(resolved_home),
+            "LANG": "en_US.UTF-8",
+            "PATH": _safe_runtime_path(),
+        },
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ProcessType": "Background",
+        "ThrottleInterval": 30,
+        "ExitTimeOut": 15,
+        "Umask": 0o077,
+        "StandardOutPath": str(spec.stdout_log_path),
+        "StandardErrorPath": str(spec.stderr_log_path),
+    }
+
+
+def launch_agent_path(label: str, *, home_dir: Path | None = None) -> Path:
+    if _LABEL_PATTERN.fullmatch(label) is None:
+        raise LaunchAgentError("launch agent label is invalid")
+    resolved_home = (home_dir or Path.home()).expanduser().resolve()
+    return resolved_home / "Library" / "LaunchAgents" / f"{label}.plist"
+
+
+def preflight_command(spec: LaunchAgentSpec) -> list[str]:
+    spec.validate()
+    command = [
+        str(PYTHON_BIN),
+        str(PIPELINE_SCRIPT.resolve()),
+        "--route",
+        spec.route,
+        "--discovery-mode",
+        spec.discovery_mode,
+    ]
+    if spec.accounts:
+        command.extend(["--accounts", *spec.accounts])
+    command.append("--preflight-only")
+    return command
+
+
+def install(spec: LaunchAgentSpec) -> dict[str, Any]:
+    """Validate, install, bootstrap, and verify the LaunchAgent."""
+
+    spec.validate()
+    _validate_local_runtime()
+    _run_preflight(spec)
+    _prepare_private_runtime_files(spec)
+    destination = launch_agent_path(spec.label)
+    _write_plist(destination, build_plist(spec))
+    _run_checked([str(PLUTIL_BIN), "-lint", str(destination)])
+
+    target = _service_target(spec.label)
+    _bootout_if_loaded(target)
+    _run_checked(
+        [
+            str(LAUNCHCTL_BIN),
+            "bootstrap",
+            _launch_domain(),
+            str(destination),
+        ]
+    )
+    _run_checked([str(LAUNCHCTL_BIN), "enable", target])
+    status = _wait_for_healthy(spec.label)
+    if not status["healthy"]:
+        raise LaunchAgentError(
+            "LaunchAgent loaded but the supervisor did not reach a running state"
+        )
+    return status
+
+
+def restart(label: str) -> dict[str, Any]:
+    destination = launch_agent_path(label)
+    if not destination.is_file() or destination.is_symlink():
+        raise LaunchAgentError("LaunchAgent is not safely installed")
+    target = _service_target(label)
+    _bootout_if_loaded(target)
+    _run_checked([str(LAUNCHCTL_BIN), "enable", target])
+    _run_checked(
+        [
+            str(LAUNCHCTL_BIN),
+            "bootstrap",
+            _launch_domain(),
+            str(destination),
+        ]
+    )
+    status = _wait_for_healthy(label)
+    if not status["healthy"]:
+        raise LaunchAgentError("LaunchAgent restart did not reach a running state")
+    return status
+
+
+def uninstall(label: str) -> dict[str, Any]:
+    """Unload the service and remove only its generated plist."""
+
+    destination = launch_agent_path(label)
+    target = _service_target(label)
+    _bootout_if_loaded(target)
+    if destination.is_symlink():
+        raise LaunchAgentError("refusing to remove a symlinked LaunchAgent plist")
+    if destination.exists():
+        destination.unlink()
+    return {
+        "label": label,
+        "installed": False,
+        "loaded": False,
+        "run_data_preserved": True,
+    }
+
+
+def inspect_status(label: str) -> dict[str, Any]:
+    """Return a compact health report without exposing environment values."""
+
+    if _LABEL_PATTERN.fullmatch(label) is None:
+        raise LaunchAgentError("launch agent label is invalid")
+    target = _service_target(label)
+    result = subprocess.run(
+        [str(LAUNCHCTL_BIN), "print", target],
+        cwd=PROJECT_DIR,
+        env=_command_environment(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=15,
+    )
+    parsed = _parse_launchctl_output(result.stdout if result.returncode == 0 else "")
+    installed_path = launch_agent_path(label)
+    installed = installed_path.is_file() and not installed_path.is_symlink()
+    loaded = result.returncode == 0
+    state = parsed.get("state")
+    pid = parsed.get("pid")
+    return {
+        "label": label,
+        "installed": installed,
+        "loaded": loaded,
+        "healthy": bool(installed and loaded and state == "running" and pid),
+        "state": state,
+        "pid": pid,
+        "last_exit_code": parsed.get("last_exit_code"),
+        "plist": str(installed_path),
+        "stdout_log": str(RUNS_DIR / f"{label}.stdout.log"),
+        "stderr_log": str(RUNS_DIR / f"{label}.stderr.log"),
+        "feedback_log": str(RUNS_DIR / "telegram_feedback_worker.log"),
+    }
+
+
+def _parse_launchctl_output(output: str) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    patterns = {
+        "state": r"^\s*state = ([^\s]+)\s*$",
+        "pid": r"^\s*pid = (\d+)\s*$",
+        "last_exit_code": r"^\s*last exit code = (-?\d+)\s*$",
+    }
+    for key, pattern in patterns.items():
+        match = re.search(pattern, output, flags=re.MULTILINE)
+        if match is None:
+            continue
+        parsed[key] = int(match.group(1)) if key != "state" else match.group(1)
+    return parsed
+
+
+def _validate_local_runtime() -> None:
+    required = (PYTHON_BIN, SUPERVISOR_SCRIPT, PIPELINE_SCRIPT, PROJECT_DIR / ".env")
+    for path in required:
+        if path.is_symlink() and path != PYTHON_BIN:
+            raise LaunchAgentError(f"runtime file cannot be a symlink: {path.name}")
+        if not path.exists():
+            raise LaunchAgentError(f"required runtime file is missing: {path.name}")
+    env_path = PROJECT_DIR / ".env"
+    metadata = env_path.stat(follow_symlinks=False)
+    if metadata.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise LaunchAgentError(".env permissions must be 0600 or stricter")
+    if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+        raise LaunchAgentError(".env must be owned by the current user")
+    if not os.access(PYTHON_BIN, os.X_OK):
+        raise LaunchAgentError("virtual-environment Python is not executable")
+
+
+def _run_preflight(spec: LaunchAgentSpec) -> None:
+    result = subprocess.run(
+        preflight_command(spec),
+        cwd=PROJECT_DIR,
+        env=_command_environment(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=300,
+    )
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout or "route preflight failed").strip()
+        raise LaunchAgentError(message[-2_000:])
+
+
+def _prepare_private_runtime_files(spec: LaunchAgentSpec) -> None:
+    RUNS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    RUNS_DIR.chmod(0o700)
+    for path in (spec.stdout_log_path, spec.stderr_log_path):
+        if path.is_symlink():
+            raise LaunchAgentError(f"log file cannot be a symlink: {path.name}")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(path, flags, 0o600)
+        os.close(descriptor)
+        path.chmod(0o600)
+
+
+def _write_plist(destination: Path, payload: dict[str, Any]) -> None:
+    if destination.is_symlink():
+        raise LaunchAgentError("LaunchAgent plist cannot be a symlink")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        dir=destination.parent,
+    )
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            plistlib.dump(payload, handle, fmt=plistlib.FMT_XML, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+        destination.chmod(0o600)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _bootout_if_loaded(target: str) -> None:
+    result = subprocess.run(
+        [str(LAUNCHCTL_BIN), "bootout", target],
+        cwd=PROJECT_DIR,
+        env=_command_environment(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=30,
+    )
+    if result.returncode == 0:
+        return
+    detail = f"{result.stdout}\n{result.stderr}".lower()
+    if "could not find service" in detail or "no such process" in detail:
+        return
+    raise LaunchAgentError("existing LaunchAgent could not be unloaded safely")
+
+
+def _run_checked(command: Sequence[str]) -> None:
+    result = subprocess.run(
+        list(command),
+        cwd=PROJECT_DIR,
+        env=_command_environment(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "command failed").strip()
+        raise LaunchAgentError(detail[-2_000:])
+
+
+def _wait_for_healthy(label: str, timeout_seconds: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_seconds
+    status = inspect_status(label)
+    while not status["healthy"] and time.monotonic() < deadline:
+        time.sleep(0.25)
+        status = inspect_status(label)
+    return status
+
+
+def _launch_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _service_target(label: str) -> str:
+    return f"{_launch_domain()}/{label}"
+
+
+def _command_environment() -> dict[str, str]:
+    return {
+        "HOME": str(Path.home().resolve()),
+        "LANG": "en_US.UTF-8",
+        "PATH": _safe_runtime_path(),
+    }
+
+
+def _safe_runtime_path() -> str:
+    return os.pathsep.join(
+        (
+            str((PROJECT_DIR / ".venv" / "bin").resolve()),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        )
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        if args.command == "install":
+            accounts = tuple(args.accounts or ())
+            discovery_mode = args.discovery_mode
+            if discovery_mode is None:
+                discovery_mode = (
+                    "search"
+                    if args.route == "tiktok_to_youtube" and not accounts
+                    else "profiles"
+                )
+            if (
+                args.route == "youtube_to_tiktok"
+                and discovery_mode == "profiles"
+                and not accounts
+            ):
+                accounts = ("example_creator_a", "example_creator_b")
+            spec = LaunchAgentSpec(
+                label=args.label,
+                route=args.route,
+                accounts=accounts,
+                discovery_mode=discovery_mode,
+                interval_seconds=args.interval,
+                jitter_seconds=args.jitter,
+            )
+            result = install(spec)
+        elif args.command == "status":
+            result = inspect_status(args.label)
+        elif args.command == "restart":
+            result = restart(args.label)
+        else:
+            result = uninstall(args.label)
+    except (LaunchAgentError, OSError, subprocess.SubprocessError) as exc:
+        print(
+            json.dumps(
+                {"ok": False, "error": str(exc)},
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps({"ok": True, **result}, indent=2, sort_keys=True))
+    if args.command == "status" and not result["healthy"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

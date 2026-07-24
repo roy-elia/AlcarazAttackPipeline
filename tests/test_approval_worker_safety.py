@@ -16,6 +16,7 @@ from services.reviewer_feedback import (
     TelegramReviewOutcome,
 )
 from services.run_budget import BudgetExceeded, DailyCeilings, RunBudget
+from services.telegram import TelegramReviewSession
 
 
 def _live_settings(tmp_path, *, max_attempts: int = 1) -> Settings:
@@ -244,7 +245,7 @@ async def test_approval_timeout_leaves_thread_pending(
         async def __aexit__(self, *_args: object) -> None:
             return None
 
-        async def send_for_review(self, **_kwargs):
+        async def send_for_publish_review(self, **_kwargs):
             raise TimeoutError("review expired")
 
     events: list[dict] = []
@@ -290,3 +291,114 @@ async def test_approval_timeout_leaves_thread_pending(
     assert exit_code == approval_worker.EXIT_APPROVAL_TIMEOUT
     assert events[0]["event_type"] == "approval_worker_timeout"
     assert '"pending_approval": true' in capsys.readouterr().out
+
+
+def test_review_status_message_reports_terminal_decision() -> None:
+    assert approval_worker._review_status_message(
+        approved=True,
+        current_stage="published",
+    ) == "Successfully Published ✅"
+    assert approval_worker._review_status_message(
+        approved=False,
+        current_stage="rejected",
+    ) == "Rejected ❌"
+
+
+@pytest.mark.asyncio
+async def test_publish_timeout_is_not_retried_and_updates_review_status(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(mock_mode=True, _env_file=None)
+
+    def fake_get_settings() -> Settings:
+        return settings
+
+    fake_get_settings.cache_clear = lambda: None  # type: ignore[attr-defined]
+
+    @asynccontextmanager
+    async def fake_context(*_args, **_kwargs):
+        yield object()
+
+    status_messages: list[tuple[int | None, str]] = []
+
+    class ApprovalService:
+        def __init__(self, *, settings) -> None:
+            del settings
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def send_for_publish_review(self, **_kwargs):
+            return TelegramReviewSession(
+                outcome=TelegramReviewOutcome(approved=True),
+                details_message_id=77,
+            )
+
+        async def edit_review_status(
+            self,
+            details_message_id: int | None,
+            message: str,
+        ) -> None:
+            status_messages.append((details_message_id, message))
+
+    class FailingApp:
+        calls = 0
+
+        async def ainvoke(self, *_args, **_kwargs):
+            self.calls += 1
+            raise TimeoutError("TikTok request timed out")
+
+    app = FailingApp()
+    events: list[dict] = []
+
+    class FakeAuditService:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def record_event(self, **kwargs) -> None:
+            events.append(kwargs)
+
+    async def pending_payload(_app, _config):
+        return {
+            "output_path": str(tmp_path / "render.mp4"),
+            "render_id": "render-1",
+            "content_sha256": "a" * 64,
+            "approval_sha256": "b" * 64,
+            "source_platform": "youtube_shorts",
+            "destination_platform": "tiktok",
+            "brief_summary": "Review this exact TikTok post.",
+        }
+
+    monkeypatch.setattr(
+        approval_worker,
+        "parse_args",
+        lambda: SimpleNamespace(
+            thread_id="thread-publish-timeout",
+            checkpoint_db=str(tmp_path / "checkpoints.sqlite"),
+            runs_dir=str(tmp_path / "runs"),
+            if_pending=False,
+        ),
+    )
+    monkeypatch.setattr(approval_worker, "get_settings", fake_get_settings)
+    monkeypatch.setattr(approval_worker, "_bootstrap_oauth_token_store", lambda: None)
+    monkeypatch.setattr(approval_worker, "_approval_thread_lock", fake_context)
+    monkeypatch.setattr(approval_worker, "_sqlite_checkpointer", fake_context)
+    monkeypatch.setattr(approval_worker, "build_graph", lambda **_kwargs: app)
+    monkeypatch.setattr(approval_worker, "_pending_interrupt_payload", pending_payload)
+    monkeypatch.setattr(approval_worker, "HumanApprovalService", ApprovalService)
+    monkeypatch.setattr(approval_worker, "AuditService", FakeAuditService)
+    monkeypatch.setattr(approval_worker, "_record_review_feedback", lambda **_kwargs: 1)
+    monkeypatch.setattr(approval_worker, "_reserve_publish_attempt", lambda **_kwargs: None)
+
+    exit_code = await approval_worker.main()
+
+    assert exit_code == approval_worker.EXIT_PIPELINE_ERROR
+    assert app.calls == 1
+    assert status_messages[0] == (77, "Publishing...")
+    assert status_messages[1][0] == 77
+    assert "No automatic retry" in status_messages[1][1]
+    assert events[-1]["event_type"] == "approval_worker_resume_failed"

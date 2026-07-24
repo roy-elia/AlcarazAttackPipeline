@@ -64,8 +64,8 @@ def enforce_visibility_policy(
 
     A safe audience (YouTube private/unlisted, TikTok SELF_ONLY) is always allowed.
     A public/non-private audience additionally requires the operator opt-in
-    (ALLOW_PUBLIC_POSTS=true) and is refused for the first authorized post to a
-    platform, so the first live post is never public.
+    (ALLOW_PUBLIC_POSTS=true). New deployments retain a private-first gate unless
+    an established destination has been verified and the separate override disabled.
     """
 
     safe_visibility = is_safe_visibility(settings, platform)
@@ -77,7 +77,7 @@ def enforce_visibility_policy(
         raise ValueError(
             "public/non-private visibility requires ALLOW_PUBLIC_POSTS=true"
         )
-    if is_first_post:
+    if is_first_post and settings.publisher_require_private_first_post:
         raise ValueError(
             "the first authorized post to a platform must use a private/unlisted "
             "(YouTube) or SELF_ONLY (TikTok) audience; enable public visibility only "
@@ -314,7 +314,8 @@ class YouTubeShortsPublisher:
                 "snippet": {
                     "title": title,
                     "description": description,
-                    "tags": [tag.lstrip("#") for tag in metadata.hashtags],
+                    "tags": metadata.tags
+                    or [tag.lstrip("#") for tag in metadata.hashtags],
                     "categoryId": "17",
                 },
                 "status": {
@@ -658,7 +659,12 @@ class TikTokPublisher:
             )
         payload = await self._fetch_tiktok_creator_info()
         data = self._tiktok_data(payload, context="creator info")
-        return TikTokCreatorOptions.model_validate(data)
+        creator_options = {
+            field_name: data[field_name]
+            for field_name in TikTokCreatorOptions.model_fields
+            if field_name in data
+        }
+        return TikTokCreatorOptions.model_validate(creator_options)
 
     def _build_caption(self, metadata: OptimizedMetadata) -> str:
         caption_parts = [metadata.caption, *metadata.hashtags]
@@ -769,6 +775,10 @@ class TikTokPublisher:
 
         content = await asyncio.to_thread(source_path.read_bytes)
         # upload_url is pre-signed; it must NOT carry the bearer Authorization header.
+        upload_timeout = httpx.Timeout(
+            timeout=self.settings.request_timeout_seconds,
+            write=self.settings.tiktok_upload_timeout_seconds,
+        )
         response = await self._client.put(
             upload_url,
             content=content,
@@ -777,6 +787,7 @@ class TikTokPublisher:
                 "Content-Length": str(video_size),
                 "Content-Range": f"bytes 0-{video_size - 1}/{video_size}",
             },
+            timeout=upload_timeout,
         )
         _raise_for_retryable_status(response)
         response.raise_for_status()

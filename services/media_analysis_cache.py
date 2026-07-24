@@ -100,6 +100,7 @@ class SourceMediaAnalysisCache:
             "vision_required": self.settings.source_vision_required,
             "vision_model": self.settings.source_vision_model,
             "vision_frame_count": self.settings.source_vision_frame_count,
+            "vision_frame_width": self.settings.source_vision_frame_width,
             "vision_context_tokens": self.settings.source_vision_context_tokens,
             "vision_min_vertical_fit": (
                 self.settings.source_vision_min_vertical_fit_score

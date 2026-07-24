@@ -742,11 +742,30 @@ class OptimizedMetadata(StrictSchema):
         max_length=2200,
         description="Platform-specific caption or description text.",
     )
+    tags: list[str] = Field(
+        default_factory=list,
+        max_length=15,
+        description="Platform keyword tags, without the # prefix where applicable.",
+    )
     hashtags: list[str] = Field(
         default_factory=list,
         max_length=8,
         description="Platform-specific hashtag payload.",
     )
+
+    @field_validator("tags")
+    @classmethod
+    def tags_must_be_bounded(cls, value: list[str]) -> list[str]:
+        """Reject blank, control-bearing, or oversized keyword tags."""
+
+        if any(
+            not tag.strip()
+            or len(tag) > 50
+            or any(ord(character) < 32 for character in tag)
+            for tag in value
+        ):
+            raise ValueError("tags must be printable, nonblank, and at most 50 characters")
+        return value
 
     @field_validator("hashtags")
     @classmethod
@@ -757,6 +776,90 @@ class OptimizedMetadata(StrictSchema):
             raise ValueError("hashtags cannot contain blank entries")
         if any(len(hashtag) > 50 for hashtag in value):
             raise ValueError("hashtags cannot exceed 50 characters")
+        return value
+
+
+class TrendMetadataProfile(StrictSchema):
+    """Bounded public-metadata patterns supplied to the platform optimizer."""
+
+    platform: Platform = Field(
+        ...,
+        description="Platform whose public metadata was sampled for trend signals.",
+    )
+    sample_size: int = Field(
+        ...,
+        ge=0,
+        le=100,
+        description="Number of unique public video records used for the profile.",
+    )
+    observed_titles: list[str] = Field(
+        default_factory=list,
+        max_length=5,
+        description=(
+            "Short, sanitized examples of high-engagement title or caption openings."
+        ),
+    )
+    observed_captions: list[str] = Field(
+        default_factory=list,
+        max_length=5,
+        description="Short, sanitized examples of high-engagement descriptions.",
+    )
+    recurring_hashtags: list[str] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Frequently observed hashtags ranked by trend score.",
+    )
+    recurring_phrases: list[str] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Frequently observed short-form tennis phrases.",
+    )
+    recurring_tags: list[str] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Frequently observed keyword tags without a hashtag prefix.",
+    )
+    external_search_used: bool = Field(
+        default=False,
+        description="Whether a bounded external niche search supplemented the seed pool.",
+    )
+    generated_at: datetime = Field(
+        ...,
+        description="UTC timestamp when this profile was generated.",
+    )
+
+    @field_validator(
+        "observed_titles",
+        "observed_captions",
+        "recurring_hashtags",
+        "recurring_phrases",
+        "recurring_tags",
+    )
+    @classmethod
+    def trend_text_must_be_bounded(cls, value: list[str]) -> list[str]:
+        """Reject blank or control-bearing trend text before it reaches an LLM prompt."""
+
+        if any(
+            not item.strip() or any(ord(character) < 32 for character in item)
+            for item in value
+        ):
+            raise ValueError("trend metadata text must be printable and nonblank")
+        if any(len(item) > 240 for item in value):
+            raise ValueError("trend metadata examples cannot exceed 240 characters")
+        return value
+
+    @field_validator("recurring_hashtags")
+    @classmethod
+    def recurring_hashtags_must_be_normalized(cls, value: list[str]) -> list[str]:
+        """Require normalized hashtag tokens in the optimizer handoff."""
+
+        if any(
+            not item.startswith("#")
+            or len(item) < 2
+            or any(not (character.isalnum() or character in {"_", "#"}) for character in item)
+            for item in value
+        ):
+            raise ValueError("recurring hashtags must be normalized #tag tokens")
         return value
 
 
@@ -868,9 +971,12 @@ class PipelineState(StrictSchema):
     )
     target_accounts: list[str] = Field(
         ...,
-        min_length=1,
+        min_length=0,
         max_length=25,
-        description="Profile identifiers or bounded tennis search queries used by Scout.",
+        description=(
+            "Profile identifiers or bounded tennis search queries used by Scout; "
+            "empty is valid for account-less broad YouTube discovery."
+        ),
     )
     scouted_videos: list[SourceVideoAsset] = Field(
         default_factory=list,
@@ -903,6 +1009,12 @@ class PipelineState(StrictSchema):
         default_factory=dict,
         max_length=2,
         description="SEO metadata generated by the optimizer, keyed by platform.",
+    )
+    trend_profile: TrendMetadataProfile | None = Field(
+        default=None,
+        description=(
+            "Bounded public metadata trend profile used by the platform optimizer."
+        ),
     )
     tiktok_creator_options: TikTokCreatorOptions | None = Field(
         default=None,

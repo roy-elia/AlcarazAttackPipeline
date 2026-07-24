@@ -32,6 +32,7 @@ def _config(tmp_path: Path, **overrides: object) -> supervisor.SupervisorConfig:
             "--checkpoint-db",
             str(tmp_path / "checkpoint.sqlite"),
         ),
+        "feedback_worker_enabled": False,
     }
     values.update(overrides)
     return supervisor.SupervisorConfig(**values)
@@ -110,6 +111,41 @@ def test_successful_discovery_starts_exact_approval_worker(tmp_path: Path) -> No
     assert "approved-thread" in calls[1]
 
 
+def test_performance_sidecar_runs_first_and_never_blocks_pipeline(
+    tmp_path: Path,
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    results = iter((1, 0, 0))
+    alerts: list[tuple[str, str]] = []
+
+    def run(command: object, timeout: float, grace: float) -> int:
+        calls.append(tuple(command))
+        return next(results)
+
+    result = supervisor.run_supervised_cycle(
+        _config(tmp_path, performance_worker_enabled=True),
+        run=run,
+        notify=lambda kind, message: alerts.append((kind, message)),
+        thread_id="performance-thread",
+    )
+
+    assert result == 0
+    assert calls[0][:3] == (
+        sys.executable,
+        str(supervisor.PERFORMANCE_WORKER_SCRIPT),
+        "--once",
+    )
+    assert calls[1][1] == str(supervisor.SCHEDULER_SCRIPT)
+    assert calls[2][1] == str(supervisor.APPROVAL_WORKER_SCRIPT)
+    assert alerts == [
+        (
+            "error",
+            "YouTube performance collection failed; the publishing cycle "
+            "will continue without learned metrics.",
+        )
+    ]
+
+
 def test_cadence_skip_without_pending_checkpoint_is_clean(tmp_path: Path) -> None:
     results = iter((0, supervisor.EXIT_NO_PENDING_APPROVAL))
     calls: list[tuple[str, ...]] = []
@@ -155,6 +191,78 @@ def test_dry_run_never_starts_children(tmp_path: Path, capsys: object) -> None:
     output = capsys.readouterr().out
     assert '"dry_run": true' in output
     assert "dry-thread" in output
+
+
+def test_continuous_live_config_starts_feedback_worker() -> None:
+    config = supervisor.SupervisorConfig(
+        once=False,
+        dry_run=False,
+        interval_seconds=3600,
+        jitter_seconds=0,
+        pipeline_timeout_seconds=30,
+        approval_timeout_seconds=60,
+        terminate_grace_seconds=2,
+        lock_path=Path("supervisor.lock"),
+        scheduler_lock_path=Path("scheduler.lock"),
+        pipeline_args=("--accounts", "example_creator_a"),
+        feedback_worker_enabled=True,
+    )
+
+    assert supervisor.should_start_feedback_worker(config) is True
+    assert supervisor.should_start_feedback_worker(
+        supervisor.SupervisorConfig(**{**config.__dict__, "once": True})
+    ) is False
+    assert supervisor.should_start_feedback_worker(
+        supervisor.SupervisorConfig(**{**config.__dict__, "dry_run": True})
+    ) is False
+
+
+def test_feedback_worker_uses_private_log_and_shell_free_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: dict[str, object] = {}
+
+    class FakeProcess:
+        pid = 4242
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            calls["terminated"] = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            calls["wait_timeout"] = timeout
+            return 0
+
+        def kill(self) -> None:
+            pytest.fail("feedback worker needed SIGKILL")
+
+    def fake_popen(*args: object, **kwargs: object) -> FakeProcess:
+        calls["args"] = args
+        calls["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr(supervisor.subprocess, "Popen", fake_popen)
+    log_path = tmp_path / "feedback" / "worker.log"
+    worker = supervisor.start_feedback_worker(log_path)
+    try:
+        kwargs = calls["kwargs"]
+        assert isinstance(kwargs, dict)
+        assert kwargs["shell"] is False
+        assert kwargs["start_new_session"] is True
+        assert kwargs["stdin"] is supervisor.subprocess.DEVNULL
+        assert kwargs["stderr"] is supervisor.subprocess.STDOUT
+        assert Path(kwargs["cwd"]) == supervisor.PROJECT_DIR
+        assert tuple(calls["args"][0]) == (
+            sys.executable,
+            str(supervisor.FEEDBACK_WORKER_SCRIPT),
+        )
+        assert log_path.stat().st_mode & 0o777 == 0o600
+    finally:
+        worker.stop(2)
+
+    assert calls["terminated"] is True
 
 
 @pytest.mark.asyncio

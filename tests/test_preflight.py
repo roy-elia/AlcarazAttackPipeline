@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from config import Settings
-from models import PipelineState, Platform
+from models import DiscoveryMode, PipelineState, Platform
 from services.preflight import PreflightService
 from services.oauth_tokens import (
     OAuthTokenStore,
@@ -24,6 +24,97 @@ def _state() -> PipelineState:
         destination_platform=Platform.TIKTOK,
         target_accounts=["example_creator_e"],
     )
+
+
+def _live_profile_settings(tmp_path, *, accounts: set[str]) -> Settings:
+    """Build the minimum live-publisher settings needed for route-rights checks."""
+
+    return Settings(
+        mock_mode=True,
+        mock_renderer=False,
+        mock_telegram=False,
+        mock_publisher=False,
+        telegram_bot_token="test-token",
+        telegram_chat_id="1",
+        telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts=accounts,
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        _env_file=None,
+    )
+
+
+def _grant(*, account: str, source: Platform, destination: Platform) -> RightsGrant:
+    now = datetime.now(timezone.utc)
+    return RightsGrant(
+        source_account=account,
+        source_platform=source,
+        destination_platforms=frozenset({destination}),
+        licensor="Test licensor",
+        evidence_reference="test-rights-record",
+        valid_from=now - timedelta(days=1),
+        valid_until=now + timedelta(days=1),
+        territories=frozenset({"worldwide"}),
+        derivative_edits_allowed=True,
+        commercial_use_allowed=True,
+        audio_cleared=True,
+        graphics_cleared=True,
+    )
+
+
+def test_named_profile_requires_route_specific_active_rights(tmp_path) -> None:
+    settings = _live_profile_settings(tmp_path, accounts={"example_creator_h"})
+    RightsLedger(settings.rights_ledger_path).add(
+        _grant(
+            account="example_creator_h",
+            source=Platform.YOUTUBE_SHORTS,
+            destination=Platform.TIKTOK,
+        )
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        discovery_mode=DiscoveryMode.PROFILES,
+        target_accounts=["example_creator_h"],
+    )
+
+    with pytest.raises(ValueError, match="tiktok -> youtube_shorts"):
+        PreflightService(settings=settings)._validate_named_source_profiles(state)
+
+
+def test_named_profile_rights_check_passes_for_matching_route(tmp_path) -> None:
+    settings = _live_profile_settings(tmp_path, accounts={"licensed_source"})
+    RightsLedger(settings.rights_ledger_path).add(
+        _grant(
+            account="licensed_source",
+            source=Platform.YOUTUBE_SHORTS,
+            destination=Platform.TIKTOK,
+        )
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        discovery_mode=DiscoveryMode.PROFILES,
+        target_accounts=["@licensed_source"],
+    )
+
+    message = PreflightService(settings=settings)._validate_named_source_profiles(state)
+
+    assert "active rights cover 1 named source profile" in message
+
+
+def test_search_discovery_defers_profile_rights_check(tmp_path) -> None:
+    settings = _live_profile_settings(tmp_path, accounts={"configured"})
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        discovery_mode=DiscoveryMode.SEARCH,
+        target_accounts=["tennis match point"],
+    )
+
+    message = PreflightService(settings=settings)._validate_named_source_profiles(state)
+
+    assert message == "source profile rights deferred until discovered assets are known"
 
 
 @pytest.mark.asyncio
@@ -163,6 +254,63 @@ async def test_preflight_rejects_known_incomplete_youtube_scopes(tmp_path) -> No
 
     async with PreflightService(settings=settings) as preflight:
         with pytest.raises(ValueError, match="youtube.upload scope"):
+            preflight._provider_token_ready("youtube")
+
+
+@pytest.mark.asyncio
+async def test_youtube_refresh_preflight_uses_settings_credentials(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token_path = tmp_path / "oauth" / "tokens.json"
+    OAuthTokenStore(token_path).save(
+        YouTubeTokenRecord(
+            access_token="access",
+            refresh_token="refresh",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=("youtube.upload",),
+        )
+    )
+    monkeypatch.delenv("YOUTUBE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("YOUTUBE_CLIENT_SECRET", raising=False)
+    settings = Settings(
+        mock_mode=True,
+        oauth_refresh_enabled=True,
+        youtube_client_id="settings-client-id",
+        youtube_client_secret="settings-client-secret",
+        oauth_token_store_path=token_path,
+        _env_file=None,
+    )
+
+    async with PreflightService(settings=settings) as preflight:
+        assert preflight._provider_token_ready("youtube") is True
+
+
+@pytest.mark.asyncio
+async def test_performance_collection_requires_readonly_youtube_scopes(
+    tmp_path,
+) -> None:
+    token_path = tmp_path / "oauth" / "tokens.json"
+    OAuthTokenStore(token_path).save(
+        YouTubeTokenRecord(
+            access_token="access",
+            refresh_token="refresh",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=("youtube.upload",),
+        )
+    )
+    settings = Settings(
+        mock_mode=True,
+        oauth_refresh_enabled=True,
+        youtube_performance_enabled=True,
+        youtube_client_id="settings-client-id",
+        youtube_client_secret="settings-client-secret",
+        oauth_token_store_path=token_path,
+        _env_file=None,
+    )
+
+    async with PreflightService(settings=settings) as preflight:
+        with pytest.raises(ValueError, match="performance scope"):
             preflight._provider_token_ready("youtube")
 
 

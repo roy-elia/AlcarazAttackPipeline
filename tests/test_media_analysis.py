@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from pathlib import Path
 import shutil
 
+import httpx
 import pytest
 
+import services.media_analysis as media_analysis_module
 from config import Settings
 from models import Platform, SourceMediaAnalysis, SourceVideoAsset, SourceVisualAssessment
 from services.media_analysis import (
@@ -152,6 +155,83 @@ def test_exact_reviewer_watermark_feedback_overrides_cached_vision() -> None:
     assert service._rejection_reason(updated) == FOREIGN_WATERMARK_REJECTION_REASON
 
 
+@pytest.mark.asyncio
+async def test_cached_analysis_without_vision_is_recomputed_when_vision_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_vision_enabled=True,
+        source_vision_required=True,
+        source_analysis_cache_enabled=True,
+        source_min_mean_motion=0,
+        _env_file=None,
+    )
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = settings
+    service._analysis_cache = SourceMediaAnalysisCache(settings)
+    service._vision_candidate_count = 0
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_a",
+        video_url="https://youtube.com/shorts/stale-vision-cache",
+        source_id="stale-vision-cache",
+        view_count=10,
+        comment_count=1,
+        save_count=0,
+        audio_id="rally",
+        raw_transcript="A complete tennis point.",
+    )
+    stale = _analysis(active_point=True).model_copy(update={"visual_assessment": None})
+    load_calls = 0
+    vision_calls = 0
+
+    def fake_load(_source: SourceVideoAsset, _path: Path) -> SourceMediaAnalysis:
+        nonlocal load_calls
+        load_calls += 1
+        return stale
+
+    async def fake_probe(_path: Path) -> dict[str, object]:
+        return {
+            "duration_seconds": 36.0,
+            "width": 1920,
+            "height": 1080,
+            "fps": 30.0,
+            "bitrate_bps": 5_000_000,
+            "has_audio": True,
+        }
+
+    async def fake_video_signal(
+        _path: Path,
+        _duration: float,
+    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[float], None]:
+        return [(float(index), 8.0) for index in range(36)], [], [], None
+
+    async def fake_audio_signal(
+        _path: Path,
+    ) -> tuple[float, list[tuple[float, float]]]:
+        return -18.0, [(float(index), -18.0) for index in range(36)]
+
+    async def fake_vision(**_kwargs: object) -> SourceVisualAssessment:
+        nonlocal vision_calls
+        vision_calls += 1
+        return _visual_assessment()
+
+    monkeypatch.setattr(service._analysis_cache, "load", fake_load)
+    monkeypatch.setattr(service._analysis_cache, "store", lambda *_args: None)
+    monkeypatch.setattr(service, "_probe", fake_probe)
+    monkeypatch.setattr(service, "_analyze_video_signal", fake_video_signal)
+    monkeypatch.setattr(service, "_analyze_audio_signal", fake_audio_signal)
+    monkeypatch.setattr(service, "_assess_with_local_vision", fake_vision)
+
+    result = await service.analyze_file(tmp_path / "source.mp4", source)
+
+    assert load_calls == 1
+    assert vision_calls == 1
+    assert result.visual_assessment is not None
+
+
 def test_repeated_account_watermark_feedback_covers_unseen_source() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service._feedback_watermarked_source_keys = frozenset()
@@ -171,7 +251,7 @@ def test_repeated_account_watermark_feedback_covers_unseen_source() -> None:
     assert service._source_feedback_reports_watermark(source)
 
 
-def test_explicit_cleanup_account_is_not_rejected_for_known_mark() -> None:
+def test_watermark_feedback_overrides_cleanup_account_for_known_mark() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(
         mock_mode=True,
@@ -204,8 +284,8 @@ def test_explicit_cleanup_account_is_not_rejected_for_known_mark() -> None:
     updated = service._apply_source_feedback(source, marked)
 
     assert updated.visual_assessment is not None
-    assert not updated.visual_assessment.foreign_watermark_visible
-    assert service._rejection_reason(updated) is None
+    assert updated.visual_assessment.foreign_watermark_visible
+    assert service._rejection_reason(updated) == FOREIGN_WATERMARK_REJECTION_REASON
 
 
 @pytest.mark.asyncio
@@ -516,6 +596,50 @@ async def test_detailed_analysis_preserves_watermark_rejection_for_recovery(
 
 
 @pytest.mark.asyncio
+async def test_configured_inpainting_accepts_approved_watermarked_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={
+            "source_preview_enabled": False,
+            "reviewer_feedback_path": tmp_path / "reviewer_feedback.sqlite",
+            "source_rights_confirmed": True,
+            "source_watermark_cleanup_accounts": {"example_creator_b"},
+            "video_inpainting_backend": "vsr_local",
+            "vsr_license_reference": "reviewed-test-license",
+        }
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+    source = _long_source().model_copy(update={"origin_account": "example_creator_b"})
+    analysis = _window_analysis(active_point=True).model_copy(
+        update={
+            "visual_assessment": _visual_assessment(
+                foreign_watermark_visible=True,
+            )
+        }
+    )
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        return analysis
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([source])
+    await service.aclose()
+
+    assert len(result.accepted) == 1
+    accepted_assessment = result.accepted[0].media_analysis
+    assert accepted_assessment is not None
+    assert accepted_assessment.visual_assessment is not None
+    assert accepted_assessment.visual_assessment.foreign_watermark_visible is True
+    assert any("rights-gated watermark repair" in log for log in result.logs)
+    assert downloader.full_approvals == 1
+    assert downloader.full_discards == 0
+
+
+@pytest.mark.asyncio
 async def test_preview_watermark_profile_is_built_before_preview_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -794,6 +918,65 @@ def test_uncached_vision_candidate_limit_is_enforced() -> None:
         service._reserve_vision_candidate()
 
 
+@pytest.mark.asyncio
+async def test_ollama_request_has_an_explicit_async_timeout() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_timeout_seconds=0.01,
+        _env_file=None,
+    )
+
+    class HangingClient:
+        async def post(self, *_args: object, **_kwargs: object) -> httpx.Response:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    service._client = HangingClient()
+
+    with pytest.raises(httpx.ReadTimeout, match="local Ollama vision timed out"):
+        await service._request_ollama_chat({})
+
+
+@pytest.mark.asyncio
+async def test_ollama_request_retries_schema_server_error_with_json_mode() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_timeout_seconds=0.1,
+        _env_file=None,
+    )
+
+    class SchemaRejectingClient:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, object]] = []
+
+        async def post(self, *_args: object, **kwargs: object) -> httpx.Response:
+            request_payload = kwargs["json"]
+            assert isinstance(request_payload, dict)
+            self.payloads.append(request_payload)
+            request = httpx.Request("POST", "http://ollama/api/chat")
+            if len(self.payloads) == 1:
+                return httpx.Response(500, request=request)
+            return httpx.Response(
+                200,
+                json={"message": {"content": "{}"}},
+                request=request,
+            )
+
+    client = SchemaRejectingClient()
+    service._client = client
+
+    response = await service._request_ollama_chat(
+        {"model": "qwen2.5vl:3b", "format": {"type": "object"}}
+    )
+
+    assert response.status_code == 200
+    assert len(client.payloads) == 2
+    assert isinstance(client.payloads[0]["format"], dict)
+    assert client.payloads[1]["format"] == "json"
+
+
 def test_source_pool_vision_reservation_preserves_global_capacity() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(
@@ -916,6 +1099,7 @@ async def test_multi_window_assessment_uses_two_contact_sheet_images(
         mock_mode=True,
         source_segment_mining_enabled=True,
         source_vision_enabled=True,
+        source_segment_visual_candidate_count=2,
         source_vision_frame_count=8,
         source_cache_dir=tmp_path,
         _env_file=None,
@@ -1015,6 +1199,7 @@ async def test_multi_window_action_denial_gets_one_focused_sheet_reassessment(
         mock_mode=True,
         source_segment_mining_enabled=True,
         source_vision_enabled=True,
+        source_segment_visual_candidate_count=2,
         source_vision_frame_count=8,
         source_cache_dir=tmp_path,
         _env_file=None,
@@ -1360,6 +1545,110 @@ async def test_analyze_file_uses_safe_alternate_mined_window(
     assert analysis.recommended_end_time == 156
     assert analysis.visual_assessment is not None
     assert analysis.visual_assessment.vertical_fit_score == 8
+
+
+@pytest.mark.asyncio
+async def test_analyze_file_limits_vision_to_top_mined_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        source_segment_max_duration_seconds=240,
+        source_segment_visual_candidate_count=1,
+        source_vision_enabled=True,
+        source_vision_required=True,
+        source_vision_frame_count=4,
+        source_analysis_cache_enabled=False,
+        source_min_mean_motion=0,
+        source_min_short_edge_pixels=240,
+        source_min_long_edge_pixels=320,
+        _env_file=None,
+    )
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = settings
+    service._vision_candidate_count = 0
+    service._analysis_cache = SourceMediaAnalysisCache(settings)
+    source = SourceVideoAsset(
+        platform="youtube_shorts",
+        origin_account="example_creator_a",
+        video_url="https://youtube.com/watch?v=singlewindow",
+        source_id="singlewindow",
+        duration_seconds=180,
+        view_count=500_000,
+        comment_count=1_000,
+        save_count=0,
+        audio_id="singlewindow",
+        raw_transcript="A complete tennis point.",
+    )
+    windows = [
+        HighlightWindow(30, 66, 90, 10, 20, -20, -10, 0),
+        HighlightWindow(120, 156, 80, 8, 18, -22, -11, 0),
+    ]
+    vision_calls: list[tuple[float, float]] = []
+
+    async def fake_probe(_path: object) -> dict[str, object]:
+        return {
+            "duration_seconds": 180.0,
+            "width": 1280,
+            "height": 720,
+            "fps": 30.0,
+            "bitrate_bps": 4_000_000,
+            "has_audio": True,
+        }
+
+    async def fake_video_signal(
+        _path: object,
+        _duration: float,
+    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[float], None]:
+        return [(float(second), 10.0) for second in range(180)], [], [], None
+
+    async def fake_audio_signal(
+        _path: object,
+    ) -> tuple[float, list[tuple[float, float]]]:
+        return -25.0, [(float(second), -25.0) for second in range(180)]
+
+    def fake_select_windows(**_kwargs: object) -> list[HighlightWindow]:
+        return windows
+
+    def fake_window_gate(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    async def fake_assess(
+        *,
+        path: object,
+        source: SourceVideoAsset,
+        start_time: float,
+        end_time: float,
+        payoff_time: float | None,
+    ) -> SourceVisualAssessment:
+        del path, source, payoff_time
+        vision_calls.append((start_time, end_time))
+        return _visual_assessment()
+
+    async def fake_match_context(
+        _path: object,
+        *,
+        start_time: float,
+        end_time: float,
+    ) -> tuple[list[str], str | None]:
+        del start_time, end_time
+        return [], None
+
+    monkeypatch.setattr(service, "_probe", fake_probe)
+    monkeypatch.setattr(service, "_analyze_video_signal", fake_video_signal)
+    monkeypatch.setattr(service, "_analyze_audio_signal", fake_audio_signal)
+    monkeypatch.setattr(service, "_select_highlight_windows", fake_select_windows)
+    monkeypatch.setattr(service, "_window_passes_deterministic_gates", fake_window_gate)
+    monkeypatch.setattr(service, "_assess_with_local_vision", fake_assess)
+    monkeypatch.setattr(service, "_extract_visible_match_context", fake_match_context)
+
+    analysis = await service.analyze_file(tmp_path / "source.mp4", source)
+
+    assert vision_calls == [(30, 66)]
+    assert analysis.recommended_start_time == 30
+    assert analysis.recommended_end_time == 66
 
 
 def test_sparse_frame_exchange_signal_is_not_the_sole_rejection_reason() -> None:
@@ -1858,6 +2147,114 @@ def test_watermark_confirmation_rejects_contradictory_decision() -> None:
         )
 
 
+@pytest.mark.asyncio
+async def test_watermark_scan_reuses_compact_contact_sheet(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_vision_enabled=True,
+        source_vision_required=True,
+        source_cache_dir=tmp_path,
+        _env_file=None,
+    )
+    source = SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="example_creator_c",
+        video_url="https://www.tiktok.com/@example_creator_c/video/contact-sheet",
+        source_id="contact-sheet",
+        view_count=100_000,
+        comment_count=1,
+        save_count=1,
+        audio_id="tennis",
+        raw_transcript="Djokovic complete tennis point",
+    )
+    frame_dir: Path | None = None
+    watermark_images: list[list[str]] = []
+
+    async def fake_extract(
+        _path: Path,
+        output_dir: Path,
+        _start_time: float,
+        _end_time: float,
+        *,
+        frame_count: int | None = None,
+    ) -> list[Path]:
+        nonlocal frame_dir
+        frame_dir = output_dir
+        paths = []
+        for index in range(frame_count or 4):
+            path = output_dir / f"frame-{index}.jpg"
+            path.write_bytes(b"jpeg")
+            paths.append(path)
+        return paths
+
+    async def fake_contact_sheets(
+        _frame_paths: list[Path],
+        *,
+        output_dir: Path,
+        prefix: str,
+    ) -> list[str]:
+        assert output_dir == frame_dir
+        assert prefix == "assessment"
+        return ["compact-contact-sheet"]
+
+    async def fake_visual_assessment(
+        *,
+        prompt: str,
+        images: list[str],
+        schema: dict[str, object],
+    ) -> SourceVisualAssessment:
+        assert images == ["compact-contact-sheet"]
+        return _visual_assessment()
+
+    async def fake_watermark_confirmation(
+        *,
+        images: list[str],
+    ) -> WatermarkConfirmation:
+        watermark_images.append(images)
+        return WatermarkConfirmation(
+            foreign_social_watermark_visible=False,
+            normal_broadcast_branding_only=True,
+        )
+
+    async def fake_ocr_frames(*_args: object) -> list[Path]:
+        return []
+
+    async def fake_ocr_text(_frames: list[Path]) -> str:
+        return ""
+
+    monkeypatch.setattr(
+        media_analysis_module,
+        "feedback_requires_watermark_scan",
+        lambda _settings: True,
+    )
+    monkeypatch.setattr(service, "_extract_vision_frames", fake_extract)
+    monkeypatch.setattr(service, "_encode_contact_sheets", fake_contact_sheets)
+    monkeypatch.setattr(service, "_request_visual_assessment", fake_visual_assessment)
+    monkeypatch.setattr(
+        service,
+        "_request_watermark_confirmation",
+        fake_watermark_confirmation,
+    )
+    monkeypatch.setattr(service, "_extract_watermark_ocr_frames", fake_ocr_frames)
+    monkeypatch.setattr(service, "_native_ocr_text", fake_ocr_text)
+
+    assessment = await service._assess_with_local_vision(
+        path=tmp_path / "source.mp4",
+        source=source,
+        start_time=0.0,
+        end_time=36.0,
+    )
+
+    assert assessment.foreign_watermark_visible is False
+    assert watermark_images == [["compact-contact-sheet"]]
+    assert frame_dir is not None
+    assert not frame_dir.exists()
+
+
 def test_foreign_watermark_confirmation_requires_evidence() -> None:
     with pytest.raises(ValueError, match="visible evidence"):
         WatermarkConfirmation(
@@ -1935,10 +2332,50 @@ async def test_focused_watermark_ocr_uses_dense_full_width_frames(
     )
 
     assert len(frames) == 18
+    assert commands[0][commands[0].index("-y") + 1] == "-ss"
+    assert commands[0][commands[0].index("-loglevel") + 1] == "error"
     assert commands[0][commands[0].index("-frames:v") + 1] == "18"
     filter_value = commands[0][commands[0].index("-vf") + 1]
     assert "fps=0.50000000" in filter_value
     assert "scale=1080:-2" in filter_value
+
+
+@pytest.mark.asyncio
+async def test_local_vision_frame_extraction_is_non_interactive(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, source_vision_frame_count=8, _env_file=None)
+    frame_dir = tmp_path / "frames"
+    frame_dir.mkdir()
+    commands: list[list[str]] = []
+
+    async def fake_run(command: list[str]) -> tuple[bytes, bytes]:
+        commands.append(command)
+        output_path = Path(command[-1])
+        if output_path.name == "frame-%02d.jpg":
+            for index in range(1, 8):
+                (frame_dir / f"frame-{index:02d}.jpg").write_bytes(b"frame")
+        else:
+            output_path.write_bytes(b"frame")
+        return b"", b""
+
+    monkeypatch.setattr(service, "_run_process", fake_run)
+
+    frames = await service._extract_vision_frames(
+        tmp_path / "source.mp4",
+        frame_dir,
+        5.0,
+        41.0,
+    )
+
+    assert len(frames) == 8
+    assert len(commands) == 2
+    assert all(command[command.index("-y") + 1] == "-ss" for command in commands)
+    assert all(command[command.index("-loglevel") + 1] == "error" for command in commands)
+    vision_filters = [command[command.index("-vf") + 1] for command in commands]
+    assert all("scale=480:-2" in filter_value for filter_value in vision_filters)
 
 
 def test_framing_confirmation_rejects_contradictory_safe_decision() -> None:

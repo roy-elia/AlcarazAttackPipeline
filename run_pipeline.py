@@ -38,16 +38,17 @@ from services.run_budget import (
     Reservation,
     RunBudget,
 )
+from services.preflight import PreflightService
 
 
 DEFAULT_CHECKPOINT_DB = Path(".langgraph_checkpoints.sqlite")
 DEFAULT_RUNS_DIR = Path("runs")
 DEFAULT_TIKTOK_SEARCH_QUERIES = [
-    "tennis point of the match",
-    "tennis hot shot",
-    "tennis match point",
-    "Alcaraz rally",
-    "Sinner rally",
+    "tennis point of the match full rally",
+    "tennis match point full point",
+    "tennis hot shot winner crowd",
+    "Alcaraz Sinner rally winner",
+    "tennis diving winner reaction",
 ]
 YOUTUBE_PROFILE_ALIASES = {
     "alcaraz aep": "example_creator_a",
@@ -65,7 +66,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--accounts",
         nargs="+",
         default=[],
-        help="Target AEP account usernames. Comma-separated values are also accepted.",
+        help=(
+            "Target source account usernames. TikTok accounts use profile discovery; "
+            "comma-separated values are also accepted."
+        ),
+    )
+    parser.add_argument(
+        "--broad-youtube-search",
+        action="store_true",
+        help=(
+            "Search YouTube Shorts without named profiles. Requires "
+            "YOUTUBE_SEARCH_PRIMARY_ENABLED=true."
+        ),
     )
     parser.add_argument(
         "--discovery-mode",
@@ -120,6 +132,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--runs-dir",
         default=str(DEFAULT_RUNS_DIR),
         help="Directory for small run metadata JSON files.",
+    )
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help=(
+            "Validate the selected route and dependencies, then exit before any "
+            "discovery, rendering, approval, or publishing work."
+        ),
     )
     return parser.parse_args(argv)
 
@@ -241,6 +261,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
     config = _thread_config(thread_id)
     settings = get_settings()
     _bootstrap_oauth_token_store()
+    if args.preflight_only:
+        return await _run_preflight_only(settings, initial_state, route=args.route)
     audit = AuditService(settings=settings, runs_dir=runs_dir)
     expired_run_count = audit.prune_expired_runs()
     cache_cleanup = CacheMaintenanceService(settings=settings).prune_expired()
@@ -331,6 +353,42 @@ async def main(argv: Sequence[str] | None = None) -> int:
     return _terminal_exit_code(bool(run_metadata["interrupted"]), result)
 
 
+async def _run_preflight_only(
+    settings: Any,
+    state: PipelineState,
+    *,
+    route: str,
+) -> int:
+    """Run dependency and route checks without starting the LangGraph graph."""
+
+    payload: dict[str, Any] = {
+        "preflight_only": True,
+        "route": route,
+        "source_platform": state.source_platform.value,
+        "destination_platform": state.destination_platform.value,
+        "discovery_mode": state.discovery_mode.value,
+        "discovery_targets": state.target_accounts,
+    }
+    try:
+        async with PreflightService(settings=settings) as preflight:
+            checks = await preflight.validate(state)
+    except Exception as exc:  # noqa: BLE001 - return a safe CLI diagnostic
+        print(
+            json.dumps(
+                {
+                    **payload,
+                    "ready": False,
+                    "error": f"{exc.__class__.__name__}: {str(exc)[:500]}",
+                },
+                indent=2,
+            )
+        )
+        return EXIT_PIPELINE_ERROR
+
+    print(json.dumps({**payload, "ready": True, "checks": checks}, indent=2))
+    return 0
+
+
 @asynccontextmanager
 async def _sqlite_checkpointer(checkpoint_db: Path) -> AsyncIterator[Any]:
     """Create a persistent async SQLite checkpointer for cross-process resume."""
@@ -403,18 +461,28 @@ def _resolve_discovery_targets(
     """Choose profile or search discovery and normalize its bounded targets."""
 
     requested_mode = getattr(args, "discovery_mode", None)
+    raw_accounts = list(getattr(args, "accounts", []) or [])
     mode = (
         DiscoveryMode(requested_mode)
         if requested_mode
         else (
-            DiscoveryMode.SEARCH
-            if source_platform == Platform.TIKTOK
-            else DiscoveryMode.PROFILES
+            DiscoveryMode.PROFILES
+            if source_platform == Platform.TIKTOK and raw_accounts
+            else (
+                DiscoveryMode.SEARCH
+                if source_platform == Platform.TIKTOK
+                else DiscoveryMode.PROFILES
+            )
         )
     )
     if mode == DiscoveryMode.SEARCH:
         if source_platform != Platform.TIKTOK:
             raise ValueError("search discovery is currently supported only for TikTok")
+        if requested_mode == DiscoveryMode.SEARCH.value and raw_accounts:
+            raise ValueError(
+                "--accounts cannot be combined with explicit TikTok search discovery; "
+                "use --queries or omit --discovery-mode"
+            )
         queries = _normalize_accounts(
             list(getattr(args, "queries", []) or DEFAULT_TIKTOK_SEARCH_QUERIES)
         )
@@ -422,7 +490,16 @@ def _resolve_discovery_targets(
             raise ValueError("TikTok search accepts at most ten 100-character queries")
         return mode, queries
 
-    accounts = _normalize_accounts(list(getattr(args, "accounts", []) or []))
+    if source_platform == Platform.YOUTUBE_SHORTS and getattr(
+        args, "broad_youtube_search", False
+    ):
+        if raw_accounts:
+            raise ValueError(
+                "--broad-youtube-search cannot be combined with --accounts"
+            )
+        return DiscoveryMode.PROFILES, []
+
+    accounts = _normalize_accounts(raw_accounts)
     if source_platform == Platform.YOUTUBE_SHORTS:
         accounts = list(
             dict.fromkeys(

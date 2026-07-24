@@ -200,6 +200,50 @@ async def test_local_result_limit_is_independent_of_apify_limit(
 
 
 @pytest.mark.asyncio
+async def test_local_youtube_trend_search_is_metadata_only_and_bounded(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScraperService(
+        settings=_settings(
+            tmp_path,
+            scraper_cache_enabled=False,
+            trend_intelligence_queries=(
+                "tennis match point",
+                "tennis hot shot",
+            ),
+            youtube_search_max_results_per_query=2,
+            youtube_search_max_total_results=3,
+        )
+    )
+    queries: list[str] = []
+
+    async def search(query: str) -> dict[str, object]:
+        queries.append(query)
+        return {
+            "items": [
+                {
+                    "id": f"trend-{len(queries)}",
+                    "title": "Tennis point of the match #tennis",
+                    "duration": 36,
+                    "view_count": 900_000,
+                    "url": f"https://www.youtube.com/shorts/trend-{len(queries)}",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(service, "_request_ytdlp_youtube_search", search)
+
+    videos = await service.search_youtube_trend_videos()
+    await service.aclose()
+
+    assert queries == ["tennis match point", "tennis hot shot"]
+    assert len(videos) == 2
+    assert all(video.platform == Platform.YOUTUBE_SHORTS for video in videos)
+    assert all("youtube.com/shorts/" in str(video.video_url) for video in videos)
+
+
+@pytest.mark.asyncio
 async def test_profiles_use_local_results_without_apify(
     tmp_path,
     monkeypatch,
@@ -789,6 +833,49 @@ async def test_local_profile_failure_never_escalates_to_paid_apify(
             Platform.YOUTUBE_SHORTS,
         )
     await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_profile_extractor_failure_keeps_bounded_redacted_error(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScraperService(
+        settings=_settings(
+            tmp_path,
+            scraper_cache_enabled=False,
+        )
+    )
+
+    class FailedProcess:
+        returncode = 1
+
+    async def fake_spawn(*_args: object, **_kwargs: object) -> FailedProcess:
+        return FailedProcess()
+
+    async def fake_communicate(
+        _process: FailedProcess,
+        **_kwargs: object,
+    ) -> tuple[bytes, bytes]:
+        return (
+            b"",
+            (b"x" * 400)
+            + b" https://www.youtube.com/watch?v=private-id "
+            + b"extractor rejected the request",
+        )
+
+    monkeypatch.setattr("services.scraper.spawn_process", fake_spawn)
+    monkeypatch.setattr("services.scraper.communicate_with_cleanup", fake_communicate)
+
+    with pytest.raises(RuntimeError) as error:
+        await service._request_ytdlp_youtube_videos("example_creator_a")
+    await service.aclose()
+
+    message = str(error.value)
+    assert message.startswith("local YouTube discovery failed: ")
+    assert "https://www.youtube.com" not in message
+    assert "[redacted-url]" in message
+    assert len(message.rsplit(": ", 1)[-1]) <= 500
 
 
 @pytest.mark.asyncio

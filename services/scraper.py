@@ -39,6 +39,7 @@ YOUTUBE_DISCOVERY_OUTPUT_TEMPLATE = (
     "upload_date,width,height,uploader_id,uploader,channel,channel_id})j"
 )
 MAX_YOUTUBE_DISCOVERY_OUTPUT_BYTES = 512 * 1024
+MAX_YOUTUBE_PROCESS_ERROR_CHARS = 500
 YOUTUBE_REPLACEMENT_CACHE_VERSION = "yt-dlp-clean-replacement-v4-official-query"
 TENNIS_PLAYER_TERMS = frozenset(
     {
@@ -531,6 +532,86 @@ class ScraperService:
                 self._cache.store(**cache_args, videos=videos)
             return videos
 
+    async def search_youtube_trend_videos(self) -> list[SourceVideoAsset]:
+        """Search bounded public YouTube metadata for trend research only.
+
+        This path never downloads media and never calls Apify. It has its own
+        cache identity so enabling trend research cannot consume the source
+        discovery cache or alter source-quality fallback behavior.
+        """
+
+        if self.settings.youtube_discovery_provider != "yt_dlp":
+            raise ValueError("YouTube trend search requires yt-dlp discovery")
+        if self.settings.use_mock_scraper:
+            await asyncio.sleep(1)
+            return [
+                self._mock_source(
+                    account="youtube_trend_search",
+                    platform=Platform.YOUTUBE_SHORTS,
+                )
+            ]
+
+        queries = tuple(
+            self._normalize_youtube_search_query(query)
+            for query in self.settings.trend_intelligence_queries
+        )
+        cache_identity = "trend-search:" + "|".join(queries)
+        cache_args = {
+            "account": cache_identity,
+            "platform": Platform.YOUTUBE_SHORTS,
+            "actor_id": (
+                f"{YOUTUBE_DISCOVERY_CACHE_VERSION}:trend:"
+                f"{self.settings.youtube_search_max_results_per_query}:"
+                f"{self.settings.youtube_search_max_total_results}"
+            ),
+        }
+        async with self._cache.lock(**cache_args):
+            cached = self._cache.load(**cache_args)
+            if cached is not None:
+                return cached
+
+            semaphore = asyncio.Semaphore(
+                self.settings.youtube_local_discovery_concurrency
+            )
+
+            async def search_one(query: str) -> dict[str, Any]:
+                async with semaphore:
+                    return await self._request_ytdlp_youtube_search(query)
+
+            results = await asyncio.gather(
+                *(search_one(query) for query in queries),
+                return_exceptions=True,
+            )
+            payloads = [
+                payload for payload in results if isinstance(payload, dict)
+            ]
+            if not payloads:
+                raise RuntimeError("every local YouTube trend query failed")
+
+            videos: list[SourceVideoAsset] = []
+            seen_source_ids: set[str] = set()
+            for payload in payloads:
+                parsed = self._parse_recent_videos_payload(
+                    payload=payload,
+                    account="youtube_trend_search",
+                    platform=Platform.YOUTUBE_SHORTS,
+                    limit=self.settings.youtube_search_max_results_per_query,
+                )
+                for video in parsed:
+                    source_key = (video.source_id or str(video.video_url)).casefold()
+                    if source_key in seen_source_ids:
+                        continue
+                    seen_source_ids.add(source_key)
+                    videos.append(video)
+                    if len(videos) >= self.settings.youtube_search_max_total_results:
+                        break
+                if len(videos) >= self.settings.youtube_search_max_total_results:
+                    break
+
+            if videos:
+                self._cache.store(**cache_args, videos=videos)
+            return videos
+
     async def search_clean_youtube_replacements(
         self,
         source: SourceVideoAsset,
@@ -663,13 +744,16 @@ class ScraperService:
 
         command = self._ytdlp_youtube_discovery_command(account)
         process = await spawn_process(command, runtime="python")
-        stdout, _stderr = await communicate_with_cleanup(
+        stdout, stderr = await communicate_with_cleanup(
             process,
             timeout_seconds=self.settings.youtube_local_discovery_timeout_seconds,
             timeout_message="local YouTube discovery timed out",
         )
         if process.returncode != 0:
-            raise RuntimeError("local YouTube discovery failed")
+            raise RuntimeError(
+                "local YouTube discovery failed: "
+                f"{self._safe_process_error(stderr or stdout)}"
+            )
         if len(stdout) > MAX_YOUTUBE_DISCOVERY_OUTPUT_BYTES:
             raise ValueError("local YouTube discovery output exceeded its safety limit")
         return {
@@ -687,13 +771,16 @@ class ScraperService:
 
         command = self._ytdlp_youtube_search_command(query)
         process = await spawn_process(command, runtime="python")
-        stdout, _stderr = await communicate_with_cleanup(
+        stdout, stderr = await communicate_with_cleanup(
             process,
             timeout_seconds=self.settings.youtube_local_discovery_timeout_seconds,
             timeout_message="local YouTube fallback search timed out",
         )
         if process.returncode != 0:
-            raise RuntimeError("local YouTube fallback search failed")
+            raise RuntimeError(
+                "local YouTube fallback search failed: "
+                f"{self._safe_process_error(stderr or stdout)}"
+            )
         if len(stdout) > MAX_YOUTUBE_DISCOVERY_OUTPUT_BYTES:
             raise ValueError("local YouTube search output exceeded its safety limit")
         return {
@@ -774,6 +861,14 @@ class ScraperService:
             "--",
             f"ytsearch{result_limit}:{normalized_query}",
         ]
+
+    @staticmethod
+    def _safe_process_error(output: bytes) -> str:
+        """Return a bounded extractor error without persisting source URLs."""
+
+        text = output.decode("utf-8", errors="replace").strip()
+        text = re.sub(r"https?://\S+", "[redacted-url]", text)
+        return text[-MAX_YOUTUBE_PROCESS_ERROR_CHARS:] or "unknown extractor error"
 
     @staticmethod
     def _parse_ytdlp_youtube_output(

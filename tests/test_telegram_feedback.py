@@ -123,7 +123,7 @@ async def test_feedback_reply_then_reject_returns_typed_review(
 
 
 @pytest.mark.asyncio
-async def test_reject_without_feedback_prompts_and_does_not_finish(
+async def test_reject_without_feedback_finishes_immediately(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -131,8 +131,6 @@ async def test_reject_without_feedback_prompts_and_does_not_finish(
         tmp_path,
         monkeypatch,
         [
-            _callback("reject"),
-            _reply("There is no rally and nothing interesting happens."),
             _callback("reject"),
         ],
     )
@@ -145,8 +143,9 @@ async def test_reject_without_feedback_prompts_and_does_not_finish(
         await service.aclose()
 
     assert outcome.approved is False
-    assert FeedbackCategory.NO_TENNIS_ACTION in outcome.categories
-    assert answers == ["Add feedback before rejecting", "Rejected"]
+    assert outcome.feedback_text is None
+    assert outcome.categories == []
+    assert answers == ["Rejected"]
 
 
 @pytest.mark.asyncio

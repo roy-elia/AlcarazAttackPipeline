@@ -21,7 +21,11 @@ from models import (
     TikTokPostConsent,
     YouTubeChannelIdentity,
 )
-from services.publisher import TikTokPublisher, YouTubeShortsPublisher
+from services.publisher import (
+    TikTokPublisher,
+    YouTubeShortsPublisher,
+    enforce_visibility_policy,
+)
 
 
 def _live_settings(tmp_path, **overrides) -> Settings:
@@ -69,6 +73,25 @@ def _consent(**overrides: object) -> TikTokPostConsent:
     }
     values.update(overrides)
     return TikTokPostConsent(**values)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_tiktok_creator_options_ignore_unowned_provider_fields(tmp_path) -> None:
+    settings = _live_settings(tmp_path, tiktok_access_token="tok")
+    response_data = _creator_options().model_dump(mode="json")
+    response_data["creator_avatar_url"] = "https://example.com/avatar.png"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "creator_info/query" in request.url.path
+        return httpx.Response(200, json={"data": response_data})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    publisher = TikTokPublisher(settings=settings, client=client)
+
+    options = await publisher.fetch_creator_options()
+    await publisher.aclose()
+
+    assert options == _creator_options()
 
 
 @pytest.mark.asyncio
@@ -368,6 +391,32 @@ async def test_youtube_first_post_public_refused_even_with_opt_in(tmp_path) -> N
     await publisher.aclose()
 
     assert requests == []
+
+
+def test_established_youtube_destination_can_explicitly_skip_private_canary(
+    tmp_path,
+) -> None:
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_privacy_status="public",
+        allow_public_posts=True,
+        publisher_require_private_first_post=False,
+    )
+
+    enforce_visibility_policy(
+        settings,
+        Platform.YOUTUBE_SHORTS,
+        is_first_post=True,
+    )
+
+
+def test_private_first_override_requires_public_master_opt_in(tmp_path) -> None:
+    with pytest.raises(ValueError, match="ALLOW_PUBLIC_POSTS"):
+        _live_settings(
+            tmp_path,
+            publisher_require_private_first_post=False,
+        )
 
 
 @pytest.mark.asyncio

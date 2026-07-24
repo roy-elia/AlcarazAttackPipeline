@@ -126,6 +126,12 @@ def test_ytdlp_command_uses_python_module_and_no_shell(tmp_path) -> None:
 
     assert command[1:3] == ["-m", "yt_dlp"]
     assert "--no-js-runtimes" in command
+    assert "--socket-timeout" in command
+    assert command[command.index("--socket-timeout") + 1] == "30"
+    assert command[command.index("--retries") + 1] == "1"
+    assert command[command.index("--fragment-retries") + 1] == "1"
+    assert command[command.index("--extractor-retries") + 1] == "1"
+    assert command[command.index("--file-access-retries") + 1] == "1"
     runtime_index = command.index("--js-runtimes")
     assert command[runtime_index + 1].startswith("node:/")
     assert "--no-playlist" in command

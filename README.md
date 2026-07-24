@@ -103,6 +103,16 @@ npm run --prefix watermark lint
 .venv/bin/python supervisor.py --dry-run -- --accounts example_creator_a
 ```
 
+Before a live canary, validate the exact route without starting discovery,
+rendering, Telegram approval, or publication:
+
+```bash
+.venv/bin/python run_pipeline.py \
+  --accounts example_creator_a \
+  --route youtube_to_tiktok \
+  --preflight-only
+```
+
 The full local render integration is opt-in because it renders 900 frames:
 
 ```bash
@@ -129,8 +139,43 @@ and returns signed repaired frames. Any tunnel, worker, GPU, timeout, or
 output-validation failure falls back to clean source windows without publishing a
 partially repaired asset.
 
+For a zero-cloud-cost local option, install the separately reviewed MIT
+[VideoSubtitleRemover](https://github.com/SysAdminDoc/VideoSubtitleRemover) checkout
+and use its STTN/TBE path. This is opt-in and defaults to CPU mode; it does not
+require ProPainter weights or a CUDA GPU:
+
+```dotenv
+SOURCE_RIGHTS_CONFIRMED=true
+APPROVED_SOURCE_ACCOUNTS=rights_cleared_account
+SOURCE_WATERMARK_CLEANUP_ACCOUNTS=rights_cleared_account
+VIDEO_INPAINTING_BACKEND=vsr_local
+VSR_REPO_DIR=/absolute/path/to/VideoSubtitleRemover
+VSR_PYTHON_BIN=/absolute/path/to/vsr/python
+VSR_GPU_INDEX=-1
+VSR_MODE=sttn
+VSR_LICENSE_REFERENCE=reviewed-vsr-and-backend-license-record
+```
+
+The VSR adapter extracts only the configured watermark crop and temporal
+context, writes a timed manual mask, invokes `python -m backend.processor`, and
+composites the repaired crop back into the original timeline. It never enables
+itself from a missing checkout, never publishes after a timeout or malformed
+output, and falls back to the existing clean-source window plan. Verify it with:
+
+```bash
+.venv/bin/python -m pytest -q tests/test_vsr_local_inpainting.py
+```
+
 See [GO_LIVE.md](GO_LIVE.md) for the staged mock-to-live procedure and
 [.env.example](.env.example) for safe configuration defaults.
+
+For a disposable staging file, start from
+[.env.staging.example](.env.staging.example). Production must start from
+[.env.production.example](.env.production.example): `ENVIRONMENT=production`
+fails closed unless every service mock is disabled. Keep `ALLOW_PUBLIC_POSTS=false`
+and the private destination settings until a separate public-post review is
+complete. These files contain no credentials; copy one to `.env` only after
+filling its required secrets locally.
 
 ## Unattended approval flow
 
@@ -154,3 +199,129 @@ fixed categories, plus a small capped signal from approved source accounts, to
 improve source ranking, framing, overlay suppression, hooks, and metadata. Raw
 Telegram prose is never inserted into prompts, commands, API URLs, or publish
 payloads.
+
+### Niche trend intelligence
+
+After a valid render and before metadata generation, the pipeline runs a bounded
+Trend Intelligence agent. It ranks public metadata already present in the
+discovery pool and gives Agent 4 sanitized examples of title openings, caption
+patterns, recurring hashtags, and short tennis phrases. The profile is advisory:
+source facts and rights controls still determine the final metadata, and trend
+text is treated as untrusted input.
+
+To supplement the discovery pool with a cached, bounded local YouTube metadata
+search, opt in explicitly:
+
+```dotenv
+TREND_INTELLIGENCE_ENABLED=true
+TREND_INTELLIGENCE_EXTERNAL_SEARCH_ENABLED=true
+TREND_INTELLIGENCE_MAX_SAMPLES=24
+TREND_INTELLIGENCE_QUERIES=tennis point of the match|tennis hot shot|tennis match point|Alcaraz Sinner rally
+```
+
+This requires `YOUTUBE_DISCOVERY_PROVIDER=yt_dlp`. The external switch is
+disabled by default, never downloads trend media, and does not call Apify.
+
+### Post-publication Telegram feedback
+
+The approval worker captures feedback before a decision. In continuous mode,
+`supervisor.py` owns the dedicated listener, restarts it if it exits, and writes
+its private output to `runs/telegram_feedback_worker.log`:
+
+```bash
+.venv/bin/python supervisor.py --interval 3600 --jitter 300 -- \
+  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
+```
+
+For a one-off run, or when using another process manager, run the listener
+directly:
+
+```bash
+.venv/bin/python feedback_worker.py
+```
+
+Use `supervisor.py --no-feedback-worker` only when an external process manager
+already owns that listener. The supervisor never approves or publishes content.
+
+It accepts only replies from the configured reviewer and only when they reply
+to a registered review message. Feedback is sanitized, classified, and stored
+in the private reviewer-feedback database; it cannot approve or publish a post.
+
+### Automatic startup on macOS
+
+Install the tested YouTube-to-private-TikTok supervisor as a user LaunchAgent:
+
+```bash
+.venv/bin/python manage_launch_agent.py install
+```
+
+For scheduled TikTok search to public YouTube Shorts, use a distinct label and
+search mode. No TikTok profile handle is invented or reused:
+
+```bash
+.venv/bin/python manage_launch_agent.py \
+  --label com.alcarazattack.pipeline.tiktok-to-youtube \
+  install --route tiktok_to_youtube --discovery-mode search \
+  --interval 900 --jitter 60
+```
+
+The installer runs route preflight first, writes no credentials to the plist,
+starts the supervisor at login, restarts it after crashes, and keeps launch and
+feedback logs private under `runs/`. Check or restart it with:
+
+```bash
+.venv/bin/python manage_launch_agent.py status
+.venv/bin/python manage_launch_agent.py restart
+```
+
+Scheduled automation can be restricted to a local audience-activity window.
+The window controls when discovery and review preparation may start; Telegram
+approval remains mandatory before publication:
+
+```dotenv
+SCHEDULER_POSTING_WINDOW_ENABLED=true
+SCHEDULER_TIMEZONE=Asia/Nicosia
+SCHEDULER_POSTING_WINDOW_START=17:00
+SCHEDULER_POSTING_WINDOW_END=20:00
+```
+
+Use an IANA timezone so daylight-saving changes are automatic. Outside the
+window the local scheduler exits before scraping, rendering, or reserving budget.
+Recheck YouTube Studio's Audience heatmap periodically because it reflects only
+the latest 28 days and its pattern can change.
+
+### Owned-post performance learning
+
+`performance_worker.py` collects bounded 24-hour and 72-hour metrics for Shorts
+published by this pipeline. It batches public video statistics, requests
+read-only watch-time and retention metrics for the authenticated channel, and
+stores immutable snapshots in a private SQLite ledger. After at least three
+mature observations, small source-account tie-breakers and aggregate title/edit
+guidance reach the strategist and optimizer. They cannot bypass rights,
+media-quality, or human-approval gates.
+
+Reauthorize once with the default scopes, set
+`YOUTUBE_PERFORMANCE_ENABLED=true`, and restart the LaunchAgent. The supervisor
+runs collection as a best-effort sidecar; its failure never blocks a post.
+
+### Encrypted private-state backups
+
+Runtime databases, OAuth tokens, and `.env` credentials remain outside Git.
+Create an authenticated AES-256-GCM snapshot with:
+
+```bash
+.venv/bin/python backup_private_state.py init-key
+.venv/bin/python backup_private_state.py create
+```
+
+The command snapshots live SQLite databases through SQLite's backup API and
+immediately verifies the encrypted archive. Keep a separate copy of the key and
+the encrypted archive in different trusted locations. Recovery and verification
+instructions are in [`docs/PRIVATE_BACKUPS.md`](docs/PRIVATE_BACKUPS.md).
+
+To unload the service and remove only its generated plist, preserving all run
+data and logs:
+
+```bash
+.venv/bin/python manage_launch_agent.py uninstall
+```

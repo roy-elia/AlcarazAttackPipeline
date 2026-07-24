@@ -1,4 +1,4 @@
-"""Secure loopback OAuth bootstrap for one local TikTok creator account."""
+"""Secure local OAuth bootstrap for one TikTok creator account."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class TikTokAuthorizationRequest:
 
 
 class TikTokDesktopOAuthService:
-    """Authorize through a loopback callback and populate the private token vault."""
+    """Authorize through a local callback and populate the private token vault."""
 
     def __init__(
         self,
@@ -107,8 +107,17 @@ class TikTokDesktopOAuthService:
         """Wait for one valid callback, exchange its code, and store the token."""
 
         redirect = urlsplit(self.settings.tiktok_oauth_redirect_uri)
-        if redirect.hostname != "127.0.0.1" or redirect.port is None:
-            raise OAuthTokenError("TikTok OAuth redirect is not a safe loopback URL")
+        if redirect.hostname == "127.0.0.1" and redirect.port is not None:
+            callback_port = redirect.port
+        elif (
+            redirect.scheme == "https"
+            and redirect.hostname is not None
+            and redirect.hostname.endswith(".trycloudflare.com")
+            and redirect.port in {None, 443}
+        ):
+            callback_port = self.settings.tiktok_oauth_callback_port
+        else:
+            raise OAuthTokenError("TikTok OAuth redirect is not a trusted callback URL")
         callback_future: asyncio.Future[str] = (
             asyncio.get_running_loop().create_future()
         )
@@ -129,7 +138,7 @@ class TikTokDesktopOAuthService:
             server = await asyncio.start_server(
                 handle_callback,
                 host="127.0.0.1",
-                port=redirect.port,
+                port=callback_port,
                 limit=_MAX_CALLBACK_HEADER_BYTES,
             )
         except OSError:

@@ -29,6 +29,7 @@ from services.reviewer_feedback import (
     load_feedback_category_counts,
 )
 from services.source_quality import source_quality_sort_key
+from services.youtube_performance import load_youtube_performance_account_scores
 
 
 _KNOWN_PLAYER_NAMES = (
@@ -80,12 +81,14 @@ def _best_source_video(videos: list[SourceVideoAsset]) -> SourceVideoAsset:
     settings = get_settings()
     feedback_counts = load_feedback_category_counts(settings)
     account_scores = load_feedback_account_scores(settings)
+    performance_scores = load_youtube_performance_account_scores(settings)
 
     def ranking_key(video: SourceVideoAsset) -> tuple[float, ...]:
         baseline = list(source_quality_sort_key(video, settings=settings))
         account = video.origin_account.casefold().lstrip("@")
         # The capped bonus cannot bypass analysis-presence or duration-fit gates.
         baseline[2] += float(account_scores.get(account, 0))
+        baseline[2] += float(performance_scores.get(account, 0.0))
         return (*feedback_source_priority(video, feedback_counts), *baseline)
 
     return max(

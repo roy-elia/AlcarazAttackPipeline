@@ -3,9 +3,15 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.venv-vsr/
 .env
+Youtube OAuth.json
+client_secret*.json
 .runs/
 runs/
+*.aapbackup
+*.backup-key
 watermark/.cache/
+third_party/VideoSubtitleRemover/
 .langgraph_checkpoints.sqlite*
 .alcaraz-attack-pipeline-checkpoints/.app-storage

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, time as datetime_time, timezone
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -129,6 +130,10 @@ class Settings(BaseSettings):
         le=3650,
         description="Maximum age of locally retained Telegram review feedback.",
     )
+    telegram_review_registry_path: Path = Field(
+        default=Path("runs/telegram_reviews.sqlite"),
+        description="Private SQLite mapping of Telegram review messages to renders.",
+    )
     quality_benchmark_cases_dir: Path = Field(
         default=Path("runs/quality_benchmark_cases"),
         description="Local directory of labeled gate-benchmark cases used for calibration.",
@@ -166,6 +171,30 @@ class Settings(BaseSettings):
         ge=1,
         le=2,
         description="Discovery cycles the scheduler runs per UTC day (once or twice daily).",
+    )
+    scheduler_posting_window_enabled: bool = Field(
+        default=False,
+        description=(
+            "Run scheduled discovery only during the configured audience-activity "
+            "window; local checks outside the window remain free."
+        ),
+    )
+    scheduler_timezone: str = Field(
+        default="UTC",
+        min_length=1,
+        max_length=64,
+        description=(
+            "IANA timezone used for the audience-activity window, including "
+            "daylight-saving transitions."
+        ),
+    )
+    scheduler_posting_window_start: datetime_time = Field(
+        default=datetime_time(hour=17),
+        description="Inclusive local start of the audience-activity window.",
+    )
+    scheduler_posting_window_end: datetime_time = Field(
+        default=datetime_time(hour=20),
+        description="Exclusive local end of the audience-activity window.",
     )
     max_daily_posts_per_destination: int = Field(
         default=2,
@@ -230,10 +259,13 @@ class Settings(BaseSettings):
         ),
     )
     youtube_local_max_items: int = Field(
-        default=40,
+        default=12,
         ge=1,
         le=50,
-        description="Maximum recent Shorts inspected per YouTube profile with yt-dlp.",
+        description=(
+            "Maximum recent Shorts inspected per YouTube profile with yt-dlp; "
+            "keep this above the local media-analysis candidate pool."
+        ),
     )
     youtube_local_discovery_timeout_seconds: float = Field(
         default=120.0,
@@ -252,6 +284,13 @@ class Settings(BaseSettings):
         description=(
             "Search YouTube locally with yt-dlp only after configured profile "
             "candidates fail every source-quality gate."
+        ),
+    )
+    youtube_search_primary_enabled: bool = Field(
+        default=False,
+        description=(
+            "Include bounded local YouTube search alongside named profiles so any "
+            "quality-approved channel can compete for selection."
         ),
     )
     youtube_search_queries: Annotated[tuple[str, ...], NoDecode] = Field(
@@ -427,7 +466,7 @@ class Settings(BaseSettings):
         description="Maximum seconds Apify should wait for synchronous Actor results.",
     )
     apify_max_total_charge_usd: float = Field(
-        default=0.05,
+        default=0.50,
         gt=0,
         le=5,
         description="Hard Apify charge ceiling applied independently to every Actor run.",
@@ -456,6 +495,41 @@ class Settings(BaseSettings):
     scraper_cache_dir: Path = Field(
         default=Path("runs/.cache/scraper"),
         description="Private local cache for normalized scraper results.",
+    )
+    trend_intelligence_enabled: bool = Field(
+        default=True,
+        description=(
+            "Build a bounded niche metadata profile for the platform optimizer."
+        ),
+    )
+    trend_intelligence_external_search_enabled: bool = Field(
+        default=False,
+        description=(
+            "Allow one cached, bounded local YouTube search to supplement the seed pool."
+        ),
+    )
+    trend_intelligence_max_samples: int = Field(
+        default=24,
+        ge=1,
+        le=100,
+        description="Maximum public metadata records retained for trend analysis.",
+    )
+    trend_intelligence_max_examples: int = Field(
+        default=5,
+        ge=1,
+        le=5,
+        description="Maximum title and caption examples passed to the optimizer.",
+    )
+    trend_intelligence_queries: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(
+            "tennis point of the match",
+            "tennis hot shot",
+            "tennis match point",
+            "Alcaraz Sinner rally",
+        ),
+        description=(
+            "Bounded public YouTube search queries used only when external trend search is enabled."
+        ),
     )
     min_source_view_count: int = Field(
         default=50_000,
@@ -527,7 +601,7 @@ class Settings(BaseSettings):
         description="Maximum long sources downloaded and mined per discovery pool.",
     )
     source_segment_visual_candidate_count: int = Field(
-        default=2,
+        default=1,
         ge=1,
         le=3,
         description=(
@@ -541,7 +615,7 @@ class Settings(BaseSettings):
         description="Maximum known source age accepted for current-trend discovery.",
     )
     source_download_timeout_seconds: float = Field(
-        default=300.0,
+        default=180.0,
         gt=0,
         description="Maximum wall-clock seconds for downloading one source video.",
     )
@@ -617,7 +691,7 @@ class Settings(BaseSettings):
         description="Probe top source candidates locally before strategy and rendering.",
     )
     source_analysis_candidate_limit: int = Field(
-        default=10,
+        default=4,
         ge=1,
         le=10,
         description=(
@@ -632,7 +706,7 @@ class Settings(BaseSettings):
         description="Stop local analysis after this many candidates pass every quality gate.",
     )
     source_vision_candidate_limit: int = Field(
-        default=3,
+        default=2,
         ge=1,
         le=10,
         description=(
@@ -740,18 +814,30 @@ class Settings(BaseSettings):
         description="Local Ollama vision model used for sampled-frame assessment.",
     )
     source_vision_frame_count: int = Field(
-        default=8,
+        default=4,
         ge=4,
         le=16,
-        description="Number of timestamp-spaced JPEG frames sent to local vision.",
+        description=(
+            "Number of timestamp-spaced JPEG frames sent to local vision; "
+            "four frames fit one compact contact sheet."
+        ),
+    )
+    source_vision_frame_width: int = Field(
+        default=480,
+        ge=320,
+        le=1280,
+        description=(
+            "Maximum width of each sampled frame sent to local vision; smaller "
+            "contact sheets reduce Ollama latency without changing source media."
+        ),
     )
     source_vision_timeout_seconds: float = Field(
-        default=240.0,
+        default=120.0,
         gt=0,
         description="Maximum time allowed for one local Ollama vision assessment.",
     )
     source_vision_context_tokens: int = Field(
-        default=8192,
+        default=4096,
         ge=4096,
         le=32768,
         description="Ollama context window reserved for sampled frames and structured output.",
@@ -854,12 +940,12 @@ class Settings(BaseSettings):
         ),
     )
     video_inpainting_backend: Literal[
-        "disabled", "propainter_local", "propainter_remote"
+        "disabled", "propainter_local", "propainter_remote", "vsr_local"
     ] = Field(
         default="disabled",
         description=(
             "Optional local or remote video-inpainting backend. It remains disabled unless "
-            "the operator explicitly enables it for rights-cleared source accounts."
+            "the operator explicitly enables it for rights-cleared source accounts.",
         ),
     )
     propainter_repo_dir: Path = Field(
@@ -930,6 +1016,77 @@ class Settings(BaseSettings):
         description=(
             "Non-secret reference to separate ProPainter commercial permission, when held."
         ),
+    )
+    vsr_repo_dir: Path = Field(
+        default=Path("third_party/VideoSubtitleRemover"),
+        description=(
+            "Path to a trusted checkout of the reviewed MIT VideoSubtitleRemover adapter."
+        ),
+    )
+    vsr_python_bin: str = Field(
+        default="python",
+        min_length=1,
+        description="Python interpreter belonging to the isolated VSR environment.",
+    )
+    vsr_timeout_seconds: float = Field(
+        default=1_800.0,
+        ge=30.0,
+        le=14_400.0,
+        description="Maximum wall-clock time for one bounded VSR cleanup pass.",
+    )
+    vsr_gpu_index: int = Field(
+        default=-1,
+        ge=-1,
+        le=16,
+        description="VSR GPU index; -1 forces CPU mode and avoids CUDA requirements.",
+    )
+    vsr_mode: Literal["sttn", "lama"] = Field(
+        default="sttn",
+        description=(
+            "VSR inpainting mode. STTN uses temporal background exposure and is the "
+            "default for live-action tennis."
+        ),
+    )
+    vsr_license_reference: str | None = Field(
+        default=None,
+        max_length=1_000,
+        description=(
+            "Non-secret record of the reviewed VSR, backend, and model licenses."
+        ),
+    )
+    vsr_tbe_flow_warp: bool = Field(
+        default=True,
+        description="Align neighboring frames before temporal background exposure.",
+    )
+    vsr_tbe_min_coverage: int = Field(
+        default=3,
+        ge=1,
+        le=32,
+        description="Minimum unmasked-frame coverage required for temporal filling.",
+    )
+    vsr_mask_dilate_pixels: int = Field(
+        default=8,
+        ge=0,
+        le=64,
+        description="Pixels added around the VSR mask to cover anti-aliased edges.",
+    )
+    vsr_mask_feather_pixels: int = Field(
+        default=4,
+        ge=0,
+        le=32,
+        description="Soft edge width used when compositing the VSR repair.",
+    )
+    vsr_edge_ring_pixels: int = Field(
+        default=2,
+        ge=0,
+        le=16,
+        description="Color-match ring width used around the repaired region.",
+    )
+    vsr_crop_margin_pixels: int = Field(
+        default=48,
+        ge=8,
+        le=256,
+        description="Spatial context added around each VSR removal mask.",
     )
     propainter_remote_url: HttpUrl | None = Field(
         default=None,
@@ -1099,6 +1256,11 @@ class Settings(BaseSettings):
         gt=0,
         description="Default HTTP client timeout for outbound API calls.",
     )
+    tiktok_upload_timeout_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description="Write timeout for the bounded TikTok MP4 upload request.",
+    )
     publisher_max_video_bytes: int = Field(
         default=500 * 1024 * 1024,
         ge=1_000_000,
@@ -1129,6 +1291,26 @@ class Settings(BaseSettings):
         default=None,
         description="OAuth access token for YouTube Data API v3 publishing.",
     )
+    youtube_client_id: str | None = Field(
+        default=None,
+        description="OAuth desktop client ID for YouTube authorization.",
+    )
+    youtube_client_secret: str | None = Field(
+        default=None,
+        description="OAuth desktop client secret for YouTube authorization.",
+    )
+    youtube_oauth_callback_port: int = Field(
+        default=3456,
+        ge=1024,
+        le=65535,
+        description="Local loopback port receiving the YouTube OAuth callback.",
+    )
+    youtube_oauth_callback_timeout_seconds: float = Field(
+        default=300.0,
+        ge=30.0,
+        le=900.0,
+        description="Maximum time to wait for the local YouTube OAuth callback.",
+    )
     youtube_upload_base_url: HttpUrl = Field(
         default="https://www.googleapis.com/upload/youtube/v3",
         description="Base URL for YouTube resumable video uploads.",
@@ -1136,6 +1318,33 @@ class Settings(BaseSettings):
     youtube_api_base_url: HttpUrl = Field(
         default="https://www.googleapis.com/youtube/v3",
         description="Base URL for YouTube video status queries.",
+    )
+    youtube_analytics_base_url: HttpUrl = Field(
+        default="https://youtubeanalytics.googleapis.com/v2",
+        description="Official YouTube Analytics API base URL for owned-post metrics.",
+    )
+    youtube_performance_enabled: bool = Field(
+        default=False,
+        description=(
+            "Collect bounded 24-hour and 72-hour metrics for pipeline-published "
+            "YouTube Shorts."
+        ),
+    )
+    youtube_performance_ledger_path: Path = Field(
+        default=Path("runs/youtube_performance.sqlite"),
+        description="Private SQLite store for owned-post performance snapshots.",
+    )
+    youtube_performance_poll_interval_seconds: float = Field(
+        default=3600.0,
+        ge=300.0,
+        le=86_400.0,
+        description="Minimum delay between supervised performance collection checks.",
+    )
+    youtube_performance_max_items_per_poll: int = Field(
+        default=20,
+        ge=1,
+        le=50,
+        description="Maximum due YouTube observations collected in one bounded pass.",
     )
     youtube_privacy_status: Literal["private", "unlisted", "public"] = Field(
         default="private",
@@ -1176,7 +1385,13 @@ class Settings(BaseSettings):
     )
     tiktok_oauth_redirect_uri: str = Field(
         default="http://127.0.0.1:3455/callback/",
-        description="Registered loopback redirect URI for TikTok desktop OAuth.",
+        description="Registered loopback or trusted tunnel redirect for TikTok OAuth.",
+    )
+    tiktok_oauth_callback_port: int = Field(
+        default=3455,
+        ge=1024,
+        le=65535,
+        description="Local loopback port receiving a trusted tunneled OAuth callback.",
     )
     tiktok_oauth_callback_timeout_seconds: float = Field(
         default=300.0,
@@ -1271,15 +1486,30 @@ class Settings(BaseSettings):
         description="Territory where publication rights must be valid.",
     )
     approved_source_accounts: Annotated[frozenset[str], NoDecode] = Field(
-        default_factory=frozenset,
+        default_factory=lambda: frozenset(
+            {
+                "example_creator_b",
+                "example_creator_a",
+                "example_creator_h",
+                "example_creator_i",
+                "example_creator_c",
+            }
+        ),
         description="Source accounts for which the operator has documented reuse rights.",
     )
     allow_public_posts: bool = Field(
         default=False,
         description="Master opt-in for public/non-private visibility. When false, every "
         "live post is forced to a private/unlisted (YouTube) or SELF_ONLY (TikTok) "
-        "audience; even when true the first authorized post to a platform stays "
-        "private so the first live post is never public.",
+        "audience.",
+    )
+    publisher_require_private_first_post: bool = Field(
+        default=True,
+        description=(
+            "Require the first ledger-tracked post to each platform to use a safe "
+            "private audience. Disable only after separately verifying an established "
+            "destination and explicitly enabling public posts."
+        ),
     )
 
     @property
@@ -1356,6 +1586,37 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return tuple(part.strip() for part in value.split("|") if part.strip())
         return value
+
+    @field_validator("trend_intelligence_queries", mode="before")
+    @classmethod
+    def parse_trend_intelligence_queries(cls, value: object) -> object:
+        """Accept a pipe-separated bounded trend-query list from the environment."""
+
+        if isinstance(value, str):
+            return tuple(part.strip() for part in value.split("|") if part.strip())
+        return value
+
+    @field_validator("trend_intelligence_queries")
+    @classmethod
+    def validate_trend_intelligence_queries(
+        cls,
+        value: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Reject unsafe or unbounded trend-search input."""
+
+        if not 1 <= len(value) <= 5:
+            raise ValueError(
+                "TREND_INTELLIGENCE_QUERIES must contain one to five queries"
+            )
+        pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 &'.,+\-]{2,100}$")
+        normalized = tuple(dict.fromkeys(query.strip() for query in value))
+        if len(normalized) != len(value):
+            raise ValueError("TREND_INTELLIGENCE_QUERIES must not contain duplicates")
+        if any(pattern.fullmatch(query) is None for query in normalized):
+            raise ValueError(
+                "TREND_INTELLIGENCE_QUERIES must use safe ASCII search characters"
+            )
+        return normalized
 
     @field_validator("youtube_search_queries")
     @classmethod
@@ -1448,6 +1709,27 @@ class Settings(BaseSettings):
         normalized = str(value).strip()
         return normalized or None
 
+    @field_validator("vsr_license_reference", mode="before")
+    @classmethod
+    def normalize_vsr_license_reference(cls, value: object) -> object:
+        if value is None:
+            return None
+        normalized = str(value).strip()
+        return normalized or None
+
+    @field_validator("scheduler_timezone")
+    @classmethod
+    def validate_scheduler_timezone(cls, value: str) -> str:
+        """Require a real IANA timezone so DST cannot shift the schedule."""
+
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(
+                "SCHEDULER_TIMEZONE must be a valid IANA timezone"
+            ) from None
+        return value
+
     @field_validator(
         "propainter_remote_url",
         "propainter_remote_shared_secret",
@@ -1465,32 +1747,93 @@ class Settings(BaseSettings):
     @field_validator("tiktok_oauth_redirect_uri")
     @classmethod
     def validate_tiktok_oauth_redirect_uri(cls, value: str) -> str:
-        """Constrain desktop OAuth callbacks to one explicit loopback endpoint."""
+        """Constrain OAuth callbacks to loopback or Cloudflare Quick Tunnels."""
 
         try:
             parsed = urlsplit(value)
             port = parsed.port
         except (TypeError, ValueError):
             raise ValueError("TIKTOK_OAUTH_REDIRECT_URI is invalid") from None
-        if (
-            parsed.scheme != "http"
-            or parsed.hostname != "127.0.0.1"
-            or parsed.username is not None
-            or parsed.password is not None
-            or port is None
-            or parsed.path != "/callback/"
-            or parsed.query
-            or parsed.fragment
+        common_shape_is_safe = (
+            parsed.username is None
+            and parsed.password is None
+            and parsed.path == "/callback/"
+            and not parsed.query
+            and not parsed.fragment
+        )
+        is_loopback = (
+            parsed.scheme == "http"
+            and parsed.hostname == "127.0.0.1"
+            and port is not None
+        )
+        is_cloudflare_quick_tunnel = (
+            parsed.scheme == "https"
+            and parsed.hostname is not None
+            and parsed.hostname.endswith(".trycloudflare.com")
+            and port in {None, 443}
+        )
+        if not common_shape_is_safe or not (
+            is_loopback or is_cloudflare_quick_tunnel
         ):
             raise ValueError(
-                "TIKTOK_OAUTH_REDIRECT_URI must be an exact "
-                "http://127.0.0.1:<port>/callback/ URL"
+                "TIKTOK_OAUTH_REDIRECT_URI must be an exact loopback callback "
+                "or trusted https://*.trycloudflare.com/callback/ URL"
             )
         return value
 
     @model_validator(mode="after")
     def validate_live_runtime_safety(self) -> "Settings":
         """Reject mock/live combinations that can bypass the human gate."""
+
+        if (
+            self.scheduler_posting_window_enabled
+            and self.scheduler_posting_window_start
+            == self.scheduler_posting_window_end
+        ):
+            raise ValueError(
+                "SCHEDULER_POSTING_WINDOW_START and "
+                "SCHEDULER_POSTING_WINDOW_END must differ"
+            )
+
+        if self.environment == "production":
+            if self.mock_mode:
+                raise ValueError(
+                    "ENVIRONMENT=production requires MOCK_MODE=false"
+                )
+            mocked_services = [
+                name
+                for name, mocked in (
+                    ("scraper", self.use_mock_scraper),
+                    ("strategist", self.use_mock_strategist),
+                    ("renderer", self.use_mock_renderer),
+                    ("telegram", self.use_mock_telegram),
+                    ("optimizer", self.use_mock_optimizer),
+                    ("publisher", self.use_mock_publisher),
+                )
+                if mocked
+            ]
+            if mocked_services:
+                raise ValueError(
+                    "ENVIRONMENT=production requires all service mocks to be disabled; "
+                    f"mocked services: {', '.join(mocked_services)}"
+                )
+
+        if (
+            self.trend_intelligence_external_search_enabled
+            and not self.trend_intelligence_enabled
+        ):
+            raise ValueError(
+                "TREND_INTELLIGENCE_EXTERNAL_SEARCH_ENABLED=true requires "
+                "TREND_INTELLIGENCE_ENABLED=true"
+            )
+        if (
+            self.trend_intelligence_external_search_enabled
+            and self.youtube_discovery_provider != "yt_dlp"
+        ):
+            raise ValueError(
+                "TREND_INTELLIGENCE_EXTERNAL_SEARCH_ENABLED=true requires "
+                "YOUTUBE_DISCOVERY_PROVIDER=yt_dlp"
+            )
 
         if (
             self.youtube_apify_fallback_enabled
@@ -1507,6 +1850,12 @@ class Settings(BaseSettings):
             raise ValueError(
                 "YOUTUBE_SEARCH_FALLBACK_ENABLED=true requires "
                 "YOUTUBE_DISCOVERY_PROVIDER=yt_dlp"
+            )
+
+        if self.youtube_search_primary_enabled and not self.youtube_search_fallback_enabled:
+            raise ValueError(
+                "YOUTUBE_SEARCH_PRIMARY_ENABLED=true requires "
+                "YOUTUBE_SEARCH_FALLBACK_ENABLED=true"
             )
 
         if (
@@ -1638,6 +1987,20 @@ class Settings(BaseSettings):
                     "live publishing with ProPainter requires a commercial license reference"
                 )
 
+        if self.video_inpainting_backend == "vsr_local":
+            if not self.source_rights_confirmed:
+                raise ValueError(
+                    "SOURCE_RIGHTS_CONFIRMED=true is required for video inpainting"
+                )
+            if not self.source_watermark_cleanup_accounts:
+                raise ValueError(
+                    "SOURCE_WATERMARK_CLEANUP_ACCOUNTS is required for video inpainting"
+                )
+            if not self.vsr_license_reference:
+                raise ValueError(
+                    "VSR_LICENSE_REFERENCE is required for VSR video inpainting"
+                )
+
         if self.video_inpainting_backend == "propainter_remote":
             if self.propainter_remote_url is None:
                 raise ValueError(
@@ -1741,6 +2104,7 @@ class Settings(BaseSettings):
             official_api_hosts = {
                 "youtube_upload_base_url": "www.googleapis.com",
                 "youtube_api_base_url": "www.googleapis.com",
+                "youtube_analytics_base_url": "youtubeanalytics.googleapis.com",
                 "tiktok_api_base_url": "open.tiktokapis.com",
             }
             for field_name, official_host in official_api_hosts.items():
@@ -1767,6 +2131,14 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "a non-SELF_ONLY TIKTOK_PRIVACY_LEVEL requires ALLOW_PUBLIC_POSTS=true"
                 )
+        if (
+            not self.publisher_require_private_first_post
+            and not self.allow_public_posts
+        ):
+            raise ValueError(
+                "PUBLISHER_REQUIRE_PRIVATE_FIRST_POST=false requires "
+                "ALLOW_PUBLIC_POSTS=true"
+            )
 
         if self.youtube_chunk_size_bytes % (256 * 1024) != 0:
             raise ValueError("YOUTUBE_CHUNK_SIZE_BYTES must be a multiple of 256 KiB")

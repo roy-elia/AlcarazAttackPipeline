@@ -71,6 +71,40 @@ def test_has_successful_post(tmp_path) -> None:
     assert ledger.has_successful_post(destination_platform=Platform.TIKTOK) is False
 
 
+def test_publish_context_is_available_for_performance_followup(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    claim = ledger.claim(
+        thread_id="performance",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:source-performance",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-performance",
+        content_sha256="f" * 64,
+        origin_account="@TennisCreator",
+        source_id="source-performance",
+        hook_text="A complete rally turns",
+        metadata_title="Alcaraz turns defense into attack",
+        duration_seconds=36.5,
+    )
+    assert claim["origin_account"] == "@TennisCreator"
+
+    ledger.mark_success(
+        thread_id="performance",
+        platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-performance",
+        url="https://youtube.com/shorts/VideoId1234",
+        publication_id="VideoId1234",
+    )
+    records = ledger.successful_publications(
+        destination_platform=Platform.YOUTUBE_SHORTS
+    )
+
+    assert len(records) == 1
+    assert records[0]["publication_id"] == "VideoId1234"
+    assert records[0]["origin_account"] == "@TennisCreator"
+    assert records[0]["duration_seconds"] == 36.5
+
+
 def test_successful_publish_count_since(tmp_path) -> None:
     ledger = PublishLedger(settings=_settings(tmp_path))
 
@@ -139,6 +173,33 @@ def test_concurrent_publish_claim_has_exactly_one_winner(tmp_path) -> None:
         )
 
     assert sum(record["claimed"] is True for record in records) == 1
+
+
+def test_reconciliation_retry_requires_explicit_opt_in(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    first = _claim(ledger, thread_id="one", digest="e" * 64)
+    assert first["claimed"] is True
+    ledger.mark_needs_reconciliation(
+        thread_id="one",
+        platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        error_message="WriteTimeout",
+    )
+
+    blocked = _claim(ledger, thread_id="one", digest="e" * 64)
+    assert blocked["claimed"] is False
+    reopened = ledger.claim(
+        thread_id="one",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:source-123",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        content_sha256="e" * 64,
+        allow_reconciliation_retry=True,
+    )
+
+    assert reopened["claimed"] is True
+    assert reopened["status"] == "in_progress"
 
 
 def test_publish_ledger_does_not_chmod_shared_parent(tmp_path) -> None:

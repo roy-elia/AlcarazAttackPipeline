@@ -7,7 +7,7 @@ paid calls are exercised.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from decimal import Decimal
 
 import pytest
@@ -86,6 +86,82 @@ def test_evaluate_cycle_skips_when_daily_cadence_met(tmp_path) -> None:
     assert decision.reason == "cadence_met"
     assert decision.alert is False
     assert decision.exit_code == 0
+
+
+def test_evaluate_cycle_runs_inside_local_audience_window(tmp_path) -> None:
+    config = _config(
+        tmp_path,
+        posting_window_enabled=True,
+        posting_timezone="Asia/Nicosia",
+        posting_window_start=time(17, 0),
+        posting_window_end=time(20, 0),
+    )
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda dest, since: 0,
+        now=datetime(2026, 7, 12, 15, 30, tzinfo=timezone.utc),
+    )
+
+    assert decision.should_run is True
+    assert decision.reason == "ok"
+
+
+def test_evaluate_cycle_skips_before_local_audience_window_without_cost(
+    tmp_path,
+) -> None:
+    budget = _budget(tmp_path)
+    config = _config(
+        tmp_path,
+        posting_window_enabled=True,
+        posting_timezone="Asia/Nicosia",
+        posting_window_start=time(17, 0),
+        posting_window_end=time(20, 0),
+    )
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        budget,
+        posts_today=lambda dest, since: 0,
+        now=datetime(2026, 7, 12, 11, 0, tzinfo=timezone.utc),
+    )
+
+    assert decision.should_run is False
+    assert decision.reason == "posting_window_closed"
+    assert decision.alert is False
+    assert budget.usage(datetime(2026, 7, 12).date()).allocated == BudgetAmounts()
+
+
+def test_audience_window_uses_timezone_dst_rules(tmp_path) -> None:
+    config = _config(
+        tmp_path,
+        posting_window_enabled=True,
+        posting_timezone="Asia/Nicosia",
+        posting_window_start=time(17, 0),
+        posting_window_end=time(20, 0),
+    )
+
+    winter = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda dest, since: 0,
+        now=datetime(2026, 1, 12, 16, 0, tzinfo=timezone.utc),
+    )
+
+    assert winter.should_run is True
+
+
+def test_time_window_supports_overnight_ranges() -> None:
+    assert scheduler._time_is_within_window(
+        time(23, 30), start=time(22), end=time(2)
+    )
+    assert scheduler._time_is_within_window(
+        time(1, 30), start=time(22), end=time(2)
+    )
+    assert not scheduler._time_is_within_window(
+        time(12), start=time(22), end=time(2)
+    )
 
 
 def test_evaluate_cycle_skips_when_destination_post_capped(tmp_path) -> None:

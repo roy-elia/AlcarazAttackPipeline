@@ -29,6 +29,7 @@ from services.reviewer_feedback import (
     sanitize_feedback_text,
 )
 from services.telegram import HumanApprovalService
+from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 from services.audit import AuditService
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.run_budget import BudgetAmounts, BudgetExceeded, DailyCeilings, RunBudget
@@ -125,13 +126,15 @@ async def main() -> int:
             if len(approval_sha256) != 64:
                 raise ValueError("approval interrupt payload is missing approval_sha256")
             brief_summary = str(interrupt_payload.get("brief_summary") or "")
+            publish_target = Platform(str(interrupt_payload["destination_platform"]))
 
             try:
                 async with HumanApprovalService(settings=settings) as approval_service:
-                    review = await approval_service.send_for_review(
+                    review_session = await approval_service.send_for_publish_review(
                         video_path=output_path,
                         brief_summary=brief_summary,
                         expected_sha256=content_sha256,
+                        publish_target=publish_target,
                     )
             except TimeoutError:
                 audit.record_event(
@@ -151,6 +154,8 @@ async def main() -> int:
                     )
                 )
                 return EXIT_APPROVAL_TIMEOUT
+            review_message_id = review_session.details_message_id
+            review = review_session.outcome
             requested_approval = review.approved
             review = _reject_blocking_feedback(review)
             approved = review.approved
@@ -160,6 +165,30 @@ async def main() -> int:
                 interrupt_payload=interrupt_payload,
                 review=review,
             )
+            if isinstance(review_message_id, int):
+                TelegramReviewRegistry.from_settings(settings).register(
+                    TelegramReviewLink(
+                        message_id=review_message_id,
+                        thread_id=args.thread_id,
+                        render_id=str(interrupt_payload["render_id"]),
+                        content_sha256=content_sha256,
+                        approved=approved,
+                        source_platform=Platform(str(interrupt_payload["source_platform"])),
+                        destination_platform=Platform(
+                            str(interrupt_payload["destination_platform"])
+                        ),
+                        origin_account=(
+                            str(interrupt_payload["origin_account"])
+                            if interrupt_payload.get("origin_account")
+                            else None
+                        ),
+                        source_id=(
+                            str(interrupt_payload["source_id"])
+                            if interrupt_payload.get("source_id")
+                            else None
+                        ),
+                    )
+                )
 
             audit.record_event(
                 thread_id=args.thread_id,
@@ -205,18 +234,61 @@ async def main() -> int:
                     "Review recorded. Publishing is paused because the daily "
                     "publication-attempt budget has been reached.",
                 )
+                await _edit_review_status(
+                    settings,
+                    review_message_id,
+                    "Publishing paused: daily publication limit reached.",
+                )
                 return EXIT_BUDGET_EXHAUSTED
 
-            result = await app.ainvoke(
-                Command(
-                    resume={
-                        "approved": approved,
-                        "content_sha256": content_sha256,
-                        "approval_sha256": approval_sha256,
-                    }
-                ),
-                config=config,
+            await _edit_review_status(
+                settings,
+                review_message_id,
+                "Publishing..." if approved else "Rejected ❌",
             )
+            try:
+                result = await app.ainvoke(
+                    Command(
+                        resume={
+                            "approved": approved,
+                            "content_sha256": content_sha256,
+                            "approval_sha256": approval_sha256,
+                        }
+                    ),
+                    config=config,
+                )
+            except Exception as exc:  # noqa: BLE001 - preserve phone status on failure
+                audit.record_event(
+                    thread_id=args.thread_id,
+                    event_type="approval_worker_resume_failed",
+                    stage="publishing" if approved else "rejected",
+                    payload={
+                        "approved": approved,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                await _edit_review_status(
+                    settings,
+                    review_message_id,
+                    (
+                        "Publishing status is uncertain. No automatic retry was "
+                        "started; check the publish ledger before retrying."
+                        if approved
+                        else "Rejected ❌"
+                    ),
+                )
+                print(
+                    json.dumps(
+                        {
+                            "thread_id": args.thread_id,
+                            "approved": approved,
+                            "current_stage": "failed",
+                            "error_type": type(exc).__name__,
+                        },
+                        indent=2,
+                    )
+                )
+                return EXIT_PIPELINE_ERROR
 
     current_stage = _stage_value(result.get("current_stage"))
     audit.record_event(
@@ -226,6 +298,20 @@ async def main() -> int:
         payload={"approved": approved},
         state=result,
     )
+    await _edit_review_status(
+        settings,
+        review_message_id,
+        _review_status_message(approved=approved, current_stage=current_stage),
+    )
+    if isinstance(review_message_id, int):
+        TelegramReviewRegistry.from_settings(settings).update_status(
+            review_message_id,
+            "published"
+            if current_stage == "published"
+            else "rejected"
+            if not approved
+            else "failed",
+        )
     await _send_status_update(
         settings,
         _completion_status_message(
@@ -324,6 +410,36 @@ async def _send_status_update(settings: Any, message: str) -> bool:
     except Exception:  # noqa: BLE001 - notification failure is intentionally non-fatal
         return False
     return True
+
+
+async def _edit_review_status(
+    settings: Any,
+    details_message_id: int | None,
+    message: str,
+) -> bool:
+    """Best-effort in-place status update for the exact reviewed post."""
+
+    try:
+        async with HumanApprovalService(settings=settings) as service:
+            await service.edit_review_status(details_message_id, message)
+    except Exception:  # noqa: BLE001 - notification failure cannot change state
+        return False
+    return True
+
+
+def _review_status_message(*, approved: bool, current_stage: str) -> str:
+    """Return the final compact status shown on the review message."""
+
+    if not approved:
+        return "Rejected ❌"
+    if current_stage == "published":
+        return "Successfully Published ✅"
+    if current_stage == "failed":
+        return (
+            "Publishing status is uncertain. No automatic retry was started; "
+            "check the publish ledger before retrying."
+        )
+    return f"Publishing stopped at stage: {current_stage or 'unknown'}."
 
 
 def _completion_status_message(

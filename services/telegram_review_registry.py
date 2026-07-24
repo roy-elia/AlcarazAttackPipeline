@@ -1,0 +1,199 @@
+"""Private registry linking Telegram review messages to rendered assets."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator, Literal
+
+from pydantic import Field
+
+from config import Settings, get_settings
+from models import Platform, StrictSchema
+from services.checkpoint_security import (
+    dedicated_storage_path,
+    ensure_dedicated_storage_directory,
+    migrate_legacy_sqlite,
+    secure_private_file,
+)
+
+
+ReviewStatus = Literal["pending", "published", "rejected", "failed"]
+
+
+class TelegramReviewLink(StrictSchema):
+    """Metadata needed to scope a Telegram reply to one rendered asset."""
+
+    message_id: int = Field(..., gt=0)
+    thread_id: str = Field(..., min_length=1, max_length=200)
+    render_id: str = Field(..., min_length=1, max_length=200)
+    content_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    approved: bool
+    status: ReviewStatus = "pending"
+    source_platform: Platform
+    destination_platform: Platform
+    origin_account: str | None = Field(default=None, max_length=200)
+    source_id: str | None = Field(default=None, max_length=300)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class TelegramReviewRegistry:
+    """Concurrency-safe private SQLite store for Telegram review links."""
+
+    def __init__(self, path: Path) -> None:
+        self.requested_path = path.expanduser().absolute()
+        self.path = dedicated_storage_path(self.requested_path, "telegram-reviews")
+        self._prepare_database()
+
+    @classmethod
+    def from_settings(cls, settings: Settings | None = None) -> "TelegramReviewRegistry":
+        resolved = settings or get_settings()
+        return cls(resolved.telegram_review_registry_path)
+
+    def register(self, link: TelegramReviewLink) -> None:
+        """Insert or refresh the link for a Telegram review message."""
+
+        normalized = TelegramReviewLink.model_validate(link)
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO telegram_review_links (
+                    message_id, thread_id, render_id, content_sha256, approved,
+                    status, source_platform, destination_platform, origin_account,
+                    source_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    thread_id = excluded.thread_id,
+                    render_id = excluded.render_id,
+                    content_sha256 = excluded.content_sha256,
+                    approved = excluded.approved,
+                    status = excluded.status,
+                    source_platform = excluded.source_platform,
+                    destination_platform = excluded.destination_platform,
+                    origin_account = excluded.origin_account,
+                    source_id = excluded.source_id,
+                    created_at = excluded.created_at
+                """,
+                (
+                    normalized.message_id,
+                    normalized.thread_id,
+                    normalized.render_id,
+                    normalized.content_sha256,
+                    int(normalized.approved),
+                    normalized.status,
+                    normalized.source_platform.value,
+                    normalized.destination_platform.value,
+                    normalized.origin_account,
+                    normalized.source_id,
+                    normalized.created_at.astimezone(timezone.utc).isoformat(),
+                ),
+            )
+
+    def get(self, message_id: int) -> TelegramReviewLink | None:
+        """Return the link for a Telegram message, if it is registered."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM telegram_review_links WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return TelegramReviewLink(
+            message_id=int(row["message_id"]),
+            thread_id=str(row["thread_id"]),
+            render_id=str(row["render_id"]),
+            content_sha256=str(row["content_sha256"]),
+            approved=bool(row["approved"]),
+            status=str(row["status"]),
+            source_platform=Platform(str(row["source_platform"])),
+            destination_platform=Platform(str(row["destination_platform"])),
+            origin_account=row["origin_account"],
+            source_id=row["source_id"],
+            created_at=datetime.fromisoformat(str(row["created_at"])),
+        )
+
+    def update_status(self, message_id: int, status: ReviewStatus) -> None:
+        """Update the terminal state without changing the asset identity."""
+
+        if status not in {"pending", "published", "rejected", "failed"}:
+            raise ValueError("unsupported Telegram review status")
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE telegram_review_links SET status = ? WHERE message_id = ?",
+                (status, message_id),
+            )
+
+    def cursor(self) -> int | None:
+        """Return the next Telegram update offset consumed by the feedback worker."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT value FROM telegram_review_state WHERE key = 'update_offset'"
+            ).fetchone()
+        return int(row["value"]) if row is not None else None
+
+    def advance_cursor(self, next_offset: int) -> None:
+        """Persist the next Telegram update offset atomically."""
+
+        if next_offset < 0:
+            raise ValueError("Telegram update offset cannot be negative")
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO telegram_review_state (key, value) VALUES ('update_offset', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (str(next_offset),),
+            )
+
+    def _prepare_database(self) -> None:
+        ensure_dedicated_storage_directory(self.requested_path.parent, "telegram-reviews")
+        migrate_legacy_sqlite(self.requested_path, self.path, category="telegram-reviews")
+        secure_private_file(self.path, category="telegram-reviews")
+        with self._connection() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telegram_review_links (
+                    message_id INTEGER PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    render_id TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    approved INTEGER NOT NULL CHECK (approved IN (0, 1)),
+                    status TEXT NOT NULL,
+                    source_platform TEXT NOT NULL,
+                    destination_platform TEXT NOT NULL,
+                    origin_account TEXT,
+                    source_id TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telegram_review_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        secure_private_file(self.path, category="telegram-reviews")
+        connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA busy_timeout = 30000")
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = FULL")
+            yield connection
+        finally:
+            connection.close()
+            for suffix in ("", "-wal", "-shm"):
+                secure_private_file(
+                    Path(f"{self.path}{suffix}"),
+                    category="telegram-reviews",
+                )

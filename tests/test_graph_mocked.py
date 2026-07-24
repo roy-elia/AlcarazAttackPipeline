@@ -112,6 +112,55 @@ def _youtube_fallback_settings(tmp_path) -> Settings:
 
 
 @pytest.mark.asyncio
+async def test_scout_explains_empty_named_profile_results(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    class EmptyScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "EmptyScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            assert accounts == ["missingprofile"]
+            assert platform == Platform.TIKTOK
+            return []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_analysis_enabled": False,
+            "youtube_search_fallback_enabled": False,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", EmptyScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            target_accounts=["missingprofile"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert any(
+        "No tiktok source videos were returned" in log
+        and "missingprofile" in log
+        for log in update["logs"]
+    )
+
+
+@pytest.mark.asyncio
 async def test_scout_does_not_search_when_profile_pool_passes_media_selection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -180,6 +229,81 @@ async def test_scout_does_not_search_when_profile_pool_passes_media_selection(
     assert update["current_stage"] == PipelineStage.SCOUTED.value
     assert [item["source_id"] for item in update["scouted_videos"]] == ["profile001"]
     assert events == ["profiles", "analyze:profile001"]
+
+
+@pytest.mark.asyncio
+async def test_scout_can_mix_broad_youtube_search_with_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    profile = _youtube_candidate("profile002")
+    broad_search = _youtube_candidate("search002", account="atptour")
+    events: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            events.append("profiles")
+            return [profile]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            events.append("search")
+            return [broad_search]
+
+    class AcceptingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "AcceptingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            events.append("analyze:" + ",".join(video.source_id or "" for video in videos))
+            return videos, []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={"youtube_search_primary_enabled": True}
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", AcceptingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+        )
+    )
+
+    assert {item["source_id"] for item in update["scouted_videos"]} == {
+        "profile002",
+        "search002",
+    }
+    assert events == ["profiles", "search", "analyze:profile002,search002"]
 
 
 @pytest.mark.asyncio
@@ -1280,6 +1404,7 @@ async def test_scout_does_not_search_around_reuse_rights_rejection(
 
     assert update["current_stage"] == PipelineStage.FAILED.value
     assert any("reuse-rights controls" in log for log in update["logs"])
+    assert any("unlicensed" in log for log in update["logs"])
 
 
 @pytest.mark.asyncio

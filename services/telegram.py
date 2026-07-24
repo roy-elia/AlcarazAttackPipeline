@@ -9,6 +9,7 @@ import math
 import os
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import Settings, get_settings
+from models import Platform
 from services.checkpoint_security import (
     dedicated_storage_path,
     ensure_dedicated_storage_directory,
@@ -35,6 +37,14 @@ from services.reviewer_feedback import (
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 TELEGRAM_CAPTION_LIMIT = 1024
 TELEGRAM_MESSAGE_LIMIT = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramReviewSession:
+    """A completed review and its server-side Telegram message reference."""
+
+    outcome: TelegramReviewOutcome
+    details_message_id: int | None
 
 
 class RetryableTelegramError(RuntimeError):
@@ -119,6 +129,26 @@ class HumanApprovalService:
     ) -> TelegramReviewOutcome:
         """Send a video and wait for scoped feedback plus an explicit decision."""
 
+        session = await self.send_for_publish_review(
+            video_path=video_path,
+            brief_summary=brief_summary,
+            expected_sha256=expected_sha256,
+        )
+        return session.outcome
+
+    async def send_for_publish_review(
+        self,
+        video_path: str,
+        brief_summary: str,
+        expected_sha256: str | None = None,
+        publish_target: Platform | None = None,
+    ) -> TelegramReviewSession:
+        """Send a creator-facing review and return its opaque message handle.
+
+        The callback contains only an unguessable approval id. The video path,
+        metadata, and content digest remain in the worker's checkpoint state.
+        """
+
         resolved = validate_local_video_source(video_path, self.settings)
         if expected_sha256 is not None:
             require_matching_sha256(resolved, expected_sha256)
@@ -127,7 +157,10 @@ class HumanApprovalService:
 
         if self.settings.use_mock_telegram:
             await asyncio.sleep(1)
-            return TelegramReviewOutcome(approved=True)
+            return TelegramReviewSession(
+                outcome=TelegramReviewOutcome(approved=True),
+                details_message_id=None,
+            )
 
         async with self._poller_lock():
             approval_id = uuid4().hex
@@ -136,12 +169,16 @@ class HumanApprovalService:
                 brief_summary=brief_summary,
                 approval_id=approval_id,
                 expected_sha256=expected_sha256,
+                publish_target=publish_target,
             )
             details_message_id = details_message.get("message_id")
             if not isinstance(details_message_id, int):
                 raise ValueError("Telegram approval details are missing message_id")
-            return await self._wait_for_review(
-                approval_id,
+            outcome = await self._wait_for_review(
+                approval_id, details_message_id=details_message_id
+            )
+            return TelegramReviewSession(
+                outcome=outcome,
                 details_message_id=details_message_id,
             )
 
@@ -151,6 +188,7 @@ class HumanApprovalService:
         brief_summary: str,
         approval_id: str,
         expected_sha256: str | None,
+        publish_target: Platform | None = None,
     ) -> dict[str, Any]:
         """Upload the rendered video for review with inline approval controls."""
 
@@ -164,7 +202,7 @@ class HumanApprovalService:
             )
 
         chat_id = self._require_chat_id()
-        caption = self._build_approval_caption(brief_summary)
+        caption = self._build_approval_caption(brief_summary, publish_target)
         video_metadata: dict[str, str] = {}
         try:
             media_info = await probe_media_file(resolved, self.settings)
@@ -178,12 +216,16 @@ class HumanApprovalService:
                 "height": str(media_info.height),
                 "duration": str(max(1, math.ceil(media_info.duration_seconds))),
             }
+        reply_markup = self._reply_markup(approval_id, publish_target)
         with resolved.open("rb") as handle:
             response = await self._post_telegram(
                 self._telegram_method_url("sendVideo"),
                 data={
                     "chat_id": chat_id,
                     "caption": caption,
+                    # Telegram expects reply_markup as a JSON string for
+                    # multipart sendVideo requests.
+                    "reply_markup": json.dumps(reply_markup, separators=(",", ":")),
                     "supports_streaming": "true",
                     **video_metadata,
                 },
@@ -191,28 +233,31 @@ class HumanApprovalService:
             )
         _raise_for_retryable_status(response)
         _raise_for_telegram_status(response)
-        self._telegram_result(response.json())
-
-        details_response = await self._post_telegram(
-            self._telegram_method_url("sendMessage"),
-            json={
-                "chat_id": chat_id,
-                "text": self._build_approval_text(brief_summary),
-                "reply_markup": self._reply_markup(approval_id),
-            },
-        )
-        _raise_for_retryable_status(details_response)
-        _raise_for_telegram_status(details_response)
-        return self._telegram_result(details_response.json())
+        result = self._telegram_result(response.json())
+        if not isinstance(result, dict):
+            raise ValueError("Telegram sendVideo result must be an object")
+        return result
 
     @staticmethod
-    def _reply_markup(approval_id: str) -> dict[str, Any]:
+    def _reply_markup(
+        approval_id: str,
+        publish_target: Platform | None = None,
+    ) -> dict[str, Any]:
         """Inline review keyboard keyed by the unguessable approval id."""
+
+        approve_label = "Approve"
+        if publish_target == Platform.TIKTOK:
+            approve_label = "Approve & Publish to TikTok"
+        elif publish_target == Platform.YOUTUBE_SHORTS:
+            approve_label = "Approve & Publish to YouTube"
 
         return {
             "inline_keyboard": [
                 [
-                    {"text": "Approve", "callback_data": f"approve:{approval_id}"},
+                    {
+                        "text": approve_label,
+                        "callback_data": f"approve:{approval_id}",
+                    },
                     {"text": "Reject", "callback_data": f"reject:{approval_id}"},
                 ],
                 [
@@ -306,15 +351,6 @@ class HumanApprovalService:
                     continue
 
                 approved = data.startswith("approve:")
-                if not approved and feedback_text is None:
-                    if callback_query_id:
-                        await self._answer_callback_query(
-                            callback_query_id=str(callback_query_id),
-                            text="Add feedback before rejecting",
-                        )
-                    prompt_id = await self._send_feedback_prompt(details_message_id)
-                    feedback_prompt_ids.add(prompt_id)
-                    continue
 
                 if callback_query_id:
                     await self._answer_callback_query(
@@ -323,7 +359,34 @@ class HumanApprovalService:
                     )
 
                 if isinstance(callback_message, dict):
-                    await self._clear_inline_keyboard(callback_message)
+                    chat = callback_message.get("chat") if isinstance(callback_message.get("chat"), dict) else {}
+                    chat_id = chat.get("id")
+                    message_id = callback_message.get("message_id")
+
+                    if chat_id is not None and message_id is not None:
+                        is_sandbox = os.getenv("MOCK_PUBLISHER", "false").lower() == "true"
+                        status_msg = "✅ Approved (Simulating Sandbox Post...)" if is_sandbox else "✅ Approved (Publishing Live...)"
+                        if not approved:
+                            status_msg = "❌ Rejected (Canceled)"
+
+                        current_caption = str(callback_message.get("caption") or "")
+                        clean_caption = current_caption.replace("\n\nTap Approve to publish or Reject to discard.", "")
+                        updated_caption = f"{clean_caption}\n\n*Status:* {status_msg}"
+
+                        try:
+                            await self._post_telegram(
+                                self._telegram_method_url("editMessageCaption"),
+                                json={
+                                    "chat_id": chat_id,
+                                    "message_id": message_id,
+                                    "caption": updated_caption[:TELEGRAM_CAPTION_LIMIT],
+                                    "reply_markup": {"inline_keyboard": []},
+                                },
+                            )
+                        except Exception:
+                            await self._clear_inline_keyboard(callback_message)
+                    else:
+                        await self._clear_inline_keyboard(callback_message)
 
                 return TelegramReviewOutcome(
                     approved=approved,
@@ -336,11 +399,11 @@ class HumanApprovalService:
     async def _wait_for_callback_decision(self, approval_id: str) -> bool:
         """Backward-compatible callback helper retained for service callers."""
 
-        outcome = await self._wait_for_review(
+        blueprint = await self._wait_for_review(
             approval_id,
             details_message_id=None,
         )
-        return outcome.approved
+        return blueprint.approved
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),
@@ -495,6 +558,44 @@ class HumanApprovalService:
             return
         await self._send_text(message[:TELEGRAM_MESSAGE_LIMIT])
 
+    @retry(
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=1, max=30),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def edit_review_status(
+        self,
+        details_message_id: int | None,
+        message: str,
+    ) -> None:
+        """Replace the video caption and controls with a bounded status."""
+
+        if self.settings.use_mock_telegram or details_message_id is None:
+            return
+        normalized = message.strip()
+        if not normalized or len(normalized) > TELEGRAM_CAPTION_LIMIT:
+            raise ValueError("Telegram video caption must fit the platform limit")
+        response = await self._post_telegram(
+            self._telegram_method_url("editMessageCaption"),
+            json={
+                "chat_id": self._require_chat_id(),
+                "message_id": details_message_id,
+                "caption": normalized,
+                "reply_markup": {"inline_keyboard": []},
+            },
+        )
+        _raise_for_retryable_status(response)
+        if response.status_code == 400:
+            payload = response.json()
+            description = str(payload.get("description") or "").casefold()
+            if "message is not modified" in description:
+                # A repeated status can race with a prior successful edit. The
+                # publication state remains authoritative in the checkpoint.
+                return
+        _raise_for_telegram_status(response)
+        self._telegram_result(response.json())
+
     async def _post_telegram(self, url: str, **kwargs: Any) -> httpx.Response:
         """POST to Telegram while redacting token-bearing transport errors."""
 
@@ -602,9 +703,21 @@ class HumanApprovalService:
         return merged[:MAX_FEEDBACK_TEXT_LENGTH].strip()
 
     @staticmethod
-    def _build_approval_caption(brief_summary: str) -> str:
-        del brief_summary
-        caption = "Review this rendered edit. Final post details and controls follow."
+    def _build_approval_caption(
+        brief_summary: str,
+        publish_target: Platform | None = None,
+    ) -> str:
+        is_sandbox = os.getenv("MOCK_PUBLISHER", "false").lower() == "true"
+        sandbox_tag = " [SANDBOX MOCK]" if is_sandbox else ""
+        target_info = f" for {publish_target.value.upper()}{sandbox_tag}" if publish_target else ""
+
+        prefix = f"Review this rendered edit{target_info}.\n\n"
+        suffix = "\n\nTap Approve to publish or Reject to discard."
+        summary = " ".join(brief_summary.split())
+        available = TELEGRAM_CAPTION_LIMIT - len(prefix) - len(suffix)
+        if available < 0:
+            raise ValueError("Telegram review caption exceeds the platform limit")
+        caption = f"{prefix}{summary[:available].rstrip()}{suffix}"
         if len(caption) > TELEGRAM_CAPTION_LIMIT:
             raise ValueError("Telegram review caption exceeds the platform limit")
         return caption
@@ -655,15 +768,15 @@ async def send_operational_alert(
     client = client or httpx.AsyncClient(timeout=settings.request_timeout_seconds)
     try:
         try:
-            response = await client.post(
+            box = await client.post(
                 url, json={"chat_id": settings.telegram_chat_id, "text": text}
             )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise RetryableTelegramError(
                 None, f"Telegram transport error: {exc.__class__.__name__}"
             ) from None
-        _raise_for_telegram_status(response)
-        payload = response.json()
+        _raise_for_telegram_status(box)
+        payload = box.json()
         if not payload.get("ok"):
             raise ValueError(str(payload.get("description", "Telegram alert failed")))
     finally:

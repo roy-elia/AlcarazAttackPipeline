@@ -16,10 +16,11 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from models import Platform
 from services.run_budget import (
@@ -109,6 +110,10 @@ class SchedulerConfig:
     post_destination: Platform = Platform.TIKTOK
     budget_db_path: Path = PROJECT_DIR / "runs" / "run_budget.sqlite"
     runs_dir: Path = PROJECT_DIR / "runs"
+    posting_window_enabled: bool = False
+    posting_timezone: str = "UTC"
+    posting_window_start: datetime_time = datetime_time(hour=17)
+    posting_window_end: datetime_time = datetime_time(hour=20)
 
 
 @dataclass(frozen=True)
@@ -305,7 +310,8 @@ class CycleDecision:
     """Outcome of the free local pre-gate that runs before any paid cycle."""
 
     should_run: bool
-    reason: str          # ok | cadence_met | frequency_capped | budget_exhausted
+    # ok | posting_window_closed | cadence_met | frequency_capped | budget_exhausted
+    reason: str
     alert: bool          # whether this warrants a Telegram operational alert
     message: str
     exit_code: int
@@ -319,6 +325,25 @@ def evaluate_cycle(
     now: datetime,
 ) -> CycleDecision:
     """Decide, using only free local state, whether a paid discovery cycle may run."""
+
+    if config.posting_window_enabled:
+        local_now = now.astimezone(ZoneInfo(config.posting_timezone))
+        if not _time_is_within_window(
+            local_now.time(),
+            start=config.posting_window_start,
+            end=config.posting_window_end,
+        ):
+            return CycleDecision(
+                False,
+                "posting_window_closed",
+                False,
+                "Audience-activity window is closed: "
+                f"{local_now.strftime('%H:%M')} {config.posting_timezone}; "
+                "scheduled window is "
+                f"{config.posting_window_start.strftime('%H:%M')}-"
+                f"{config.posting_window_end.strftime('%H:%M')}.",
+                0,
+            )
 
     day = now.astimezone(timezone.utc).date()
     snapshot = budget.usage(day)
@@ -371,6 +396,21 @@ def evaluate_cycle(
         )
 
     return CycleDecision(True, "ok", False, "Discovery cycle authorized.", 0)
+
+
+def _time_is_within_window(
+    value: datetime_time,
+    *,
+    start: datetime_time,
+    end: datetime_time,
+) -> bool:
+    """Return whether a local wall-clock time is inside a bounded daily window."""
+
+    if start < end:
+        return start <= value < end
+    if start > end:
+        return value >= start or value < end
+    return False
 
 
 def run_scheduled_cycle(
@@ -677,6 +717,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         post_destination=invocation.destination,
         budget_db_path=invocation.budget_db_path,
         runs_dir=invocation.runs_dir,
+        posting_window_enabled=settings.scheduler_posting_window_enabled,
+        posting_timezone=settings.scheduler_timezone,
+        posting_window_start=settings.scheduler_posting_window_start,
+        posting_window_end=settings.scheduler_posting_window_end,
     )
 
     clock = lambda: datetime.now(timezone.utc)  # noqa: E731

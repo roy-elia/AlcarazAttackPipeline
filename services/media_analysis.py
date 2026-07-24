@@ -33,6 +33,7 @@ from services.downloader import SourceDownloadService
 from services.highlight_miner import HighlightSegmentMiner, HighlightWindow, TimedSample
 from services.media_analysis_cache import SourceMediaAnalysisCache
 from services.reviewer_feedback import (
+    feedback_requires_clean_source_substitution,
     feedback_requires_watermark_scan,
     load_feedback_watermarked_accounts,
     load_feedback_watermarked_source_keys,
@@ -360,9 +361,20 @@ class SourceMediaAnalysisService:
                             video,
                             preview_analysis,
                         )
-                        preview_rejection = self._preview_rejection_reason(
-                            preview_analysis
+                        preview_rejection = self._source_rejection_reason(
+                            video,
+                            preview_analysis,
+                            preview=True,
                         )
+                        if (
+                            preview_rejection is None
+                            and preview_analysis.visual_assessment is not None
+                            and preview_analysis.visual_assessment.foreign_watermark_visible
+                        ):
+                            logs.append(
+                                f"Accepted source preview {identifier} for "
+                                "rights-gated watermark repair."
+                            )
                         if preview_rejection is not None:
                             logs.append(
                                 self._visual_evidence_log(
@@ -473,7 +485,16 @@ class SourceMediaAnalysisService:
                         "media_analysis": analysis,
                     }
                 )
-                rejection_reason = self._rejection_reason(analysis)
+                rejection_reason = self._source_rejection_reason(video, analysis)
+                if (
+                    rejection_reason is None
+                    and analysis.visual_assessment is not None
+                    and analysis.visual_assessment.foreign_watermark_visible
+                ):
+                    logs.append(
+                        f"Accepted source {identifier} for rights-gated "
+                        "watermark repair."
+                    )
                 if rejection_reason is not None:
                     logs.append(
                         self._visual_evidence_log(
@@ -565,6 +586,8 @@ class SourceMediaAnalysisService:
         """Apply exact reviewer-confirmed source defects after cache retrieval."""
 
         assessment = analysis.visual_assessment
+        if self._source_can_use_inpainting(source):
+            return analysis
         if self._source_requires_watermark_cleanup(source):
             if assessment is None or not assessment.foreign_watermark_visible:
                 return analysis
@@ -607,8 +630,44 @@ class SourceMediaAnalysisService:
         self,
         source: SourceVideoAsset,
     ) -> bool:
+        if self._source_can_use_inpainting(source):
+            return True
+        if (
+            feedback_requires_clean_source_substitution(self.settings)
+            or self._source_feedback_reports_watermark(source)
+        ):
+            return False
         account = source.origin_account.casefold().lstrip("@")
         return account in self.settings.source_watermark_cleanup_accounts
+
+    def _source_can_use_inpainting(self, source: SourceVideoAsset) -> bool:
+        """Return whether this exact source may proceed to rights-gated repair."""
+
+        account = source.origin_account.casefold().lstrip("@")
+        return bool(
+            self.settings.source_rights_confirmed
+            and account in self.settings.source_watermark_cleanup_accounts
+            and self.settings.video_inpainting_backend
+            in {"propainter_local", "propainter_remote", "vsr_local"}
+        )
+
+    def _source_rejection_reason(
+        self,
+        source: SourceVideoAsset,
+        analysis: SourceMediaAnalysis,
+        *,
+        preview: bool = False,
+    ) -> str | None:
+        """Apply source-specific watermark repair policy after generic quality gates."""
+
+        reason = (
+            self._preview_rejection_reason(analysis)
+            if preview
+            else self._rejection_reason(analysis)
+        )
+        if reason == FOREIGN_WATERMARK_REJECTION_REASON and self._source_can_use_inpainting(source):
+            return None
+        return reason
 
     @staticmethod
     def _visual_evidence_log(
@@ -707,7 +766,11 @@ class SourceMediaAnalysisService:
         if not preview_mode and preferred_window is None:
             cached = self._analysis_cache.load(source, path)
             if cached is not None:
-                return cached
+                if not (
+                    self.settings.source_vision_enabled
+                    and cached.visual_assessment is None
+                ):
+                    return cached
         probe = await self._probe(path)
         duration = probe["duration_seconds"]
         width = probe["width"]
@@ -764,7 +827,7 @@ class SourceMediaAnalysisService:
             for window in viable_windows
             if window.scene_change_count
             <= self.settings.source_max_scene_change_count
-        ]
+        ][: self.settings.source_segment_visual_candidate_count]
         selected_window = vision_windows[0] if vision_windows else viable_windows[0]
         visual_assessment = None
         if self.settings.source_vision_enabled and vision_windows:
@@ -1264,15 +1327,46 @@ class SourceMediaAnalysisService:
         finally:
             shutil.rmtree(frame_dir, ignore_errors=True)
 
+    async def _request_ollama_chat(self, payload: dict[str, Any]) -> httpx.Response:
+        """Bound every local vision request independently of HTTPX read behavior."""
+
+        timeout_seconds = self.settings.source_vision_timeout_seconds
+        url = f"{str(self.settings.ollama_base_url).rstrip('/')}/api/chat"
+
+        async def post_with_timeout(request_payload: dict[str, Any]) -> httpx.Response:
+            try:
+                return await asyncio.wait_for(
+                    self._client.post(
+                        url,
+                        json=request_payload,
+                        timeout=timeout_seconds,
+                    ),
+                    timeout=timeout_seconds,
+                )
+            except asyncio.TimeoutError as exc:
+                raise httpx.ReadTimeout("local Ollama vision timed out") from exc
+
+        response = await post_with_timeout(payload)
+        requested_format = payload.get("format")
+        if not (
+            500 <= response.status_code < 600
+            and isinstance(requested_format, dict)
+        ):
+            return response
+
+        # Some Ollama builds return 500 for a JSON schema even though they
+        # support compact JSON mode. Keep the retry bounded and validate its
+        # content through the same Pydantic models in each caller.
+        return await post_with_timeout({**payload, "format": "json"})
+
     async def _request_highlight_window_selection(
         self,
         *,
         prompt: str,
         images: list[str],
     ) -> HighlightWindowSelection:
-        response = await self._client.post(
-            f"{str(self.settings.ollama_base_url).rstrip('/')}/api/chat",
-            json={
+        response = await self._request_ollama_chat(
+            {
                 "model": self.settings.source_vision_model,
                 "messages": [
                     {"role": "user", "content": prompt, "images": images}
@@ -1288,7 +1382,6 @@ class SourceMediaAnalysisService:
                 },
                 "keep_alive": "5m",
             },
-            timeout=self.settings.source_vision_timeout_seconds,
         )
         response.raise_for_status()
         payload = response.json()
@@ -1495,7 +1588,10 @@ class SourceMediaAnalysisService:
             focused_watermark_scan = feedback_requires_watermark_scan(self.settings)
             if assessment.foreign_watermark_visible or focused_watermark_scan:
                 watermark_confirmation = await self._request_watermark_confirmation(
-                    images=raw_images,
+                    # Reuse the compact chronological sheet from the main vision
+                    # pass. The raw per-frame payload is unnecessarily expensive
+                    # for this bounded follow-up and can stall small local models.
+                    images=images,
                 )
                 ocr_text = ""
                 if focused_watermark_scan:
@@ -1591,9 +1687,8 @@ class SourceMediaAnalysisService:
     ) -> PointPayoffConfirmation:
         """Inspect only final frames to resolve a contradictory payoff flag."""
 
-        response = await self._client.post(
-            f"{str(self.settings.ollama_base_url).rstrip('/')}/api/chat",
-            json={
+        response = await self._request_ollama_chat(
+            {
                 "model": self.settings.source_vision_model,
                 "messages": [
                     {
@@ -1627,7 +1722,6 @@ class SourceMediaAnalysisService:
                 },
                 "keep_alive": "5m",
             },
-            timeout=self.settings.source_vision_timeout_seconds,
         )
         response.raise_for_status()
         payload = response.json()
@@ -1727,9 +1821,8 @@ class SourceMediaAnalysisService:
     ) -> CreatorTextConfirmation:
         """Classify visible text without treating normal event graphics as overlays."""
 
-        response = await self._client.post(
-            f"{str(self.settings.ollama_base_url).rstrip('/')}/api/chat",
-            json={
+        response = await self._request_ollama_chat(
+            {
                 "model": self.settings.source_vision_model,
                 "messages": [
                     {
@@ -1760,7 +1853,6 @@ class SourceMediaAnalysisService:
                 },
                 "keep_alive": "5m",
             },
-            timeout=self.settings.source_vision_timeout_seconds,
         )
         response.raise_for_status()
         payload = response.json()
@@ -1826,9 +1918,8 @@ class SourceMediaAnalysisService:
     ) -> FramingConfirmation:
         """Confirm a borderline score without relaxing strong framing rejections."""
 
-        response = await self._client.post(
-            f"{str(self.settings.ollama_base_url).rstrip('/')}/api/chat",
-            json={
+        response = await self._request_ollama_chat(
+            {
                 "model": self.settings.source_vision_model,
                 "messages": [
                     {
@@ -1860,7 +1951,6 @@ class SourceMediaAnalysisService:
                 },
                 "keep_alive": "5m",
             },
-            timeout=self.settings.source_vision_timeout_seconds,
         )
         response.raise_for_status()
         payload = response.json()
@@ -1879,9 +1969,8 @@ class SourceMediaAnalysisService:
     ) -> SourceVisualAssessment:
         """Request one strict local vision assessment from Ollama."""
 
-        response = await self._client.post(
-            f"{str(self.settings.ollama_base_url).rstrip('/')}/api/chat",
-            json={
+        response = await self._request_ollama_chat(
+            {
                 "model": self.settings.source_vision_model,
                 "messages": [
                     {"role": "user", "content": prompt, "images": images}
@@ -1897,7 +1986,6 @@ class SourceMediaAnalysisService:
                 },
                 "keep_alive": "5m",
             },
-            timeout=self.settings.source_vision_timeout_seconds,
         )
         response.raise_for_status()
         payload = response.json()
@@ -1914,9 +2002,8 @@ class SourceMediaAnalysisService:
     ) -> WatermarkConfirmation:
         """Ask a minimal fail-closed question about visible source branding."""
 
-        response = await self._client.post(
-            f"{str(self.settings.ollama_base_url).rstrip('/')}/api/chat",
-            json={
+        response = await self._request_ollama_chat(
+            {
                 "model": self.settings.source_vision_model,
                 "messages": [
                     {
@@ -1945,7 +2032,6 @@ class SourceMediaAnalysisService:
                 },
                 "keep_alive": "5m",
             },
-            timeout=self.settings.source_vision_timeout_seconds,
         )
         response.raise_for_status()
         payload = response.json()
@@ -2185,6 +2271,9 @@ class SourceMediaAnalysisService:
             self.settings.ffmpeg_bin,
             "-hide_banner",
             "-nostats",
+            "-loglevel",
+            "error",
+            "-y",
             "-ss",
             f"{start_time:.3f}",
             "-t",
@@ -2302,6 +2391,9 @@ class SourceMediaAnalysisService:
             self.settings.ffmpeg_bin,
             "-hide_banner",
             "-nostats",
+            "-loglevel",
+            "error",
+            "-y",
             "-ss",
             f"{start_time:.3f}",
             "-t",
@@ -2311,7 +2403,7 @@ class SourceMediaAnalysisService:
             "-vf",
             (
                 f"fps={uniform_frame_count / window_duration:.8f},"
-                "scale=640:-2:flags=lanczos"
+                f"scale={self.settings.source_vision_frame_width}:-2:flags=lanczos"
             ),
             "-frames:v",
             str(uniform_frame_count),
@@ -2328,6 +2420,9 @@ class SourceMediaAnalysisService:
             self.settings.ffmpeg_bin,
             "-hide_banner",
             "-nostats",
+            "-loglevel",
+            "error",
+            "-y",
             "-ss",
             f"{tail_time:.3f}",
             "-i",
@@ -2335,7 +2430,7 @@ class SourceMediaAnalysisService:
             "-frames:v",
             "1",
             "-vf",
-            "scale=640:-2:flags=lanczos",
+            f"scale={self.settings.source_vision_frame_width}:-2:flags=lanczos",
             "-q:v",
             "3",
             str(frame_dir / "frame-99.jpg"),

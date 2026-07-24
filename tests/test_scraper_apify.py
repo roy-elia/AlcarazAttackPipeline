@@ -36,7 +36,7 @@ async def test_apify_tiktok_fetch_builds_actor_run_and_parses_items() -> None:
             assert body["profiles"] == ["example_creator_e"]
             assert body["resultsPerPage"] == 3
             assert request.url.params["maxItems"] == "3"
-            assert request.url.params["maxTotalChargeUsd"] == "0.05"
+            assert request.url.params["maxTotalChargeUsd"] == "0.5"
             return httpx.Response(
                 201,
                 json={

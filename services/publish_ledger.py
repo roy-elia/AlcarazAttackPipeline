@@ -121,11 +121,34 @@ class PublishLedger:
         destination_platform: Platform,
         render_id: str,
         content_sha256: str,
+        allow_reconciliation_retry: bool = False,
+        origin_account: str | None = None,
+        source_id: str | None = None,
+        hook_text: str | None = None,
+        metadata_title: str | None = None,
+        duration_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Reserve one source/destination and content digest in a single transaction."""
+        """Reserve one source/destination and content digest in a single transaction.
+
+        A reconciliation retry is intentionally opt-in and only reopens the exact
+        same thread/render/content claim after an operator has confirmed that the
+        uncertain provider attempt did not publish.
+        """
 
         if len(content_sha256) != 64:
             raise ValueError("publish claim requires a SHA-256 content digest")
+        context = {
+            "origin_account": self._bounded_optional_text(
+                origin_account, "origin_account", 200
+            ),
+            "source_id": self._bounded_optional_text(source_id, "source_id", 300),
+            "hook_text": self._bounded_optional_text(hook_text, "hook_text", 120),
+            "metadata_title": self._bounded_optional_text(
+                metadata_title, "metadata_title", 100
+            ),
+        }
+        if duration_seconds is not None and not 0 < duration_seconds <= 600:
+            raise ValueError("duration_seconds must be between 0 and 600")
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -148,6 +171,42 @@ class PublishLedger:
                     ),
                 ).fetchone()
                 if existing is not None:
+                    same_attempt = (
+                        existing["thread_id"] == thread_id
+                        and existing["render_id"] == render_id
+                        and existing["content_sha256"] == content_sha256
+                    )
+                    if (
+                        allow_reconciliation_retry
+                        and same_attempt
+                        and existing["status"] == "needs_reconciliation"
+                    ):
+                        now = self._now()
+                        connection.execute(
+                            """
+                            UPDATE publish_attempts
+                            SET status = 'in_progress', url = NULL,
+                                error_message = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                "operator confirmed provider did not publish; retry reopened",
+                                now,
+                                existing["id"],
+                            ),
+                        )
+                        connection.commit()
+                        return {
+                            **dict(existing),
+                            "status": "in_progress",
+                            "url": None,
+                            "error_message": (
+                                "operator confirmed provider did not publish; "
+                                "retry reopened"
+                            ),
+                            "updated_at": now,
+                            "claimed": True,
+                        }
                     connection.commit()
                     record = self._record(existing) or {}
                     record["claimed"] = False
@@ -158,8 +217,10 @@ class PublishLedger:
                     """
                     INSERT INTO publish_attempts (
                         thread_id, source_platform, source_key, destination_platform,
-                        render_id, content_sha256, status, url, error_message, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'in_progress', NULL, NULL, ?)
+                        render_id, content_sha256, status, url, error_message, updated_at,
+                        origin_account, source_id, hook_text, metadata_title,
+                        duration_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'in_progress', NULL, NULL, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -169,6 +230,11 @@ class PublishLedger:
                         render_id,
                         content_sha256,
                         now,
+                        context["origin_account"],
+                        context["source_id"],
+                        context["hook_text"],
+                        context["metadata_title"],
+                        duration_seconds,
                     ),
                 )
                 connection.commit()
@@ -187,6 +253,8 @@ class PublishLedger:
             "url": None,
             "error_message": None,
             "updated_at": now,
+            **context,
+            "duration_seconds": duration_seconds,
             "claimed": True,
         }
 
@@ -196,9 +264,14 @@ class PublishLedger:
         platform: Platform,
         render_id: str,
         url: str,
+        *,
+        publication_id: str | None = None,
     ) -> None:
         """Mark a claimed attempt as successfully published."""
 
+        normalized_publication_id = self._bounded_optional_text(
+            publication_id, "publication_id", 300
+        )
         self._mark(
             thread_id=thread_id,
             platform=platform,
@@ -206,6 +279,7 @@ class PublishLedger:
             status="success",
             url=url,
             error_message=None,
+            publication_id=normalized_publication_id,
         )
 
     def mark_needs_reconciliation(
@@ -224,6 +298,7 @@ class PublishLedger:
             status="needs_reconciliation",
             url=None,
             error_message=error_message[:200],
+            publication_id=None,
         )
 
     def _mark(
@@ -235,19 +310,22 @@ class PublishLedger:
         status: str,
         url: str | None,
         error_message: str | None,
+        publication_id: str | None,
     ) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 """
                 UPDATE publish_attempts
-                SET status = ?, url = ?, error_message = ?, updated_at = ?
+                SET status = ?, url = ?, error_message = ?, publication_id = ?,
+                    updated_at = ?
                 WHERE thread_id = ? AND destination_platform = ? AND render_id = ?
                 """,
                 (
                     status,
                     url,
                     error_message,
+                    publication_id,
                     self._now(),
                     thread_id,
                     platform.value,
@@ -283,18 +361,67 @@ class PublishLedger:
                     ),
                     url TEXT,
                     error_message TEXT,
+                    publication_id TEXT,
+                    origin_account TEXT,
+                    source_id TEXT,
+                    hook_text TEXT,
+                    metadata_title TEXT,
+                    duration_seconds REAL,
                     updated_at TEXT NOT NULL,
                     UNIQUE (source_platform, source_key, destination_platform),
                     UNIQUE (destination_platform, content_sha256)
                 )
                 """
             )
+            self._ensure_context_columns(connection)
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS publish_attempt_thread_idx
                 ON publish_attempts (thread_id, destination_platform, render_id)
                 """
             )
+
+    def successful_publications(
+        self,
+        *,
+        destination_platform: Platform,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Return bounded successful records for owned-post follow-up services."""
+
+        if not 1 <= limit <= 5_000:
+            raise ValueError("successful publication limit must be between 1 and 5000")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM publish_attempts
+                WHERE destination_platform = ? AND status = 'success'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (destination_platform.value, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _ensure_context_columns(connection: sqlite3.Connection) -> None:
+        existing = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(publish_attempts)")
+        }
+        additions = {
+            "publication_id": "TEXT",
+            "origin_account": "TEXT",
+            "source_id": "TEXT",
+            "hook_text": "TEXT",
+            "metadata_title": "TEXT",
+            "duration_seconds": "REAL",
+        }
+        for name, column_type in additions.items():
+            if name not in existing:
+                connection.execute(
+                    f"ALTER TABLE publish_attempts ADD COLUMN {name} {column_type}"
+                )
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -326,3 +453,18 @@ class PublishLedger:
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _bounded_optional_text(
+        value: str | None,
+        label: str,
+        max_length: int,
+    ) -> str | None:
+        if value is None:
+            return None
+        normalized = " ".join(value.split())
+        if not normalized or len(normalized) > max_length:
+            raise ValueError(f"{label} must contain 1-{max_length} characters")
+        if any(ord(character) < 32 for character in normalized):
+            raise ValueError(f"{label} must not contain control characters")
+        return normalized
