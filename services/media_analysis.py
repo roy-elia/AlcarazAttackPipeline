@@ -13,7 +13,7 @@ import sys
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 from uuid import uuid4
 
 import httpx
@@ -64,6 +64,7 @@ FOCUSED_WATERMARK_OCR_MAX_WIDTH = 1080
 MATCH_CONTEXT_OCR_FRAME_COUNT = 4
 MATCH_CONTEXT_OCR_SECONDS = 6.0
 MATCH_CONTEXT_OCR_WIDTH = 1080
+MIN_SCENE_CHANGE_SEPARATION_SECONDS = 0.25
 OCR_PLAYER_NAMES = (
     "Alcaraz",
     "Sinner",
@@ -1101,10 +1102,10 @@ class SourceMediaAnalysisService:
         output = stderr.decode("utf-8", errors="replace")
         samples = self._parse_motion_samples(output)
         black_intervals = self._parse_black_intervals(output, duration=duration)
-        scene_change_times = [
+        scene_change_times = self._coalesce_scene_change_times(
             float(match.group("time"))
             for match in SCENE_TIME_PATTERN.finditer(output)
-        ]
+        )
         blur_match = BLUR_MEAN_PATTERN.search(output)
         blur_score = float(blur_match.group("value")) if blur_match else None
         return samples, black_intervals, scene_change_times, blur_score
@@ -2963,6 +2964,20 @@ class SourceMediaAnalysisService:
     @staticmethod
     def _approximate_scene_change_count(values: Sequence[float]) -> int:
         return HighlightSegmentMiner.approximate_scene_change_count(values)
+
+    @staticmethod
+    def _coalesce_scene_change_times(values: Iterable[float]) -> list[float]:
+        """Collapse adjacent FFmpeg detections that describe the same visual cut."""
+
+        coalesced: list[float] = []
+        for timestamp in sorted(value for value in values if math.isfinite(value)):
+            if (
+                not coalesced
+                or timestamp - coalesced[-1]
+                >= MIN_SCENE_CHANGE_SEPARATION_SECONDS
+            ):
+                coalesced.append(timestamp)
+        return coalesced
 
     @staticmethod
     def _motion_values_for_window(

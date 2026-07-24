@@ -1451,6 +1451,14 @@ async def test_video_signal_scan_captures_real_scene_cut_timestamp(tmp_path) -> 
     assert any(2.8 <= timestamp <= 3.2 for timestamp in scene_times)
 
 
+def test_scene_scan_coalesces_duplicate_ffmpeg_cut_events() -> None:
+    scene_times = SourceMediaAnalysisService._coalesce_scene_change_times(
+        [6.86, 8.46, 10.50, 10.54, 25.22, 29.80, 29.82]
+    )
+
+    assert scene_times == [6.86, 8.46, 10.50, 25.22, 29.80]
+
+
 @pytest.mark.asyncio
 async def test_analyze_file_uses_safe_alternate_mined_window(
     monkeypatch: pytest.MonkeyPatch,
