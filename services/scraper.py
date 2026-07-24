@@ -40,6 +40,14 @@ YOUTUBE_DISCOVERY_OUTPUT_TEMPLATE = (
 )
 MAX_YOUTUBE_DISCOVERY_OUTPUT_BYTES = 512 * 1024
 MAX_YOUTUBE_PROCESS_ERROR_CHARS = 500
+TIKTOK_HANDLE_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+TIKTOK_VIDEO_ID_PATTERN = re.compile(r"^\d{6,32}$")
+TIKTOK_DISCOVERY_CACHE_VERSION = "yt-dlp-tiktok-v1"
+TIKTOK_DISCOVERY_OUTPUT_TEMPLATE = (
+    "%(.{id,title,duration,view_count,like_count,comment_count,repost_count,"
+    "timestamp,width,height,uploader})j"
+)
+MAX_TIKTOK_DISCOVERY_OUTPUT_BYTES = 512 * 1024
 YOUTUBE_REPLACEMENT_CACHE_VERSION = "yt-dlp-clean-replacement-v4-official-query"
 TENNIS_PLAYER_TERMS = frozenset(
     {
@@ -212,6 +220,8 @@ class ScraperService:
 
         if self.settings.uses_local_youtube_discovery(platform):
             return await self._fetch_local_youtube_with_optional_fallback(account)
+        if self.settings.uses_local_tiktok_discovery(platform):
+            return await self._fetch_local_tiktok_cached(account)
 
         if self.settings.scraper_provider == "apify":
             actor_id = (
@@ -290,6 +300,8 @@ class ScraperService:
             ]
         if self.settings.uses_local_youtube_discovery(platform):
             return await self._fetch_local_youtube_profiles(normalized_accounts)
+        if self.settings.uses_local_tiktok_discovery(platform):
+            return await self._fetch_local_tiktok_profiles(normalized_accounts)
         if self.settings.scraper_provider != "apify":
             semaphore = asyncio.Semaphore(self.settings.scraper_max_concurrency)
 
@@ -415,6 +427,63 @@ class ScraperService:
                 account=normalized_account,
                 platform=Platform.YOUTUBE_SHORTS,
                 limit=self.settings.youtube_local_max_items,
+            )
+            self._cache.store(**cache_args, videos=videos)
+            return videos
+
+    async def _fetch_local_tiktok_profiles(
+        self,
+        accounts: list[str],
+    ) -> list[SourceVideoAsset]:
+        """Discover rights-cleared TikTok profiles locally without a paid fallback."""
+
+        semaphore = asyncio.Semaphore(
+            self.settings.tiktok_local_discovery_concurrency
+        )
+
+        async def fetch_one(account: str) -> list[SourceVideoAsset]:
+            async with semaphore:
+                return await self._fetch_local_tiktok_cached(account)
+
+        results = await asyncio.gather(
+            *(fetch_one(account) for account in accounts),
+            return_exceptions=True,
+        )
+        videos = [
+            video
+            for result in results
+            if isinstance(result, list)
+            for video in result
+        ]
+        if not videos and any(not isinstance(result, list) for result in results):
+            raise RuntimeError("local TikTok profile discovery failed")
+        return videos
+
+    async def _fetch_local_tiktok_cached(
+        self,
+        account: str,
+    ) -> list[SourceVideoAsset]:
+        """Load one TikTok profile from cache or perform free local discovery."""
+
+        normalized_account = self._normalize_tiktok_handle(account)
+        cache_args = {
+            "account": normalized_account,
+            "platform": Platform.TIKTOK,
+            "actor_id": (
+                f"{TIKTOK_DISCOVERY_CACHE_VERSION}:"
+                f"{self.settings.tiktok_local_max_items}"
+            ),
+        }
+        async with self._cache.lock(**cache_args):
+            cached = self._cache.load(**cache_args)
+            if cached is not None:
+                return cached
+            payload = await self._request_ytdlp_tiktok_videos(normalized_account)
+            videos = self._parse_recent_videos_payload(
+                payload=payload,
+                account=normalized_account,
+                platform=Platform.TIKTOK,
+                limit=self.settings.tiktok_local_max_items,
             )
             self._cache.store(**cache_args, videos=videos)
             return videos
@@ -763,6 +832,34 @@ class ScraperService:
             )
         }
 
+    async def _request_ytdlp_tiktok_videos(
+        self,
+        account: str,
+    ) -> dict[str, Any]:
+        """Extract bounded TikTok profile metadata with a credential-free subprocess."""
+
+        command = self._ytdlp_tiktok_discovery_command(account)
+        process = await spawn_process(command, runtime="python")
+        stdout, stderr = await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.tiktok_local_discovery_timeout_seconds,
+            timeout_message="local TikTok discovery timed out",
+        )
+        if process.returncode != 0:
+            raise RuntimeError(
+                "local TikTok discovery failed: "
+                f"{self._safe_process_error(stderr or stdout)}"
+            )
+        if len(stdout) > MAX_TIKTOK_DISCOVERY_OUTPUT_BYTES:
+            raise ValueError("local TikTok discovery output exceeded its safety limit")
+        return {
+            "items": self._parse_ytdlp_tiktok_output(
+                stdout,
+                account=account,
+                limit=self.settings.tiktok_local_max_items,
+            )
+        }
+
     async def _request_ytdlp_youtube_search(
         self,
         query: str,
@@ -824,6 +921,39 @@ class ScraperService:
             YOUTUBE_DISCOVERY_OUTPUT_TEMPLATE,
             "--",
             channel_url,
+        ]
+
+    def _ytdlp_tiktok_discovery_command(self, account: str) -> list[str]:
+        """Build a shell-free command for bounded TikTok profile metadata."""
+
+        handle = self._normalize_tiktok_handle(account)
+        socket_timeout = min(
+            30,
+            max(5, int(self.settings.tiktok_local_discovery_timeout_seconds / 4)),
+        )
+        return [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--flat-playlist",
+            "--ignore-errors",
+            "--skip-download",
+            "--no-warnings",
+            "--no-progress",
+            "--playlist-end",
+            str(self.settings.tiktok_local_max_items),
+            "--socket-timeout",
+            str(socket_timeout),
+            "--retries",
+            "1",
+            "--extractor-retries",
+            "1",
+            "--print",
+            TIKTOK_DISCOVERY_OUTPUT_TEMPLATE,
+            "--",
+            f"https://www.tiktok.com/@{handle}",
         ]
 
     def _ytdlp_youtube_search_command(self, query: str) -> list[str]:
@@ -910,6 +1040,55 @@ class ScraperService:
                 break
         return items
 
+    @classmethod
+    def _parse_ytdlp_tiktok_output(
+        cls,
+        output: bytes,
+        *,
+        account: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Normalize selected TikTok metadata without retaining extractor URLs."""
+
+        normalized_account = cls._normalize_tiktok_handle(account)
+        items: list[dict[str, Any]] = []
+        for raw_line in output.decode("utf-8", errors="strict").splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                entry = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            source_id = str(entry.get("id") or "").strip()
+            if TIKTOK_VIDEO_ID_PATTERN.fullmatch(source_id) is None:
+                continue
+            uploader = str(entry.get("uploader") or "").strip().lstrip("@")
+            if uploader and uploader.casefold() != normalized_account:
+                continue
+            items.append(
+                {
+                    "id": source_id,
+                    "url": (
+                        f"https://www.tiktok.com/@{normalized_account}/video/{source_id}"
+                    ),
+                    "title": entry.get("title"),
+                    "duration": entry.get("duration"),
+                    "viewCount": entry.get("view_count"),
+                    "likeCount": entry.get("like_count"),
+                    "commentCount": entry.get("comment_count"),
+                    "shareCount": entry.get("repost_count"),
+                    "timestamp": entry.get("timestamp"),
+                    "width": entry.get("width"),
+                    "height": entry.get("height"),
+                    "origin_account": normalized_account,
+                }
+            )
+            if len(items) >= limit:
+                break
+        return items
+
     @staticmethod
     def _normalize_youtube_handle(account: str) -> str:
         """Accept only plain YouTube handles before constructing the channel URL."""
@@ -917,6 +1096,15 @@ class ScraperService:
         handle = account.strip().lstrip("@")
         if not YOUTUBE_HANDLE_PATTERN.fullmatch(handle):
             raise ValueError("YouTube profile must be a plain ASCII channel handle")
+        return handle.casefold()
+
+    @staticmethod
+    def _normalize_tiktok_handle(account: str) -> str:
+        """Accept only a plain TikTok handle before constructing the profile URL."""
+
+        handle = account.strip().lstrip("@")
+        if TIKTOK_HANDLE_PATTERN.fullmatch(handle) is None:
+            raise ValueError("TikTok profile must be a plain ASCII account handle")
         return handle.casefold()
 
     @staticmethod
@@ -1214,6 +1402,11 @@ class ScraperService:
         if self.settings.use_mock_scraper:
             await asyncio.sleep(1)
             return [self._mock_source(account="tennis_search", platform=platform)]
+        if self.settings.uses_local_tiktok_discovery(platform):
+            raise ValueError(
+                "local TikTok discovery supports named profiles only; "
+                "paid search fallback is disabled"
+            )
         if self.settings.scraper_provider != "apify":
             raise ValueError("search discovery currently requires SCRAPER_PROVIDER=apify")
 

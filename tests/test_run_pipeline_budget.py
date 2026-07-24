@@ -123,6 +123,23 @@ def test_local_youtube_discovery_reserves_no_scraper_usd(tmp_path) -> None:
     assert amounts.scraper_usd == Decimal("0")
 
 
+def test_local_tiktok_discovery_reserves_no_scraper_usd(tmp_path) -> None:
+    settings = _live_scraper_settings(
+        tmp_path,
+        scraper_provider="apify",
+        tiktok_discovery_provider="yt_dlp",
+    )
+
+    amounts = run_pipeline._required_budget_amounts(
+        settings,
+        ["example_creator_c"],
+        source_platform=run_pipeline.Platform.TIKTOK,
+    )
+
+    assert amounts.scraper_runs == 1
+    assert amounts.scraper_usd == Decimal("0")
+
+
 def test_actual_budget_releases_render_when_graph_did_not_render() -> None:
     reserved = run_pipeline.BudgetAmounts(scraper_runs=1, renders=1)
 

@@ -1,0 +1,231 @@
+"""Hermetic tests for free, profile-only TikTok discovery."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from config import Settings
+from models import PipelineState, Platform, SourceVideoAsset
+from services.preflight import PreflightService
+from services.scraper import ScraperService
+
+
+def _settings(tmp_path, **overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "mock_mode": True,
+        "mock_scraper": False,
+        "scraper_provider": "apify",
+        "tiktok_discovery_provider": "yt_dlp",
+        "tiktok_local_max_items": 3,
+        "scraper_cache_dir": tmp_path / "scraper-cache",
+        "_env_file": None,
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def _asset(account: str, source_id: str) -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account=account,
+        video_url=f"https://www.tiktok.com/@{account}/video/{source_id}",
+        source_id=source_id,
+        duration_seconds=36,
+        view_count=250_000,
+        like_count=8_000,
+        comment_count=100,
+        save_count=0,
+        audio_id=source_id,
+        raw_transcript="Djokovic wins a long rally with a passing shot.",
+    )
+
+
+def test_tiktok_ytdlp_command_is_profile_only_and_bounded(tmp_path) -> None:
+    service = ScraperService(settings=_settings(tmp_path))
+
+    command = service._ytdlp_tiktok_discovery_command("@example_creator_c")
+
+    assert command[1:3] == ["-m", "yt_dlp"]
+    assert "--ignore-config" in command
+    assert "--no-plugin-dirs" in command
+    assert "--flat-playlist" in command
+    assert command[command.index("--playlist-end") + 1] == "3"
+    assert command[-2:] == ["--", "https://www.tiktok.com/@example_creator_c"]
+
+
+@pytest.mark.parametrize(
+    "account",
+    ["https://tiktok.com/@example_creator_c", "name/video/123", "name;whoami"],
+)
+def test_tiktok_ytdlp_discovery_rejects_non_handle_input(
+    tmp_path,
+    account: str,
+) -> None:
+    service = ScraperService(settings=_settings(tmp_path))
+
+    with pytest.raises(ValueError, match="plain ASCII account handle"):
+        service._ytdlp_tiktok_discovery_command(account)
+
+
+def test_tiktok_ytdlp_output_keeps_only_valid_profile_metadata() -> None:
+    valid = {
+        "id": "7663519571013340429",
+        "title": "Djokovic tennis edit",
+        "duration": 37,
+        "view_count": 102_500,
+        "like_count": 4_000,
+        "comment_count": 90,
+        "repost_count": 12,
+        "timestamp": 1_784_302_225,
+        "uploader": "example_creator_c",
+        "formats": [{"url": "https://signed-media.example/secret"}],
+    }
+    wrong_account = {
+        **valid,
+        "id": "7663519571013340430",
+        "uploader": "unlicensed_account",
+    }
+    malformed = {**valid, "id": "../../bad"}
+    output = (
+        json.dumps(valid)
+        + "\n"
+        + json.dumps(wrong_account)
+        + "\n"
+        + json.dumps(malformed)
+        + "\n"
+    ).encode()
+
+    items = ScraperService._parse_ytdlp_tiktok_output(
+        output,
+        account="example_creator_c",
+        limit=3,
+    )
+
+    assert items == [
+        {
+            "id": "7663519571013340429",
+            "url": (
+                "https://www.tiktok.com/@example_creator_c/video/"
+                "7663519571013340429"
+            ),
+            "title": "Djokovic tennis edit",
+            "duration": 37,
+            "viewCount": 102_500,
+            "likeCount": 4_000,
+            "commentCount": 90,
+            "shareCount": 12,
+            "timestamp": 1_784_302_225,
+            "width": None,
+            "height": None,
+            "origin_account": "example_creator_c",
+        }
+    ]
+    assert "signed-media" not in json.dumps(items)
+
+
+@pytest.mark.asyncio
+async def test_local_tiktok_discovery_reuses_private_ttl_cache(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    async def request(account: str) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        assert account == "example_creator_c"
+        return {
+            "items": [
+                {
+                    "id": "7663519571013340429",
+                    "url": (
+                        "https://www.tiktok.com/@example_creator_c/video/"
+                        "7663519571013340429"
+                    ),
+                    "title": "Djokovic wins a long rally",
+                    "duration": 36,
+                    "viewCount": 250_000,
+                    "likeCount": 8_000,
+                    "commentCount": 100,
+                    "timestamp": 1_784_302_225,
+                    "origin_account": "example_creator_c",
+                }
+            ]
+        }
+
+    def reject_http(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("local TikTok discovery must not call a paid API")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(reject_http))
+    service = ScraperService(settings=_settings(tmp_path), client=client)
+    monkeypatch.setattr(service, "_request_ytdlp_tiktok_videos", request)
+
+    first = await service.fetch_recent_videos(
+        "@example_creator_c",
+        Platform.TIKTOK,
+    )
+    second = await service.fetch_recent_videos(
+        "example_creator_c",
+        Platform.TIKTOK,
+    )
+    await service.aclose()
+    await client.aclose()
+
+    assert calls == 1
+    assert first == second
+    assert first[0].source_id == "7663519571013340429"
+    cache_files = list((tmp_path / "scraper-cache").glob("*.json"))
+    assert len(cache_files) == 1
+    assert cache_files[0].stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.asyncio
+async def test_local_profile_batch_keeps_success_when_another_profile_fails(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScraperService(settings=_settings(tmp_path))
+
+    async def fetch(account: str) -> list[SourceVideoAsset]:
+        if account == "missing":
+            raise RuntimeError("profile unavailable")
+        return [_asset(account, "7663519571013340429")]
+
+    monkeypatch.setattr(service, "_fetch_local_tiktok_cached", fetch)
+
+    videos = await service.fetch_recent_profiles(
+        ["missing", "example_creator_c"],
+        Platform.TIKTOK,
+    )
+    await service.aclose()
+
+    assert [video.origin_account for video in videos] == ["example_creator_c"]
+
+
+@pytest.mark.asyncio
+async def test_local_tiktok_mode_never_falls_back_to_paid_search(tmp_path) -> None:
+    service = ScraperService(settings=_settings(tmp_path))
+
+    with pytest.raises(ValueError, match="paid search fallback is disabled"):
+        await service.search_recent_videos(["tennis rally"], Platform.TIKTOK)
+    await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_tiktok_preflight_needs_no_scraper_api_key(tmp_path) -> None:
+    settings = _settings(tmp_path, scraper_api_key=None)
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_c"],
+    )
+
+    async with PreflightService(settings=settings) as service:
+        checks = await service.validate(state)
+
+    assert "local TikTok profile discovery available" in checks
+    assert "paid scraper credentials present" not in checks
+

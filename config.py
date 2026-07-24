@@ -279,6 +279,31 @@ class Settings(BaseSettings):
         le=4,
         description="Maximum concurrent free yt-dlp profile metadata requests.",
     )
+    tiktok_discovery_provider: Literal["yt_dlp", "configured"] = Field(
+        default="configured",
+        description=(
+            "Use free local yt-dlp profile discovery for TikTok, or route TikTok "
+            "through the configured scraping provider."
+        ),
+    )
+    tiktok_local_max_items: int = Field(
+        default=25,
+        ge=1,
+        le=50,
+        description="Maximum recent posts inspected per TikTok profile with yt-dlp.",
+    )
+    tiktok_local_discovery_timeout_seconds: float = Field(
+        default=90.0,
+        ge=10.0,
+        le=300.0,
+        description="Maximum wall-clock time for one local TikTok metadata request.",
+    )
+    tiktok_local_discovery_concurrency: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        description="Maximum concurrent free TikTok profile metadata requests.",
+    )
     youtube_search_fallback_enabled: bool = Field(
         default=False,
         description=(
@@ -1556,11 +1581,21 @@ class Settings(BaseSettings):
             and self.youtube_discovery_provider == "yt_dlp"
         )
 
+    def uses_local_tiktok_discovery(self, platform: Platform) -> bool:
+        """Return whether this route discovers TikTok metadata with local yt-dlp."""
+
+        return (
+            platform == Platform.TIKTOK
+            and self.tiktok_discovery_provider == "yt_dlp"
+        )
+
     def discovery_may_use_paid_provider(self, platform: Platform) -> bool:
         """Return whether discovery can make a credentialed provider request."""
 
         if self.uses_local_youtube_discovery(platform):
             return self.youtube_apify_fallback_enabled
+        if self.uses_local_tiktok_discovery(platform):
+            return False
         return True
 
     @field_validator("telegram_allowed_user_ids", mode="before")

@@ -255,13 +255,15 @@ Install the tested YouTube-to-private-TikTok supervisor as a user LaunchAgent:
 .venv/bin/python manage_launch_agent.py install
 ```
 
-For scheduled TikTok search to public YouTube Shorts, use a distinct label and
-search mode. No TikTok profile handle is invented or reused:
+For scheduled, zero-cost TikTok profile discovery to public YouTube Shorts, use
+the rights-cleared profile mode. With `TIKTOK_DISCOVERY_PROVIDER=yt_dlp`, this
+never falls back to paid search:
 
 ```bash
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.tiktok-to-youtube \
-  install --route tiktok_to_youtube --discovery-mode search \
+  install --route tiktok_to_youtube --discovery-mode profiles \
+  --accounts example_creator_c \
   --interval 900 --jitter 60
 ```
 

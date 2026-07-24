@@ -63,6 +63,9 @@ class PreflightService:
             if self.settings.uses_local_youtube_discovery(state.source_platform):
                 self._validate_local_youtube_discovery()
                 checks.append("local YouTube discovery available")
+            if self.settings.uses_local_tiktok_discovery(state.source_platform):
+                self._validate_local_youtube_discovery()
+                checks.append("local TikTok profile discovery available")
             if self.settings.discovery_may_use_paid_provider(state.source_platform):
                 if not self.settings.scraper_api_key:
                     raise ValueError("paid discovery requires SCRAPER_API_KEY")
