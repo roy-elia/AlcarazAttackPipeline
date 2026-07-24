@@ -29,16 +29,24 @@ class ScrapeResultCache:
         account: str,
         platform: Platform,
         actor_id: str,
+        ttl_seconds: int | None = None,
     ) -> list[SourceVideoAsset] | None:
         if not self.settings.scraper_cache_enabled:
             return None
+        effective_ttl = (
+            self.settings.scraper_cache_ttl_seconds
+            if ttl_seconds is None
+            else ttl_seconds
+        )
+        if effective_ttl < 0:
+            raise ValueError("scraper cache TTL cannot be negative")
         path = self._path(account=account, platform=platform, actor_id=actor_id)
         if not path.exists() or not path.is_file() or path.is_symlink():
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             created_at = float(payload["created_at"])
-            if time.time() - created_at > self.settings.scraper_cache_ttl_seconds:
+            if time.time() - created_at > effective_ttl:
                 return None
             videos = payload["videos"]
             if not isinstance(videos, list):

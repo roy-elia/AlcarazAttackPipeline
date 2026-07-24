@@ -13,6 +13,7 @@ from decimal import Decimal
 import pytest
 
 import scheduler
+from config import Settings
 from models import Platform, PipelineStage
 from services.run_budget import (
     BudgetAmounts,
@@ -100,6 +101,72 @@ def test_evaluate_cycle_skips_when_daily_cadence_met(tmp_path) -> None:
     assert decision.reason == "cadence_met"
     assert decision.alert is False
     assert decision.exit_code == 0
+
+
+def test_daily_post_goal_retries_after_prior_discovery_without_a_post(tmp_path) -> None:
+    budget = _budget(tmp_path)
+    reservation = budget.reserve(BudgetAmounts(scraper_runs=1))
+    budget.commit(reservation.reservation_id)
+    config = _config(
+        tmp_path,
+        retry_until_post=True,
+        max_posts_per_destination=1,
+    )
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        budget,
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+    )
+
+    assert decision.should_run is True
+    assert decision.reason == "ok"
+
+
+def test_daily_post_goal_stops_after_successful_destination_post(tmp_path) -> None:
+    config = _config(
+        tmp_path,
+        retry_until_post=True,
+        max_posts_per_destination=1,
+    )
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda dest, since: 1,
+        now=NOW,
+    )
+
+    assert decision.should_run is False
+    assert decision.reason == "frequency_capped"
+
+
+def test_youtube_daily_post_goal_requires_free_local_discovery(tmp_path) -> None:
+    invocation = scheduler.PipelineInvocation(
+        pipeline_args=(
+            "--route",
+            "tiktok_to_youtube",
+            "--accounts",
+            "example_creator_c",
+        ),
+        discovery_targets=("example_creator_c",),
+        source=Platform.TIKTOK,
+        destination=Platform.YOUTUBE_SHORTS,
+        runs_dir=tmp_path,
+        budget_db_path=tmp_path / "run_budget.sqlite",
+    )
+    local = Settings(
+        mock_mode=True,
+        scheduler_youtube_daily_post_goal_enabled=True,
+        tiktok_discovery_provider="yt_dlp",
+        _env_file=None,
+    )
+    paid = local.model_copy(update={"tiktok_discovery_provider": "configured"})
+
+    assert scheduler._youtube_daily_post_goal_enabled(local, invocation) is True
+    with pytest.raises(ValueError, match="paid fallback disabled"):
+        scheduler._youtube_daily_post_goal_enabled(paid, invocation)
 
 
 def test_evaluate_cycle_runs_inside_local_audience_window(tmp_path) -> None:

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from langchain_core.exceptions import OutputParserException
 from langgraph.types import Command
+from pydantic import HttpUrl
 
 import graph as pipeline_graph
 from config import Settings
@@ -37,6 +38,7 @@ from services.media_analysis import (
 )
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.tennis_calendar import TournamentContext
+from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 from services.source_matcher import (
     FrameFingerprint,
     SameMomentMatchResult,
@@ -229,6 +231,108 @@ async def test_scout_does_not_search_when_profile_pool_passes_media_selection(
     assert update["current_stage"] == PipelineStage.SCOUTED.value
     assert [item["source_id"] for item in update["scouted_videos"]] == ["profile001"]
     assert events == ["profiles", "analyze:profile001"]
+
+
+@pytest.mark.asyncio
+async def test_youtube_daily_goal_skips_source_rejected_in_telegram_today(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    rejected = _youtube_candidate("rejected001", account="example_creator_c").model_copy(
+        update={
+            "platform": Platform.TIKTOK,
+            "video_url": HttpUrl(
+                "https://www.tiktok.com/@example_creator_c/video/rejected001"
+            ),
+        }
+    )
+    accepted = _youtube_candidate("accepted002", account="example_creator_c").model_copy(
+        update={
+            "platform": Platform.TIKTOK,
+            "video_url": HttpUrl(
+                "https://www.tiktok.com/@example_creator_c/video/accepted002"
+            ),
+        }
+    )
+    analyzed_ids: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [rejected, accepted]
+
+    class AcceptingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "AcceptingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            analyzed_ids.extend(video.source_id or "" for video in videos)
+            return videos, []
+
+    registry_path = tmp_path / "telegram-reviews.sqlite"
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "scheduler_youtube_daily_post_goal_enabled": True,
+            "telegram_review_registry_path": registry_path,
+        }
+    )
+    registry = TelegramReviewRegistry(registry_path)
+    registry.register(
+        TelegramReviewLink(
+            message_id=501,
+            thread_id="rejected-thread",
+            render_id="rejected-render",
+            content_sha256="a" * 64,
+            approved=False,
+            status="rejected",
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            origin_account="example_creator_c",
+            source_id="rejected001",
+        )
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", AcceptingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            target_accounts=["example_creator_c"],
+        )
+    )
+
+    assert analyzed_ids == ["accepted002"]
+    assert [item["source_id"] for item in update["scouted_videos"]] == [
+        "accepted002"
+    ]
+    assert any(
+        "rejected in Telegram earlier today" in log for log in update["logs"]
+    )
 
 
 @pytest.mark.asyncio

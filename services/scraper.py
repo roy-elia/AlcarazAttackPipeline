@@ -475,7 +475,10 @@ class ScraperService:
             ),
         }
         async with self._cache.lock(**cache_args):
-            cached = self._cache.load(**cache_args)
+            cached = self._cache.load(
+                **cache_args,
+                ttl_seconds=self.settings.tiktok_local_cache_ttl_seconds,
+            )
             if cached is not None:
                 return cached
             payload = await self._request_ytdlp_tiktok_videos(normalized_account)

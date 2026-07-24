@@ -54,6 +54,7 @@ from services.media_analysis import (
 from services.preflight import PreflightService
 from services.rights_ledger import RightsLedger
 from services.publish_ledger import PublishLedger
+from services.telegram_review_registry import TelegramReviewRegistry
 from services.youtube_performance import learned_youtube_performance_instructions
 from services.source_quality import (
     canonical_source_key,
@@ -636,6 +637,36 @@ async def _qualify_scout_candidates(
             f"Filtered {before_history_count - len(qualified)} sources already "
             f"published to {state.destination_platform.value}."
         )
+
+    if (
+        settings.scheduler_youtube_daily_post_goal_enabled
+        and state.destination_platform == Platform.YOUTUBE_SHORTS
+    ):
+        utc_now = datetime.now(timezone.utc)
+        utc_day_start = datetime(
+            utc_now.year,
+            utc_now.month,
+            utc_now.day,
+            tzinfo=timezone.utc,
+        )
+        rejected_source_keys = TelegramReviewRegistry.from_settings(
+            settings
+        ).rejected_source_keys(
+            source_platform=state.source_platform,
+            destination_platform=state.destination_platform,
+            since=utc_day_start,
+        )
+        before_rejection_count = len(qualified)
+        qualified = [
+            video
+            for video in qualified
+            if canonical_source_key(video) not in rejected_source_keys
+        ]
+        if before_rejection_count != len(qualified):
+            logs.append(
+                f"Filtered {before_rejection_count - len(qualified)} sources "
+                "rejected in Telegram earlier today."
+            )
 
     qualified.sort(
         key=lambda video: source_quality_sort_key(video, settings=settings),

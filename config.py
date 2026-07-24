@@ -172,6 +172,13 @@ class Settings(BaseSettings):
         le=2,
         description="Discovery cycles the scheduler runs per UTC day (once or twice daily).",
     )
+    scheduler_youtube_daily_post_goal_enabled: bool = Field(
+        default=False,
+        description=(
+            "For a local-discovery route targeting YouTube Shorts, keep retrying "
+            "inside the posting window until one successful daily post is recorded."
+        ),
+    )
     scheduler_posting_window_enabled: bool = Field(
         default=False,
         description=(
@@ -303,6 +310,15 @@ class Settings(BaseSettings):
         ge=1,
         le=4,
         description="Maximum concurrent free TikTok profile metadata requests.",
+    )
+    tiktok_local_cache_ttl_seconds: int = Field(
+        default=10 * 60,
+        ge=60,
+        le=6 * 60 * 60,
+        description=(
+            "Freshness window for free local TikTok profile results. A short TTL "
+            "lets the daily YouTube goal notice newly posted source videos."
+        ),
     )
     youtube_search_fallback_enabled: bool = Field(
         default=False,

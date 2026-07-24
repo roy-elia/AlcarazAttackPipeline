@@ -126,6 +126,38 @@ class TelegramReviewRegistry:
                 (status, message_id),
             )
 
+    def rejected_source_keys(
+        self,
+        *,
+        source_platform: Platform,
+        destination_platform: Platform,
+        since: datetime,
+    ) -> set[str]:
+        """Return canonical source keys rejected on this route since a UTC instant."""
+
+        if since.tzinfo is None:
+            raise ValueError("since must be timezone-aware")
+        threshold = since.astimezone(timezone.utc).isoformat()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT source_id FROM telegram_review_links
+                WHERE source_platform = ? AND destination_platform = ?
+                  AND status = 'rejected' AND source_id IS NOT NULL
+                  AND created_at >= ?
+                """,
+                (
+                    source_platform.value,
+                    destination_platform.value,
+                    threshold,
+                ),
+            ).fetchall()
+        return {
+            f"{source_platform.value}:{str(row['source_id']).casefold()}"
+            for row in rows
+            if str(row["source_id"]).strip()
+        }
+
     def cursor(self) -> int | None:
         """Return the next Telegram update offset consumed by the feedback worker."""
 

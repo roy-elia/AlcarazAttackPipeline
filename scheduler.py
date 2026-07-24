@@ -114,6 +114,7 @@ class SchedulerConfig:
     posting_timezone: str = "UTC"
     posting_window_start: datetime_time = datetime_time(hour=17)
     posting_window_end: datetime_time = datetime_time(hour=20)
+    retry_until_post: bool = False
 
 
 @dataclass(frozen=True)
@@ -368,7 +369,7 @@ def evaluate_cycle(
     snapshot = budget.usage(day)
 
     per_run_scrapes = config.reservation.scraper_runs
-    if per_run_scrapes > 0:
+    if per_run_scrapes > 0 and not config.retry_until_post:
         if snapshot.allocated.scraper_runs >= config.runs_per_day * per_run_scrapes:
             return CycleDecision(
                 False,
@@ -646,6 +647,24 @@ def _derive_budget_configuration(
     return ceilings, reservation
 
 
+def _youtube_daily_post_goal_enabled(
+    settings: Any,
+    invocation: PipelineInvocation,
+) -> bool:
+    """Enable outcome-based retries only for a credential-free YouTube route."""
+
+    enabled = bool(
+        settings.scheduler_youtube_daily_post_goal_enabled
+        and invocation.destination == Platform.YOUTUBE_SHORTS
+    )
+    if enabled and settings.discovery_may_use_paid_provider(invocation.source):
+        raise ValueError(
+            "the YouTube daily post goal requires local discovery with paid "
+            "fallback disabled"
+        )
+    return enabled
+
+
 def _set_child_artifact_environment(runs_dir: Path) -> None:
     os.environ.update(
         {
@@ -708,6 +727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         source_platform=invocation.source,
     )
     try:
+        retry_until_post = _youtube_daily_post_goal_enabled(settings, invocation)
         _validate_derived_configuration(
             args,
             invocation=invocation,
@@ -729,9 +749,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         reservation=reservation,
         runs_per_day=args.runs_per_day or settings.scheduler_runs_per_day,
         max_posts_per_destination=(
-            settings.max_daily_posts_per_destination
-            if args.max_posts_per_destination is None
-            else args.max_posts_per_destination
+            1
+            if retry_until_post
+            else (
+                settings.max_daily_posts_per_destination
+                if args.max_posts_per_destination is None
+                else args.max_posts_per_destination
+            )
         ),
         post_destination=invocation.destination,
         budget_db_path=invocation.budget_db_path,
@@ -740,6 +764,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         posting_timezone=settings.scheduler_timezone,
         posting_window_start=settings.scheduler_posting_window_start,
         posting_window_end=settings.scheduler_posting_window_end,
+        retry_until_post=retry_until_post,
     )
 
     clock = lambda: datetime.now(timezone.utc)  # noqa: E731

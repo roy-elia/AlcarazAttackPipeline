@@ -267,6 +267,12 @@ never falls back to paid search:
   --interval 900 --jitter 60
 ```
 
+Set `SCHEDULER_YOUTUBE_DAILY_POST_GOAL_ENABLED=true` to keep this local route
+searching during the configured posting window until one YouTube Short succeeds.
+The successful publication ledger stops further attempts for the day; the shared
+run budget still caps total attempts, and startup rejects this mode if discovery
+could reach a paid provider.
+
 The installer runs route preflight first, writes no credentials to the plist,
 starts the supervisor at login, restarts it after crashes, and keeps launch and
 feedback logs private under `runs/`. Check or restart it with:

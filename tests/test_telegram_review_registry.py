@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
 from config import Settings
 from models import Platform
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
@@ -42,3 +46,41 @@ def test_registry_round_trips_review_links_and_cursor(tmp_path) -> None:
     assert registry.cursor() == 17
     assert registry.get(152).status == "published"
     assert registry.get(999) is None
+
+
+def test_registry_returns_only_same_route_recent_rejections(tmp_path) -> None:
+    registry = TelegramReviewRegistry(tmp_path / "telegram-reviews.sqlite")
+    rejected = _link().model_copy(
+        update={
+            "source_platform": Platform.TIKTOK,
+            "destination_platform": Platform.YOUTUBE_SHORTS,
+            "source_id": "TikTok-123",
+            "status": "rejected",
+        }
+    )
+    registry.register(rejected)
+    registry.register(
+        _link().model_copy(
+            update={
+                "message_id": 153,
+                "source_platform": Platform.TIKTOK,
+                "destination_platform": Platform.YOUTUBE_SHORTS,
+                "source_id": "published-456",
+                "status": "published",
+            }
+        )
+    )
+
+    keys = registry.rejected_source_keys(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        since=datetime.now(timezone.utc) - timedelta(minutes=1),
+    )
+
+    assert keys == {"tiktok:tiktok-123"}
+    with pytest.raises(ValueError, match="timezone-aware"):
+        registry.rejected_source_keys(
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            since=datetime(2026, 7, 24),
+        )

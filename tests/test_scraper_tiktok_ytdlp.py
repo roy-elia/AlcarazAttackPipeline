@@ -183,6 +183,51 @@ async def test_local_tiktok_discovery_reuses_private_ttl_cache(
 
 
 @pytest.mark.asyncio
+async def test_local_tiktok_discovery_refreshes_its_short_cache(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    async def request(_account: str) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        source_id = str(7663519571013340429 + calls)
+        return {
+            "items": [
+                {
+                    "id": source_id,
+                    "url": (
+                        "https://www.tiktok.com/@example_creator_c/video/"
+                        f"{source_id}"
+                    ),
+                    "title": "Fresh tennis point",
+                    "duration": 36,
+                    "viewCount": 250_000,
+                    "commentCount": 100,
+                    "origin_account": "example_creator_c",
+                }
+            ]
+        }
+
+    service = ScraperService(
+        settings=_settings(tmp_path, tiktok_local_cache_ttl_seconds=60)
+    )
+    monkeypatch.setattr(service, "_request_ytdlp_tiktok_videos", request)
+
+    first = await service.fetch_recent_videos("example_creator_c", Platform.TIKTOK)
+    cache_path = next((tmp_path / "scraper-cache").glob("*.json"))
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    payload["created_at"] = 0
+    cache_path.write_text(json.dumps(payload), encoding="utf-8")
+    second = await service.fetch_recent_videos("example_creator_c", Platform.TIKTOK)
+    await service.aclose()
+
+    assert calls == 2
+    assert first[0].source_id != second[0].source_id
+
+
+@pytest.mark.asyncio
 async def test_local_profile_batch_keeps_success_when_another_profile_fails(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -228,4 +273,3 @@ async def test_local_tiktok_preflight_needs_no_scraper_api_key(tmp_path) -> None
 
     assert "local TikTok profile discovery available" in checks
     assert "paid scraper credentials present" not in checks
-
