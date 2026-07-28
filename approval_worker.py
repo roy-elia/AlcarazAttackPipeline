@@ -8,6 +8,8 @@ import fcntl
 import hashlib
 import json
 import os
+import sqlite3
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -42,10 +44,28 @@ EXIT_BUDGET_EXHAUSTED = 75
 EXIT_PIPELINE_ERROR = 21
 EXIT_NO_PENDING_APPROVAL = 22
 EXIT_APPROVAL_TIMEOUT = 23
+# Infrastructure contention, not a verdict on the candidate. The dispatcher may
+# lease the same approved candidate again; publish_queue_worker mirrors this.
+EXIT_TRANSIENT_ERROR = 26
+_TRANSIENT_SQLITE_MARKERS = ("database is locked", "database is busy")
 
 
 class NoPendingApprovalError(RuntimeError):
     """Raised when a thread has no approval interrupt ready for processing."""
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    """Classify store contention that an identical later attempt can survive.
+
+    Deliberately narrow: anything else stays terminal so a genuinely broken
+    candidate is never retried, and so the budget reservation remains the single
+    guard against publishing the same approval twice.
+    """
+
+    if isinstance(exc, sqlite3.OperationalError):
+        message = str(exc).casefold()
+        return any(marker in message for marker in _TRANSIENT_SQLITE_MARKERS)
+    return False
 
 
 def parse_args() -> argparse.Namespace:
@@ -82,24 +102,31 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _set_run_artifact_environment(runs_dir: Path) -> None:
+    """Address the same run-scoped stores the parent scheduler addresses."""
+
+    os.environ.update(
+        {
+            "AUDIT_RUNS_DIR": str(runs_dir),
+            "PUBLISH_LEDGER_PATH": str(runs_dir / "publish_ledger.sqlite"),
+            "RIGHTS_LEDGER_PATH": str(runs_dir / "rights_ledger.sqlite"),
+            "QUALITY_BENCHMARK_PATH": str(runs_dir / "quality_reviews.sqlite"),
+            "REVIEWER_FEEDBACK_PATH": str(runs_dir / "reviewer_feedback.sqlite"),
+            "RUN_BUDGET_PATH": str(runs_dir / "run_budget.sqlite"),
+            "CANDIDATE_QUEUE_PATH": str(runs_dir / "candidate_queue.sqlite"),
+            "SOURCE_REGISTRY_PATH": str(runs_dir / "source_registry.sqlite"),
+            "TELEGRAM_REVIEW_REGISTRY_PATH": str(
+                runs_dir / "telegram_reviews.sqlite"
+            ),
+        }
+    )
+
+
 async def main() -> int:
     """Read the pending interrupt, request approval, and resume the graph."""
 
     args = parse_args()
-    os.environ["AUDIT_RUNS_DIR"] = str(Path(args.runs_dir))
-    os.environ["PUBLISH_LEDGER_PATH"] = str(
-        Path(args.runs_dir) / "publish_ledger.sqlite"
-    )
-    os.environ["RIGHTS_LEDGER_PATH"] = str(
-        Path(args.runs_dir) / "rights_ledger.sqlite"
-    )
-    os.environ["QUALITY_BENCHMARK_PATH"] = str(
-        Path(args.runs_dir) / "quality_reviews.sqlite"
-    )
-    os.environ["REVIEWER_FEEDBACK_PATH"] = str(
-        Path(args.runs_dir) / "reviewer_feedback.sqlite"
-    )
-    os.environ["RUN_BUDGET_PATH"] = str(Path(args.runs_dir) / "run_budget.sqlite")
+    _set_run_artifact_environment(Path(args.runs_dir))
     get_settings.cache_clear()
     settings = get_settings()
     _bootstrap_oauth_token_store()
@@ -455,6 +482,14 @@ async def _resume_queued_candidate(
             approved=True,
         )
     except Exception as exc:
+        if _is_transient_error(exc):
+            return _defer_queued_candidate(
+                audit,
+                thread_id=thread_id,
+                candidate_id=candidate.candidate_id,
+                stage="approved",
+                exc=exc,
+            )
         queue.mark_failed(candidate.candidate_id, type(exc).__name__)
         raise
 
@@ -475,6 +510,14 @@ async def _resume_queued_candidate(
             config=config,
         )
     except Exception as exc:  # noqa: BLE001 - queue must record a terminal lease state
+        if _is_transient_error(exc):
+            return _defer_queued_candidate(
+                audit,
+                thread_id=thread_id,
+                candidate_id=candidate.candidate_id,
+                stage="publishing",
+                exc=exc,
+            )
         queue.mark_failed(candidate.candidate_id, type(exc).__name__)
         audit.record_event(
             thread_id=thread_id,
@@ -542,6 +585,38 @@ async def _resume_queued_candidate(
         )
     )
     return 0 if current_stage == "published" else EXIT_PIPELINE_ERROR
+
+
+def _defer_queued_candidate(
+    audit: AuditService,
+    *,
+    thread_id: str,
+    candidate_id: str,
+    stage: str,
+    exc: BaseException,
+) -> int:
+    """Leave an approved lease intact so the dispatcher can try it again."""
+
+    audit.record_event(
+        thread_id=thread_id,
+        event_type="queued_publication_deferred",
+        stage=stage,
+        payload={
+            "candidate_id": candidate_id,
+            "error_type": type(exc).__name__,
+        },
+    )
+    print(
+        json.dumps(
+            {
+                "thread_id": thread_id,
+                "candidate_id": candidate_id,
+                "transient_error": type(exc).__name__,
+            },
+            indent=2,
+        )
+    )
+    return EXIT_TRANSIENT_ERROR
 
 
 def _validate_queued_candidate(
@@ -842,5 +917,20 @@ def _stage_value(value: Any) -> str:
     return str(enum_value if enum_value is not None else value or "")
 
 
+def run() -> int:
+    """Report store contention as retryable instead of as a terminal traceback."""
+
+    try:
+        return asyncio.run(main())
+    except Exception as exc:  # noqa: BLE001 - only re-labels an already-fatal error
+        if not _is_transient_error(exc):
+            raise
+        print(
+            f"approval worker hit transient storage contention ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return EXIT_TRANSIENT_ERROR
+
+
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    raise SystemExit(run())

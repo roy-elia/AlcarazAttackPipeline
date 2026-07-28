@@ -9,14 +9,21 @@ import pytest
 
 from config import Settings
 from feedback_worker import (
+    AUTH_FAILURE_RETRY_SECONDS,
     EXIT_ALREADY_RUNNING,
     EXIT_RETRYABLE_TELEGRAM,
+    EXIT_TELEGRAM_AUTH_FAILED,
+    EXIT_TELEGRAM_REQUEST_FAILED,
     feedback_from_update,
     main,
     run_feedback_loop,
 )
 from models import Platform
-from services.telegram import HumanApprovalService, RetryableTelegramError
+from services.telegram import (
+    HumanApprovalService,
+    RetryableTelegramError,
+    TelegramAuthError,
+)
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 from scheduler import single_instance_lock
 
@@ -131,3 +138,115 @@ async def test_continuous_worker_recovers_after_retryable_telegram_timeout() -> 
 
     assert calls == 2
     assert delays == [2.0]
+
+
+@pytest.mark.asyncio
+async def test_continuous_worker_survives_non_retryable_telegram_status() -> None:
+    calls = 0
+    delays: list[float] = []
+
+    class StopWorker(Exception):
+        pass
+
+    async def poller(**_kwargs) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # What _raise_for_telegram_status raises for 401 or 403.
+            raise RuntimeError("Telegram request failed")
+        raise StopWorker
+
+    async def sleeper(delay: float) -> None:
+        delays.append(delay)
+
+    with pytest.raises(StopWorker):
+        await run_feedback_loop(
+            args=argparse.Namespace(once=False, interval=0.01),
+            settings=object(),
+            service=object(),
+            registry=object(),
+            poller=poller,
+            sleeper=sleeper,
+        )
+
+    assert calls == 2
+    assert delays == [AUTH_FAILURE_RETRY_SECONDS]
+
+
+@pytest.mark.asyncio
+async def test_revoked_token_alerts_once_and_keeps_backing_off() -> None:
+    calls = 0
+    alerts: list[str] = []
+    delays: list[float] = []
+
+    class StopWorker(Exception):
+        pass
+
+    async def poller(**_kwargs) -> int:
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise TelegramAuthError(401)
+        raise StopWorker
+
+    async def sleeper(delay: float) -> None:
+        delays.append(delay)
+
+    async def alerter(message: str) -> None:
+        alerts.append(message)
+
+    with pytest.raises(StopWorker):
+        await run_feedback_loop(
+            args=argparse.Namespace(once=False, interval=0.01),
+            settings=object(),
+            service=object(),
+            registry=object(),
+            poller=poller,
+            sleeper=sleeper,
+            alerter=alerter,
+        )
+
+    assert calls == 4
+    # Paged once, then retried on the slow floor instead of hammering a doomed call.
+    assert len(alerts) == 1
+    assert "401" in alerts[0]
+    assert delays == [AUTH_FAILURE_RETRY_SECONDS] * 3
+
+
+@pytest.mark.asyncio
+async def test_once_worker_reports_revoked_token_distinctly() -> None:
+    alerts: list[str] = []
+
+    async def failing_poller(**_kwargs) -> int:
+        raise TelegramAuthError(403)
+
+    async def alerter(message: str) -> None:
+        alerts.append(message)
+
+    result = await run_feedback_loop(
+        args=argparse.Namespace(once=True, interval=0.01),
+        settings=object(),
+        service=object(),
+        registry=object(),
+        poller=failing_poller,
+        alerter=alerter,
+    )
+
+    assert result == EXIT_TELEGRAM_AUTH_FAILED
+    assert len(alerts) == 1
+
+
+@pytest.mark.asyncio
+async def test_once_worker_reports_non_retryable_telegram_status() -> None:
+    async def failing_poller(**_kwargs) -> int:
+        raise RuntimeError("Telegram request failed")
+
+    result = await run_feedback_loop(
+        args=argparse.Namespace(once=True, interval=0.01),
+        settings=object(),
+        service=object(),
+        registry=object(),
+        poller=failing_poller,
+    )
+
+    assert result == EXIT_TELEGRAM_REQUEST_FAILED

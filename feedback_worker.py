@@ -17,12 +17,20 @@ from services.reviewer_feedback import (
     classify_feedback,
     sanitize_feedback_text,
 )
-from services.telegram import HumanApprovalService, RetryableTelegramError
+from services.telegram import (
+    HumanApprovalService,
+    RetryableTelegramError,
+    TelegramAuthError,
+    send_operational_alert,
+)
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 
 
 EXIT_RETRYABLE_TELEGRAM = 75
 EXIT_ALREADY_RUNNING = 73
+EXIT_TELEGRAM_REQUEST_FAILED = 74
+EXIT_TELEGRAM_AUTH_FAILED = 76
+AUTH_FAILURE_RETRY_SECONDS = 60.0
 DEFAULT_LOCK_PATH = Path("runs/feedback_worker.lock")
 
 
@@ -143,6 +151,18 @@ async def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_ALREADY_RUNNING
 
 
+async def _default_alerter(message: str, *, settings: Any) -> None:
+    """Page the operator once; a failed page must not end feedback capture."""
+
+    try:
+        await send_operational_alert(f"[error] {message}", settings=settings)
+    except Exception:  # noqa: BLE001 - the alert is best effort by design
+        print(
+            json.dumps({"feedback_worker": "alert_failed"}),
+            flush=True,
+        )
+
+
 async def run_feedback_loop(
     *,
     args: argparse.Namespace,
@@ -151,13 +171,36 @@ async def run_feedback_loop(
     registry: TelegramReviewRegistry,
     poller: Callable[..., Awaitable[int]] = poll_once,
     sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    alerter: Callable[[str], Awaitable[None]] | None = None,
 ) -> int:
-    """Keep transient Telegram transport failures from terminating the worker."""
+    """Keep transient and authoritative Telegram failures from ending the worker."""
 
     consecutive_failures = 0
+    auth_alert_sent = False
     while True:
         try:
             await poller(settings=settings, service=service, registry=registry)
+        except TelegramAuthError as exc:
+            # A revoked token or removed bot never recovers by retrying, so the
+            # operator is paged once and the retry slows to the backoff floor.
+            consecutive_failures += 1
+            if not auth_alert_sent:
+                auth_alert_sent = True
+                await _emit_auth_alert(exc, settings=settings, alerter=alerter)
+            print(
+                json.dumps(
+                    {
+                        "feedback_worker": "telegram_auth_failed",
+                        "status_code": exc.status_code,
+                        "attempt": consecutive_failures,
+                    }
+                ),
+                flush=True,
+            )
+            if args.once:
+                return EXIT_TELEGRAM_AUTH_FAILED
+            await sleeper(max(args.interval, AUTH_FAILURE_RETRY_SECONDS))
+            continue
         except RetryableTelegramError as exc:
             consecutive_failures += 1
             print(
@@ -178,10 +221,49 @@ async def run_feedback_loop(
             )
             await sleeper(delay)
             continue
+        except RuntimeError as exc:
+            # A non-retryable Telegram status (401 or 403 after a bot token is
+            # rotated or the bot is removed) needs an operator fix, not a fast
+            # retry, but it must not end reviewer-feedback capture permanently.
+            consecutive_failures += 1
+            print(
+                json.dumps(
+                    {
+                        "feedback_worker": "telegram_request_failed",
+                        "error": exc.__class__.__name__,
+                        "attempt": consecutive_failures,
+                    }
+                ),
+                flush=True,
+            )
+            if args.once:
+                return EXIT_TELEGRAM_REQUEST_FAILED
+            await sleeper(max(args.interval, AUTH_FAILURE_RETRY_SECONDS))
+            continue
         consecutive_failures = 0
+        auth_alert_sent = False
         if args.once:
             return 0
         await sleeper(args.interval)
+
+
+async def _emit_auth_alert(
+    exc: TelegramAuthError,
+    *,
+    settings: Any,
+    alerter: Callable[[str], Awaitable[None]] | None,
+) -> None:
+    """Report a revoked Telegram credential exactly once per failure streak."""
+
+    message = (
+        f"Telegram rejected the bot credentials (HTTP {exc.status_code}). "
+        "Reviewer feedback is not being recorded until the bot token or chat "
+        "permission is restored."
+    )
+    if alerter is None:
+        await _default_alerter(message, settings=settings)
+        return
+    await alerter(message)
 
 
 if __name__ == "__main__":

@@ -445,3 +445,113 @@ def test_queued_candidate_is_bound_to_exact_approval_digest(tmp_path) -> None:
             approval_sha256="d" * 64,
             publish_target=Platform.YOUTUBE_SHORTS,
         )
+
+
+def test_transient_classification_is_narrow() -> None:
+    import sqlite3
+
+    assert approval_worker._is_transient_error(
+        sqlite3.OperationalError("database is locked")
+    )
+    assert not approval_worker._is_transient_error(
+        sqlite3.OperationalError("no such table: checkpoints")
+    )
+    assert not approval_worker._is_transient_error(
+        RuntimeError("this approved publication attempt was already consumed")
+    )
+
+
+@pytest.mark.asyncio
+async def test_locked_store_defers_instead_of_discarding_an_approval(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    candidate = approval_worker.QueuedCandidate(
+        candidate_id="c" * 64,
+        thread_id="thread-queued",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:source-queued",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-queued",
+        content_sha256="a" * 64,
+        approval_sha256="b" * 64,
+        checkpoint_db=tmp_path / "checkpoints.sqlite",
+        runs_dir=runs_dir,
+        review_message_id=77,
+        state="publishing",
+        attempts=1,
+        approved_at=datetime(2026, 7, 26, tzinfo=timezone.utc),
+        lease_expires_at=None,
+    )
+    failures: list[str] = []
+    events: list[dict] = []
+
+    class FakeQueue:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def get_for_thread(self, _thread_id: str):
+            return candidate
+
+        def mark_failed(self, _candidate_id: str, error_type: str) -> None:
+            failures.append(error_type)
+
+    class FakeAuditService:
+        def record_event(self, **kwargs) -> None:
+            events.append(kwargs)
+
+    def locked(**_kwargs) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(approval_worker, "CandidateQueue", FakeQueue)
+    monkeypatch.setattr(approval_worker, "_reserve_publish_attempt", locked)
+
+    exit_code = await approval_worker._resume_queued_candidate(
+        app=object(),
+        config={},
+        settings=Settings(mock_mode=True, _env_file=None),
+        audit=FakeAuditService(),
+        thread_id="thread-queued",
+        interrupt_payload={
+            "render_id": "render-queued",
+            "source_platform": Platform.TIKTOK.value,
+            "source_key": "tiktok:source-queued",
+        },
+        content_sha256="a" * 64,
+        approval_sha256="b" * 64,
+        publish_target=Platform.YOUTUBE_SHORTS,
+        runs_dir=runs_dir,
+    )
+
+    assert exit_code == approval_worker.EXIT_TRANSIENT_ERROR
+    # The lease stays intact: a locked store is not a verdict on the content.
+    assert failures == []
+    assert events[-1]["event_type"] == "queued_publication_deferred"
+
+
+def test_worker_environment_addresses_the_parent_run_scoped_stores(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scheduler
+
+    runs_dir = tmp_path / "child-runs"
+    monkeypatch.setattr(approval_worker.os, "environ", {})
+    approval_worker._set_run_artifact_environment(runs_dir)
+    child = dict(approval_worker.os.environ)
+
+    monkeypatch.setattr(scheduler.os, "environ", {})
+    scheduler._set_child_artifact_environment(runs_dir)
+    parent = dict(scheduler.os.environ)
+
+    # Every store the scheduler pins for its children must resolve identically
+    # here, or approval binds to a different queue than the one it was queued in.
+    assert child == parent
+    assert child["CANDIDATE_QUEUE_PATH"] == str(runs_dir / "candidate_queue.sqlite")
+    assert child["TELEGRAM_REVIEW_REGISTRY_PATH"] == str(
+        runs_dir / "telegram_reviews.sqlite"
+    )

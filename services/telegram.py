@@ -16,7 +16,7 @@ from uuid import uuid4
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from config import Settings, get_settings
+from config import Settings, get_settings, secret_value
 from models import Platform
 from services.checkpoint_security import (
     dedicated_storage_path,
@@ -35,8 +35,13 @@ from services.reviewer_feedback import (
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+TELEGRAM_AUTH_STATUS_CODES = {401, 403}
 TELEGRAM_CAPTION_LIMIT = 1024
 TELEGRAM_MESSAGE_LIMIT = 4096
+APPROVAL_CAPTION_SUFFIX = (
+    "\n\nThe exact post details follow in the next message. "
+    "Tap Approve to publish or Reject to discard."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +57,18 @@ class RetryableTelegramError(RuntimeError):
 
     def __init__(self, status_code: int | None, message: str) -> None:
         super().__init__(message)
+        self.status_code = status_code
+
+
+class TelegramAuthError(RuntimeError):
+    """Non-retryable Telegram credential rejection, carrying no bot token.
+
+    Subclasses RuntimeError so existing non-retryable handling keeps working
+    while callers that must stop retrying a doomed call can catch it first.
+    """
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Telegram API rejected the bot credentials with status {status_code}")
         self.status_code = status_code
 
 
@@ -78,6 +95,8 @@ def _raise_for_retryable_status(response: httpx.Response) -> None:
 def _raise_for_telegram_status(response: httpx.Response) -> None:
     """Raise a redacted error for non-successful Telegram responses."""
 
+    if response.status_code in TELEGRAM_AUTH_STATUS_CODES:
+        raise TelegramAuthError(response.status_code)
     if response.status_code >= 400:
         raise RuntimeError(f"Telegram API request failed with status {response.status_code}")
 
@@ -164,6 +183,9 @@ class HumanApprovalService:
 
         async with self._poller_lock():
             approval_id = uuid4().hex
+            # Built before the upload so an over-long brief fails closed without
+            # leaving a live approval keyboard in the chat.
+            summary_text = self._build_approval_text(brief_summary)
             details_message = await self._send_approval_video(
                 video_path=video_path,
                 brief_summary=brief_summary,
@@ -174,8 +196,24 @@ class HumanApprovalService:
             details_message_id = details_message.get("message_id")
             if not isinstance(details_message_id, int):
                 raise ValueError("Telegram approval details are missing message_id")
+            try:
+                summary_message = await self._send_text(
+                    summary_text,
+                    reply_to_message_id=details_message_id,
+                )
+                summary_message_id = summary_message.get("message_id")
+                if not isinstance(summary_message_id, int):
+                    raise ValueError("Telegram approval summary is missing message_id")
+            except BaseException:
+                # The video is already in the chat with a live keyboard. Nothing
+                # will poll for its callbacks once this review aborts, so the
+                # buttons must not stay tappable.
+                await self._discard_review_keyboard(details_message_id)
+                raise
             outcome = await self._wait_for_review(
-                approval_id, details_message_id=details_message_id
+                approval_id,
+                details_message_id=details_message_id,
+                summary_message_id=summary_message_id,
             )
             return TelegramReviewSession(
                 outcome=outcome,
@@ -202,7 +240,11 @@ class HumanApprovalService:
             )
 
         chat_id = self._require_chat_id()
-        caption = self._build_approval_caption(brief_summary, publish_target)
+        caption = self._build_approval_caption(
+            brief_summary,
+            publish_target,
+            is_sandbox=self.settings.use_mock_publisher,
+        )
         video_metadata: dict[str, str] = {}
         try:
             media_info = await probe_media_file(resolved, self.settings)
@@ -237,6 +279,19 @@ class HumanApprovalService:
         if not isinstance(result, dict):
             raise ValueError("Telegram sendVideo result must be an object")
         return result
+
+    async def _discard_review_keyboard(self, details_message_id: int) -> None:
+        """Retract an approval keyboard that no poller will ever consume."""
+
+        try:
+            await self._clear_inline_keyboard(
+                {
+                    "chat": {"id": self._require_chat_id()},
+                    "message_id": details_message_id,
+                }
+            )
+        except Exception:  # noqa: BLE001 - the original review failure must surface
+            pass
 
     @staticmethod
     def _reply_markup(
@@ -274,6 +329,7 @@ class HumanApprovalService:
         approval_id: str,
         *,
         details_message_id: int | None,
+        summary_message_id: int | None = None,
     ) -> TelegramReviewOutcome:
         """Wait for scoped text feedback and a matching terminal button press."""
 
@@ -298,6 +354,8 @@ class HumanApprovalService:
                     allowed_reply_ids = set(feedback_prompt_ids)
                     if details_message_id is not None:
                         allowed_reply_ids.add(details_message_id)
+                    if summary_message_id is not None:
+                        allowed_reply_ids.add(summary_message_id)
                     if (
                         self._message_is_authorized(message)
                         and self._message_replies_to(message, allowed_reply_ids)
@@ -364,13 +422,13 @@ class HumanApprovalService:
                     message_id = callback_message.get("message_id")
 
                     if chat_id is not None and message_id is not None:
-                        is_sandbox = os.getenv("MOCK_PUBLISHER", "false").lower() == "true"
+                        is_sandbox = self.settings.use_mock_publisher
                         status_msg = "✅ Approved (Simulating Sandbox Post...)" if is_sandbox else "✅ Approved (Publishing Live...)"
                         if not approved:
                             status_msg = "❌ Rejected (Canceled)"
 
                         current_caption = str(callback_message.get("caption") or "")
-                        clean_caption = current_caption.replace("\n\nTap Approve to publish or Reject to discard.", "")
+                        clean_caption = current_caption.replace(APPROVAL_CAPTION_SUFFIX, "")
                         updated_caption = f"{clean_caption}\n\n*Status:* {status_msg}"
 
                         try:
@@ -395,15 +453,6 @@ class HumanApprovalService:
                 )
 
         raise TimeoutError("timed out waiting for Telegram approval callback")
-
-    async def _wait_for_callback_decision(self, approval_id: str) -> bool:
-        """Backward-compatible callback helper retained for service callers."""
-
-        blueprint = await self._wait_for_review(
-            approval_id,
-            details_message_id=None,
-        )
-        return blueprint.approved
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),
@@ -608,9 +657,8 @@ class HumanApprovalService:
             ) from None
 
     def _telegram_method_url(self, method_name: str) -> str:
-        token = self._require_bot_token()
         base_url = str(self.settings.telegram_api_base_url).rstrip("/")
-        return f"{base_url}/bot{token}/{method_name}"
+        return f"{base_url}/bot{self._require_bot_token()}/{method_name}"
 
     @asynccontextmanager
     async def _poller_lock(self) -> AsyncIterator[None]:
@@ -634,14 +682,16 @@ class HumanApprovalService:
             os.close(fd)
 
     def _require_bot_token(self) -> str:
-        if not self.settings.telegram_bot_token:
+        token = secret_value(self.settings.telegram_bot_token)
+        if token is None:
             raise ValueError("TELEGRAM_BOT_TOKEN is required for approval requests")
-        return self.settings.telegram_bot_token
+        return token
 
     def _require_chat_id(self) -> str:
-        if not self.settings.telegram_chat_id:
+        chat_id = secret_value(self.settings.telegram_chat_id)
+        if chat_id is None:
             raise ValueError("TELEGRAM_CHAT_ID is required for approval requests")
-        return self.settings.telegram_chat_id
+        return chat_id
 
     def _callback_is_authorized(self, callback_query: dict[str, Any]) -> bool:
         """Ensure the approval came from the configured chat and reviewer."""
@@ -706,18 +756,22 @@ class HumanApprovalService:
     def _build_approval_caption(
         brief_summary: str,
         publish_target: Platform | None = None,
+        *,
+        is_sandbox: bool = False,
     ) -> str:
-        is_sandbox = os.getenv("MOCK_PUBLISHER", "false").lower() == "true"
         sandbox_tag = " [SANDBOX MOCK]" if is_sandbox else ""
         target_info = f" for {publish_target.value.upper()}{sandbox_tag}" if publish_target else ""
 
         prefix = f"Review this rendered edit{target_info}.\n\n"
-        suffix = "\n\nTap Approve to publish or Reject to discard."
-        summary = " ".join(brief_summary.split())
-        available = TELEGRAM_CAPTION_LIMIT - len(prefix) - len(suffix)
-        if available < 0:
+        summary = brief_summary.strip()
+        available = TELEGRAM_CAPTION_LIMIT - len(prefix) - len(APPROVAL_CAPTION_SUFFIX)
+        if available < 1:
             raise ValueError("Telegram review caption exceeds the platform limit")
-        caption = f"{prefix}{summary[:available].rstrip()}{suffix}"
+        if len(summary) > available:
+            # The untruncated details are delivered separately; mark the cut so
+            # the reviewer never mistakes this preview for the whole post.
+            summary = f"{summary[: available - 1].rstrip()}…"
+        caption = f"{prefix}{summary}{APPROVAL_CAPTION_SUFFIX}"
         if len(caption) > TELEGRAM_CAPTION_LIMIT:
             raise ValueError("Telegram review caption exceeds the platform limit")
         return caption
@@ -726,8 +780,9 @@ class HumanApprovalService:
     def _build_approval_text(brief_summary: str) -> str:
         text = (
             "Review these exact post details. Reply to this message or tap "
-            "Add feedback to describe improvements. Publishing still requires an "
-            "explicit Approve button press. Reject requires written feedback.\n\n"
+            "Add feedback on the video above to describe improvements. Publishing "
+            "still requires an explicit Approve button press. A rejection is most "
+            "useful with written feedback.\n\n"
             f"{brief_summary}"
         )
         if len(text) > TELEGRAM_MESSAGE_LIMIT:
@@ -756,21 +811,21 @@ async def send_operational_alert(
     settings = settings or get_settings()
     if settings.use_mock_telegram:
         return
-    if not settings.telegram_bot_token or not settings.telegram_chat_id:
+    bot_token = secret_value(settings.telegram_bot_token)
+    chat_id = secret_value(settings.telegram_chat_id)
+    if bot_token is None or chat_id is None:
         raise ValueError(
             "operational alerts require TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
         )
 
     text = message.strip()[:TELEGRAM_MESSAGE_LIMIT] or "(empty alert)"
     base_url = str(settings.telegram_api_base_url).rstrip("/")
-    url = f"{base_url}/bot{settings.telegram_bot_token}/sendMessage"
+    url = f"{base_url}/bot{bot_token}/sendMessage"
     owns_client = client is None
     client = client or httpx.AsyncClient(timeout=settings.request_timeout_seconds)
     try:
         try:
-            box = await client.post(
-                url, json={"chat_id": settings.telegram_chat_id, "text": text}
-            )
+            box = await client.post(url, json={"chat_id": chat_id, "text": text})
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise RetryableTelegramError(
                 None, f"Telegram transport error: {exc.__class__.__name__}"

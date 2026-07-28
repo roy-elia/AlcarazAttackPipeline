@@ -9,6 +9,7 @@ exercised here.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -17,7 +18,13 @@ import services.telegram as telegram_module
 from config import Settings
 from models import Platform
 from services.media_integrity import MediaFileInfo, sha256_file
-from services.telegram import HumanApprovalService, TELEGRAM_CAPTION_LIMIT
+from services.reviewer_feedback import TelegramReviewOutcome
+from services.telegram import (
+    HumanApprovalService,
+    TELEGRAM_CAPTION_LIMIT,
+    TelegramAuthError,
+    _raise_for_telegram_status,
+)
 
 
 def _settings(tmp_path, **overrides) -> Settings:
@@ -29,6 +36,7 @@ def _settings(tmp_path, **overrides) -> Settings:
         telegram_chat_id="-100999",
         telegram_allowed_user_ids={42},
         render_output_dir=tmp_path,
+        telegram_poll_lock_path=tmp_path / "poll.lock",
         _env_file=None,
     )
     base.update(overrides)
@@ -45,6 +53,33 @@ def test_caption_stays_within_limit_and_has_no_url() -> None:
     caption = HumanApprovalService._build_approval_caption("x" * 5000)
     assert len(caption) <= TELEGRAM_CAPTION_LIMIT
     assert "http" not in caption
+
+
+def test_truncated_caption_is_marked_and_points_at_the_details_message() -> None:
+    caption = HumanApprovalService._build_approval_caption("x" * 5000)
+    assert "…" in caption
+    assert "exact post details follow in the next message" in caption
+
+
+def test_short_caption_is_not_marked_as_truncated() -> None:
+    caption = HumanApprovalService._build_approval_caption("Hook: test")
+    assert "…" not in caption
+
+
+def test_sandbox_label_comes_from_settings_not_the_process_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MOCK_PUBLISHER", raising=False)
+
+    sandbox = HumanApprovalService._build_approval_caption(
+        "Hook: test", Platform.TIKTOK, is_sandbox=True
+    )
+    live = HumanApprovalService._build_approval_caption(
+        "Hook: test", Platform.TIKTOK, is_sandbox=False
+    )
+
+    assert "[SANDBOX MOCK]" in sandbox
+    assert "[SANDBOX MOCK]" not in live
 
 
 def test_approval_details_fail_closed_instead_of_truncating() -> None:
@@ -171,6 +206,228 @@ def test_tiktok_publish_keyboard_is_attached_to_video_request() -> None:
     assert keyboard[1]["callback_data"] == "reject:abc123"
     feedback_button = markup["inline_keyboard"][1][0]
     assert feedback_button["callback_data"] == "feedback:abc123"
+
+
+@pytest.mark.asyncio
+async def test_publish_review_delivers_untruncated_details_after_the_video(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[httpx.Request] = []
+    waited: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={"ok": True, "result": {"message_id": len(captured)}},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+
+    async def fake_probe(*_args: object, **_kwargs: object) -> MediaFileInfo:
+        return MediaFileInfo(
+            duration_seconds=30.0,
+            width=1080,
+            height=1920,
+            fps=30,
+            video_codec="h264",
+            has_audio=True,
+        )
+
+    async def fake_wait(
+        _approval_id: str,
+        *,
+        details_message_id: int | None,
+        summary_message_id: int | None = None,
+    ) -> TelegramReviewOutcome:
+        waited["details_message_id"] = details_message_id
+        waited["summary_message_id"] = summary_message_id
+        return TelegramReviewOutcome(approved=True)
+
+    monkeypatch.setattr(telegram_module, "probe_media_file", fake_probe)
+    monkeypatch.setattr(service, "_wait_for_review", fake_wait)
+
+    video = _mp4(tmp_path)
+    brief_summary = "Hook: test\n\nTitle: Alcaraz\nCaption: " + "z" * 1500
+    session = await service.send_for_publish_review(
+        video_path=str(video),
+        brief_summary=brief_summary,
+        expected_sha256=sha256_file(video),
+        publish_target=Platform.TIKTOK,
+    )
+    await service.aclose()
+
+    assert session.details_message_id == 1
+    assert waited == {"details_message_id": 1, "summary_message_id": 2}
+    assert len(captured) == 2
+    assert captured[0].url.path.endswith("/sendVideo")
+
+    details_request = captured[1]
+    assert details_request.url.path.endswith("/sendMessage")
+    payload = json.loads(details_request.content)
+    # The reviewer must see the full metadata, not the caption-length preview.
+    assert brief_summary in payload["text"]
+    assert payload["reply_parameters"] == {"message_id": 1}
+    assert "reply_markup" not in payload
+
+
+@pytest.mark.asyncio
+async def test_oversize_details_fail_closed_before_uploading_the_video(
+    tmp_path,
+) -> None:
+    captured: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        captured.append(request)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+
+    video = _mp4(tmp_path)
+    with pytest.raises(ValueError, match="message limit"):
+        await service.send_for_publish_review(
+            video_path=str(video),
+            brief_summary="x" * 5000,
+            expected_sha256=sha256_file(video),
+            publish_target=Platform.TIKTOK,
+        )
+    await service.aclose()
+
+    assert captured == []
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_revoked_credentials_raise_a_distinct_error_without_the_token(
+    status_code: int,
+) -> None:
+    response = httpx.Response(
+        status_code,
+        request=httpx.Request("POST", "https://api.telegram.org/bot123:secret/getUpdates"),
+    )
+
+    with pytest.raises(TelegramAuthError) as failure:
+        _raise_for_telegram_status(response)
+
+    assert failure.value.status_code == status_code
+    assert isinstance(failure.value, RuntimeError)
+    assert "secret" not in str(failure.value)
+
+
+def test_other_client_errors_stay_generic_runtime_errors() -> None:
+    response = httpx.Response(404, request=httpx.Request("POST", "https://example.test/"))
+
+    with pytest.raises(RuntimeError) as failure:
+        _raise_for_telegram_status(response)
+
+    assert not isinstance(failure.value, TelegramAuthError)
+
+
+@pytest.mark.asyncio
+async def test_failed_details_message_retracts_the_live_approval_keyboard(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        captured.append(request)
+        if request.url.path.endswith("/sendMessage"):
+            return httpx.Response(400, json={"ok": False, "description": "rejected"})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 11}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+
+    async def fake_probe(*_args: object, **_kwargs: object) -> MediaFileInfo:
+        return MediaFileInfo(
+            duration_seconds=30.0,
+            width=1080,
+            height=1920,
+            fps=30,
+            video_codec="h264",
+            has_audio=True,
+        )
+
+    monkeypatch.setattr(telegram_module, "probe_media_file", fake_probe)
+
+    video = _mp4(tmp_path)
+    with pytest.raises(RuntimeError):
+        await service.send_for_publish_review(
+            video_path=str(video),
+            brief_summary="Hook: test",
+            expected_sha256=sha256_file(video),
+            publish_target=Platform.TIKTOK,
+        )
+    await service.aclose()
+
+    paths = [request.url.path for request in captured]
+    assert paths[0].endswith("/sendVideo")
+    assert paths[-1].endswith("/editMessageReplyMarkup")
+    cleanup = json.loads(captured[-1].content)
+    assert cleanup == {
+        "chat_id": "-100999",
+        "message_id": 11,
+        "reply_markup": {"inline_keyboard": []},
+    }
+
+
+@pytest.mark.asyncio
+async def test_reply_to_the_details_message_is_recorded_as_feedback(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    updates: list[dict[str, Any]] = [
+        {
+            "update_id": 1,
+            "message": {
+                "message_id": 30,
+                "chat": {"id": -100999},
+                "from": {"id": 42},
+                "text": "The video is squished.",
+                "reply_to_message": {"message_id": 21},
+            },
+        },
+        {
+            "update_id": 2,
+            "callback_query": {
+                "id": "callback-reject",
+                "data": "reject:approval-1",
+                "from": {"id": 42},
+                "message": {"message_id": 20, "chat": {"id": -100999}},
+            },
+        },
+    ]
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: None))
+    service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+
+    async def get_updates(*, offset: int | None, timeout: int) -> list[dict[str, Any]]:
+        del offset, timeout
+        return [updates.pop(0)]
+
+    async def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "_get_updates", get_updates)
+    monkeypatch.setattr(service, "_answer_callback_query", noop)
+    monkeypatch.setattr(service, "_send_feedback_acknowledgement", noop)
+    monkeypatch.setattr(service, "_clear_inline_keyboard", noop)
+
+    outcome = await service._wait_for_review(
+        "approval-1",
+        details_message_id=20,
+        summary_message_id=21,
+    )
+    await service.aclose()
+
+    assert outcome.approved is False
+    assert outcome.feedback_text == "The video is squished."
 
 
 @pytest.mark.asyncio
