@@ -15,8 +15,11 @@ tennis footage between YouTube Shorts and TikTok.
    metadata-qualified source up to 12 minutes long is downloaded once and scanned
    in overlapping windows; sustained motion, scene continuity, and late crowd or
    action peaks select one continuous 30–45 second candidate.
-3. Rejects pre-edited rankings, persistent creator text, and obstructive graphics
-   before they can reach the renderer. High-resolution 3:4/4:5 sources remain
+3. Rejects persistent creator text and obstructive graphics before they can
+   reach the renderer. `REJECT_PREEDITED_SOURCE_FORMATS` additionally rejects
+   ranking, countdown, and compilation formats; it governs both the metadata
+   filter and the local-vision gate, and set to `false` those formats are
+   accepted on their own merits. High-resolution 3:4/4:5 sources remain
    eligible only for contain/letterbox framing; local Ollama vision still confirms
    visible competitive tennis action.
 4. Preserves the selected 30–45 second action window and renders it at 1080x1920

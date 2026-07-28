@@ -2036,7 +2036,7 @@ class SourceMediaAnalysisService:
     ) -> SourceVisualAssessment:
         """Request one strict local vision assessment from Ollama."""
 
-        return await self._request_structured_vision(
+        assessment = await self._request_structured_vision(
             SourceVisualAssessment,
             prompt=prompt,
             images=images,
@@ -2044,6 +2044,30 @@ class SourceMediaAnalysisService:
             response_label="vision",
             schema=schema,
         )
+        return self._apply_preedited_format_policy(assessment)
+
+    def _apply_preedited_format_policy(
+        self,
+        assessment: SourceVisualAssessment,
+    ) -> SourceVisualAssessment:
+        """Drop the ranking/list signal when pre-edited formats are acceptable.
+
+        The prompt still asks the model to report the format, so its calibration
+        is unchanged. Clearing the flag at the single point every assessment
+        passes through keeps all four consumers consistent with one setting: the
+        visual rejection reason, the high-edit acceptance predicate, the
+        creator-text confirmation trigger, and ``SourceVideoAsset.quality_score``
+        -- which applies a 30-point penalty and cannot read settings itself.
+
+        Only the ranking/list format is cleared. Obstructive text, persistent
+        decorative text, and foreign watermarks remain disqualifying.
+        """
+
+        if self.settings.reject_preedited_source_formats:
+            return assessment
+        if not assessment.ranking_or_list_format:
+            return assessment
+        return assessment.model_copy(update={"ranking_or_list_format": False})
 
     async def _request_watermark_confirmation(
         self,

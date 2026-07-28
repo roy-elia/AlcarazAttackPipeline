@@ -758,7 +758,11 @@ class Settings(BaseSettings):
     )
     reject_preedited_source_formats: bool = Field(
         default=True,
-        description="Reject ranking, countdown, and compilation edits with baked graphics.",
+        description=(
+            "Reject ranking, countdown, and compilation edits at the metadata "
+            "filter and the local-vision gate. Obstructive text, persistent "
+            "creator text, and foreign watermarks are gated separately."
+        ),
     )
     min_source_weighted_engagement_rate: float = Field(
         default=0.01,

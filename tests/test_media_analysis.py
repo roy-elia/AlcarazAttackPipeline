@@ -3047,6 +3047,64 @@ def test_semantic_gate_rejects_preedited_ranking_graphics() -> None:
     )
 
 
+def test_preedited_policy_clears_the_ranking_flag_when_accepted() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        reject_preedited_source_formats=False,
+        _env_file=None,
+    )
+    assessment = _visual_assessment(ranking_or_list_format=True)
+
+    cleared = service._apply_preedited_format_policy(assessment)
+
+    assert cleared.ranking_or_list_format is False
+    # Only the ranking/list signal is cleared; every other gate still applies.
+    branded = service._apply_preedited_format_policy(
+        _visual_assessment(
+            ranking_or_list_format=True,
+            large_obstructive_text=True,
+            persistent_decorative_text=True,
+            foreign_watermark_visible=True,
+        )
+    )
+    assert branded.large_obstructive_text is True
+    assert branded.persistent_decorative_text is True
+    assert branded.foreign_watermark_visible is True
+
+
+def test_preedited_policy_keeps_the_ranking_flag_when_rejected() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        reject_preedited_source_formats=True,
+        _env_file=None,
+    )
+    assessment = _visual_assessment(ranking_or_list_format=True)
+
+    assert service._apply_preedited_format_policy(assessment) == assessment
+
+
+def test_semantic_gate_accepts_preedited_ranking_when_configured() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        reject_preedited_source_formats=False,
+        _env_file=None,
+    )
+    analysis = _analysis(active_point=True)
+    assert analysis.visual_assessment is not None
+    accepted = service._apply_preedited_format_policy(
+        analysis.visual_assessment.model_copy(
+            update={"ranking_or_list_format": True}
+        )
+    )
+    analysis = analysis.model_copy(update={"visual_assessment": accepted})
+
+    assert service._rejection_reason(analysis) is None
+
+
 def test_semantic_gate_rejects_unsafe_vertical_framing() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(mock_mode=True, source_analysis_min_score=0, _env_file=None)
