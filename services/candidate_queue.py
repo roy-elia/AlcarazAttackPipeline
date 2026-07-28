@@ -21,6 +21,7 @@ from services.checkpoint_security import (
 
 
 _QUEUE_STATES = ("queued", "publishing", "published", "failed", "expired")
+SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,14 +55,31 @@ class CandidateQueue:
         runs_dir: Path | None = None,
     ) -> None:
         self.settings = settings or get_settings()
+        self.requested_path = self._requested_path(self.settings, runs_dir)
+        self.path = dedicated_storage_path(self.requested_path, "ledgers")
+        self._prepare_database()
+
+    @staticmethod
+    def _requested_path(settings: Settings, runs_dir: Path | None) -> Path:
         raw_path = (
             runs_dir / "candidate_queue.sqlite"
             if runs_dir is not None
-            else self.settings.candidate_queue_path
+            else settings.candidate_queue_path
         ).expanduser()
-        self.requested_path = raw_path
-        self.path = dedicated_storage_path(raw_path, "ledgers")
-        self._prepare_database()
+        # Mock mode auto-approves, so keep machine-generated approvals in their
+        # own queue instead of handing them to the live publication worker.
+        if settings.use_mock_publisher:
+            raw_path = raw_path.with_name(f"{raw_path.stem}.mock{raw_path.suffix}")
+        return raw_path
+
+    @staticmethod
+    def storage_path(settings: Settings, runs_dir: Path | None = None) -> Path:
+        """Return the protected queue location without creating or migrating it."""
+
+        return dedicated_storage_path(
+            CandidateQueue._requested_path(settings, runs_dir),
+            "ledgers",
+        )
 
     def enqueue(
         self,
@@ -254,6 +272,19 @@ class CandidateQueue:
             ).fetchone()
         return int(row["total"]) if row is not None else 0
 
+    def active_thread_ids(self) -> set[str]:
+        """Return threads whose bytes are still owed to a pending publication."""
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT thread_id
+                FROM approved_candidates
+                WHERE state IN ('queued', 'publishing')
+                """
+            ).fetchall()
+        return {str(row["thread_id"]) for row in rows}
+
     def queued_source_keys(
         self,
         *,
@@ -368,6 +399,12 @@ class CandidateQueue:
         migrate_legacy_sqlite(self.requested_path, self.path, category="ledgers")
         secure_private_file(self.path, category="ledgers")
         with self._connection() as connection:
+            if self._schema_version(connection) == SCHEMA_VERSION:
+                return
+            connection.execute("BEGIN IMMEDIATE")
+            if self._schema_version(connection) == SCHEMA_VERSION:
+                connection.rollback()
+                return
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS approved_candidates (
@@ -413,6 +450,17 @@ class CandidateQueue:
                   AND state IN ('queued', 'publishing')
                 """
             )
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.commit()
+
+    @staticmethod
+    def _schema_version(connection: sqlite3.Connection) -> int:
+        """Read the migration marker that keeps readers off the write path."""
+
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if version not in (0, SCHEMA_VERSION):
+            raise RuntimeError(f"unsupported candidate queue schema: {version}")
+        return version
 
     @staticmethod
     def _ensure_source_identity_columns(connection: sqlite3.Connection) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -122,6 +122,7 @@ class PublishLedger:
         render_id: str,
         content_sha256: str,
         allow_reconciliation_retry: bool = False,
+        approval_sha256: str | None = None,
         origin_account: str | None = None,
         source_id: str | None = None,
         hook_text: str | None = None,
@@ -137,6 +138,8 @@ class PublishLedger:
 
         if len(content_sha256) != 64:
             raise ValueError("publish claim requires a SHA-256 content digest")
+        if approval_sha256 is not None and len(approval_sha256) != 64:
+            raise ValueError("publish claim requires a SHA-256 approval digest")
         context = {
             "origin_account": self._bounded_optional_text(
                 origin_account, "origin_account", 200
@@ -171,10 +174,18 @@ class PublishLedger:
                     ),
                 ).fetchone()
                 if existing is not None:
+                    # A reopen keeps the options the human reviewed: an approval
+                    # digest recorded at claim time must still match the one the
+                    # retry computes, otherwise the render needs a fresh review.
                     same_attempt = (
                         existing["thread_id"] == thread_id
                         and existing["render_id"] == render_id
                         and existing["content_sha256"] == content_sha256
+                        and (
+                            approval_sha256 is None
+                            or existing["approval_sha256"] is None
+                            or existing["approval_sha256"] == approval_sha256
+                        )
                     )
                     if (
                         allow_reconciliation_retry
@@ -217,10 +228,11 @@ class PublishLedger:
                     """
                     INSERT INTO publish_attempts (
                         thread_id, source_platform, source_key, destination_platform,
-                        render_id, content_sha256, status, url, error_message, updated_at,
+                        render_id, content_sha256, approval_sha256, status, url,
+                        error_message, updated_at,
                         origin_account, source_id, hook_text, metadata_title,
                         duration_seconds
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'in_progress', NULL, NULL, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'in_progress', NULL, NULL, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -229,6 +241,7 @@ class PublishLedger:
                         destination_platform.value,
                         render_id,
                         content_sha256,
+                        approval_sha256,
                         now,
                         context["origin_account"],
                         context["source_id"],
@@ -249,6 +262,7 @@ class PublishLedger:
             "destination_platform": destination_platform.value,
             "render_id": render_id,
             "content_sha256": content_sha256,
+            "approval_sha256": approval_sha256,
             "status": "in_progress",
             "url": None,
             "error_message": None,
@@ -300,6 +314,42 @@ class PublishLedger:
             error_message=error_message[:200],
             publication_id=None,
         )
+
+    def recover_stale_claims(self, *, now: datetime | None = None) -> int:
+        """Age abandoned in-progress claims into operator reconciliation.
+
+        A worker killed between the claim and its outcome leaves an `in_progress`
+        row that no other code path can clear, which blocks the source key and the
+        content digest forever. Ageing it keeps the gate closed - publication still
+        requires the operator's explicit `retry_publish.py --confirm-not-published`
+        - while making that documented recovery reachable.
+        """
+
+        instant = now or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("stale claim recovery requires a timezone-aware instant")
+        threshold = (
+            instant.astimezone(timezone.utc)
+            - timedelta(seconds=self.settings.publish_claim_stale_seconds)
+        ).isoformat()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE publish_attempts
+                SET status = 'needs_reconciliation', error_message = ?, updated_at = ?
+                WHERE status = 'in_progress' AND updated_at <= ?
+                """,
+                (
+                    "publish worker exited before recording an outcome; "
+                    "confirm the destination account",
+                    self._now(),
+                    threshold,
+                ),
+            )
+            recovered = cursor.rowcount
+            connection.commit()
+        return recovered
 
     def _mark(
         self,
@@ -356,6 +406,7 @@ class PublishLedger:
                     destination_platform TEXT NOT NULL,
                     render_id TEXT NOT NULL,
                     content_sha256 TEXT NOT NULL,
+                    approval_sha256 TEXT,
                     status TEXT NOT NULL CHECK (
                         status IN ('in_progress', 'success', 'needs_reconciliation')
                     ),
@@ -405,11 +456,8 @@ class PublishLedger:
 
     @staticmethod
     def _ensure_context_columns(connection: sqlite3.Connection) -> None:
-        existing = {
-            str(row["name"])
-            for row in connection.execute("PRAGMA table_info(publish_attempts)")
-        }
         additions = {
+            "approval_sha256": "TEXT",
             "publication_id": "TEXT",
             "origin_account": "TEXT",
             "source_id": "TEXT",
@@ -417,11 +465,37 @@ class PublishLedger:
             "metadata_title": "TEXT",
             "duration_seconds": "REAL",
         }
-        for name, column_type in additions.items():
-            if name not in existing:
+        if not PublishLedger._missing_columns(connection, additions):
+            return
+        # Re-check the columns inside a write transaction so the other route's
+        # worker cannot add the same column between this read and the ALTER.
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            for name, column_type in PublishLedger._missing_columns(
+                connection, additions
+            ).items():
                 connection.execute(
                     f"ALTER TABLE publish_attempts ADD COLUMN {name} {column_type}"
                 )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+    @staticmethod
+    def _missing_columns(
+        connection: sqlite3.Connection,
+        additions: dict[str, str],
+    ) -> dict[str, str]:
+        existing = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(publish_attempts)")
+        }
+        return {
+            name: column_type
+            for name, column_type in additions.items()
+            if name not in existing
+        }
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:

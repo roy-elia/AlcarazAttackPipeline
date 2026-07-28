@@ -14,7 +14,7 @@ os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
 
 from langgraph.graph import END, START, StateGraph
 
-from graph import retry_publish_node
+from graph import _approval_payload_sha256, retry_publish_node
 from models import PipelineState
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.publish_ledger import PublishLedger
@@ -47,6 +47,29 @@ def _thread_config(thread_id: str) -> dict[str, dict[str, str]]:
 async def _sqlite_checkpointer(checkpoint_db: Path) -> AsyncIterator[Any]:
     async with private_sqlite_checkpointer(checkpoint_db) as checkpointer:
         yield checkpointer
+
+
+def _verify_ledger_record(
+    record: dict[str, Any] | None,
+    state: PipelineState,
+) -> None:
+    """Fail closed unless the ledger row still matches the approved render."""
+
+    if record is None or record.get("status") != "needs_reconciliation":
+        raise RuntimeError(
+            "no needs_reconciliation ledger record exists for this exact render"
+        )
+    if record.get("content_sha256") != state.render_output.content_sha256:
+        raise RuntimeError("ledger digest does not match the checkpointed render")
+    approval_sha256 = record.get("approval_sha256")
+    if (
+        approval_sha256 is not None
+        and approval_sha256 != _approval_payload_sha256(state)
+    ):
+        raise RuntimeError(
+            "publish options changed since the human approval; re-run the review "
+            "before retrying this render"
+        )
 
 
 def _retry_graph() -> Any:
@@ -92,17 +115,15 @@ async def main() -> int:
         raise RuntimeError("publication retry requires a rendered asset")
 
     ledger = PublishLedger(settings=settings)
+    # A worker killed mid-publish leaves an in_progress row behind; age it first so
+    # this confirmed retry is not blocked by a claim nothing else can clear.
+    ledger.recover_stale_claims()
     record = ledger.record_for(
         thread_id,
         state.destination_platform,
         state.render_output.render_id,
     )
-    if record is None or record.get("status") != "needs_reconciliation":
-        raise RuntimeError(
-            "no needs_reconciliation ledger record exists for this exact render"
-        )
-    if record.get("content_sha256") != state.render_output.content_sha256:
-        raise RuntimeError("ledger digest does not match the checkpointed render")
+    _verify_ledger_record(record, state)
 
     result = await _retry_graph().ainvoke(
         state.model_dump(mode="json", exclude_computed_fields=True),

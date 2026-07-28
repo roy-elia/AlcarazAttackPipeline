@@ -11,6 +11,7 @@ import pytest
 from services.checkpoint_security import (
     _prepare_checkpoint_path,
     dedicated_storage_directory,
+    private_sqlite_checkpointer,
 )
 
 
@@ -67,6 +68,17 @@ def test_checkpoint_legacy_database_is_copied_not_removed(tmp_path) -> None:
         assert connection.execute("SELECT value FROM sentinel").fetchone() == (
             "preserved",
         )
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_connection_waits_out_a_locked_database(tmp_path) -> None:
+    async with private_sqlite_checkpointer(
+        tmp_path / "checkpoints.sqlite"
+    ) as checkpointer:
+        cursor = await checkpointer.conn.execute("PRAGMA busy_timeout")
+        row = await cursor.fetchone()
+
+    assert row[0] == 30_000
 
 
 def test_filesystem_root_is_not_a_storage_base() -> None:

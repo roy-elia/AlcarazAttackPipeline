@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import shutil
 import sqlite3
 import stat
@@ -200,6 +200,88 @@ def test_reconciliation_retry_requires_explicit_opt_in(tmp_path) -> None:
 
     assert reopened["claimed"] is True
     assert reopened["status"] == "in_progress"
+
+
+def test_stale_in_progress_claim_is_aged_into_reconciliation(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    assert _claim(ledger, thread_id="one", digest="e" * 64)["claimed"] is True
+
+    # A live claim is never swept out from under the worker that owns it.
+    assert ledger.recover_stale_claims() == 0
+    assert _claim(ledger, thread_id="one", digest="e" * 64)["claimed"] is False
+
+    stale_instant = datetime.now(timezone.utc) + timedelta(hours=2)
+    assert ledger.recover_stale_claims(now=stale_instant) == 1
+    record = ledger.record_for("one", Platform.YOUTUBE_SHORTS, "render-one")
+    assert record["status"] == "needs_reconciliation"
+
+    # Publication still requires the operator's explicit reconciliation retry.
+    reopened = ledger.claim(
+        thread_id="one",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:source-123",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        content_sha256="e" * 64,
+        allow_reconciliation_retry=True,
+    )
+    assert reopened["claimed"] is True
+
+    with pytest.raises(ValueError):
+        ledger.recover_stale_claims(now=datetime(2000, 1, 1))
+
+
+def test_reconciliation_retry_requires_the_approved_publish_options(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+
+    def _retry_claim(approval_digest: str | None) -> dict:
+        return ledger.claim(
+            thread_id="one",
+            source_platform=Platform.TIKTOK,
+            source_key="tiktok:source-123",
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            render_id="render-one",
+            content_sha256="e" * 64,
+            approval_sha256=approval_digest,
+            allow_reconciliation_retry=True,
+        )
+
+    claimed = ledger.claim(
+        thread_id="one",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:source-123",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        content_sha256="e" * 64,
+        approval_sha256="1" * 64,
+    )
+    assert claimed["claimed"] is True
+    ledger.mark_needs_reconciliation(
+        thread_id="one",
+        platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        error_message="WriteTimeout",
+    )
+
+    # Publish options that changed after the review cannot reopen the claim.
+    assert _retry_claim("2" * 64)["claimed"] is False
+    assert _retry_claim("1" * 64)["claimed"] is True
+
+    with pytest.raises(ValueError, match="approval digest"):
+        _retry_claim("1" * 32)
+
+
+def test_existing_ledger_gains_the_approval_digest_column(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    _claim(ledger, thread_id="one", digest="e" * 64)
+    with sqlite3.connect(ledger.path) as connection:
+        connection.execute("ALTER TABLE publish_attempts DROP COLUMN approval_sha256")
+
+    migrated = PublishLedger(settings=settings)
+    record = migrated.record_for("one", Platform.YOUTUBE_SHORTS, "render-one")
+
+    assert record["approval_sha256"] is None
 
 
 def test_publish_ledger_does_not_chmod_shared_parent(tmp_path) -> None:

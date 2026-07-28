@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
+import services.candidate_queue as candidate_queue
 from config import Settings
 from models import Platform
-from services.candidate_queue import CandidateQueue
+from services.candidate_queue import SCHEMA_VERSION, CandidateQueue
+from services.checkpoint_security import dedicated_storage_path
 
 
 NOW = datetime(2026, 7, 26, 8, 0, tzinfo=timezone.utc)
@@ -178,6 +181,55 @@ def test_old_unused_backup_expires(tmp_path: Path) -> None:
     assert queue.get_for_thread("thread-ab").state == "expired"  # type: ignore[union-attr]
 
 
+def test_reopening_the_queue_runs_no_schema_writes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    with sqlite3.connect(queue.path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+    statements: list[str] = []
+    real_connect = sqlite3.connect
+
+    def _tracing_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        connection = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(candidate_queue.sqlite3, "connect", _tracing_connect)
+    reopened = CandidateQueue(queue.settings, runs_dir=runs_dir)
+
+    assert not any(
+        "DROP INDEX" in statement or "DELETE FROM" in statement
+        for statement in statements
+    )
+    assert reopened.queued_count(Platform.YOUTUBE_SHORTS) == 1
+    with pytest.raises(ValueError, match="already queued"):
+        reopened.enqueue(
+            thread_id="thread-duplicate",
+            source_platform=Platform.TIKTOK,
+            source_key="tiktok:source-ab",
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            render_id="render-duplicate",
+            content_sha256="e" * 64,
+            approval_sha256="f" * 64,
+            checkpoint_db=checkpoint,
+            runs_dir=runs_dir,
+            review_message_id=None,
+        )
+
+
+def test_queue_refuses_an_unknown_schema_version(tmp_path: Path) -> None:
+    queue, runs_dir, _ = _queue(tmp_path)
+    with sqlite3.connect(queue.path) as connection:
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+
+    with pytest.raises(RuntimeError, match="unsupported candidate queue schema"):
+        CandidateQueue(queue.settings, runs_dir=runs_dir)
+
+
 def test_queue_rejects_non_sha256_approval_binding(tmp_path: Path) -> None:
     queue, runs_dir, checkpoint = _queue(tmp_path)
 
@@ -194,3 +246,42 @@ def test_queue_rejects_non_sha256_approval_binding(tmp_path: Path) -> None:
             runs_dir=runs_dir,
             review_message_id=None,
         )
+
+
+def test_mock_approvals_use_a_separate_queue_file(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    mocked = Settings(
+        mock_mode=True,
+        candidate_queue_path=runs_dir / "candidate_queue.sqlite",
+        _env_file=None,
+    )
+    assert mocked.use_mock_publisher is True
+    live_path = dedicated_storage_path(runs_dir / "candidate_queue.sqlite", "ledgers")
+    mock_path = CandidateQueue.storage_path(mocked, runs_dir)
+
+    # Mock mode auto-approves, so its machine approvals must never land in the
+    # queue the live publication worker drains.
+    assert live_path.name == "candidate_queue.sqlite"
+    assert mock_path.name == "candidate_queue.mock.sqlite"
+    assert CandidateQueue(mocked, runs_dir=runs_dir).path == mock_path
+    assert not live_path.exists()
+
+
+def test_active_thread_ids_cover_only_unfinished_publications(tmp_path: Path) -> None:
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    _enqueue(queue, runs_dir, checkpoint, suffix="cd")
+
+    assert queue.active_thread_ids() == {"thread-ab", "thread-cd"}
+
+    claimed = queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW + timedelta(minutes=1))
+    assert claimed is not None
+    # A leased candidate is still publishing, so its bytes are still owed.
+    assert queue.active_thread_ids() == {"thread-ab", "thread-cd"}
+
+    queue.mark_published(claimed.candidate_id, now=NOW + timedelta(minutes=2))
+
+    assert queue.active_thread_ids() == {"thread-ab", "thread-cd"} - {
+        claimed.thread_id
+    }

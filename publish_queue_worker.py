@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from config import get_settings
 from models import Platform
-from scheduler import _time_is_within_window, run_subprocess
+from scheduler import EXIT_TIMEOUT, _time_is_within_window, run_subprocess
 from services.candidate_queue import CandidateQueue
 from services.publish_ledger import PublishLedger
 
@@ -20,6 +20,25 @@ from services.publish_ledger import PublishLedger
 PROJECT_DIR = Path(__file__).resolve().parent
 APPROVAL_WORKER = PROJECT_DIR / "approval_worker.py"
 EXIT_WORKER_FAILURE = 21
+# Mirrors approval_worker.EXIT_TRANSIENT_ERROR without importing the graph stack
+# into this dispatcher; tests assert the two stay in step.
+EXIT_TRANSIENT_ERROR = 26
+# A killed child (supervisor timeout) and reported store contention both leave a
+# human-approved candidate publishable, so neither is a verdict on the content.
+TRANSIENT_EXIT_CODES = frozenset({EXIT_TIMEOUT, EXIT_TRANSIENT_ERROR})
+MAX_PUBLISH_ATTEMPTS = 3
+
+
+def _default_runner(
+    command: Sequence[str],
+    timeout_seconds: float,
+    terminate_grace_seconds: float,
+) -> int:
+    return run_subprocess(
+        command,
+        timeout_seconds=timeout_seconds,
+        terminate_grace_seconds=terminate_grace_seconds,
+    )
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -41,7 +60,7 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     now: datetime | None = None,
-    runner: Callable[[Sequence[str], float, float], int] = run_subprocess,
+    runner: Callable[[Sequence[str], float, float], int] = _default_runner,
 ) -> int:
     args = parse_args(argv)
     settings = get_settings()
@@ -96,6 +115,9 @@ def main(
 
     queue = CandidateQueue(settings, runs_dir=runs_dir)
     queue.prune_expired(now=instant)
+    # The lease outlives one worker run by a minute and lapses long before the
+    # next dispatch, so a lease retained after a transient failure returns to
+    # 'queued' through claim_next's expired-lease recovery.
     candidate = queue.claim_next(
         destination,
         now=instant,
@@ -131,12 +153,19 @@ def main(
     )
     if result != 0:
         current = queue.get_for_thread(candidate.thread_id)
-        if current is not None and current.state == "publishing":
+        # `attempts` was incremented by the claim above, so this bounds a broken
+        # candidate at MAX_PUBLISH_ATTEMPTS leases instead of retrying forever.
+        retryable = (
+            result in TRANSIENT_EXIT_CODES
+            and candidate.attempts < MAX_PUBLISH_ATTEMPTS
+        )
+        if current is not None and current.state == "publishing" and not retryable:
             queue.mark_failed(candidate.candidate_id, f"worker_exit_{result}")
         print(
             json.dumps(
                 {
-                    "queue_dispatch": "failed",
+                    "queue_dispatch": "retryable_failure" if retryable else "failed",
+                    "attempts": candidate.attempts,
                     "candidate_id": candidate.candidate_id,
                     "destination": destination.value,
                     "exit_code": result,

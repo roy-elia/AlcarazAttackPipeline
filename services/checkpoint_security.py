@@ -229,7 +229,10 @@ async def private_sqlite_checkpointer(path: Path) -> AsyncIterator[Any]:
     """Open a privately owned checkpoint DB without callable deserialization."""
 
     checkpoint_path = _prepare_checkpoint_path(path)
-    connection = await aiosqlite.connect(str(checkpoint_path))
+    connection = await aiosqlite.connect(str(checkpoint_path), timeout=30)
+    # Human approval binds to this store, so a transient writer collision must
+    # wait like every other private store instead of failing the candidate.
+    await connection.execute("PRAGMA busy_timeout = 30000")
     secure_private_file(checkpoint_path, category="checkpoints")
 
     serializer = JsonPlusSerializer(
