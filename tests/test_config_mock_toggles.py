@@ -7,7 +7,7 @@ from datetime import datetime, time, timezone
 from pathlib import Path
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from config import Settings, secret_value, unknown_env_file_keys
 from conftest import _AMBIENT_ENV_KEYS
@@ -586,3 +586,29 @@ def test_secret_value_unwraps_only_usable_credentials() -> None:
     assert secret_value(SecretStr("")) is None
     assert secret_value(SecretStr("  \t ")) is None
     assert secret_value(SecretStr(" token ")) == " token "
+
+
+def test_short_action_windows_are_configurable() -> None:
+    """A 22s window must be expressible: completion is what Shorts reward.
+
+    The bound used to start at 30s, which made the shorter, higher-completion
+    edit unrepresentable, and MIN_SOURCE_DURATION_SECONDS defaulted above it so
+    a single point that was already the right length was discarded unseen.
+    """
+
+    settings = Settings(
+        mock_mode=True,
+        source_segment_target_duration_seconds=22,
+        min_source_duration_seconds=15,
+        _env_file=None,
+    )
+
+    assert settings.source_segment_target_duration_seconds == 22
+    assert settings.min_source_duration_seconds == 15
+
+    with pytest.raises(ValidationError):
+        Settings(
+            mock_mode=True,
+            source_segment_target_duration_seconds=14,
+            _env_file=None,
+        )

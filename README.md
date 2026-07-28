@@ -14,7 +14,8 @@ tennis footage between YouTube Shorts and TikTok.
    and complete emotional payoffs. When local segment mining is enabled, a
    metadata-qualified source up to 12 minutes long is downloaded once and scanned
    in overlapping windows; sustained motion, scene continuity, and late crowd or
-   action peaks select one continuous 30–45 second candidate.
+   action peaks select one continuous candidate of
+   `SOURCE_SEGMENT_TARGET_DURATION_SECONDS` (15–45 seconds, default 36).
 3. Rejects persistent creator text and obstructive graphics before they can
    reach the renderer. `REJECT_PREEDITED_SOURCE_FORMATS` additionally rejects
    ranking, countdown, and compilation formats; it governs both the metadata
@@ -22,7 +23,7 @@ tennis footage between YouTube Shorts and TikTok.
    accepted on their own merits. High-resolution 3:4/4:5 sources remain
    eligible only for contain/letterbox framing; local Ollama vision still confirms
    visible competitive tennis action.
-4. Preserves the selected 30–45 second action window and renders it at 1080x1920
+4. Preserves the selected action window and renders it at 1080x1920
    with uniform contain scaling, clean letterboxing, no zoom, and no watermark.
    Optional generated titles use restrained white text for 1.25 seconds; clip
    labels are capped at 1.5 seconds.

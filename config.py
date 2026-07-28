@@ -773,7 +773,11 @@ class Settings(BaseSettings):
     min_source_duration_seconds: float = Field(
         default=30.0,
         ge=0,
-        description="Minimum known source duration accepted for a candidate video.",
+        description=(
+            "Minimum known source duration accepted for a candidate video. Set "
+            "below the target window length to admit single-point clips that are "
+            "already the right length rather than discarding them unseen."
+        ),
     )
     max_source_duration_seconds: float = Field(
         default=90.0,
@@ -795,9 +799,14 @@ class Settings(BaseSettings):
     )
     source_segment_target_duration_seconds: float = Field(
         default=36.0,
-        ge=30.0,
+        ge=15.0,
         le=45.0,
-        description="Length of the continuous action window selected from a long source.",
+        description=(
+            "Length of the continuous action window selected from a long source. "
+            "Completion rate drives short-form distribution, so a shorter window "
+            "that is watched to the end generally travels further than a longer "
+            "one that is abandoned; the floor is 15s to keep a full point intact."
+        ),
     )
     source_segment_scan_stride_seconds: float = Field(
         default=3.0,
