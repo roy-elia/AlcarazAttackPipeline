@@ -44,6 +44,9 @@ def test_plist_is_shell_free_private_and_contains_no_credentials(
     )
     assert payload["KeepAlive"] is True
     assert payload["RunAtLoad"] is True
+    # launchd SIGKILLs at ExitTimeOut, and the detached sidecars would survive as
+    # orphans; the budget must cover one scheduler grace plus both sidecar graces.
+    assert payload["ExitTimeOut"] >= 10 + (2 * 3)
     assert payload["Umask"] == 0o077
     assert payload["WorkingDirectory"] == str(launch_agent.PROJECT_DIR)
     assert "TOKEN" not in serialized

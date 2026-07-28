@@ -47,8 +47,24 @@ def minimal_subprocess_environment(
     if runtime == "node":
         allowed = allowed | _NODE_ENVIRONMENT_KEYS
     environment = {key: value for key, value in source.items() if key in allowed}
-    environment["PATH"] = _sanitized_path(source.get("PATH", os.defpath))
+    environment["PATH"] = sanitized_path(source.get("PATH", os.defpath))
     return environment
+
+
+def sanitized_path(value: str) -> str:
+    """Return a deduplicated PATH of existing absolute directories only."""
+
+    entries: list[str] = []
+    for entry in value.split(os.pathsep):
+        if not entry:
+            continue
+        candidate = Path(entry).expanduser()
+        if not candidate.is_absolute() or not candidate.is_dir():
+            continue
+        resolved = str(candidate.resolve())
+        if resolved not in entries:
+            entries.append(resolved)
+    return os.pathsep.join(entries) or os.defpath
 
 
 def resolve_executable(executable: str) -> str:
@@ -61,7 +77,7 @@ def resolve_executable(executable: str) -> str:
     located = (
         str(configured)
         if configured.is_absolute()
-        else shutil.which(executable, path=_sanitized_path(os.environ.get("PATH", os.defpath)))
+        else shutil.which(executable, path=sanitized_path(os.environ.get("PATH", os.defpath)))
     )
     if located is None:
         raise FileNotFoundError(f"required executable not found: {executable}")
@@ -138,9 +154,16 @@ async def terminate_process_tree(
 ) -> None:
     """Terminate descendants and reap the direct child without using a new session."""
 
+    # Freeze the direct child while its descendants are enumerated and killed. A
+    # process that forks during that sweep would otherwise leave a grandchild
+    # that is reparented to launchd the moment the child exits, and which the
+    # post-exit sweep can no longer reach through the ppid table.
+    if process.returncode is None:
+        _signal_pids((process.pid,), signal.SIGSTOP)
     descendants = _descendant_pids(process.pid)
     _signal_pids(reversed(descendants), signal.SIGKILL)
     if process.returncode is None:
+        _signal_pids((process.pid,), signal.SIGCONT)
         try:
             process.terminate()
         except ProcessLookupError:
@@ -151,7 +174,10 @@ async def terminate_process_tree(
     except asyncio.TimeoutError:
         pass
 
+    # The second walk is rooted at the direct child, so it returns nothing once
+    # that child has exited; re-signal the first sweep's pids as well.
     _signal_pids(reversed(_descendant_pids(process.pid)), signal.SIGKILL)
+    _signal_pids(reversed(descendants), signal.SIGKILL)
     if process.returncode is None:
         try:
             process.kill()
@@ -241,20 +267,6 @@ def _signal_pids(pids: Iterable[int], requested_signal: signal.Signals) -> None:
             os.kill(pid, requested_signal)
         except (ProcessLookupError, PermissionError):
             continue
-
-
-def _sanitized_path(value: str) -> str:
-    entries: list[str] = []
-    for entry in value.split(os.pathsep):
-        if not entry:
-            continue
-        candidate = Path(entry).expanduser()
-        if not candidate.is_absolute() or not candidate.is_dir():
-            continue
-        resolved = str(candidate.resolve())
-        if resolved not in entries:
-            entries.append(resolved)
-    return os.pathsep.join(entries) or os.defpath
 
 
 def _resolve_runtime_executable(

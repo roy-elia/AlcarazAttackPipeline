@@ -29,6 +29,7 @@ from services.run_budget import (
     DailyCeilings,
     RunBudget,
 )
+from services.subprocess_security import sanitized_path
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -233,7 +234,7 @@ def sanitized_environment(
         for key, value in source.items()
         if key in _BASE_ENV_KEYS or key.upper() in application_keys
     }
-    environment["PATH"] = _sanitized_path(source.get("PATH", os.defpath))
+    environment["PATH"] = sanitized_path(source.get("PATH", os.defpath))
     environment["LANGGRAPH_STRICT_MSGPACK"] = "true"
     return environment
 
@@ -849,6 +850,11 @@ def _set_child_artifact_environment(runs_dir: Path) -> None:
             "QUALITY_BENCHMARK_PATH": str(runs_dir / "quality_reviews.sqlite"),
             "REVIEWER_FEEDBACK_PATH": str(runs_dir / "reviewer_feedback.sqlite"),
             "RUN_BUDGET_PATH": str(runs_dir / "run_budget.sqlite"),
+            "CANDIDATE_QUEUE_PATH": str(runs_dir / "candidate_queue.sqlite"),
+            "SOURCE_REGISTRY_PATH": str(runs_dir / "source_registry.sqlite"),
+            "TELEGRAM_REVIEW_REGISTRY_PATH": str(
+                runs_dir / "telegram_reviews.sqlite"
+            ),
         }
     )
 
@@ -889,6 +895,9 @@ def _application_environment_keys() -> frozenset[str]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    # Without this, launchd's SIGTERM kills the scheduler outright and the
+    # pipeline child (its own session) keeps rendering as an orphan.
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     invocation = resolve_pipeline_invocation(args.pipeline_args)
 
     _set_child_artifact_environment(invocation.runs_dir)
@@ -896,10 +905,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     get_settings.cache_clear()
     settings = get_settings()
+    notify = default_notifier(settings)
     try:
         invocation = resolve_registry_invocation(invocation, settings)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
+        _emit_notification(notify, "error", _preflight_failure_message(exc))
         return 2
     ceilings, reservation = _derive_budget_configuration(
         settings,
@@ -916,6 +927,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
+        _emit_notification(notify, "error", _preflight_failure_message(exc))
         return 2
     config = SchedulerConfig(
         once=args.once,
@@ -960,7 +972,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     clock = lambda: datetime.now(timezone.utc)  # noqa: E731
     budget = RunBudget(invocation.budget_db_path, ceilings, clock=clock)
-    notify = default_notifier(settings)
     posts_today = default_posts_counter(invocation.runs_dir)
     queued_candidates = (
         default_candidate_queue_counter(invocation.runs_dir)
@@ -995,7 +1006,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 time.sleep(delay)
     except AlreadyRunningError as exc:
         print(str(exc), file=sys.stderr)
+        _emit_notification(
+            notify,
+            "error",
+            "Another scheduler instance holds the run lock; this cycle did no "
+            "discovery work.",
+        )
         return 73
+    except KeyboardInterrupt:
+        return 130
+
+
+def _preflight_failure_message(exc: ValueError) -> str:
+    """Describe a pre-flight failure that stops the cycle before any child runs."""
+
+    return (
+        f"Scheduler configuration is invalid, so no discovery ran: {exc}. "
+        "Every following cycle fails the same way until the configuration is fixed."
+    )
+
+
+def _raise_keyboard_interrupt(_signum: int, _frame: object) -> None:
+    """Route LaunchAgent termination through the child process-group cleanup."""
+
+    raise KeyboardInterrupt
 
 
 @contextmanager
@@ -1084,17 +1118,6 @@ def _validate_numeric_args(
         and args.max_posts_per_destination < 0
     ):
         parser.error("--max-posts-per-destination must be non-negative")
-
-
-def _sanitized_path(value: str) -> str:
-    entries: list[str] = []
-    for entry in value.split(os.pathsep):
-        candidate = Path(entry)
-        if entry and candidate.is_absolute() and candidate.is_dir():
-            resolved = str(candidate.resolve())
-            if resolved not in entries:
-                entries.append(resolved)
-    return os.pathsep.join(entries) or os.defpath
 
 
 def _project_path(path: Path) -> Path:

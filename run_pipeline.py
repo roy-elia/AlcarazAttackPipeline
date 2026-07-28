@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -205,9 +206,12 @@ def _actual_budget_amounts(
 ) -> BudgetAmounts:
     """Reduce a worst-case reservation to resources proven to have run."""
 
+    # Absent or unknown discovery spend commits the full reservation: only an
+    # explicit "no paid request was issued" from the graph releases it.
+    paid_scrape_started = result.get("paid_scrape_started") is not False
     return BudgetAmounts(
-        scraper_usd=reserved.scraper_usd,
-        scraper_runs=reserved.scraper_runs,
+        scraper_usd=reserved.scraper_usd if paid_scrape_started else Decimal("0"),
+        scraper_runs=reserved.scraper_runs if paid_scrape_started else 0,
         renders=reserved.renders if result.get("render_output") is not None else 0,
         publish_attempts=reserved.publish_attempts,
     )
@@ -232,10 +236,35 @@ def _bootstrap_oauth_token_store() -> None:
     bootstrap_tokens_from_environment(OAuthTokenStore(settings.oauth_token_store_path))
 
 
+def _startup_maintenance(
+    audit: AuditService,
+    settings,
+    *,
+    runs_dir: Path,
+) -> dict[str, int]:
+    """Reclaim expired run, cache, render and log storage before a run starts.
+
+    Rendered MP4s are the only artefacts large enough to fill the disk, and they
+    are swept on their own short retention rather than the audit trail's.
+    """
+
+    cache = CacheMaintenanceService(settings=settings)
+    return {
+        "expired_run_directories": audit.prune_expired_runs(),
+        "rotated_worker_logs": audit.rotate_worker_logs(),
+        **cache.prune_expired(),
+        **cache.prune_expired_media(runs_dir=runs_dir),
+    }
+
+
 async def main(argv: Sequence[str] | None = None) -> int:
     """Start the graph and stop cleanly when it reaches the approval interrupt."""
 
     args = parse_args(argv)
+    # A scheduler stop signals this whole process group. Converting SIGTERM into
+    # KeyboardInterrupt lets the budget reservation below reach its commit
+    # instead of leaking a reserved render slot for the rest of the day.
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     thread_id = args.thread_id or uuid4().hex
     checkpoint_db = Path(args.checkpoint_db)
     runs_dir = _project_path(Path(args.runs_dir))
@@ -265,8 +294,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     if args.preflight_only:
         return await _run_preflight_only(settings, initial_state, route=args.route)
     audit = AuditService(settings=settings, runs_dir=runs_dir)
-    expired_run_count = audit.prune_expired_runs()
-    cache_cleanup = CacheMaintenanceService(settings=settings).prune_expired()
+    maintenance = _startup_maintenance(audit, settings, runs_dir=runs_dir)
     audit.record_event(
         thread_id=thread_id,
         event_type="pipeline_started",
@@ -279,10 +307,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             "discovery_mode": discovery_mode.value,
             "discovery_targets": discovery_targets,
             "checkpoint_db": str(checkpoint_db),
-            "maintenance": {
-                "expired_run_directories": expired_run_count,
-                **cache_cleanup,
-            },
+            "maintenance": maintenance,
         },
         state=initial_state,
     )
@@ -519,6 +544,12 @@ def _resolve_discovery_targets(
             )
         )
     return mode, accounts
+
+
+def _raise_keyboard_interrupt(_signum: int, _frame: object) -> None:
+    """Route a scheduler stop through the budget-commit block in ``main``."""
+
+    raise KeyboardInterrupt
 
 
 def _thread_config(thread_id: str) -> dict[str, dict[str, str]]:

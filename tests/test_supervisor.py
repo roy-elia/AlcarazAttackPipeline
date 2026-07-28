@@ -82,7 +82,9 @@ def test_candidate_queue_dispatches_before_new_discovery(tmp_path: Path) -> None
     assert calls[2][1] == str(supervisor.APPROVAL_WORKER_SCRIPT)
 
 
-def test_source_health_runs_before_queue_and_discovery(tmp_path: Path) -> None:
+def test_queue_dispatch_runs_before_source_health_and_discovery(
+    tmp_path: Path,
+) -> None:
     calls: list[tuple[str, ...]] = []
 
     def run(command: object, timeout: float, grace: float) -> int:
@@ -116,8 +118,8 @@ def test_source_health_runs_before_queue_and_discovery(tmp_path: Path) -> None:
 
     assert result == 0
     assert commands.source_health is not None
-    assert calls[0][1] == str(supervisor.SOURCE_HEALTH_WORKER_SCRIPT)
-    assert calls[1][1] == str(supervisor.PUBLISH_QUEUE_WORKER_SCRIPT)
+    assert calls[0][1] == str(supervisor.PUBLISH_QUEUE_WORKER_SCRIPT)
+    assert calls[1][1] == str(supervisor.SOURCE_HEALTH_WORKER_SCRIPT)
     assert calls[2][1] == str(supervisor.SCHEDULER_SCRIPT)
     assert calls[3][1] == str(supervisor.APPROVAL_WORKER_SCRIPT)
 
@@ -227,8 +229,47 @@ def test_no_active_sources_skip_discovery_and_notify(tmp_path: Path) -> None:
         thread_id="no-sources",
     )
 
-    assert result == scheduler.EXIT_PIPELINE_NO_SUITABLE_VIDEO
+    assert result == supervisor.EXIT_NO_ACTIVE_SOURCES
     assert alerts and alerts[0][0] == "no_suitable_video"
+    # A source outage is not content exhaustion, so it must not back the
+    # supervisor off as if discovery had run and found nothing.
+    assert supervisor._next_no_candidate_streak(
+        3,
+        supervisor.EXIT_NO_ACTIVE_SOURCES,
+    ) == 0
+
+
+def test_unhealthy_sources_still_publish_approved_candidates(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def run(command: object, timeout: float, grace: float) -> int:
+        call = tuple(command)
+        calls.append(call)
+        if call[1] == str(supervisor.SOURCE_HEALTH_WORKER_SCRIPT):
+            return supervisor.EXIT_NO_ACTIVE_SOURCES
+        return 0
+
+    result = supervisor.run_supervised_cycle(
+        _config(
+            tmp_path,
+            source_registry_enabled=True,
+            candidate_queue_enabled=True,
+            pipeline_args=(
+                "--route",
+                "tiktok_to_youtube",
+                "--accounts",
+                "example_creator_b",
+            ),
+        ),
+        run=run,
+        thread_id="queue-despite-sources",
+    )
+
+    assert result == supervisor.EXIT_NO_ACTIVE_SOURCES
+    assert [call[1] for call in calls] == [
+        str(supervisor.PUBLISH_QUEUE_WORKER_SCRIPT),
+        str(supervisor.SOURCE_HEALTH_WORKER_SCRIPT),
+    ]
 
 
 def test_no_candidate_backoff_is_exponential_bounded_and_resets(
@@ -528,6 +569,93 @@ def test_feedback_worker_uses_private_log_and_shell_free_child(
     assert calls["terminated"] is True
 
 
+class _ExitedProcess:
+    """A sidecar child that has already exited with a fixed status."""
+
+    pid = 4242
+
+    def __init__(self, returncode: int) -> None:
+        self.returncode = returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+
+def _exited_worker(returncode: int) -> supervisor.ManagedWorker:
+    return supervisor.ManagedWorker(
+        process=_ExitedProcess(returncode),
+        log_handle=SimpleNamespace(close=lambda: None),
+    )
+
+
+def test_sidecar_restarts_are_counted_and_reported(
+    monkeypatch: pytest.MonkeyPatch, capsys: object
+) -> None:
+    monkeypatch.setattr(
+        supervisor,
+        "start_feedback_worker",
+        lambda log_path: _exited_worker(1),
+    )
+
+    worker = supervisor.ensure_feedback_worker(
+        _exited_worker(1),
+        log_path=Path("ignored.log"),
+        terminate_grace_seconds=10,
+    )
+    replacement = supervisor.ensure_feedback_worker(
+        worker,
+        log_path=Path("ignored.log"),
+        terminate_grace_seconds=10,
+    )
+
+    assert worker.restarts == 1
+    assert replacement.restarts == 2
+    assert '"restarts": 2' in capsys.readouterr().out
+
+
+def test_orphaned_listener_is_reported_once_not_silently_respawned(
+    monkeypatch: pytest.MonkeyPatch, capsys: object
+) -> None:
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        supervisor,
+        "start_feedback_worker",
+        lambda log_path: _exited_worker(supervisor.EXIT_ALREADY_RUNNING),
+    )
+
+    worker = supervisor.ensure_feedback_worker(
+        _exited_worker(supervisor.EXIT_ALREADY_RUNNING),
+        log_path=Path("ignored.log"),
+        terminate_grace_seconds=10,
+        notify=lambda kind, message: alerts.append((kind, message)),
+    )
+    supervisor.ensure_feedback_worker(
+        worker,
+        log_path=Path("ignored.log"),
+        terminate_grace_seconds=10,
+        notify=lambda kind, message: alerts.append((kind, message)),
+    )
+
+    assert worker.blocked_reason == "already_running_elsewhere"
+    assert "already_running_elsewhere" in capsys.readouterr().out
+    # The per-cycle retry stays (it recovers when the orphan exits), but the
+    # operator is paged once instead of never.
+    assert len(alerts) == 1 and alerts[0][0] == "error"
+
+
+def test_sidecar_shutdown_stays_inside_the_launch_agent_exit_timeout() -> None:
+    import manage_launch_agent
+
+    grace = supervisor._sidecar_grace_seconds(10.0)
+    worst_case_shutdown = 10.0 + grace + grace
+
+    assert grace == supervisor.SIDECAR_TERMINATE_GRACE_SECONDS
+    assert supervisor._sidecar_grace_seconds(1.0) == 1.0
+    assert worst_case_shutdown < manage_launch_agent.build_plist(
+        manage_launch_agent.LaunchAgentSpec()
+    )["ExitTimeOut"]
+
+
 @pytest.mark.asyncio
 async def test_approval_worker_reports_no_pending_interrupt() -> None:
     class EmptyApp:
@@ -544,3 +672,93 @@ def test_stage_value_normalizes_enum_and_serialized_values() -> None:
     assert approval_worker._stage_value(PipelineStage.PUBLISHED) == "published"
     assert approval_worker._stage_value("failed") == "failed"
     assert approval_worker._stage_value(None) == ""
+
+
+def test_silent_scheduler_exit_pages_the_operator_with_its_code(
+    tmp_path: Path,
+) -> None:
+    alerts: list[tuple[str, str]] = []
+
+    result = supervisor.run_supervised_cycle(
+        _config(tmp_path),
+        run=lambda command, timeout, grace: 2,
+        notify=lambda kind, message: alerts.append((kind, message)),
+        thread_id="misconfigured-thread",
+    )
+
+    assert result == 2
+    assert len(alerts) == 1
+    assert alerts[0][0] == "error"
+    assert "code 2" in alerts[0][1]
+
+
+def test_scheduler_cycle_outcomes_are_not_paged_twice(tmp_path: Path) -> None:
+    for exit_code in sorted(supervisor.SCHEDULER_SELF_REPORTED_EXITS):
+        alerts: list[tuple[str, str]] = []
+
+        result = supervisor.run_supervised_cycle(
+            _config(tmp_path),
+            run=lambda command, timeout, grace, code=exit_code: code,
+            notify=lambda kind, message: alerts.append((kind, message)),
+            thread_id="reported-thread",
+        )
+
+        assert result == exit_code
+        assert alerts == []
+
+
+def test_unhandled_supervisor_fault_alerts_backs_off_and_frees_sidecars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    alerts: list[tuple[str, str]] = []
+    backoffs: list[float] = []
+    stopped: list[float] = []
+
+    @contextmanager
+    def fake_lock(_path: Path):
+        yield
+
+    class Sidecar:
+        def stop(self, terminate_grace_seconds: float) -> None:
+            stopped.append(terminate_grace_seconds)
+
+    def exploding_cycle(_config: object, **_kwargs: object) -> int:
+        raise ZeroDivisionError("boom")
+
+    monkeypatch.setattr(supervisor.signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(supervisor, "single_instance_lock", fake_lock)
+    monkeypatch.setattr(
+        supervisor,
+        "default_notifier",
+        lambda _settings: lambda kind, message: alerts.append((kind, message)),
+    )
+    monkeypatch.setattr(supervisor, "run_supervised_cycle", exploding_cycle)
+    monkeypatch.setattr(supervisor, "should_start_feedback_worker", lambda _c: True)
+    monkeypatch.setattr(supervisor, "start_feedback_worker", lambda _log: Sidecar())
+    monkeypatch.setattr(
+        supervisor,
+        "_backoff_after_unhandled_error",
+        lambda: backoffs.append(supervisor.UNHANDLED_ERROR_BACKOFF_SECONDS),
+    )
+
+    result = supervisor.main(["--", "--accounts", "example_creator_a"])
+
+    assert result == supervisor.EXIT_SUPERVISOR_ERROR
+    assert len(alerts) == 1 and alerts[0][0] == "error"
+    # Stopped exactly once, before the backoff, so nothing outlives this process.
+    assert stopped == [supervisor.SIDECAR_TERMINATE_GRACE_SECONDS]
+    assert backoffs == [supervisor.UNHANDLED_ERROR_BACKOFF_SECONDS]
+
+
+def test_backoff_treats_a_launch_agent_stop_as_a_clean_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def interrupted(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(supervisor.time, "sleep", interrupted)
+
+    supervisor._backoff_after_unhandled_error(0.0)

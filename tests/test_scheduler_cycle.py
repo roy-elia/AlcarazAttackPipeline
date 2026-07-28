@@ -7,6 +7,7 @@ paid calls are exercised.
 
 from __future__ import annotations
 
+import signal
 from datetime import datetime, time, timezone
 from decimal import Decimal
 
@@ -751,6 +752,71 @@ def test_notification_failure_never_crashes(tmp_path) -> None:
     assert return_code == scheduler.EXIT_PIPELINE_ERROR
 
 
+def test_main_installs_sigterm_handler_before_starting_any_child() -> None:
+    class Stop(Exception):
+        pass
+
+    def stop(_pipeline_args):
+        raise Stop
+
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(scheduler, "resolve_pipeline_invocation", stop)
+            with pytest.raises(Stop):
+                scheduler.main(["--once", "--", "--accounts", "example_creator_a"])
+        # Without this handler launchd's SIGTERM kills the scheduler outright and
+        # the pipeline child (its own session) keeps rendering as an orphan.
+        assert signal.getsignal(signal.SIGTERM) is scheduler._raise_keyboard_interrupt
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+
+    with pytest.raises(KeyboardInterrupt):
+        scheduler._raise_keyboard_interrupt(signal.SIGTERM, None)
+
+
+def test_preflight_configuration_failure_alerts_and_runs_nothing(
+    tmp_path, monkeypatch
+) -> None:
+    alerts, notify = _recorder()
+    settings = Settings(mock_mode=True, _env_file=None)
+
+    def broken_registry(_invocation, _settings, **_kwargs):
+        raise ValueError("source registry has no healthy or due TikTok profiles")
+
+    def fake_get_settings():
+        return settings
+
+    fake_get_settings.cache_clear = lambda: None
+    monkeypatch.setattr("config.get_settings", fake_get_settings)
+    monkeypatch.setattr(scheduler, "_set_child_artifact_environment", lambda _dir: None)
+    monkeypatch.setattr(scheduler, "default_notifier", lambda _settings: notify)
+    monkeypatch.setattr(scheduler, "resolve_registry_invocation", broken_registry)
+    # Keep the pytest process's own SIGTERM disposition untouched.
+    monkeypatch.setattr(scheduler.signal, "signal", lambda *_args: None)
+
+    return_code = scheduler.main(
+        ["--once", "--", "--accounts", "example_creator_a", "--runs-dir", str(tmp_path)]
+    )
+
+    assert return_code == 2
+    assert len(alerts) == 1
+    assert alerts[0][0] == "error"
+    assert "no healthy or due TikTok profiles" in alerts[0][1]
+
+
+def test_child_path_expands_tilde_entries_like_media_subprocesses(
+    tmp_path, monkeypatch
+) -> None:
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    environment = scheduler.sanitized_environment({"PATH": "~/bin"})
+
+    assert environment["PATH"] == str(tools.resolve())
+
+
 def test_pipeline_invocation_normalizes_targets_destination_and_runs_dir(
     tmp_path,
 ) -> None:
@@ -868,3 +934,28 @@ def test_terminal_exit_code_classifies_child_outcome() -> None:
         )
         == 0
     )
+
+
+def test_child_environment_addresses_every_run_scoped_store(
+    tmp_path, monkeypatch
+) -> None:
+    from config import Settings as _Settings
+
+    runs_dir = tmp_path / "child-runs"
+    monkeypatch.setattr(scheduler.os, "environ", {})
+
+    scheduler._set_child_artifact_environment(runs_dir)
+
+    environment = scheduler.os.environ
+    settings = _Settings(mock_mode=True, _env_file=None, **{
+        key.lower(): value for key, value in environment.items()
+    })
+    # Parent and child must resolve the same file for every run-scoped store.
+    assert settings.candidate_queue_path == runs_dir / "candidate_queue.sqlite"
+    assert settings.source_registry_path == runs_dir / "source_registry.sqlite"
+    assert (
+        settings.telegram_review_registry_path
+        == runs_dir / "telegram_reviews.sqlite"
+    )
+    assert settings.publish_ledger_path == runs_dir / "publish_ledger.sqlite"
+    assert set(environment) <= scheduler._application_environment_keys()

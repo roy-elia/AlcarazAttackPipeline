@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -25,6 +26,7 @@ from uuid import uuid4
 from scheduler import (
     AlreadyRunningError,
     DEFAULT_PIPELINE_ARGS,
+    EXIT_BUDGET_EXHAUSTED,
     EXIT_PIPELINE_ERROR,
     EXIT_PIPELINE_NO_SUITABLE_VIDEO,
     EXIT_TIMEOUT,
@@ -50,10 +52,29 @@ DEFAULT_SCHEDULER_LOCK = PROJECT_DIR / "runs" / "scheduler.lock"
 DEFAULT_FEEDBACK_LOG = PROJECT_DIR / "runs" / "telegram_feedback_worker.log"
 DEFAULT_FEEDBACK_LOCK = PROJECT_DIR / "runs" / "feedback_worker.lock"
 DEFAULT_OPERATIONS_LOG = PROJECT_DIR / "runs" / "operations_dashboard.log"
+EXIT_SUPERVISOR_ERROR = 70
+EXIT_ALREADY_RUNNING = 73
 EXIT_NO_PENDING_APPROVAL = 22
 EXIT_NO_ACTIVE_SOURCES = 23
 EXIT_OAUTH_UNHEALTHY_ALERT = 24
 EXIT_OAUTH_UNHEALTHY_SILENT = 25
+# Sidecars have no SIGTERM handler, so a short grace keeps the total shutdown
+# (scheduler child plus both sidecars) inside the LaunchAgent ExitTimeOut.
+SIDECAR_TERMINATE_GRACE_SECONDS = 3.0
+# launchd restarts this agent on its ThrottleInterval, so an unhandled fault
+# would otherwise page and respawn every 30 seconds until an operator notices.
+UNHANDLED_ERROR_BACKOFF_SECONDS = 900.0
+# Cycle outcomes the scheduler already reports to Telegram from inside its own
+# run. Every other non-zero exit (a bad .env, a bad flag, a held run lock, a
+# crash before its notifier exists) would otherwise fail silently, hourly.
+SCHEDULER_SELF_REPORTED_EXITS = frozenset(
+    {
+        EXIT_PIPELINE_NO_SUITABLE_VIDEO,
+        EXIT_PIPELINE_ERROR,
+        EXIT_BUDGET_EXHAUSTED,
+        EXIT_TIMEOUT,
+    }
+)
 
 NotifyHook = Callable[[str, str], None]
 CommandRunner = Callable[[Sequence[str], float, float], int]
@@ -95,6 +116,9 @@ class ManagedWorker:
 
     process: subprocess.Popen[Any]
     log_handle: Any
+    restarts: int = 0
+    # Why the predecessor of this child could not take ownership, if known.
+    blocked_reason: str | None = None
 
     def stop(self, terminate_grace_seconds: float) -> None:
         """Stop the worker and always close the supervisor-owned log handle."""
@@ -402,6 +426,22 @@ def run_supervised_cycle(
                 "stopped before discovery.",
             )
             return oauth_health_result
+    # Publication of already-approved candidates depends on the OAuth gate above
+    # and on nothing else: a source-discovery outage must not withhold work a
+    # reviewer already approved.
+    if commands.queue_dispatch is not None:
+        queue_result = runner(
+            commands.queue_dispatch,
+            config.pipeline_timeout_seconds + config.terminate_grace_seconds + 30,
+            config.terminate_grace_seconds,
+        )
+        if queue_result != 0:
+            _notify(
+                notify,
+                "error",
+                "Approved candidate publication failed; the queue ledger retained "
+                "the terminal result for review.",
+            )
     if commands.source_prospects is not None:
         prospect_result = runner(
             commands.source_prospects,
@@ -428,7 +468,9 @@ def run_supervised_cycle(
                 "No rights-cleared TikTok source profile is currently healthy; "
                 "the registry will retry quarantined profiles automatically.",
             )
-            return 20
+            # Not EXIT_PIPELINE_NO_SUITABLE_VIDEO: a source-registry outage is not
+            # content exhaustion and must not trigger the no-candidate backoff.
+            return EXIT_NO_ACTIVE_SOURCES
         if source_health_result != 0:
             _notify(
                 notify,
@@ -450,25 +492,20 @@ def run_supervised_cycle(
                 "YouTube performance collection failed; the publishing cycle "
                 "will continue without learned metrics.",
             )
-    if commands.queue_dispatch is not None:
-        queue_result = runner(
-            commands.queue_dispatch,
-            config.pipeline_timeout_seconds + config.terminate_grace_seconds + 30,
-            config.terminate_grace_seconds,
-        )
-        if queue_result != 0:
-            _notify(
-                notify,
-                "error",
-                "Approved candidate publication failed; the queue ledger retained "
-                "the terminal result for review.",
-            )
     scheduler_result = runner(
         commands.scheduler,
         config.pipeline_timeout_seconds + config.terminate_grace_seconds + 30,
         config.terminate_grace_seconds,
     )
     if scheduler_result != 0:
+        if scheduler_result not in SCHEDULER_SELF_REPORTED_EXITS:
+            _notify(
+                notify,
+                "error",
+                "Discovery did not run this cycle: the scheduler exited with "
+                f"code {scheduler_result}. Every following cycle fails the same "
+                "way until the cause is fixed.",
+            )
         return scheduler_result
 
     approval_result = runner(
@@ -502,7 +539,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from config import get_settings
 
-    settings = get_settings()
+    try:
+        settings = get_settings()
+    except Exception as exc:  # noqa: BLE001 - a bad .env must not become a restart loop
+        # Only the exception type is logged: pydantic echoes the rejected input
+        # value, which for a mistyped credential would land in this log file.
+        # `run_pipeline.py --preflight-only` reproduces the detail interactively.
+        print(
+            f"supervisor configuration is invalid ({exc.__class__.__name__}); "
+            "re-run run_pipeline.py --preflight-only to see the rejected field",
+            file=sys.stderr,
+        )
+        return 2
     minimum_approval_timeout = (
         settings.telegram_approval_timeout_seconds
         + settings.telegram_poll_timeout_seconds
@@ -578,6 +626,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         build_cycle_commands(config, thread_id="configuration-check")
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
+        _notify(
+            notify,
+            "error",
+            f"Supervisor arguments are invalid, so no cycle can run: {exc}",
+        )
         return 2
 
     feedback_worker: ManagedWorker | None = None
@@ -598,6 +651,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         feedback_worker,
                         log_path=DEFAULT_FEEDBACK_LOG,
                         terminate_grace_seconds=config.terminate_grace_seconds,
+                        notify=notify,
                     )
                 if should_start_operations_dashboard(config):
                     operations_worker = ensure_operations_dashboard(
@@ -634,14 +688,54 @@ def main(argv: Sequence[str] | None = None) -> int:
                 time.sleep(delay)
     except AlreadyRunningError as exc:
         print(str(exc), file=sys.stderr)
-        return 73
+        return EXIT_ALREADY_RUNNING
     except KeyboardInterrupt:
         return 130
+    except Exception as exc:  # noqa: BLE001 - launchd would restart this silently
+        traceback.print_exc()
+        _notify(
+            notify,
+            "error",
+            "The supervisor stopped on an unhandled "
+            f"{exc.__class__.__name__}; it will pause "
+            f"{int(UNHANDLED_ERROR_BACKOFF_SECONDS // 60)} minutes before "
+            "launchd restarts it, and repeat until the cause is fixed.",
+        )
+        # Release the sidecars first: launchd may only wait ExitTimeOut for this
+        # process, and orphaned children would outlive the backoff.
+        _stop_sidecars(feedback_worker, operations_worker, config)
+        feedback_worker = None
+        operations_worker = None
+        _backoff_after_unhandled_error()
+        return EXIT_SUPERVISOR_ERROR
     finally:
-        if feedback_worker is not None:
-            feedback_worker.stop(config.terminate_grace_seconds)
-        if operations_worker is not None:
-            operations_worker.stop(config.terminate_grace_seconds)
+        _stop_sidecars(feedback_worker, operations_worker, config)
+
+
+def _stop_sidecars(
+    feedback_worker: ManagedWorker | None,
+    operations_worker: ManagedWorker | None,
+    config: SupervisorConfig,
+) -> None:
+    """Stop every managed sidecar within the bounded shutdown budget."""
+
+    sidecar_grace = _sidecar_grace_seconds(config.terminate_grace_seconds)
+    if feedback_worker is not None:
+        feedback_worker.stop(sidecar_grace)
+    if operations_worker is not None:
+        operations_worker.stop(sidecar_grace)
+
+
+def _backoff_after_unhandled_error(
+    seconds: float = UNHANDLED_ERROR_BACKOFF_SECONDS,
+) -> None:
+    """Slow a crash loop without leaving a sidecar or a lock behind."""
+
+    try:
+        time.sleep(seconds)
+    except KeyboardInterrupt:
+        # A LaunchAgent stop during the backoff is a clean stop, not a crash.
+        pass
 
 
 def _next_no_candidate_streak(previous: int, result: int) -> int:
@@ -802,15 +896,51 @@ def ensure_feedback_worker(
     *,
     log_path: Path,
     terminate_grace_seconds: float,
+    notify: NotifyHook | None = None,
 ) -> ManagedWorker:
     """Keep one feedback listener alive, replacing a child that exited unexpectedly."""
 
     if worker is not None and worker.process.poll() is None:
         return worker
+    restarts = 0
+    blocked_reason: str | None = None
     if worker is not None:
-        worker.stop(terminate_grace_seconds)
-        print(json.dumps({"feedback_worker": "restarting"}, sort_keys=True))
-    return start_feedback_worker(log_path)
+        # Exit 73 means an unmanaged listener (typically an orphan of a
+        # hard-killed supervisor) still holds the worker lock, so this
+        # supervisor's replacement child cannot record any reviewer reply.
+        if worker.process.poll() == EXIT_ALREADY_RUNNING:
+            blocked_reason = "already_running_elsewhere"
+        worker.stop(_sidecar_grace_seconds(terminate_grace_seconds))
+        restarts = worker.restarts + 1
+        print(
+            json.dumps(
+                {
+                    "feedback_worker": blocked_reason or "restarting",
+                    "restarts": restarts,
+                },
+                sort_keys=True,
+            )
+        )
+        if blocked_reason is not None and worker.blocked_reason is None:
+            # Alert on the transition only: the retry itself is once per cycle
+            # and recovers on its own as soon as the orphan exits.
+            _notify(
+                notify,
+                "error",
+                "A Telegram feedback listener outside this supervisor holds the "
+                "worker lock, so reviewer replies are not being recorded by this "
+                "service.",
+            )
+    replacement = start_feedback_worker(log_path)
+    replacement.restarts = restarts
+    replacement.blocked_reason = blocked_reason
+    return replacement
+
+
+def _sidecar_grace_seconds(terminate_grace_seconds: float) -> float:
+    """Bound sidecar shutdown so a full stop fits inside the LaunchAgent timeout."""
+
+    return min(terminate_grace_seconds, SIDECAR_TERMINATE_GRACE_SECONDS)
 
 
 def should_start_operations_dashboard(config: SupervisorConfig) -> bool:
@@ -878,10 +1008,19 @@ def ensure_operations_dashboard(
 ) -> ManagedWorker:
     if worker is not None and worker.process.poll() is None:
         return worker
+    restarts = 0
     if worker is not None:
-        worker.stop(terminate_grace_seconds)
-        print(json.dumps({"operations_dashboard": "restarting"}, sort_keys=True))
-    return start_operations_dashboard(log_path, port=port)
+        worker.stop(_sidecar_grace_seconds(terminate_grace_seconds))
+        restarts = worker.restarts + 1
+        print(
+            json.dumps(
+                {"operations_dashboard": "restarting", "restarts": restarts},
+                sort_keys=True,
+            )
+        )
+    replacement = start_operations_dashboard(log_path, port=port)
+    replacement.restarts = restarts
+    return replacement
 
 
 if __name__ == "__main__":

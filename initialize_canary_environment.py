@@ -128,7 +128,8 @@ def _normalized_permission_inputs(args: argparse.Namespace) -> dict[str, str]:
     ]
     if missing:
         raise InitializationError(
-            "--confirm-rights requires: " + ", ".join(f"--{name.replace('_', '-')}")
+            "--confirm-rights requires: "
+            + ", ".join(f"--{name.replace('_', '-')}" for name in missing)
         )
     licensor = _non_placeholder(args.licensor, "--licensor")
     evidence_reference = _non_placeholder(
@@ -182,8 +183,9 @@ def _run_manage_rights(arguments: Sequence[str], *, quiet: bool = False) -> Any:
         )
     if not quiet:
         print(f"[ok] manage_rights.py {' '.join(arguments[:2])}")
-    if completed.stdout.strip():
-        print(f"[manage_rights stdout]\n{completed.stdout.rstrip()}")
+        if completed.stdout.strip():
+            # Quiet callers read the ledger payload; they must not print it.
+            print(f"[manage_rights stdout]\n{completed.stdout.rstrip()}")
     if completed.stderr.strip():
         print(f"[manage_rights stderr]\n{completed.stderr.rstrip()}")
     try:
@@ -356,19 +358,27 @@ def _update_env_file(path: Path, updates: dict[str, str]) -> None:
             output.append(f"{key}={value}")
     content = "\n".join(output).rstrip() + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        temporary_path = Path(handle.name)
-        os.fchmod(handle.fileno(), 0o600)
-        handle.write(content)
-        handle.flush()
-        os.fsync(handle.fileno())
+    temporary_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        # An interrupt here would otherwise strand a world-readable-by-accident
+        # temporary file holding real credentials next to .env.
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
     try:
         os.replace(temporary_path, path)
         path.chmod(0o600)

@@ -206,7 +206,9 @@ def build_plist(
         "KeepAlive": True,
         "ProcessType": "Background",
         "ThrottleInterval": 30,
-        "ExitTimeOut": 15,
+        # Must exceed the supervisor's own worst-case stop: one scheduler child
+        # grace plus both bounded sidecar graces.
+        "ExitTimeOut": 30,
         "Umask": 0o077,
         "StandardOutPath": str(spec.stdout_log_path),
         "StandardErrorPath": str(spec.stderr_log_path),

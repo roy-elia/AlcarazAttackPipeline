@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from services import subprocess_security
 from services.subprocess_security import (
     communicate_with_cleanup,
     minimal_subprocess_environment,
     resolve_executable,
     spawn_process,
+    terminate_process_tree,
 )
 
 
@@ -166,6 +169,52 @@ async def test_timeout_terminates_and_reaps_direct_child() -> None:
         )
 
     assert process.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_cleanup_freezes_child_and_rekills_the_first_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signalled: list[tuple[tuple[int, ...], object]] = []
+    sweeps: list[list[int]] = [[77], []]
+
+    class ExitingProcess:
+        pid = 4242
+        returncode: int | None = None
+
+        def terminate(self) -> None:
+            self.returncode = -signal.SIGTERM
+
+        def kill(self) -> None:
+            pytest.fail("a terminated child must not need SIGKILL")
+
+        async def wait(self) -> int:
+            return self.returncode or 0
+
+    def fake_descendants(root_pid: int) -> list[int]:
+        assert root_pid == ExitingProcess.pid
+        return sweeps.pop(0)
+
+    monkeypatch.setattr(subprocess_security, "_descendant_pids", fake_descendants)
+    monkeypatch.setattr(
+        subprocess_security,
+        "_signal_pids",
+        lambda pids, requested_signal: signalled.append(
+            (tuple(pids), requested_signal)
+        ),
+    )
+
+    await terminate_process_tree(ExitingProcess(), grace_seconds=0.01)
+
+    # The child is frozen across the enumerate-and-kill sweep so it cannot fork a
+    # grandchild the post-exit walk would no longer see.
+    assert signalled[0] == ((4242,), signal.SIGSTOP)
+    assert signalled[1] == ((77,), signal.SIGKILL)
+    assert signalled[2] == ((4242,), signal.SIGCONT)
+    # The second walk is rooted at the exited child and finds nothing, so the
+    # first sweep's descendants must be re-signalled explicitly.
+    assert signalled[-1] == ((77,), signal.SIGKILL)
+    assert not sweeps
 
 
 async def _wait_for_file(path: Path) -> None:

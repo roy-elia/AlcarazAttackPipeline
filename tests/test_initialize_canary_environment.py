@@ -166,3 +166,46 @@ def test_phase_two_requires_existing_rights_and_preserves_private_flags(
     assert values["TIKTOK_PUBLISH_ENABLED"] == "true"
     assert values["TIKTOK_PRIVACY_LEVEL"] == "SELF_ONLY"
     assert values["ALLOW_PUBLIC_POSTS"] == "false"
+
+
+def test_interrupted_env_write_leaves_no_temporary_credentials(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text("KEEP_ME=1\n", encoding="utf-8")
+    real_fsync = initializer.os.fsync
+
+    def interrupted_fsync(fileno: int) -> None:
+        real_fsync(fileno)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(initializer.os, "fsync", interrupted_fsync)
+
+    with pytest.raises(KeyboardInterrupt):
+        initializer._update_env_file(env_path, {"TELEGRAM_BOT_TOKEN": "123:secret"})
+
+    assert env_path.read_text(encoding="utf-8") == "KEEP_ME=1\n"
+    assert [entry.name for entry in tmp_path.iterdir()] == [".env"]
+
+
+def test_quiet_rights_lookup_never_prints_the_ledger_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    class Completed:
+        returncode = 0
+        stdout = '[{"licensor": "Private Licensor"}]'
+        stderr = ""
+
+    monkeypatch.setattr(
+        initializer.subprocess,
+        "run",
+        lambda *_args, **_kwargs: Completed(),
+    )
+    quiet = initializer._run_manage_rights(["list", "--active-only"], quiet=True)
+    assert "Private Licensor" not in capsys.readouterr().out
+
+    loud = initializer._run_manage_rights(["list", "--active-only"])
+    assert "Private Licensor" in capsys.readouterr().out
+    assert quiet == loud
