@@ -58,6 +58,7 @@ def _analysis(*, active_point: bool) -> SourceMediaAnalysis:
             multiple_players_visible=active_point,
             shot_exchange_visible=active_point,
             point_payoff_visible=active_point,
+            coherent_single_moment=active_point,
             scoreboard_or_match_context_visible=active_point,
             large_obstructive_text=False,
             ranking_or_list_format=False,
@@ -1660,7 +1661,7 @@ async def test_analyze_file_limits_vision_to_top_mined_window(
 
 
 @pytest.mark.asyncio
-async def test_analyze_file_preserves_detector_cut_count_when_montage_skips_vision(
+async def test_analyze_file_uses_vision_to_salvage_coherent_high_edit_source(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
@@ -1727,14 +1728,20 @@ async def test_analyze_file_preserves_detector_cut_count_when_montage_skips_visi
         "_window_passes_deterministic_gates",
         lambda *_args, **_kwargs: True,
     )
+    monkeypatch.setattr(
+        service,
+        "_assess_with_local_vision",
+        lambda **_kwargs: asyncio.sleep(
+            0,
+            result=_visual_assessment(coherent_single_moment=True),
+        ),
+    )
 
     analysis = await service.analyze_file(tmp_path / "source.mp4", source)
 
     assert analysis.scene_change_count == 28
-    assert analysis.visual_assessment is None
-    assert service._rejection_reason(analysis) == (
-        "source contains too many transitions for one coherent tennis story"
-    )
+    assert analysis.visual_assessment is not None
+    assert service._rejection_reason(analysis) is None
 
 
 def test_sparse_frame_exchange_signal_is_not_the_sole_rejection_reason() -> None:
@@ -1766,11 +1773,65 @@ def test_semantic_gate_rejects_multi_segment_story_edit() -> None:
         _env_file=None,
     )
     analysis = _analysis(active_point=True).model_copy(
-        update={"scene_change_count": 2}
+        update={
+            "scene_change_count": 2,
+            "visual_assessment": _visual_assessment(
+                coherent_single_moment=False,
+            ),
+        }
     )
 
     assert service._rejection_reason(analysis) == (
-        "source contains too many transitions for one coherent tennis story"
+        "local vision did not confirm one coherent moment in the high-edit source"
+    )
+
+
+def test_semantic_gate_salvages_only_premium_high_edit_tennis_story() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        source_max_scene_change_count=5,
+        source_vision_high_edit_min_action_score=8,
+        source_vision_high_edit_min_viral_score=9,
+        _env_file=None,
+    )
+    analysis = _analysis(active_point=True).model_copy(
+        update={
+            "scene_change_count": 28,
+            "visual_assessment": _visual_assessment(
+                coherent_single_moment=False,
+                action_score=8,
+                viral_moment_score=9,
+            ),
+        }
+    )
+
+    assert service._rejection_reason(analysis) is None
+
+
+def test_watermark_does_not_bypass_high_edit_story_gate() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        source_max_scene_change_count=5,
+        _env_file=None,
+    )
+    analysis = _analysis(active_point=True).model_copy(
+        update={
+            "scene_change_count": 28,
+            "visual_assessment": _visual_assessment(
+                coherent_single_moment=False,
+                foreign_watermark_visible=True,
+                action_score=7,
+                viral_moment_score=8,
+            ),
+        }
+    )
+
+    assert service._rejection_reason(analysis) == (
+        "local vision did not confirm one coherent moment in the high-edit source"
     )
 
 
@@ -1784,11 +1845,36 @@ def test_default_transition_ceiling_matches_aep_reference_range() -> None:
     accepted = _analysis(active_point=True).model_copy(
         update={"scene_change_count": 5}
     )
-    rejected = accepted.model_copy(update={"scene_change_count": 6})
+    rejected = accepted.model_copy(
+        update={
+            "scene_change_count": 6,
+            "visual_assessment": _visual_assessment(
+                coherent_single_moment=False,
+            ),
+        }
+    )
 
     assert service._rejection_reason(accepted) is None
     assert service._rejection_reason(rejected) == (
-        "source contains too many transitions for one coherent tennis story"
+        "local vision did not confirm one coherent moment in the high-edit source"
+    )
+
+
+def test_high_edit_source_above_salvage_ceiling_fails_even_with_positive_vision() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        source_max_scene_change_count=5,
+        source_vision_salvage_max_scene_change_count=32,
+        _env_file=None,
+    )
+    analysis = _analysis(active_point=True).model_copy(
+        update={"scene_change_count": 33}
+    )
+
+    assert service._rejection_reason(analysis) == (
+        "source exceeds the high-edit transition safety ceiling"
     )
 
 

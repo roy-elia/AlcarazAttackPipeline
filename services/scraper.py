@@ -163,6 +163,24 @@ REPLACEMENT_MATCH_STOP_WORDS = frozenset(
 )
 
 
+class TikTokProfileDiscoveryError(RuntimeError):
+    """Base error for safe, credential-free TikTok profile probes."""
+
+    reason_code = "provider_unavailable"
+
+
+class TikTokProfileEmptyError(TikTokProfileDiscoveryError):
+    """The public profile exists but currently exposes no videos."""
+
+    reason_code = "profile_empty"
+
+
+class TikTokProfileRestrictedError(TikTokProfileDiscoveryError):
+    """The profile cannot be inspected anonymously."""
+
+    reason_code = "profile_restricted"
+
+
 def _is_retryable_exception(exc: BaseException) -> bool:
     """Return True when an outbound request should be retried."""
 
@@ -849,10 +867,7 @@ class ScraperService:
             timeout_message="local TikTok discovery timed out",
         )
         if process.returncode != 0:
-            raise RuntimeError(
-                "local TikTok discovery failed: "
-                f"{self._safe_process_error(stderr or stdout)}"
-            )
+            raise self._tiktok_profile_discovery_error(stderr or stdout)
         if len(stdout) > MAX_TIKTOK_DISCOVERY_OUTPUT_BYTES:
             raise ValueError("local TikTok discovery output exceeded its safety limit")
         return {
@@ -1002,6 +1017,27 @@ class ScraperService:
         text = output.decode("utf-8", errors="replace").strip()
         text = re.sub(r"https?://\S+", "[redacted-url]", text)
         return text[-MAX_YOUTUBE_PROCESS_ERROR_CHARS:] or "unknown extractor error"
+
+    @classmethod
+    def _tiktok_profile_discovery_error(
+        cls,
+        output: bytes,
+    ) -> TikTokProfileDiscoveryError:
+        """Map provider output to a stable code without leaking raw diagnostics."""
+
+        message = cls._safe_process_error(output).casefold()
+        if "does not have any videos posted" in message:
+            return TikTokProfileEmptyError(
+                "TikTok profile has no publicly discoverable videos"
+            )
+        if (
+            "private or has embedding disabled" in message
+            or "unable to extract secondary user id" in message
+        ):
+            return TikTokProfileRestrictedError(
+                "TikTok profile is not anonymously discoverable"
+            )
+        return TikTokProfileDiscoveryError("TikTok profile discovery failed")
 
     @staticmethod
     def _parse_ytdlp_youtube_output(

@@ -10,7 +10,12 @@ import pytest
 from config import Settings
 from models import PipelineState, Platform, SourceVideoAsset
 from services.preflight import PreflightService
-from services.scraper import ScraperService
+from services.scraper import (
+    ScraperService,
+    TikTokProfileDiscoveryError,
+    TikTokProfileEmptyError,
+    TikTokProfileRestrictedError,
+)
 
 
 def _settings(tmp_path, **overrides: object) -> Settings:
@@ -124,6 +129,43 @@ def test_tiktok_ytdlp_output_keeps_only_valid_profile_metadata() -> None:
         }
     ]
     assert "signed-media" not in json.dumps(items)
+
+
+@pytest.mark.parametrize(
+    ("provider_output", "expected_type", "reason_code"),
+    [
+        (
+            b"ERROR: This account does not have any videos posted",
+            TikTokProfileEmptyError,
+            "profile_empty",
+        ),
+        (
+            b"ERROR: The account is private or has embedding disabled",
+            TikTokProfileRestrictedError,
+            "profile_restricted",
+        ),
+        (
+            b"ERROR: Unable to extract secondary user ID",
+            TikTokProfileRestrictedError,
+            "profile_restricted",
+        ),
+        (
+            b"ERROR: temporary extractor breakage at https://example.test/private",
+            TikTokProfileDiscoveryError,
+            "provider_unavailable",
+        ),
+    ],
+)
+def test_tiktok_profile_failures_map_to_safe_reason_codes(
+    provider_output: bytes,
+    expected_type: type[TikTokProfileDiscoveryError],
+    reason_code: str,
+) -> None:
+    error = ScraperService._tiktok_profile_discovery_error(provider_output)
+
+    assert type(error) is expected_type
+    assert error.reason_code == reason_code
+    assert "example.test" not in str(error)
 
 
 @pytest.mark.asyncio

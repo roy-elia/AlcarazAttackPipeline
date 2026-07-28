@@ -197,11 +197,6 @@ class VideoRenderService:
             await downloader.download_source_video(brief.source, source_path)
             source_media = await probe_media_file(source_path, self.settings)
             render_source_path = source_path
-            
-            if os.getenv("MOCK_MODE") == "true" or self.rights_ledger.check_grant(brief.source.asset_id):
-                print("[Dev Override] MOCK_MODE active. Proceeding with inpainting workflow for asset.")
-            else:
-                print("No active rights grant found. Falling back to clean timeline cuts.")
 
             if self._should_clean_source_watermark(brief):
                 source_regions = await self._detect_source_watermark_regions(
@@ -677,10 +672,25 @@ class VideoRenderService:
             MAX_TARGET_RENDER_SECONDS,
             sum(clip.duration_seconds for clip in brief.clips),
         )
-        window_start = min(clip.start_time for clip in brief.clips)
+        analysis = brief.source.media_analysis
+        approved_start = (
+            analysis.recommended_start_time if analysis is not None else 0.0
+        )
+        approved_end = (
+            analysis.recommended_end_time
+            if analysis is not None
+            else source_duration_seconds
+        )
+        window_start = max(
+            approved_start,
+            min(clip.start_time for clip in brief.clips),
+        )
         window_end = max(
             window_start,
-            source_duration_seconds - _WATERMARK_SOURCE_END_GUARD_SECONDS,
+            min(
+                approved_end,
+                source_duration_seconds - _WATERMARK_SOURCE_END_GUARD_SECONDS,
+            ),
         )
         clean_windows: list[tuple[float, float]] = []
         cursor = window_start
@@ -715,7 +725,18 @@ class VideoRenderService:
         planned_duration = sum(clip.duration_seconds for clip in planned)
         if planned_duration < MIN_TARGET_RENDER_SECONDS:
             raise RuntimeError(
-                "source does not contain enough watermark-free footage for a short"
+                "approved source window does not contain enough watermark-free "
+                "footage for a short"
+            )
+        if planned_duration > MAX_TARGET_RENDER_SECONDS:
+            raise RuntimeError("watermark-free clip plan exceeds the render limit")
+        if any(
+            clip.start_time < approved_start - SOURCE_END_TOLERANCE_SECONDS
+            or clip.end_time > approved_end + SOURCE_END_TOLERANCE_SECONDS
+            for clip in planned
+        ):
+            raise RuntimeError(
+                "watermark-free clip plan escaped the approved source window"
             )
         return tuple(planned)
 

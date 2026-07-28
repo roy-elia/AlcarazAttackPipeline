@@ -219,6 +219,13 @@ class SourceVisualAssessment(StrictSchema):
             "or meaningful player or crowd reaction."
         ),
     )
+    coherent_single_moment: bool = Field(
+        default=False,
+        description=(
+            "Whether the ordered frames belong to one coherent tennis point or "
+            "immediate payoff sequence rather than a montage of unrelated moments."
+        ),
+    )
     scoreboard_or_match_context_visible: bool = Field(
         ...,
         description="Whether the footage provides visible match or tournament context.",

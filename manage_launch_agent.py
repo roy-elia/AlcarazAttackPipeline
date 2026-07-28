@@ -27,6 +27,7 @@ DEFAULT_INTERVAL_SECONDS = 3600
 DEFAULT_JITTER_SECONDS = 300
 LAUNCHCTL_BIN = Path("/bin/launchctl")
 PLUTIL_BIN = Path("/usr/bin/plutil")
+XATTR_BIN = Path("/usr/bin/xattr")
 _LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{2,127}$")
 _ACCOUNT_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
@@ -45,6 +46,7 @@ class LaunchAgentSpec:
     discovery_mode: str = "profiles"
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
     jitter_seconds: int = DEFAULT_JITTER_SECONDS
+    manage_sidecars: bool = True
 
     def validate(self) -> None:
         if _LABEL_PATTERN.fullmatch(self.label) is None:
@@ -76,6 +78,10 @@ class LaunchAgentSpec:
     @property
     def supervisor_lock_path(self) -> Path:
         return RUNS_DIR / f"{self.label}.supervisor.lock"
+
+    @property
+    def scheduler_lock_path(self) -> Path:
+        return RUNS_DIR / f"{self.label}.scheduler.lock"
 
     @property
     def stdout_log_path(self) -> Path:
@@ -128,6 +134,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_JITTER_SECONDS,
         metavar="SECONDS",
     )
+    install.add_argument(
+        "--no-sidecars",
+        action="store_true",
+        help=(
+            "Do not start the shared Telegram listener or operations dashboard; "
+            "use for the second route supervisor."
+        ),
+    )
     commands.add_parser("status", help="Report the installed service health.")
     commands.add_parser("restart", help="Restart the installed service.")
     commands.add_parser(
@@ -149,7 +163,7 @@ def build_program_arguments(spec: LaunchAgentSpec) -> list[str]:
     ]
     if spec.accounts:
         pipeline_arguments.extend(["--accounts", *spec.accounts])
-    return [
+    arguments = [
         str(PYTHON_BIN),
         "-u",
         str(SUPERVISOR_SCRIPT.resolve()),
@@ -160,10 +174,14 @@ def build_program_arguments(spec: LaunchAgentSpec) -> list[str]:
         "--lock-path",
         str(spec.supervisor_lock_path),
         "--scheduler-lock-path",
-        str(RUNS_DIR / "scheduler.lock"),
-        "--",
-        *pipeline_arguments,
+        str(spec.scheduler_lock_path),
     ]
+    if not spec.manage_sidecars:
+        arguments.extend(
+            ["--no-feedback-worker", "--no-operations-dashboard"]
+        )
+    arguments.extend(["--", *pipeline_arguments])
+    return arguments
 
 
 def build_plist(
@@ -231,14 +249,8 @@ def install(spec: LaunchAgentSpec) -> dict[str, Any]:
 
     target = _service_target(spec.label)
     _bootout_if_loaded(target)
-    _run_checked(
-        [
-            str(LAUNCHCTL_BIN),
-            "bootstrap",
-            _launch_domain(),
-            str(destination),
-        ]
-    )
+    _clear_generated_plist_provenance(destination)
+    _bootstrap_launch_agent(destination)
     _run_checked([str(LAUNCHCTL_BIN), "enable", target])
     status = _wait_for_healthy(spec.label)
     if not status["healthy"]:
@@ -254,15 +266,9 @@ def restart(label: str) -> dict[str, Any]:
         raise LaunchAgentError("LaunchAgent is not safely installed")
     target = _service_target(label)
     _bootout_if_loaded(target)
+    _clear_generated_plist_provenance(destination)
     _run_checked([str(LAUNCHCTL_BIN), "enable", target])
-    _run_checked(
-        [
-            str(LAUNCHCTL_BIN),
-            "bootstrap",
-            _launch_domain(),
-            str(destination),
-        ]
-    )
+    _bootstrap_launch_agent(destination)
     status = _wait_for_healthy(label)
     if not status["healthy"]:
         raise LaunchAgentError("LaunchAgent restart did not reach a running state")
@@ -408,6 +414,40 @@ def _write_plist(destination: Path, payload: dict[str, Any]) -> None:
             temporary.unlink()
 
 
+def _clear_generated_plist_provenance(destination: Path) -> None:
+    """Remove inherited provenance from a locally generated user LaunchAgent."""
+
+    expected_parent = (Path.home() / "Library" / "LaunchAgents").resolve()
+    if destination.is_symlink() or destination.parent.resolve() != expected_parent:
+        raise LaunchAgentError("refusing to alter metadata outside user LaunchAgents")
+    metadata = destination.stat(follow_symlinks=False)
+    if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+        raise LaunchAgentError("LaunchAgent plist must be owned by the current user")
+    if sys.platform != "darwin":
+        return
+    result = subprocess.run(
+        [
+            str(XATTR_BIN),
+            "-d",
+            "com.apple.provenance",
+            str(destination),
+        ],
+        cwd=PROJECT_DIR,
+        env=_command_environment(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=15,
+    )
+    if result.returncode == 0:
+        return
+    detail = (result.stderr or result.stdout or "").casefold()
+    if "no such xattr" in detail:
+        return
+    raise LaunchAgentError("could not clear inherited LaunchAgent provenance")
+
+
 def _bootout_if_loaded(target: str) -> None:
     result = subprocess.run(
         [str(LAUNCHCTL_BIN), "bootout", target],
@@ -441,6 +481,32 @@ def _run_checked(command: Sequence[str]) -> None:
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "command failed").strip()
         raise LaunchAgentError(detail[-2_000:])
+
+
+def _bootstrap_launch_agent(destination: Path) -> None:
+    """Bootstrap once, retrying only launchd's observed provenance race."""
+
+    command = [
+        str(LAUNCHCTL_BIN),
+        "bootstrap",
+        _launch_domain(),
+        str(destination),
+    ]
+    retry_delays = (0.25, 0.5, 1.0)
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            _run_checked(command)
+            return
+        except LaunchAgentError as exc:
+            is_metadata_race = (
+                sys.platform == "darwin"
+                and "bootstrap failed: 5: input/output error"
+                in str(exc).casefold()
+            )
+            if not is_metadata_race or attempt == len(retry_delays):
+                raise
+            time.sleep(retry_delays[attempt])
+            _clear_generated_plist_provenance(destination)
 
 
 def _wait_for_healthy(label: str, timeout_seconds: float = 5.0) -> dict[str, Any]:
@@ -507,6 +573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 discovery_mode=discovery_mode,
                 interval_seconds=args.interval,
                 jitter_seconds=args.jitter,
+                manage_sidecars=not args.no_sidecars,
             )
             result = install(spec)
         elif args.command == "status":

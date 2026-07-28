@@ -37,6 +37,7 @@ def _live_settings(tmp_path, **overrides) -> Settings:
         approved_source_accounts={"example_creator_e"},
         provider_upload_dns_validation_enabled=False,
         publisher_allow_test_endpoints=True,
+        youtube_expected_channel_id="UC0000000000000000000000",
         youtube_upload_host_suffixes={"example"},
         tiktok_upload_host_suffixes={"example"},
         render_output_dir=tmp_path,
@@ -60,7 +61,7 @@ def _creator_options() -> TikTokCreatorOptions:
 
 def _channel_identity() -> YouTubeChannelIdentity:
     return YouTubeChannelIdentity(
-        channel_id="channel-1",
+        channel_id="UC0000000000000000000000",
         channel_title="Alcaraz Channel",
         custom_url="@alcaraz",
     )
@@ -113,7 +114,7 @@ async def test_youtube_uploads_local_file_in_chunks(tmp_path) -> None:
                 json={
                     "items": [
                         {
-                            "id": "channel-1",
+                            "id": "UC0000000000000000000000",
                             "snippet": {
                                 "title": "Alcaraz Channel",
                                 "customUrl": "@alcaraz",
@@ -440,7 +441,7 @@ async def test_youtube_public_allowed_after_first_post(tmp_path) -> None:
                 json={
                     "items": [
                         {
-                            "id": "channel-1",
+                            "id": "UC0000000000000000000000",
                             "snippet": {
                                 "title": "Alcaraz Channel",
                                 "customUrl": "@alcaraz",
@@ -563,7 +564,7 @@ async def test_youtube_channel_change_blocks_upload_session(tmp_path) -> None:
     )
     publisher = YouTubeShortsPublisher(settings=settings, client=client)
 
-    with pytest.raises(ValueError, match="channel identity changed"):
+    with pytest.raises(ValueError, match="YOUTUBE_EXPECTED_CHANNEL_ID"):
         await publisher.publish_short(
             str(video),
             metadata,
@@ -573,6 +574,44 @@ async def test_youtube_channel_change_blocks_upload_session(tmp_path) -> None:
 
     assert len(requests) == 1
     assert requests[0].url.path.endswith("/channels")
+
+
+@pytest.mark.asyncio
+async def test_youtube_missing_expected_channel_blocks_live_identity_query(
+    tmp_path,
+) -> None:
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_expected_channel_id=None,
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "UC0000000000000000000000",
+                        "snippet": {
+                            "title": "Alcaraz Channel",
+                            "customUrl": "@alcaraz",
+                        },
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    with pytest.raises(ValueError, match="requires YOUTUBE_EXPECTED_CHANNEL_ID"):
+        await publisher.fetch_channel_identity()
+    await publisher.aclose()
+
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio

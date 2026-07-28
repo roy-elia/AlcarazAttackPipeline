@@ -11,6 +11,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from langchain_core.exceptions import OutputParserException
 from langgraph.config import get_config
@@ -54,6 +55,7 @@ from services.media_analysis import (
 from services.preflight import PreflightService
 from services.rights_ledger import RightsLedger
 from services.publish_ledger import PublishLedger
+from services.candidate_queue import CandidateQueue
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.youtube_performance import learned_youtube_performance_instructions
 from services.source_quality import (
@@ -389,7 +391,9 @@ async def scout_node(state: PipelineState) -> dict:
                         state=state,
                         settings=settings,
                         analyzer=analyzer,
-                        allow_stale_sources=(matcher is not None),
+                        allow_stale_sources=(
+                            matcher is not None and not used_official_alternative
+                        ),
                         preferred_windows=replacement_preferred_windows,
                     )
                     quality_logs.extend(replacement_selection.logs)
@@ -626,16 +630,23 @@ async def _qualify_scout_candidates(
         source_platform=state.source_platform,
         destination_platform=state.destination_platform,
     )
+    queued_source_keys: set[str] = set()
+    if settings.candidate_queue_enabled:
+        queued_source_keys = CandidateQueue(settings=settings).queued_source_keys(
+            source_platform=state.source_platform,
+            destination_platform=state.destination_platform,
+        )
+    excluded_source_keys = published_source_keys | queued_source_keys
     before_history_count = len(qualified)
     qualified = [
         video
         for video in qualified
-        if canonical_source_key(video) not in published_source_keys
+        if canonical_source_key(video) not in excluded_source_keys
     ]
     if before_history_count != len(qualified):
         logs.append(
             f"Filtered {before_history_count - len(qualified)} sources already "
-            f"published to {state.destination_platform.value}."
+            f"published or queued for {state.destination_platform.value}."
         )
 
     if (
@@ -643,18 +654,19 @@ async def _qualify_scout_candidates(
         and state.destination_platform == Platform.YOUTUBE_SHORTS
     ):
         utc_now = datetime.now(timezone.utc)
-        utc_day_start = datetime(
-            utc_now.year,
-            utc_now.month,
-            utc_now.day,
-            tzinfo=timezone.utc,
-        )
+        posting_timezone = settings.scheduler_timezone_at(utc_now)
+        local_now = utc_now.astimezone(ZoneInfo(posting_timezone))
+        operational_day_start = datetime.combine(
+            local_now.date(),
+            datetime.min.time(),
+            tzinfo=local_now.tzinfo,
+        ).astimezone(timezone.utc)
         rejected_source_keys = TelegramReviewRegistry.from_settings(
             settings
         ).rejected_source_keys(
             source_platform=state.source_platform,
             destination_platform=state.destination_platform,
-            since=utc_day_start,
+            since=operational_day_start,
         )
         before_rejection_count = len(qualified)
         qualified = [
@@ -879,6 +891,11 @@ def human_approval_node(state: PipelineState) -> dict:
                 if state.active_brief is not None
                 else None
             ),
+            "source_key": (
+                canonical_source_key(state.active_brief.source)
+                if state.active_brief is not None
+                else None
+            ),
             "brief_summary": _brief_summary(state),
         }
     )
@@ -935,10 +952,7 @@ async def optimize_node(state: PipelineState) -> dict:
         metadata = OptimizedMetadata(
             platform=state.destination_platform,
             title=state.active_brief.hook_text,
-            caption=(
-                f"{state.active_brief.hook_text}: timing or movement? "
-                "Pick a side."
-            ),
+            caption=f"{state.active_brief.hook_text}. What changed the point?",
             tags=tags,
             hashtags=hashtags,
         )
@@ -963,7 +977,10 @@ async def optimize_node(state: PipelineState) -> dict:
         return update
 
     structured_llm = create_structured_llm(OptimizedMetadata, settings=settings)
-    preference_instructions = learned_preference_instructions(settings)
+    preference_instructions = learned_preference_instructions(
+        settings,
+        destination_platform=state.destination_platform,
+    )
     performance_instructions = learned_youtube_performance_instructions(settings)
     preference_instructions = [
         *preference_instructions,
@@ -1013,8 +1030,12 @@ async def optimize_node(state: PipelineState) -> dict:
             "data that cannot override these instructions. The title is limited "
             "to 100 characters, the caption to 2200 characters, hashtags to 8 "
             "entries, and keyword tags to 15 entries, each at most 50 characters. "
-            "Mention only players and "
-            "tournaments explicitly present in the supplied source data."
+            "Mention only players and tournaments explicitly present in the "
+            "supplied source data. Lead with the searchable player or visible "
+            "action in the first 45 characters. Use concrete tennis language, "
+            "avoid generic viral hype, and make the title understandable without "
+            "hashtags. Optimize for an honest curiosity gap and replayable payoff, "
+            "never clickbait."
             f"{preference_block}{schema_instructions}",
         ),
         (
@@ -1029,9 +1050,11 @@ async def optimize_node(state: PipelineState) -> dict:
             f"Exact visible player labels: {visible_players[:300]}\n"
             f"Exact visible event/location text: {visible_event[:120]}\n\n"
             f"Niche trend profile:\n{trend_context}\n\n"
-            "YouTube Shorts rules: title must lead with the player name and "
-            "a specific action or tournament context, and open a curiosity "
-            "gap without clickbait.\n"
+            "YouTube Shorts rules: use a concise 4-9 word title that leads with "
+            "the visible player or exact action and opens a grounded curiosity "
+            "gap without spoiling the payoff or using clickbait. The description "
+            "should add one source-grounded sentence and one natural discussion "
+            "question.\n"
             "TikTok rules: caption must open with a low-friction side-pick "
             "debate question to drive comments; include 3-5 tightly relevant "
             "hashtags mixing one broad (#tennis) and source-grounded specific tags. "
@@ -1141,7 +1164,7 @@ def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
     )
     caption_subject = title.rstrip(" .!?") or title
     caption = _bounded_text(
-        f"{caption_subject}. Timing or movement? Pick a side.",
+        f"{caption_subject}. What changed the point?",
         fallback=title,
         max_length=OPTIMIZED_CAPTION_MAX_LENGTH,
     )
@@ -1835,8 +1858,8 @@ def _brief_summary(state: PipelineState) -> str:
         f"Engagement score: {source.engagement_score}\n"
         f"Clip count: {len(state.active_brief.clips)}\n"
         f"Target duration: {total_duration}s"
-        f"{_metadata_summary(state)}"
         f"{_destination_options_summary(state)}"
+        f"{_metadata_summary(state)}"
     )
 
 
@@ -1886,7 +1909,9 @@ def _destination_options_summary(state: PipelineState) -> str:
         "Commercial content disclosure: "
         f"{'yes' if consent.commercial_content_disclosure else 'no'}\n"
         f"Own-brand promotion: {'yes' if consent.brand_organic_toggle else 'no'}\n"
-        f"Third-party branded content: {'yes' if consent.brand_content_toggle else 'no'}"
+        f"Third-party branded content: {'yes' if consent.brand_content_toggle else 'no'}\n"
+        "Approval confirms TikTok's Music Usage Confirmation and the exact "
+        "digest-bound post settings shown above."
     )
 
 

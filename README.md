@@ -131,6 +131,37 @@ PROPAINTER_PYTHON_BIN=/absolute/path/to/propainter/python \
 .venv/bin/python -m pytest -q tests/test_video_inpainting_integration.py
 ```
 
+For an operator-supplied full-frame binary mask sequence, the importable
+`ProPainterSegmentPipeline` and its CLI repair exactly five seconds, then splice
+that interval back into the source while stream-copying the original audio:
+
+```bash
+.venv/bin/python remove_watermark_propainter.py input.mp4 \
+  --start 00:01:15 \
+  --masks /absolute/path/to/mask_frames \
+  --output clean.mp4 \
+  --propainter-repo /absolute/path/to/ProPainter \
+  --propainter-python /absolute/path/to/propainter/python \
+  --sub-video-length 80 \
+  --confirm-noncommercial-use
+```
+
+The mask directory must contain one full-resolution binary PNG per extracted
+source frame, in lexical playback order. The command performs no downloads or
+API requests. It uses a local CUDA device with fp16 when available, cleans all
+temporary frames after success or failure, and refuses incomplete ProPainter
+output. Replace `--confirm-noncommercial-use` with a non-secret
+`--commercial-license-reference` only when separate permission covers that use.
+
+In the normal renderer path, configured rights-cleared source accounts do not
+need operator-supplied masks. The source analyzer detects the short animated
+watermark interval, the adapter learns a clean background from neighboring
+frames, and it creates a sparse binary mask for each affected frame. Only that
+bounded crop and temporal window are sent through ProPainter. The repaired crop
+is composited back into the complete source video while the original audio
+stream is copied unchanged. If temporal masking or inference is unavailable,
+the renderer retains its fixed-mask and clean-timeline fallback paths.
+
 On a Mac, `VIDEO_INPAINTING_BACKEND=propainter_remote` keeps CUDA inference on a
 dedicated GPU host. The pipeline sends only bounded crop and mask PNG sequences
 through a private SSH tunnel after the renderer verifies the active rights grant.
@@ -274,6 +305,109 @@ run budget still caps total attempts, and startup rejects this mode if discovery
 could reach a paid provider. This daily goal also requires
 `YOUTUBE_PRIVACY_STATUS=public` and `ALLOW_PUBLIC_POSTS=true`.
 
+For the opposite route, install a second, independently locked supervisor and set
+`SCHEDULER_TIKTOK_DAILY_POST_GOAL_ENABLED=true`:
+
+```bash
+.venv/bin/python manage_launch_agent.py \
+  --label com.alcarazattack.pipeline.youtube-to-tiktok \
+  install --route youtube_to_tiktok --discovery-mode profiles \
+  --accounts example_creator_a example_creator_b \
+  --interval 900 --jitter 60 --no-sidecars
+```
+
+The TikTok daily goal requires `PUBLIC_TO_EVERYONE` privacy, explicit public-post
+opt-in, enabled publishing, and a TikTok-approved Direct Post client. Both routes
+share the cost and publication ledgers but use distinct process locks, allowing
+one successful post per destination during the same audience window.
+
+Enable the approved-candidate queue to prepare videos before that window:
+
+```dotenv
+CANDIDATE_QUEUE_ENABLED=true
+CANDIDATE_QUEUE_TARGET_DEPTH=2
+CANDIDATE_QUEUE_RETENTION_DAYS=7
+CANDIDATE_PREPARATION_WINDOW_START=09:00
+```
+
+Telegram approval then records a digest-bound checkpoint instead of publishing
+immediately. The supervisor retains one primary and one backup per destination.
+Queued source identities are excluded from later discovery, so the backup must be
+a different source video rather than a duplicate render of the primary.
+During the audience window, the queue worker atomically leases the oldest
+candidate, revalidates its checkpoint digest, rights grant, and destination
+identity, then resumes the existing graph at its approval interrupt. Rejected
+videos never enter the queue, expired backups are discarded, and failed leases
+remain terminal for reconciliation.
+
+Enable the source-health registry for named TikTok profiles:
+
+```dotenv
+SOURCE_REGISTRY_ENABLED=true
+SOURCE_REGISTRY_PROBE_INTERVAL_SECONDS=21600
+SOURCE_REGISTRY_UNAVAILABLE_RETRY_SECONDS=21600
+SOURCE_REGISTRY_IRRELEVANT_RETRY_SECONDS=86400
+```
+
+The supervisor probes profiles through the free local TikTok discovery adapter,
+quarantines unavailable or non-tennis profiles with bounded retry backoff, and
+lets the scheduler resolve healthy sources on every cycle. This registry never
+grants rights. New accounts still require `APPROVED_SOURCE_ACCOUNTS` membership
+and an active rights-ledger grant:
+
+```bash
+.venv/bin/python manage_sources.py add account_handle
+.venv/bin/python manage_sources.py list
+.venv/bin/python manage_sources.py disable account_handle
+```
+
+Run free, metadata-only prospect discovery separately from authorization:
+
+```bash
+.venv/bin/python manage_sources.py discover
+.venv/bin/python manage_sources.py prospects
+```
+
+The bounded default prospect set comes from TikTok's published ATP partnership
+and tennis-account guidance. Prospect records contain only profile-level counts,
+safe reason codes, and timestamps. Discovery never edits `.env`, creates a rights
+grant, enables a disabled source, downloads media, or bypasses the ledger. A
+relevant prospect is promoted into the runtime source registry only when its
+exact handle is already in `APPROVED_SOURCE_ACCOUNTS` and an active grant covers
+TikTok-to-YouTube publication for the configured territory.
+
+The supervisor runs the same prospect refresh automatically. Each profile is
+probed at most once per configured interval, newly authorized relevant profiles
+are promoted before candidate preparation in that cycle, and profiles with three
+consecutive irrelevant samples leave the refresh rotation while remaining in the
+audit table. Relevant profiles blocked by missing rights and newly promoted
+profiles produce bounded Telegram notices.
+
+```dotenv
+SOURCE_PROSPECT_REFRESH_ENABLED=true
+SOURCE_PROSPECT_REFRESH_INTERVAL_SECONDS=86400
+SOURCE_PROSPECT_ALERTS_ENABLED=true
+```
+
+For unattended YouTube publication, the supervisor also maintains a secret-free
+OAuth health verdict. It periodically verifies known scopes and the immutable
+destination channel, while the publisher continues to revalidate channel identity
+immediately before upload. Tokens and provider response bodies are never written
+to the health cache.
+
+Run the isolated queue canary and inspect the local operations projection:
+
+```bash
+.venv/bin/python operations.py canary queue
+.venv/bin/python operations.py status
+.venv/bin/python operations.py serve --bind 127.0.0.1 --port 8787
+```
+
+Set `OPERATIONS_DASHBOARD_ENABLED=true` to let the continuous macOS supervisor
+manage the dashboard at `http://127.0.0.1:8787`. The HTTP surface is read-only,
+rejects non-loopback binding and untrusted Host headers, and exposes only
+allowlisted counters and fixed health labels.
+
 The installer runs route preflight first, writes no credentials to the plist,
 starts the supervisor at login, restarts it after crashes, and keeps launch and
 feedback logs private under `runs/`. Check or restart it with:
@@ -283,9 +417,10 @@ feedback logs private under `runs/`. Check or restart it with:
 .venv/bin/python manage_launch_agent.py restart
 ```
 
-Scheduled automation can be restricted to a local audience-activity window.
-The window controls when discovery and review preparation may start; Telegram
-approval remains mandatory before publication:
+Scheduled publication is restricted to a local audience-activity window.
+Without the candidate queue it also gates discovery; with the queue enabled,
+preparation starts at `CANDIDATE_PREPARATION_WINDOW_START` while publication
+still waits for this window. Telegram approval remains mandatory:
 
 ```dotenv
 SCHEDULER_POSTING_WINDOW_ENABLED=true

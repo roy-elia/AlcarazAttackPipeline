@@ -69,6 +69,16 @@ class Settings(BaseSettings):
         default=Path("runs"),
         description="Directory where per-thread audit artifacts are written.",
     )
+    operations_dashboard_enabled: bool = Field(
+        default=False,
+        description="Run the read-only operations dashboard on loopback.",
+    )
+    operations_dashboard_port: int = Field(
+        default=8787,
+        ge=1024,
+        le=65535,
+        description="Loopback TCP port for the local operations dashboard.",
+    )
     audit_include_state_snapshots: bool = Field(
         default=False,
         description="Include a full state copy in every JSONL event in addition to latest_state.json.",
@@ -179,6 +189,121 @@ class Settings(BaseSettings):
             "inside the posting window until one successful daily post is recorded."
         ),
     )
+    scheduler_tiktok_daily_post_goal_enabled: bool = Field(
+        default=False,
+        description=(
+            "For a local-discovery route targeting TikTok, keep retrying inside "
+            "the posting window until one successful public daily post is recorded."
+        ),
+    )
+    supervisor_no_candidate_backoff_enabled: bool = Field(
+        default=True,
+        description=(
+            "Exponentially slow repeated no-candidate cycles while preserving the "
+            "daily publication goal and resetting immediately after another outcome."
+        ),
+    )
+    supervisor_no_candidate_max_backoff_seconds: int = Field(
+        default=2 * 60 * 60,
+        ge=15 * 60,
+        le=12 * 60 * 60,
+        description=(
+            "Maximum supervisor delay after consecutive no-candidate discovery cycles."
+        ),
+    )
+    candidate_queue_enabled: bool = Field(
+        default=False,
+        description=(
+            "Queue digest-bound human-approved renders for publication inside the "
+            "audience window instead of publishing immediately after review."
+        ),
+    )
+    candidate_queue_path: Path = Field(
+        default=Path("runs/candidate_queue.sqlite"),
+        description="Private SQLite queue for approved primary and backup candidates.",
+    )
+    candidate_queue_target_depth: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="Approved candidates retained per destination, including one backup.",
+    )
+    candidate_queue_retention_days: int = Field(
+        default=7,
+        ge=1,
+        le=365,
+        description="Maximum age of an unused approved candidate.",
+    )
+    candidate_preparation_window_start: datetime_time = Field(
+        default=datetime_time(hour=9),
+        description="Inclusive local time when candidate discovery and rendering may begin.",
+    )
+    source_registry_enabled: bool = Field(
+        default=False,
+        description=(
+            "Resolve scheduled named sources from a protected health registry "
+            "without changing rights authorization."
+        ),
+    )
+    source_registry_path: Path = Field(
+        default=Path("runs/source_registry.sqlite"),
+        description="Private SQLite source-health registry.",
+    )
+    source_registry_probe_interval_seconds: int = Field(
+        default=6 * 60 * 60,
+        ge=10 * 60,
+        le=7 * 24 * 60 * 60,
+        description="Minimum interval between free health probes of a source profile.",
+    )
+    source_registry_unavailable_retry_seconds: int = Field(
+        default=6 * 60 * 60,
+        ge=10 * 60,
+        le=7 * 24 * 60 * 60,
+        description="Initial backoff after a source profile cannot be retrieved.",
+    )
+    source_registry_irrelevant_retry_seconds: int = Field(
+        default=24 * 60 * 60,
+        ge=60 * 60,
+        le=30 * 24 * 60 * 60,
+        description="Backoff after a profile returns no tennis candidates.",
+    )
+    source_registry_starvation_probe_interval_seconds: int = Field(
+        default=60 * 60,
+        ge=15 * 60,
+        le=24 * 60 * 60,
+        description=(
+            "Minimum age before one cooled-down rights-cleared profile may be "
+            "re-probed when the approved candidate queue is below target."
+        ),
+    )
+    source_registry_starvation_probe_limit: int = Field(
+        default=1,
+        ge=1,
+        le=5,
+        description=(
+            "Maximum extra free profile probes in one queue-starvation recovery cycle."
+        ),
+    )
+    source_prospect_refresh_enabled: bool = Field(
+        default=True,
+        description=(
+            "Refresh the isolated metadata-only TikTok tennis prospect pool "
+            "from the unattended supervisor."
+        ),
+    )
+    source_prospect_refresh_interval_seconds: int = Field(
+        default=24 * 60 * 60,
+        ge=6 * 60 * 60,
+        le=30 * 24 * 60 * 60,
+        description="Minimum interval between free metadata probes per prospect.",
+    )
+    source_prospect_alerts_enabled: bool = Field(
+        default=True,
+        description=(
+            "Send bounded Telegram notices for newly relevant blocked prospects "
+            "and newly promoted rights-cleared sources."
+        ),
+    )
     scheduler_posting_window_enabled: bool = Field(
         default=False,
         description=(
@@ -193,6 +318,22 @@ class Settings(BaseSettings):
         description=(
             "IANA timezone used for the audience-activity window, including "
             "daylight-saving transitions."
+        ),
+    )
+    scheduler_timezone_after_transition: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description=(
+            "Optional IANA timezone activated at "
+            "SCHEDULER_TIMEZONE_TRANSITION_AT."
+        ),
+    )
+    scheduler_timezone_transition_at: datetime | None = Field(
+        default=None,
+        description=(
+            "Aware instant when scheduled operations switch to the configured "
+            "post-transition timezone."
         ),
     )
     scheduler_posting_window_start: datetime_time = Field(
@@ -296,7 +437,7 @@ class Settings(BaseSettings):
     tiktok_local_max_items: int = Field(
         default=25,
         ge=1,
-        le=50,
+        le=100,
         description="Maximum recent posts inspected per TikTok profile with yt-dlp.",
     )
     tiktok_local_discovery_timeout_seconds: float = Field(
@@ -338,7 +479,9 @@ class Settings(BaseSettings):
         default=(
             "Carlos Alcaraz highlights rally point shorts",
             "Jannik Sinner highlights rally point shorts",
-            "Alcaraz Sinner best point shorts",
+            "Alcaraz Sinner match point hot shot shorts",
+            "tennis point of the match crowd reaction shorts",
+            "ATP WTA rally winner match point shorts",
         ),
         description=(
             "Pipe-separated, operator-controlled YouTube fallback search queries."
@@ -834,6 +977,33 @@ class Settings(BaseSettings):
             "story; calibrated to the observed ceiling in approved AEP references."
         ),
     )
+    source_vision_salvage_max_scene_change_count: int = Field(
+        default=32,
+        ge=1,
+        le=60,
+        description=(
+            "Hard transition ceiling for a high-edit candidate that may receive "
+            "strict local-vision coherence review instead of immediate rejection."
+        ),
+    )
+    source_vision_high_edit_min_action_score: int = Field(
+        default=8,
+        ge=0,
+        le=10,
+        description=(
+            "Minimum local-vision action score for a premium high-edit tennis story "
+            "that is not one continuous point."
+        ),
+    )
+    source_vision_high_edit_min_viral_score: int = Field(
+        default=9,
+        ge=0,
+        le=10,
+        description=(
+            "Minimum local-vision viral score for a premium high-edit tennis story "
+            "that is not one continuous point."
+        ),
+    )
     ffmpeg_bin: str = Field(
         default="ffmpeg",
         description="FFmpeg executable used for local source analysis.",
@@ -1327,6 +1497,29 @@ class Settings(BaseSettings):
         le=3600,
         description="Refresh an access token this many seconds before it actually expires.",
     )
+    youtube_oauth_health_enabled: bool = Field(
+        default=True,
+        description=(
+            "Cache a secret-free channel/scope health verdict for unattended "
+            "YouTube-destination supervisors."
+        ),
+    )
+    youtube_oauth_health_path: Path = Field(
+        default=Path("runs/youtube_oauth_health.sqlite"),
+        description="Private SQLite cache containing no OAuth token material.",
+    )
+    youtube_oauth_health_success_ttl_seconds: int = Field(
+        default=6 * 60 * 60,
+        ge=15 * 60,
+        le=24 * 60 * 60,
+        description="Maximum age of a successful unattended OAuth health check.",
+    )
+    youtube_oauth_health_failure_ttl_seconds: int = Field(
+        default=15 * 60,
+        ge=60,
+        le=6 * 60 * 60,
+        description="Backoff before retrying a failed OAuth health check.",
+    )
 
     youtube_access_token: str | None = Field(
         default=None,
@@ -1339,6 +1532,12 @@ class Settings(BaseSettings):
     youtube_client_secret: str | None = Field(
         default=None,
         description="OAuth desktop client secret for YouTube authorization.",
+    )
+    youtube_expected_channel_id: str | None = Field(
+        default=None,
+        description=(
+            "Immutable YouTube channel ID that live uploads are permitted to target."
+        ),
     )
     youtube_oauth_callback_port: int = Field(
         default=3456,
@@ -1677,8 +1876,8 @@ class Settings(BaseSettings):
     ) -> tuple[str, ...]:
         """Keep local search bounded and reject extractor-like or control input."""
 
-        if not 1 <= len(value) <= 3:
-            raise ValueError("YOUTUBE_SEARCH_QUERIES must contain one to three queries")
+        if not 1 <= len(value) <= 5:
+            raise ValueError("YOUTUBE_SEARCH_QUERIES must contain one to five queries")
         pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 &'.,+\-]{2,119}$")
         normalized = tuple(dict.fromkeys(query.strip() for query in value))
         if len(normalized) != len(value):
@@ -1768,16 +1967,35 @@ class Settings(BaseSettings):
         normalized = str(value).strip()
         return normalized or None
 
-    @field_validator("scheduler_timezone")
+    @field_validator("youtube_expected_channel_id", mode="before")
     @classmethod
-    def validate_scheduler_timezone(cls, value: str) -> str:
+    def normalize_youtube_expected_channel_id(cls, value: object) -> object:
+        if value is None:
+            return None
+        normalized = str(value).strip()
+        if not normalized:
+            return None
+        if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", normalized) is None:
+            raise ValueError(
+                "YOUTUBE_EXPECTED_CHANNEL_ID must be a valid YouTube channel ID"
+            )
+        return normalized
+
+    @field_validator(
+        "scheduler_timezone",
+        "scheduler_timezone_after_transition",
+    )
+    @classmethod
+    def validate_scheduler_timezone(cls, value: str | None) -> str | None:
         """Require a real IANA timezone so DST cannot shift the schedule."""
 
+        if value is None:
+            return None
         try:
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError):
             raise ValueError(
-                "SCHEDULER_TIMEZONE must be a valid IANA timezone"
+                "scheduler timezones must be valid IANA timezone names"
             ) from None
         return value
 
@@ -1844,6 +2062,28 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SCHEDULER_POSTING_WINDOW_START and "
                 "SCHEDULER_POSTING_WINDOW_END must differ"
+            )
+        if self.candidate_queue_enabled and not self.scheduler_posting_window_enabled:
+            raise ValueError(
+                "CANDIDATE_QUEUE_ENABLED=true requires "
+                "SCHEDULER_POSTING_WINDOW_ENABLED=true"
+            )
+        if (
+            self.candidate_queue_enabled
+            and self.candidate_preparation_window_start
+            == self.scheduler_posting_window_end
+        ):
+            raise ValueError(
+                "CANDIDATE_PREPARATION_WINDOW_START must differ from "
+                "SCHEDULER_POSTING_WINDOW_END"
+            )
+        if (
+            self.source_registry_enabled
+            and self.tiktok_discovery_provider != "yt_dlp"
+        ):
+            raise ValueError(
+                "SOURCE_REGISTRY_ENABLED=true requires "
+                "TIKTOK_DISCOVERY_PROVIDER=yt_dlp"
             )
 
         if self.environment == "production":
@@ -1986,6 +2226,28 @@ class Settings(BaseSettings):
                 )
             if expires_at <= datetime.now(timezone.utc):
                 raise ValueError("YOUTUBE_SEARCH_TOURNAMENT_OVERRIDE has expired")
+
+        transition_values = (
+            self.scheduler_timezone_after_transition,
+            self.scheduler_timezone_transition_at,
+        )
+        if any(value is not None for value in transition_values) and not all(
+            value is not None for value in transition_values
+        ):
+            raise ValueError(
+                "SCHEDULER_TIMEZONE_AFTER_TRANSITION and "
+                "SCHEDULER_TIMEZONE_TRANSITION_AT must be configured together"
+            )
+        if self.scheduler_timezone_transition_at is not None:
+            if self.scheduler_timezone_transition_at.tzinfo is None:
+                raise ValueError(
+                    "SCHEDULER_TIMEZONE_TRANSITION_AT must include a timezone"
+                )
+            if self.scheduler_timezone_after_transition == self.scheduler_timezone:
+                raise ValueError(
+                    "post-transition scheduler timezone must differ from the "
+                    "current timezone"
+                )
 
         if self.use_mock_telegram and not self.use_mock_publisher:
             raise ValueError(
@@ -2289,8 +2551,48 @@ class Settings(BaseSettings):
                 "SOURCE_VISION_CANDIDATE_LIMIT cannot exceed "
                 "SOURCE_ANALYSIS_CANDIDATE_LIMIT"
             )
+        if (
+            self.source_vision_salvage_max_scene_change_count
+            < self.source_max_scene_change_count
+        ):
+            raise ValueError(
+                "SOURCE_VISION_SALVAGE_MAX_SCENE_CHANGE_COUNT cannot be below "
+                "SOURCE_MAX_SCENE_CHANGE_COUNT"
+            )
+        if (
+            self.source_vision_high_edit_min_action_score
+            < self.source_vision_min_action_score
+        ):
+            raise ValueError(
+                "SOURCE_VISION_HIGH_EDIT_MIN_ACTION_SCORE cannot be below "
+                "SOURCE_VISION_MIN_ACTION_SCORE"
+            )
+        if (
+            self.source_vision_high_edit_min_viral_score
+            < self.source_vision_min_viral_moment_score
+        ):
+            raise ValueError(
+                "SOURCE_VISION_HIGH_EDIT_MIN_VIRAL_SCORE cannot be below "
+                "SOURCE_VISION_MIN_VIRAL_MOMENT_SCORE"
+            )
 
         return self
+
+    def scheduler_timezone_at(self, instant: datetime) -> str:
+        """Return the configured IANA timezone active at one aware instant."""
+
+        if instant.tzinfo is None:
+            raise ValueError("scheduler timezone lookup requires an aware instant")
+        transition_at = self.scheduler_timezone_transition_at
+        after_transition = self.scheduler_timezone_after_transition
+        if (
+            transition_at is not None
+            and after_transition is not None
+            and instant.astimezone(timezone.utc)
+            >= transition_at.astimezone(timezone.utc)
+        ):
+            return after_transition
+        return self.scheduler_timezone
 
 
 @lru_cache

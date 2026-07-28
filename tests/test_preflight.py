@@ -174,6 +174,75 @@ async def test_preflight_rejects_public_without_opt_in(tmp_path) -> None:
             preflight._validate_publisher(state)
 
 
+def test_live_youtube_preflight_requires_expected_channel_id(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    ledger.add(
+        _grant(
+            account="example_creator_e",
+            source=Platform.TIKTOK,
+            destination=Platform.YOUTUBE_SHORTS,
+        )
+    )
+    settings = Settings(
+        mock_mode=False,
+        mock_telegram=False,
+        telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts={"example_creator_e"},
+        youtube_access_token="tok",
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        _env_file=None,
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+    )
+
+    with pytest.raises(ValueError, match="YOUTUBE_EXPECTED_CHANNEL_ID"):
+        PreflightService(settings=settings)._validate_publisher(state)
+
+
+@pytest.mark.asyncio
+async def test_youtube_destination_identity_mismatch_fails_before_work(
+    tmp_path,
+) -> None:
+    settings = Settings(
+        mock_mode=False,
+        mock_telegram=False,
+        telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts={"example_creator_e"},
+        youtube_access_token="tok",
+        youtube_expected_channel_id="UC0000000000000000000000",
+        publisher_allow_test_endpoints=True,
+        _env_file=None,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/channels")
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "UC1111111111111111111111",
+                        "snippet": {
+                            "title": "Wrong Channel",
+                            "customUrl": "@wrong",
+                        },
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with PreflightService(settings=settings, client=client) as preflight:
+        with pytest.raises(ValueError, match="YOUTUBE_EXPECTED_CHANNEL_ID"):
+            await preflight._validate_youtube_destination_identity()
+    await client.aclose()
+
+
 @pytest.mark.asyncio
 async def test_missing_live_scraper_key_fails_before_discovery() -> None:
     settings = Settings(mock_mode=True, mock_scraper=False, _env_file=None)

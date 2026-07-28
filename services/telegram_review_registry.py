@@ -20,7 +20,7 @@ from services.checkpoint_security import (
 )
 
 
-ReviewStatus = Literal["pending", "published", "rejected", "failed"]
+ReviewStatus = Literal["pending", "queued", "published", "rejected", "failed"]
 
 
 class TelegramReviewLink(StrictSchema):
@@ -118,13 +118,15 @@ class TelegramReviewRegistry:
     def update_status(self, message_id: int, status: ReviewStatus) -> None:
         """Update the terminal state without changing the asset identity."""
 
-        if status not in {"pending", "published", "rejected", "failed"}:
+        if status not in {"pending", "queued", "published", "rejected", "failed"}:
             raise ValueError("unsupported Telegram review status")
         with self._connection() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 "UPDATE telegram_review_links SET status = ? WHERE message_id = ?",
                 (status, message_id),
             )
+            if cursor.rowcount != 1:
+                raise ValueError("Telegram review message is not registered")
 
     def rejected_source_keys(
         self,

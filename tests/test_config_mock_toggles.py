@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import time
+from datetime import datetime, time, timezone
 
 import pytest
 
@@ -22,6 +22,22 @@ def test_scheduler_audience_window_parses_local_time_and_timezone() -> None:
     assert settings.scheduler_posting_window_end == time(20, 0)
 
 
+def test_scheduler_timezone_switches_at_configured_instant() -> None:
+    settings = Settings(
+        scheduler_timezone="Asia/Nicosia",
+        scheduler_timezone_after_transition="America/Toronto",
+        scheduler_timezone_transition_at="2026-08-25T04:00:00Z",
+        _env_file=None,
+    )
+
+    assert settings.scheduler_timezone_at(
+        datetime(2026, 8, 25, 3, 59, tzinfo=timezone.utc)
+    ) == "Asia/Nicosia"
+    assert settings.scheduler_timezone_at(
+        datetime(2026, 8, 25, 4, 0, tzinfo=timezone.utc)
+    ) == "America/Toronto"
+
+
 def test_scheduler_audience_window_rejects_invalid_configuration() -> None:
     with pytest.raises(ValueError, match="valid IANA timezone"):
         Settings(scheduler_timezone="Mars/Olympus", _env_file=None)
@@ -31,6 +47,35 @@ def test_scheduler_audience_window_rejects_invalid_configuration() -> None:
             scheduler_posting_window_enabled=True,
             scheduler_posting_window_start="18:00",
             scheduler_posting_window_end="18:00",
+            _env_file=None,
+        )
+    with pytest.raises(ValueError, match="configured together"):
+        Settings(
+            scheduler_timezone_after_transition="America/Toronto",
+            _env_file=None,
+        )
+
+
+def test_high_edit_vision_salvage_ceiling_cannot_weaken_primary_gate() -> None:
+    with pytest.raises(ValueError, match="cannot be below"):
+        Settings(
+            source_max_scene_change_count=10,
+            source_vision_salvage_max_scene_change_count=9,
+            _env_file=None,
+        )
+
+
+def test_high_edit_vision_scores_cannot_weaken_primary_quality_floor() -> None:
+    with pytest.raises(ValueError, match="ACTION_SCORE cannot be below"):
+        Settings(
+            source_vision_min_action_score=8,
+            source_vision_high_edit_min_action_score=7,
+            _env_file=None,
+        )
+    with pytest.raises(ValueError, match="VIRAL_SCORE cannot be below"):
+        Settings(
+            source_vision_min_viral_moment_score=8,
+            source_vision_high_edit_min_viral_score=7,
             _env_file=None,
         )
 

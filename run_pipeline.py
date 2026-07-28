@@ -31,6 +31,7 @@ from models import (
 from services.audit import AuditService
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.cache_maintenance import CacheMaintenanceService
+from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.run_budget import (
     BudgetAmounts,
     BudgetExceeded,
@@ -325,6 +326,13 @@ async def main(argv: Sequence[str] | None = None) -> int:
         "interrupted": "__interrupt__" in result,
         "interrupt": _interrupt_payload(result),
     }
+    if (
+        not run_metadata["interrupted"]
+        and str(result.get("current_stage", "")) == PipelineStage.FAILED.value
+    ):
+        run_metadata["failure_reason_codes"] = list(
+            classify_discovery_failure_logs(result.get("logs") or [])
+        )
     audit.write_run_metadata(thread_id, run_metadata)
     if run_metadata["interrupted"]:
         audit.record_event(

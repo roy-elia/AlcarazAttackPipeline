@@ -1,0 +1,247 @@
+"""Local-only operations dashboard and isolated queue canary."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import tempfile
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Sequence
+from urllib.parse import urlsplit
+
+from config import Settings, get_settings
+from models import Platform
+from services.candidate_queue import CandidateQueue
+from services.checkpoint_security import dedicated_storage_path
+from services.operations_status import OperationsStatusService
+
+
+HTML = b"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Pipeline Operations</title><link rel="stylesheet" href="/styles.css"></head>
+<body><header><div><p class="eyebrow">ALCARAZ ATTACK</p><h1>Pipeline operations</h1></div>
+<div id="overall" class="state">Loading</div></header>
+<main>
+<section><h2>Safety and schedule</h2><div id="safety" class="metrics"></div></section>
+<section><h2>Publishing readiness</h2><div id="readiness" class="metrics"></div></section>
+<section><h2>Source supply</h2><div id="sources" class="metrics"></div></section>
+<section><h2>Recent runs</h2><table><thead><tr><th>Time</th><th>Stage</th><th>Outcome</th></tr></thead>
+<tbody id="runs"></tbody></table></section>
+<section><h2>Alerts</h2><ul id="alerts"></ul></section>
+</main><script src="/app.js"></script></body></html>"""
+
+CSS = b"""*{box-sizing:border-box}body{margin:0;background:#0d1117;color:#e6edf3;font:15px system-ui,sans-serif}
+header{display:flex;justify-content:space-between;align-items:end;padding:28px 32px;border-bottom:1px solid #30363d}
+h1{font-size:28px;margin:4px 0 0;letter-spacing:0}.eyebrow{margin:0;color:#7d8590;font-size:12px}
+.state{padding:8px 12px;border:1px solid #3d444d;border-radius:6px;font-weight:700}
+main{max-width:1120px;margin:auto}section{padding:24px 20px;border-bottom:1px solid #21262d}
+h2{font-size:15px;margin:0 0 14px;color:#b1bac4}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1px;background:#30363d}
+.metric{background:#161b22;padding:14px;min-height:72px}.metric b{display:block;font-size:19px;margin-top:8px}
+.metric span{color:#8c959f;font-size:12px}table{width:100%;border-collapse:collapse;table-layout:fixed}
+th,td{text-align:left;padding:10px;border-bottom:1px solid #21262d;overflow-wrap:anywhere}th{color:#8c959f;font-size:12px}
+ul{margin:0;padding-left:20px;color:#f0b45d}.healthy{color:#3fb950}.degraded{color:#d29922}.blocked{color:#f85149}
+@media(max-width:600px){header{padding:20px;align-items:start;gap:16px}h1{font-size:23px}
+th,td{padding:9px;font-size:12px}th:first-child,td:first-child{width:56%}}"""
+
+JS = b"""const text=(v)=>v===null||v===undefined?'--':String(v);
+const metric=(label,value)=>`<div class="metric"><span>${label}</span><b>${text(value)}</b></div>`;
+async function refresh(){const r=await fetch('/api/v1/status',{cache:'no-store'});const s=await r.json();
+const overall=document.getElementById('overall');overall.textContent=s.overall_state;overall.className='state '+s.overall_state;
+document.getElementById('safety').innerHTML=metric('YouTube public',s.safety.youtube_public_enabled)+metric('Human approval',s.safety.human_approval_required)+metric('Local time',s.schedule.local_time)+metric('Publish window',s.schedule.publication_start+'-'+s.schedule.publication_end);
+document.getElementById('readiness').innerHTML=metric('Supervisor',s.agent.healthy?'running':'offline')+metric('YouTube OAuth',s.youtube_oauth.ready?'ready':s.youtube_oauth.reason_code)+metric('Approved queue',s.queue.youtube_ready+'/'+s.queue.target_depth)+metric('TikTok public',s.safety.tiktok_public_ready?'ready':'blocked');
+const c=s.source_health.counts;document.getElementById('sources').innerHTML=metric('Healthy',c.healthy||0)+metric('Active tracked',s.source_health.enabled_total)+metric('Relevant prospects',s.source_prospects.relevant)+metric('Retired prospects',s.source_prospects.retired_irrelevant);
+document.getElementById('runs').innerHTML=s.recent_runs.map(x=>`<tr><td>${text(x.timestamp)}</td><td>${text(x.stage)}</td><td>${text(x.outcome)}</td></tr>`).join('');
+document.getElementById('alerts').innerHTML=(s.alerts.length?s.alerts:['none']).map(x=>`<li>${x}</li>`).join('');}
+refresh();setInterval(refresh,10000);"""
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Inspect local pipeline operations.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    status = subparsers.add_parser("status")
+    status.add_argument("--json", action="store_true")
+    status.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    serve = subparsers.add_parser("serve")
+    serve.add_argument("--bind", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=None)
+    serve.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    canary = subparsers.add_parser("canary")
+    canary.add_argument("target", choices=("queue",))
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    settings = get_settings()
+    if args.command == "canary":
+        result = run_queue_canary(settings)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["passed"] else 1
+    service = OperationsStatusService(
+        settings,
+        runs_dir=args.runs_dir.expanduser().resolve(),
+    )
+    if args.command == "status":
+        snapshot = service.snapshot()
+        if args.json:
+            print(json.dumps(snapshot, indent=2, sort_keys=True))
+        else:
+            print(_text_status(snapshot))
+        return 0 if snapshot["overall_state"] == "healthy" else 1
+    if args.bind != "127.0.0.1":
+        raise ValueError("operations dashboard must bind to 127.0.0.1")
+    port = args.port or settings.operations_dashboard_port
+    server = ThreadingHTTPServer(
+        (args.bind, port),
+        _handler(service, port=port),
+    )
+    print(json.dumps({"operations_dashboard": "ready", "port": port}))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        server.server_close()
+    return 0
+
+
+def run_queue_canary(settings: Settings) -> dict[str, Any]:
+    """Exercise queue semantics in an isolated directory with no workers/providers."""
+
+    production_path = dedicated_storage_path(settings.candidate_queue_path, "ledgers")
+    checks: list[str] = []
+    now = datetime.now(timezone.utc)
+    canary_parent = settings.audit_runs_dir.expanduser().resolve().parent
+    canary_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(
+        prefix="pipeline-queue-canary-",
+        dir=canary_parent,
+    ) as directory:
+        root = Path(directory)
+        runs_dir = root / "runs"
+        runs_dir.mkdir(mode=0o700)
+        checkpoint = root / "checkpoint.sqlite"
+        canary_settings = Settings(
+            mock_mode=True,
+            candidate_queue_path=runs_dir / "candidate_queue.sqlite",
+            _env_file=None,
+        )
+        queue = CandidateQueue(canary_settings, runs_dir=runs_dir)
+        if (
+            queue.path == production_path
+            or not queue.path.is_relative_to(root.resolve())
+        ):
+            raise RuntimeError("queue canary storage is not structurally isolated")
+        for index, source in enumerate(("one", "two"), start=1):
+            queue.enqueue(
+                thread_id=f"canary-thread-{index}",
+                source_platform=Platform.TIKTOK,
+                source_key=f"tiktok:canary-{source}",
+                destination_platform=Platform.YOUTUBE_SHORTS,
+                render_id=f"canary-render-{index}",
+                content_sha256=str(index) * 64,
+                approval_sha256=str(index + 2) * 64,
+                checkpoint_db=checkpoint,
+                runs_dir=runs_dir,
+                review_message_id=None,
+                now=now + timedelta(seconds=index),
+            )
+        if queue.queued_count(Platform.YOUTUBE_SHORTS) != 2:
+            raise RuntimeError("queue canary depth check failed")
+        checks.append("depth")
+        first = queue.claim_next(Platform.YOUTUBE_SHORTS, now=now + timedelta(minutes=1))
+        if first is None or first.thread_id != "canary-thread-1":
+            raise RuntimeError("queue canary FIFO check failed")
+        queue.mark_published(first.candidate_id, now=now + timedelta(minutes=2))
+        checks.append("fifo")
+        second = queue.claim_next(Platform.YOUTUBE_SHORTS, now=now + timedelta(minutes=3))
+        if second is None or second.thread_id != "canary-thread-2":
+            raise RuntimeError("queue canary terminal transition failed")
+        queue.mark_failed(second.candidate_id, "canary", now=now + timedelta(minutes=4))
+        checks.append("terminal_states")
+    checks.append("production_isolation")
+    return {"passed": True, "checks": checks}
+
+
+def _handler(
+    service: OperationsStatusService,
+    *,
+    port: int,
+) -> type[BaseHTTPRequestHandler]:
+    allowed_hosts = {"127.0.0.1", "localhost"}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+            host = self.headers.get("Host", "")
+            hostname = urlsplit(f"http://{host}").hostname
+            if hostname not in allowed_hosts:
+                self._send(400, b"invalid host", "text/plain; charset=utf-8")
+                return
+            path = urlsplit(self.path).path
+            if path == "/":
+                self._send(200, HTML, "text/html; charset=utf-8")
+            elif path == "/styles.css":
+                self._send(200, CSS, "text/css; charset=utf-8")
+            elif path == "/app.js":
+                self._send(200, JS, "text/javascript; charset=utf-8")
+            elif path == "/healthz":
+                self._send(200, b'{"status":"ok"}', "application/json")
+            elif path == "/readyz":
+                try:
+                    service.snapshot()
+                except Exception:
+                    self._send(503, b'{"ready":false}', "application/json")
+                else:
+                    self._send(200, b'{"ready":true}', "application/json")
+            elif path == "/api/v1/status":
+                payload = json.dumps(
+                    service.snapshot(),
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                self._send(200, payload, "application/json")
+            else:
+                self._send(404, b"not found", "text/plain; charset=utf-8")
+
+        def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+            self._send(405, b"method not allowed", "text/plain; charset=utf-8")
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+        def _send(self, status: int, payload: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    return Handler
+
+
+def _text_status(snapshot: dict[str, Any]) -> str:
+    return "\n".join(
+        (
+            f"Overall: {snapshot['overall_state']}",
+            f"Supervisor: {snapshot['agent']['state']}",
+            f"YouTube OAuth: {snapshot['youtube_oauth']['reason_code']}",
+            "Queue: "
+            f"{snapshot['queue']['youtube_ready']}/"
+            f"{snapshot['queue']['target_depth']}",
+            f"Healthy sources: {snapshot['source_health']['counts'].get('healthy', 0)}",
+            "Alerts: " + ", ".join(snapshot["alerts"]),
+        )
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -174,6 +174,131 @@ def test_youtube_daily_post_goal_requires_free_local_discovery(tmp_path) -> None
         scheduler._youtube_daily_post_goal_enabled(private, invocation)
 
 
+def test_registry_invocation_replaces_quarantined_static_accounts(tmp_path) -> None:
+    from services.source_registry import SourceRegistry
+
+    settings = Settings(
+        mock_mode=True,
+        source_registry_enabled=True,
+        tiktok_discovery_provider="yt_dlp",
+        source_registry_path=tmp_path / "source_registry.sqlite",
+        _env_file=None,
+    )
+    invocation = scheduler.resolve_pipeline_invocation(
+        (
+            "--route",
+            "tiktok_to_youtube",
+            "--discovery-mode",
+            "profiles",
+            "--accounts",
+            "healthy",
+            "irrelevant",
+            "--runs-dir",
+            str(tmp_path),
+        )
+    )
+    registry = SourceRegistry(settings, runs_dir=tmp_path)
+    registry.register_many(
+        invocation.discovery_targets,
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=NOW,
+    )
+    registry.record_success(
+        "healthy",
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        candidate_count=2,
+        tennis_candidate_count=2,
+        max_view_count=100_000,
+        now=NOW,
+    )
+    registry.record_success(
+        "irrelevant",
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        candidate_count=2,
+        tennis_candidate_count=0,
+        max_view_count=10_000,
+        now=NOW,
+    )
+
+    resolved = scheduler.resolve_registry_invocation(
+        invocation,
+        settings,
+        now=NOW,
+    )
+
+    assert resolved.discovery_targets == ("healthy",)
+    assert "irrelevant" not in resolved.pipeline_args
+
+
+def test_tiktok_daily_post_goal_requires_public_audited_free_route(tmp_path) -> None:
+    invocation = scheduler.PipelineInvocation(
+        pipeline_args=(
+            "--route",
+            "youtube_to_tiktok",
+            "--accounts",
+            "example_creator_a",
+        ),
+        discovery_targets=("example_creator_a",),
+        source=Platform.YOUTUBE_SHORTS,
+        destination=Platform.TIKTOK,
+        runs_dir=tmp_path,
+        budget_db_path=tmp_path / "run_budget.sqlite",
+    )
+    public = Settings(
+        mock_mode=True,
+        scheduler_tiktok_daily_post_goal_enabled=True,
+        youtube_discovery_provider="yt_dlp",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_client_audited=True,
+        tiktok_privacy_level="PUBLIC_TO_EVERYONE",
+        allow_public_posts=True,
+        _env_file=None,
+    )
+    private = public.model_copy(update={"tiktok_privacy_level": "SELF_ONLY"})
+    paid = public.model_copy(update={"youtube_discovery_provider": "configured"})
+
+    assert scheduler._daily_post_goal_enabled(public, invocation) is True
+    with pytest.raises(ValueError, match="TIKTOK_PRIVACY_LEVEL"):
+        scheduler._daily_post_goal_enabled(private, invocation)
+    with pytest.raises(ValueError, match="paid fallback disabled"):
+        scheduler._daily_post_goal_enabled(paid, invocation)
+
+
+def test_destination_daily_goals_are_independent(tmp_path) -> None:
+    youtube_invocation = scheduler.PipelineInvocation(
+        pipeline_args=("--route", "tiktok_to_youtube", "--accounts", "example_creator_c"),
+        discovery_targets=("example_creator_c",),
+        source=Platform.TIKTOK,
+        destination=Platform.YOUTUBE_SHORTS,
+        runs_dir=tmp_path,
+        budget_db_path=tmp_path / "run_budget.sqlite",
+    )
+    tiktok_invocation = scheduler.PipelineInvocation(
+        pipeline_args=("--route", "youtube_to_tiktok", "--accounts", "example_creator_a"),
+        discovery_targets=("example_creator_a",),
+        source=Platform.YOUTUBE_SHORTS,
+        destination=Platform.TIKTOK,
+        runs_dir=tmp_path,
+        budget_db_path=tmp_path / "run_budget.sqlite",
+    )
+    settings = Settings(
+        mock_mode=True,
+        scheduler_youtube_daily_post_goal_enabled=True,
+        scheduler_tiktok_daily_post_goal_enabled=False,
+        tiktok_discovery_provider="yt_dlp",
+        youtube_privacy_status="public",
+        allow_public_posts=True,
+        _env_file=None,
+    )
+
+    assert scheduler._daily_post_goal_enabled(settings, youtube_invocation) is True
+    assert scheduler._daily_post_goal_enabled(settings, tiktok_invocation) is False
+
+
 def test_evaluate_cycle_runs_inside_local_audience_window(tmp_path) -> None:
     config = _config(
         tmp_path,
@@ -192,6 +317,132 @@ def test_evaluate_cycle_runs_inside_local_audience_window(tmp_path) -> None:
 
     assert decision.should_run is True
     assert decision.reason == "ok"
+
+
+def test_evaluate_cycle_uses_montreal_after_timezone_transition(tmp_path) -> None:
+    config = _config(
+        tmp_path,
+        posting_window_enabled=True,
+        posting_timezone="Asia/Nicosia",
+        posting_timezone_after_transition="America/Toronto",
+        posting_timezone_transition_at=datetime(
+            2026,
+            8,
+            25,
+            4,
+            0,
+            tzinfo=timezone.utc,
+        ),
+        posting_window_start=time(17, 0),
+        posting_window_end=time(20, 0),
+    )
+
+    before = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda destination, since: 0,
+        now=datetime(2026, 8, 24, 15, 30, tzinfo=timezone.utc),
+    )
+    after = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path, now=datetime(2026, 8, 25, 21, 30, tzinfo=timezone.utc)),
+        posts_today=lambda destination, since: 0,
+        now=datetime(2026, 8, 25, 21, 30, tzinfo=timezone.utc),
+    )
+
+    assert before.should_run is True
+    assert after.should_run is True
+
+
+def test_montreal_daily_cap_uses_local_midnight(tmp_path) -> None:
+    observed_since: list[datetime] = []
+    config = _config(
+        tmp_path,
+        posting_window_enabled=True,
+        posting_timezone="America/Toronto",
+        posting_window_start=time(17, 0),
+        posting_window_end=time(20, 0),
+    )
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path, now=datetime(2026, 11, 2, 22, 30, tzinfo=timezone.utc)),
+        posts_today=lambda destination, since: observed_since.append(since) or 0,
+        now=datetime(2026, 11, 2, 22, 30, tzinfo=timezone.utc),
+    )
+
+    assert decision.should_run is True
+    assert observed_since == [
+        datetime(2026, 11, 2, 5, 0, tzinfo=timezone.utc)
+    ]
+
+
+def test_candidate_queue_prepares_before_publication_window(tmp_path) -> None:
+    config = _config(
+        tmp_path,
+        posting_window_enabled=True,
+        posting_timezone="Asia/Nicosia",
+        posting_window_start=time(17, 0),
+        posting_window_end=time(20, 0),
+        candidate_queue_enabled=True,
+        candidate_queue_target_depth=2,
+        candidate_preparation_window_start=time(9, 0),
+        retry_until_post=True,
+    )
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda destination, since: 0,
+        queued_candidates=lambda destination: 0,
+        now=datetime(2026, 7, 26, 10, 0, tzinfo=timezone.utc),
+    )
+
+    assert decision.should_run is True
+    assert decision.reason == "ok"
+
+
+def test_empty_candidate_queue_refills_after_daily_discovery_cadence(tmp_path) -> None:
+    budget = _budget(tmp_path)
+    reservation = budget.reserve(BudgetAmounts(scraper_runs=1))
+    budget.commit(reservation.reservation_id)
+    config = _config(
+        tmp_path,
+        runs_per_day=1,
+        candidate_queue_enabled=True,
+        candidate_queue_target_depth=2,
+    )
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        budget,
+        posts_today=lambda destination, since: 0,
+        queued_candidates=lambda destination: 0,
+        now=NOW,
+    )
+
+    assert decision.should_run is True
+    assert decision.reason == "ok"
+
+
+def test_candidate_queue_stops_when_primary_and_backup_are_ready(tmp_path) -> None:
+    config = _config(
+        tmp_path,
+        candidate_queue_enabled=True,
+        candidate_queue_target_depth=2,
+        retry_until_post=True,
+    )
+
+    decision = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda destination, since: 0,
+        queued_candidates=lambda destination: 2,
+        now=NOW,
+    )
+
+    assert decision.should_run is False
+    assert decision.reason == "candidate_queue_ready"
 
 
 def test_evaluate_cycle_skips_before_local_audience_window_without_cost(

@@ -55,7 +55,7 @@ async def test_authorization_request_uses_loopback_state_pkce_and_default_scopes
     assert query["client_id"] == ["youtube-client-id"]
     assert query["scope"] == [" ".join(DEFAULT_YOUTUBE_OAUTH_SCOPES)]
     assert query["access_type"] == ["offline"]
-    assert query["prompt"] == ["consent"]
+    assert query["prompt"] == ["consent select_account"]
     assert query["state"] == [request.state]
     assert query["code_challenge_method"] == ["S256"]
     assert query["code_challenge"] == [

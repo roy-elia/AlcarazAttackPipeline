@@ -41,11 +41,15 @@ def test_registry_round_trips_review_links_and_cursor(tmp_path) -> None:
     assert registry.cursor() is None
 
     registry.advance_cursor(17)
+    registry.update_status(152, "queued")
+    assert registry.get(152).status == "queued"
     registry.update_status(152, "published")
 
     assert registry.cursor() == 17
     assert registry.get(152).status == "published"
     assert registry.get(999) is None
+    with pytest.raises(ValueError, match="not registered"):
+        registry.update_status(999, "queued")
 
 
 def test_registry_returns_only_same_route_recent_rejections(tmp_path) -> None:

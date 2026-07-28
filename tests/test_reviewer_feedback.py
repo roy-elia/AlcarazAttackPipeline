@@ -28,6 +28,7 @@ from services.reviewer_feedback import (
     feedback_requires_watermark_scan,
     feedback_source_priority,
     learned_preference_instructions,
+    load_creative_preference_profile,
     load_feedback_watermarked_accounts,
     load_feedback_watermarked_source_keys,
     load_feedback_watermark_intervals,
@@ -136,6 +137,17 @@ def test_reference_channel_feedback_maps_to_aep_style_mismatch() -> None:
     )
 
     assert categories == [FeedbackCategory.AEP_STYLE_MISMATCH]
+
+
+def test_personal_edit_style_and_quality_rejection_is_actionable() -> None:
+    categories = classify_feedback(
+        "This is not the kind of edit I post its not good quality"
+    )
+
+    assert categories == [
+        FeedbackCategory.WEAK_MOMENT,
+        FeedbackCategory.AEP_STYLE_MISMATCH,
+    ]
 
 
 def test_transient_creator_mark_maps_to_source_watermark() -> None:
@@ -432,6 +444,74 @@ def test_learned_instructions_never_include_raw_feedback(tmp_path) -> None:
 
     assert any("burned-in text" in instruction for instruction in instructions)
     assert "Private prose" not in " ".join(instructions)
+
+
+def test_creative_profile_aggregates_decisions_without_raw_prose(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    store = FeedbackStore.from_settings(settings)
+    store.record(
+        _review(
+            feedback_text="Private typography complaint: text covers the shots",
+        )
+    )
+    store.record(
+        _review(
+            thread_id="thread-approved",
+            render_id="render-approved",
+            content_sha256="b" * 64,
+            approved=True,
+            feedback_text=None,
+            categories=[],
+        )
+    )
+
+    profile = load_creative_preference_profile(settings)
+
+    assert profile.reviewed_count == 2
+    assert profile.approved_count == 1
+    assert profile.rejected_count == 1
+    assert profile.approval_rate == 0.5
+    assert profile.typography_mode == "letterbox_only"
+    assert "Private typography complaint" not in " ".join(profile.instructions)
+
+
+def test_creative_profile_is_scoped_to_destination_platform(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    store = FeedbackStore.from_settings(settings)
+    store.record(_review())
+    store.record(
+        _review(
+            thread_id="youtube-thread",
+            render_id="youtube-render",
+            content_sha256="c" * 64,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            approved=True,
+            feedback_text=None,
+            categories=[],
+        )
+    )
+
+    tiktok = load_creative_preference_profile(
+        settings,
+        destination_platform=Platform.TIKTOK,
+    )
+    youtube = load_creative_preference_profile(
+        settings,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+
+    assert (tiktok.reviewed_count, tiktok.rejected_count) == (1, 1)
+    assert (youtube.reviewed_count, youtube.approved_count) == (1, 1)
 
 
 def test_meaningful_edit_feedback_activates_fixed_instruction(tmp_path) -> None:

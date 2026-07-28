@@ -250,3 +250,25 @@ def test_grounded_hook_uses_exact_visible_names_and_rejects_fake_score() -> None
     assert strategist._grounded_hook_text("Djokovic battle for net", source) == (
         "Djokovic vs Kyrgios rally"
     )
+
+
+def test_grounded_hook_rejects_vague_or_overlong_wording() -> None:
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="account",
+        video_url="https://www.youtube.com/watch?v=grounded-action",
+        duration_seconds=36,
+        view_count=10_000,
+        comment_count=50,
+        save_count=0,
+        audio_id="grounded-action",
+        raw_transcript="Alcaraz and Sinner trade forehands in a long rally",
+    )
+
+    assert strategist._grounded_hook_text("Look at this", source) == (
+        "Alcaraz vs Sinner rally"
+    )
+    assert strategist._grounded_hook_text(
+        "Alcaraz shows a very long and dramatic rally here",
+        source,
+    ) == "Alcaraz vs Sinner rally"

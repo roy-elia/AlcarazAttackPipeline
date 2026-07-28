@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Iterator, Mapping
+from typing import Iterator, Literal, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import Field, field_validator, model_validator
@@ -150,6 +150,26 @@ class ReviewerFeedback(StrictSchema):
         return self
 
 
+class CreativePreferenceProfile(StrictSchema):
+    """Bounded prompt-conditioning signals learned from review decisions."""
+
+    reviewed_count: int = Field(..., ge=0)
+    approved_count: int = Field(..., ge=0)
+    rejected_count: int = Field(..., ge=0)
+    approval_rate: float | None = Field(default=None, ge=0, le=1)
+    target_duration_seconds: float = Field(
+        default=36.0,
+        ge=30.0,
+        le=45.0,
+    )
+    typography_mode: Literal["minimal_action_safe", "letterbox_only"] = (
+        "minimal_action_safe"
+    )
+    max_overlay_seconds: float = Field(default=1.25, ge=0.5, le=1.5)
+    payoff_replay_preferred: bool = False
+    instructions: list[str] = Field(default_factory=list, max_length=8)
+
+
 _CATEGORY_PATTERNS: tuple[tuple[FeedbackCategory, tuple[str, ...]], ...] = (
     (
         FeedbackCategory.BORING_SOURCE,
@@ -178,6 +198,8 @@ _CATEGORY_PATTERNS: tuple[tuple[FeedbackCategory, tuple[str, ...]], ...] = (
             r"weak moment",
             r"bad moment",
             r"low quality (?:clip|content)",
+            r"not (?:good|high)(?: enough)? quality",
+            r"poor quality (?:edit|video|clip|content)",
         ),
     ),
     (
@@ -289,6 +311,8 @@ _CATEGORY_PATTERNS: tuple[tuple[FeedbackCategory, tuple[str, ...]], ...] = (
             r"\b(?:sinner|alcaraz)[ ._-]?aep\b",
             r"\baep[- ](?:style|inspired)\b",
             r"\bedit(?:s|ing)? (?:must|should|needs? to) (?:be |look )?(?:the )?same as\b",
+            r"\bnot (?:the )?(?:kind|type|style) of edit\b",
+            r"\bdoesn'?t match (?:my|the) (?:edit|editing) style\b",
         ),
     ),
 )
@@ -406,15 +430,43 @@ def extract_feedback_watermark_intervals(
 
 def learned_preference_instructions(
     settings: Settings | None = None,
+    *,
+    destination_platform: Platform | None = None,
 ) -> tuple[str, ...]:
     """Return fixed prompt rules activated by prior feedback categories."""
 
     counts = load_feedback_category_counts(settings)
     active = {category for category, count in counts.items() if count > 0}
-    return tuple(
+    category_rules = tuple(
         instruction
         for categories, instruction in _PREFERENCE_RULES
         if categories & active
+    )
+    profile = load_creative_preference_profile(
+        settings,
+        destination_platform=destination_platform,
+    )
+    return tuple(dict.fromkeys((*category_rules, *profile.instructions)))
+
+
+def load_creative_preference_profile(
+    settings: Settings | None = None,
+    *,
+    destination_platform: Platform | None = None,
+) -> CreativePreferenceProfile:
+    """Load decision-aware creative guidance without exposing reviewer prose."""
+
+    resolved = settings or get_settings()
+    requested = _absolute_path(resolved.reviewer_feedback_path)
+    protected = dedicated_storage_path(requested, "feedback")
+    if not os.path.lexists(requested) and not os.path.lexists(protected):
+        return CreativePreferenceProfile(
+            reviewed_count=0,
+            approved_count=0,
+            rejected_count=0,
+        )
+    return FeedbackStore.from_settings(resolved).creative_preference_profile(
+        destination_platform=destination_platform,
     )
 
 
@@ -752,6 +804,111 @@ class FeedbackStore:
             for value in payload:
                 counts[FeedbackCategory(str(value))] += 1
         return counts
+
+    def creative_preference_profile(
+        self,
+        *,
+        destination_platform: Platform | None = None,
+    ) -> CreativePreferenceProfile:
+        """Derive fixed typography and pacing rules from recent decisions."""
+
+        where_clause = (
+            "WHERE destination_platform = ?"
+            if destination_platform is not None
+            else ""
+        )
+        parameters: tuple[object, ...] = (
+            (destination_platform.value, self.max_examples)
+            if destination_platform is not None
+            else (self.max_examples,)
+        )
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT approved, categories_json
+                FROM reviewer_feedback
+                {where_clause}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                parameters,
+            ).fetchall()
+        approved_count = sum(bool(row["approved"]) for row in rows)
+        rejected_rows = [row for row in rows if not bool(row["approved"])]
+        rejected_counts: Counter[FeedbackCategory] = Counter()
+        for row in rejected_rows:
+            for value in json.loads(str(row["categories_json"])):
+                rejected_counts[FeedbackCategory(str(value))] += 1
+
+        text_complaints = sum(
+            rejected_counts.get(category, 0)
+            for category in (
+                FeedbackCategory.TEXT_OBSTRUCTS_ACTION,
+                FeedbackCategory.TEXT_STYLE,
+                FeedbackCategory.TEXT_TOO_LONG,
+            )
+        )
+        too_long = rejected_counts.get(FeedbackCategory.TOO_LONG, 0)
+        too_short = rejected_counts.get(FeedbackCategory.TOO_SHORT, 0)
+        target_duration = 36.0
+        if too_long > too_short:
+            target_duration = 30.0
+        elif too_short > too_long:
+            target_duration = 42.0
+
+        replay_preferred = any(
+            rejected_counts.get(category, 0) > 0
+            for category in (
+                FeedbackCategory.NEEDS_MEANINGFUL_EDIT,
+                FeedbackCategory.AEP_STYLE_MISMATCH,
+            )
+        )
+        typography_mode: Literal["minimal_action_safe", "letterbox_only"] = (
+            "letterbox_only" if text_complaints else "minimal_action_safe"
+        )
+        max_overlay_seconds = 1.0 if text_complaints else 1.25
+        instructions = [
+            (
+                "Use no text over the playable court; place one grounded context "
+                f"line in available letterbox space for at most "
+                f"{max_overlay_seconds:.2f} seconds."
+                if typography_mode == "letterbox_only"
+                else "Keep typography sparse, action-safe, and visible for no more "
+                f"than {max_overlay_seconds:.2f} seconds."
+            ),
+            (
+                "Aim near "
+                f"{target_duration:.0f} seconds while preserving the complete point, "
+                "setup, and payoff."
+            ),
+        ]
+        if replay_preferred:
+            instructions.append(
+                "Use at most one short payoff replay when it adds meaning; never "
+                "interrupt the live point."
+            )
+        if rejected_counts.get(FeedbackCategory.WEAK_HOOK, 0):
+            instructions.append(
+                "The opening second must identify a visible player or action and "
+                "create curiosity without revealing an unsupported outcome."
+            )
+
+        reviewed_count = len(rows)
+        return CreativePreferenceProfile(
+            reviewed_count=reviewed_count,
+            approved_count=approved_count,
+            rejected_count=len(rejected_rows),
+            approval_rate=(
+                round(approved_count / reviewed_count, 4)
+                if reviewed_count
+                else None
+            ),
+            target_duration_seconds=target_duration,
+            typography_mode=typography_mode,
+            max_overlay_seconds=max_overlay_seconds,
+            payoff_replay_preferred=replay_preferred,
+            instructions=instructions,
+        )
 
     def account_scores(self) -> dict[str, int]:
         """Score accepted sources positively and source-specific rejects negatively."""

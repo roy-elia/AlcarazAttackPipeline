@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -31,6 +32,7 @@ from services.reviewer_feedback import (
 from services.telegram import HumanApprovalService
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 from services.audit import AuditService
+from services.candidate_queue import CandidateQueue, QueuedCandidate
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.run_budget import BudgetAmounts, BudgetExceeded, DailyCeilings, RunBudget
 
@@ -71,6 +73,11 @@ def parse_args() -> argparse.Namespace:
         "--if-pending",
         action="store_true",
         help="Exit cleanly with code 22 when the thread has no pending approval.",
+    )
+    parser.add_argument(
+        "--resume-queued",
+        action="store_true",
+        help="Resume a previously approved candidate leased by the queue dispatcher.",
     )
     return parser.parse_args()
 
@@ -127,6 +134,20 @@ async def main() -> int:
                 raise ValueError("approval interrupt payload is missing approval_sha256")
             brief_summary = str(interrupt_payload.get("brief_summary") or "")
             publish_target = Platform(str(interrupt_payload["destination_platform"]))
+
+            if getattr(args, "resume_queued", False):
+                return await _resume_queued_candidate(
+                    app=app,
+                    config=config,
+                    settings=settings,
+                    audit=audit,
+                    thread_id=args.thread_id,
+                    interrupt_payload=interrupt_payload,
+                    content_sha256=content_sha256,
+                    approval_sha256=approval_sha256,
+                    publish_target=publish_target,
+                    runs_dir=Path(args.runs_dir),
+                )
 
             try:
                 async with HumanApprovalService(settings=settings) as approval_service:
@@ -206,6 +227,66 @@ async def main() -> int:
                     "interrupt": interrupt_payload,
                 },
             )
+            if approved and settings.candidate_queue_enabled:
+                candidate = CandidateQueue(
+                    settings,
+                    runs_dir=Path(args.runs_dir),
+                ).enqueue(
+                    thread_id=args.thread_id,
+                    source_platform=Platform(
+                        str(interrupt_payload["source_platform"])
+                    ),
+                    source_key=str(interrupt_payload["source_key"]),
+                    destination_platform=publish_target,
+                    render_id=str(interrupt_payload["render_id"]),
+                    content_sha256=content_sha256,
+                    approval_sha256=approval_sha256,
+                    checkpoint_db=Path(args.checkpoint_db),
+                    runs_dir=Path(args.runs_dir),
+                    review_message_id=(
+                        review_message_id
+                        if isinstance(review_message_id, int)
+                        else None
+                    ),
+                )
+                queued_message = (
+                    "Approved and queued. Publication is scheduled for "
+                    f"{settings.scheduler_posting_window_start.strftime('%H:%M')}-"
+                    f"{settings.scheduler_posting_window_end.strftime('%H:%M')} "
+                    f"{settings.scheduler_timezone_at(datetime.now(timezone.utc))}."
+                )
+                await _edit_review_status(
+                    settings,
+                    review_message_id,
+                    queued_message,
+                )
+                if isinstance(review_message_id, int):
+                    TelegramReviewRegistry.from_settings(settings).update_status(
+                        review_message_id,
+                        "queued",
+                    )
+                audit.record_event(
+                    thread_id=args.thread_id,
+                    event_type="approved_candidate_queued",
+                    stage="approved",
+                    payload={
+                        "candidate_id": candidate.candidate_id,
+                        "destination_platform": publish_target.value,
+                    },
+                )
+                print(
+                    json.dumps(
+                        {
+                            "thread_id": args.thread_id,
+                            "approved": True,
+                            "current_stage": "queued",
+                            "candidate_id": candidate.candidate_id,
+                            "destination_platform": publish_target.value,
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
             try:
                 _reserve_publish_attempt(
                     thread_id=args.thread_id,
@@ -339,6 +420,152 @@ async def main() -> int:
     if approved and current_stage == "failed":
         return EXIT_PIPELINE_ERROR
     return 0
+
+
+async def _resume_queued_candidate(
+    *,
+    app: Any,
+    config: dict[str, Any],
+    settings: Any,
+    audit: AuditService,
+    thread_id: str,
+    interrupt_payload: dict[str, Any],
+    content_sha256: str,
+    approval_sha256: str,
+    publish_target: Platform,
+    runs_dir: Path,
+) -> int:
+    """Resume one dispatcher-leased approval without asking the reviewer again."""
+
+    queue = CandidateQueue(settings, runs_dir=runs_dir)
+    candidate = queue.get_for_thread(thread_id)
+    if candidate is None or candidate.state != "publishing":
+        raise RuntimeError("queued candidate is not leased for publication")
+    _validate_queued_candidate(
+        candidate,
+        interrupt_payload=interrupt_payload,
+        content_sha256=content_sha256,
+        approval_sha256=approval_sha256,
+        publish_target=publish_target,
+    )
+    try:
+        _reserve_publish_attempt(
+            thread_id=thread_id,
+            content_sha256=content_sha256,
+            approved=True,
+        )
+    except Exception as exc:
+        queue.mark_failed(candidate.candidate_id, type(exc).__name__)
+        raise
+
+    await _edit_review_status(
+        settings,
+        candidate.review_message_id,
+        "Publishing queued video...",
+    )
+    try:
+        result = await app.ainvoke(
+            Command(
+                resume={
+                    "approved": True,
+                    "content_sha256": content_sha256,
+                    "approval_sha256": approval_sha256,
+                }
+            ),
+            config=config,
+        )
+    except Exception as exc:  # noqa: BLE001 - queue must record a terminal lease state
+        queue.mark_failed(candidate.candidate_id, type(exc).__name__)
+        audit.record_event(
+            thread_id=thread_id,
+            event_type="queued_publication_failed",
+            stage="publishing",
+            payload={
+                "candidate_id": candidate.candidate_id,
+                "error_type": type(exc).__name__,
+            },
+        )
+        await _edit_review_status(
+            settings,
+            candidate.review_message_id,
+            "Publishing status is uncertain. Check the publication ledger.",
+        )
+        return EXIT_PIPELINE_ERROR
+
+    current_stage = _stage_value(result.get("current_stage"))
+    if current_stage == "published":
+        queue.mark_published(candidate.candidate_id)
+    else:
+        queue.mark_failed(candidate.candidate_id, f"stage_{current_stage or 'unknown'}")
+    if isinstance(candidate.review_message_id, int):
+        TelegramReviewRegistry.from_settings(settings).update_status(
+            candidate.review_message_id,
+            "published" if current_stage == "published" else "failed",
+        )
+    audit.record_event(
+        thread_id=thread_id,
+        event_type="queued_publication_completed",
+        stage=current_stage,
+        payload={
+            "candidate_id": candidate.candidate_id,
+            "destination_platform": publish_target.value,
+        },
+        state=result,
+    )
+    await _edit_review_status(
+        settings,
+        candidate.review_message_id,
+        _review_status_message(approved=True, current_stage=current_stage),
+    )
+    await _send_status_update(
+        settings,
+        _completion_status_message(
+            result,
+            approved=True,
+            current_stage=current_stage,
+        ),
+    )
+    print(
+        json.dumps(
+            {
+                "thread_id": thread_id,
+                "approved": True,
+                "current_stage": current_stage,
+                "candidate_id": candidate.candidate_id,
+                "published_urls": _json_safe(result.get("published_urls", {})),
+                "publication_results": _json_safe(
+                    result.get("publication_results", {})
+                ),
+            },
+            indent=2,
+            default=str,
+        )
+    )
+    return 0 if current_stage == "published" else EXIT_PIPELINE_ERROR
+
+
+def _validate_queued_candidate(
+    candidate: QueuedCandidate,
+    *,
+    interrupt_payload: dict[str, Any],
+    content_sha256: str,
+    approval_sha256: str,
+    publish_target: Platform,
+) -> None:
+    """Fail closed if the paused checkpoint differs from the approved queue row."""
+
+    if candidate.destination_platform != publish_target:
+        raise ValueError("queued destination does not match the approval checkpoint")
+    if candidate.source_platform != Platform(str(interrupt_payload["source_platform"])):
+        raise ValueError("queued source platform does not match the approval checkpoint")
+    if candidate.source_key != str(interrupt_payload.get("source_key") or ""):
+        raise ValueError("queued source identity does not match the approval checkpoint")
+    if candidate.render_id != str(interrupt_payload.get("render_id") or ""):
+        raise ValueError("queued render does not match the approval checkpoint")
+    if candidate.content_sha256 != content_sha256:
+        raise ValueError("queued content digest does not match the approval checkpoint")
+    if candidate.approval_sha256 != approval_sha256:
+        raise ValueError("queued approval digest does not match the approval checkpoint")
 
 
 def _reject_blocking_feedback(

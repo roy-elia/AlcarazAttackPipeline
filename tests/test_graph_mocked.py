@@ -1109,7 +1109,7 @@ async def test_scout_mines_distinct_official_alternative_after_camera_mismatch(
         "officialangle",
         account="tennistv",
     ).model_copy(
-        update={"published_at": datetime(2023, 8, 13, tzinfo=timezone.utc)}
+        update={"published_at": datetime(2026, 7, 13, tzinfo=timezone.utc)}
     )
     profile = SameMomentProfile(
         context_terms=("jannik sinner", "canadian open toronto"),

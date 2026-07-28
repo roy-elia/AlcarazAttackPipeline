@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
 import approval_worker
 from config import Settings
+from models import Platform
 from services.reviewer_feedback import (
     FeedbackCategory,
     FeedbackStore,
@@ -402,3 +404,44 @@ async def test_publish_timeout_is_not_retried_and_updates_review_status(
     assert status_messages[1][0] == 77
     assert "No automatic retry" in status_messages[1][1]
     assert events[-1]["event_type"] == "approval_worker_resume_failed"
+
+
+def test_queued_candidate_is_bound_to_exact_approval_digest(tmp_path) -> None:
+    candidate = approval_worker.QueuedCandidate(
+        candidate_id="c" * 64,
+        thread_id="thread-queued",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:source-queued",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-queued",
+        content_sha256="a" * 64,
+        approval_sha256="b" * 64,
+        checkpoint_db=tmp_path / "checkpoints.sqlite",
+        runs_dir=tmp_path,
+        review_message_id=77,
+        state="publishing",
+        attempts=1,
+        approved_at=datetime(2026, 7, 26, tzinfo=timezone.utc),
+        lease_expires_at=None,
+    )
+    payload = {
+        "render_id": "render-queued",
+        "source_platform": Platform.TIKTOK.value,
+        "source_key": "tiktok:source-queued",
+    }
+
+    approval_worker._validate_queued_candidate(
+        candidate,
+        interrupt_payload=payload,
+        content_sha256="a" * 64,
+        approval_sha256="b" * 64,
+        publish_target=Platform.YOUTUBE_SHORTS,
+    )
+    with pytest.raises(ValueError, match="approval digest"):
+        approval_worker._validate_queued_candidate(
+            candidate,
+            interrupt_payload=payload,
+            content_sha256="a" * 64,
+            approval_sha256="d" * 64,
+            publish_target=Platform.YOUTUBE_SHORTS,
+        )

@@ -112,9 +112,14 @@ class SchedulerConfig:
     runs_dir: Path = PROJECT_DIR / "runs"
     posting_window_enabled: bool = False
     posting_timezone: str = "UTC"
+    posting_timezone_after_transition: str | None = None
+    posting_timezone_transition_at: datetime | None = None
     posting_window_start: datetime_time = datetime_time(hour=17)
     posting_window_end: datetime_time = datetime_time(hour=20)
     retry_until_post: bool = False
+    candidate_queue_enabled: bool = False
+    candidate_queue_target_depth: int = 2
+    candidate_preparation_window_start: datetime_time = datetime_time(hour=9)
 
 
 @dataclass(frozen=True)
@@ -337,39 +342,78 @@ class CycleDecision:
     exit_code: int
 
 
+def _effective_posting_timezone(
+    config: SchedulerConfig,
+    now: datetime,
+) -> str:
+    """Resolve a dated timezone migration without restarting the scheduler."""
+
+    if now.tzinfo is None:
+        raise ValueError("scheduler clock must be timezone-aware")
+    transition_at = config.posting_timezone_transition_at
+    after_transition = config.posting_timezone_after_transition
+    if transition_at is None or after_transition is None:
+        return config.posting_timezone
+    if transition_at.tzinfo is None:
+        raise ValueError("posting timezone transition must be timezone-aware")
+    if now.astimezone(timezone.utc) >= transition_at.astimezone(timezone.utc):
+        return after_transition
+    return config.posting_timezone
+
+
 def evaluate_cycle(
     config: SchedulerConfig,
     budget: RunBudget,
     *,
     posts_today: Callable[[Platform, datetime], int],
     now: datetime,
+    queued_candidates: Callable[[Platform], int] | None = None,
 ) -> CycleDecision:
     """Decide, using only free local state, whether a paid discovery cycle may run."""
 
+    posting_timezone = _effective_posting_timezone(config, now)
+    local_now = now.astimezone(ZoneInfo(posting_timezone))
     if config.posting_window_enabled:
-        local_now = now.astimezone(ZoneInfo(config.posting_timezone))
+        active_window_start = (
+            config.candidate_preparation_window_start
+            if config.candidate_queue_enabled
+            else config.posting_window_start
+        )
         if not _time_is_within_window(
             local_now.time(),
-            start=config.posting_window_start,
+            start=active_window_start,
             end=config.posting_window_end,
         ):
             return CycleDecision(
                 False,
                 "posting_window_closed",
                 False,
-                "Audience-activity window is closed: "
-                f"{local_now.strftime('%H:%M')} {config.posting_timezone}; "
+                "Candidate preparation window is closed: "
+                f"{local_now.strftime('%H:%M')} {posting_timezone}; "
                 "scheduled window is "
-                f"{config.posting_window_start.strftime('%H:%M')}-"
+                f"{active_window_start.strftime('%H:%M')}-"
                 f"{config.posting_window_end.strftime('%H:%M')}.",
                 0,
             )
 
     day = now.astimezone(timezone.utc).date()
     snapshot = budget.usage(day)
+    queued = (
+        (queued_candidates or (lambda _platform: 0))(config.post_destination)
+        if config.candidate_queue_enabled
+        else 0
+    )
+    queue_needs_refill = (
+        config.candidate_queue_enabled
+        and queued < config.candidate_queue_target_depth
+    )
 
     per_run_scrapes = config.reservation.scraper_runs
-    if per_run_scrapes > 0 and not config.retry_until_post:
+    if (
+        per_run_scrapes > 0
+        and not config.retry_until_post
+        and not queue_needs_refill
+    ):
         if snapshot.allocated.scraper_runs >= config.runs_per_day * per_run_scrapes:
             return CycleDecision(
                 False,
@@ -392,7 +436,11 @@ def evaluate_cycle(
             )
 
     if config.max_posts_per_destination > 0:
-        since = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+        since = datetime.combine(
+            local_now.date(),
+            datetime_time.min,
+            tzinfo=local_now.tzinfo,
+        ).astimezone(timezone.utc)
         posted = posts_today(config.post_destination, since)
         if posted >= config.max_posts_per_destination:
             return CycleDecision(
@@ -401,6 +449,17 @@ def evaluate_cycle(
                 False,
                 f"{config.post_destination.value} already reached {posted} post(s) "
                 "today; skipping paid discovery.",
+                0,
+            )
+
+    if config.candidate_queue_enabled:
+        if queued >= config.candidate_queue_target_depth:
+            return CycleDecision(
+                False,
+                "candidate_queue_ready",
+                False,
+                f"{config.post_destination.value} has {queued} approved candidate(s); "
+                "waiting for the publication window.",
                 0,
             )
 
@@ -441,6 +500,7 @@ def run_scheduled_cycle(
     posts_today: Callable[[Platform, datetime], int],
     now: datetime,
     run: Callable[[SchedulerConfig, RunBudget], int] = run_cycle,
+    queued_candidates: Callable[[Platform], int] | None = None,
 ) -> int:
     """Gate, run (or skip), and notify for exactly one cycle. Pure of timers/locks."""
 
@@ -453,7 +513,13 @@ def run_scheduled_cycle(
             print(str(exc), file=sys.stderr)
             return EXIT_BUDGET_EXHAUSTED
 
-    decision = evaluate_cycle(config, budget, posts_today=posts_today, now=now)
+    decision = evaluate_cycle(
+        config,
+        budget,
+        posts_today=posts_today,
+        now=now,
+        queued_candidates=queued_candidates,
+    )
     if not decision.should_run:
         print(
             json.dumps(
@@ -492,7 +558,8 @@ def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
             notify,
             "no_suitable_video",
             "Discovery finished but found no source video that passed the quality "
-            "and rights gates.",
+            "and rights gates. Free queue-starvation recovery will rotate one "
+            "cooled-down rights-cleared profile on the next health cycle.",
         )
         return
     if return_code == EXIT_TIMEOUT:
@@ -539,6 +606,22 @@ def default_posts_counter(
     return counter
 
 
+def default_candidate_queue_counter(
+    runs_dir: Path = PROJECT_DIR / "runs",
+) -> Callable[[Platform], int]:
+    """Count approved primary and backup candidates from private local state."""
+
+    from services.candidate_queue import CandidateQueue
+
+    queue = CandidateQueue(runs_dir=runs_dir)
+    queue.prune_expired()
+
+    def counter(destination: Platform) -> int:
+        return queue.queued_count(destination)
+
+    return counter
+
+
 def resolve_pipeline_invocation(pipeline_args: Sequence[str]) -> PipelineInvocation:
     """Parse the real child CLI once so every scheduler gate uses its semantics."""
 
@@ -561,6 +644,68 @@ def resolve_pipeline_invocation(pipeline_args: Sequence[str]) -> PipelineInvocat
         runs_dir=runs_dir,
         budget_db_path=runs_dir / "run_budget.sqlite",
     )
+
+
+def resolve_registry_invocation(
+    invocation: PipelineInvocation,
+    settings: Any,
+    *,
+    now: datetime | None = None,
+) -> PipelineInvocation:
+    """Replace static TikTok profile arguments with healthy registered sources."""
+
+    if (
+        not settings.source_registry_enabled
+        or invocation.source != Platform.TIKTOK
+        or invocation.destination != Platform.YOUTUBE_SHORTS
+    ):
+        return invocation
+    from run_pipeline import parse_args as parse_pipeline_args
+    from services.source_registry import SourceRegistry
+
+    child_args = parse_pipeline_args(invocation.pipeline_args)
+    if child_args.discovery_mode not in (None, "profiles"):
+        return invocation
+    registry = SourceRegistry(settings, runs_dir=invocation.runs_dir)
+    registry.register_many(
+        invocation.discovery_targets,
+        source_platform=invocation.source,
+        destination_platform=invocation.destination,
+        now=now,
+    )
+    accounts = registry.active_accounts(
+        source_platform=invocation.source,
+        destination_platform=invocation.destination,
+        now=now,
+    )
+    if not accounts:
+        raise ValueError(
+            "source registry has no healthy or due TikTok profiles for YouTube"
+        )
+    updated = _replace_option_values(
+        invocation.pipeline_args,
+        "--accounts",
+        accounts,
+    )
+    return resolve_pipeline_invocation(updated)
+
+
+def _replace_option_values(
+    arguments: Sequence[str],
+    option: str,
+    values: Sequence[str],
+) -> tuple[str, ...]:
+    """Replace one argparse ``nargs='+'`` option without touching other flags."""
+
+    normalized = list(arguments)
+    try:
+        start = normalized.index(option)
+    except ValueError:
+        return tuple([*normalized, option, *values])
+    end = start + 1
+    while end < len(normalized) and not normalized[end].startswith("--"):
+        end += 1
+    return tuple([*normalized[: start + 1], *values, *normalized[end:]])
 
 
 def _validate_derived_configuration(
@@ -647,30 +792,52 @@ def _derive_budget_configuration(
     return ceilings, reservation
 
 
+def _daily_post_goal_enabled(
+    settings: Any,
+    invocation: PipelineInvocation,
+) -> bool:
+    """Enable outcome-based retries for one free, public destination route."""
+
+    if invocation.destination == Platform.YOUTUBE_SHORTS:
+        enabled = bool(settings.scheduler_youtube_daily_post_goal_enabled)
+        if enabled and (
+            settings.youtube_privacy_status != "public"
+            or not settings.allow_public_posts
+        ):
+            raise ValueError(
+                "the YouTube daily post goal requires YOUTUBE_PRIVACY_STATUS=public "
+                "and ALLOW_PUBLIC_POSTS=true"
+            )
+    elif invocation.destination == Platform.TIKTOK:
+        enabled = bool(settings.scheduler_tiktok_daily_post_goal_enabled)
+        if enabled and (
+            settings.tiktok_privacy_level != "PUBLIC_TO_EVERYONE"
+            or not settings.allow_public_posts
+            or not settings.tiktok_client_audited
+            or not settings.tiktok_publish_enabled
+        ):
+            raise ValueError(
+                "the TikTok daily post goal requires TIKTOK_PRIVACY_LEVEL="
+                "PUBLIC_TO_EVERYONE, ALLOW_PUBLIC_POSTS=true, "
+                "TIKTOK_CLIENT_AUDITED=true, and TIKTOK_PUBLISH_ENABLED=true"
+            )
+    else:
+        enabled = False
+    if enabled and settings.discovery_may_use_paid_provider(invocation.source):
+        raise ValueError(
+            "the daily post goal requires local discovery with paid "
+            "fallback disabled"
+        )
+    return enabled
+
+
 def _youtube_daily_post_goal_enabled(
     settings: Any,
     invocation: PipelineInvocation,
 ) -> bool:
-    """Enable outcome-based retries only for a credential-free YouTube route."""
+    """Backward-compatible wrapper retained for callers and focused tests."""
 
-    enabled = bool(
-        settings.scheduler_youtube_daily_post_goal_enabled
-        and invocation.destination == Platform.YOUTUBE_SHORTS
-    )
-    if enabled and (
-        settings.youtube_privacy_status != "public"
-        or not settings.allow_public_posts
-    ):
-        raise ValueError(
-            "the YouTube daily post goal requires YOUTUBE_PRIVACY_STATUS=public "
-            "and ALLOW_PUBLIC_POSTS=true"
-        )
-    if enabled and settings.discovery_may_use_paid_provider(invocation.source):
-        raise ValueError(
-            "the YouTube daily post goal requires local discovery with paid "
-            "fallback disabled"
-        )
-    return enabled
+    return _daily_post_goal_enabled(settings, invocation)
 
 
 def _set_child_artifact_environment(runs_dir: Path) -> None:
@@ -729,13 +896,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     get_settings.cache_clear()
     settings = get_settings()
+    try:
+        invocation = resolve_registry_invocation(invocation, settings)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     ceilings, reservation = _derive_budget_configuration(
         settings,
         invocation.discovery_targets,
         source_platform=invocation.source,
     )
     try:
-        retry_until_post = _youtube_daily_post_goal_enabled(settings, invocation)
+        retry_until_post = _daily_post_goal_enabled(settings, invocation)
         _validate_derived_configuration(
             args,
             invocation=invocation,
@@ -770,15 +942,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         runs_dir=invocation.runs_dir,
         posting_window_enabled=settings.scheduler_posting_window_enabled,
         posting_timezone=settings.scheduler_timezone,
+        posting_timezone_after_transition=(
+            settings.scheduler_timezone_after_transition
+        ),
+        posting_timezone_transition_at=(
+            settings.scheduler_timezone_transition_at
+        ),
         posting_window_start=settings.scheduler_posting_window_start,
         posting_window_end=settings.scheduler_posting_window_end,
         retry_until_post=retry_until_post,
+        candidate_queue_enabled=settings.candidate_queue_enabled,
+        candidate_queue_target_depth=settings.candidate_queue_target_depth,
+        candidate_preparation_window_start=(
+            settings.candidate_preparation_window_start
+        ),
     )
 
     clock = lambda: datetime.now(timezone.utc)  # noqa: E731
     budget = RunBudget(invocation.budget_db_path, ceilings, clock=clock)
     notify = default_notifier(settings)
     posts_today = default_posts_counter(invocation.runs_dir)
+    queued_candidates = (
+        default_candidate_queue_counter(invocation.runs_dir)
+        if config.candidate_queue_enabled
+        else None
+    )
 
     try:
         with single_instance_lock(config.lock_path):
@@ -789,6 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     notify=notify,
                     posts_today=posts_today,
                     now=clock(),
+                    queued_candidates=queued_candidates,
                 )
                 if config.once or config.dry_run:
                     return return_code

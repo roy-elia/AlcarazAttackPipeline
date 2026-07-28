@@ -827,7 +827,7 @@ class SourceMediaAnalysisService:
             window
             for window in viable_windows
             if window.scene_change_count
-            <= self.settings.source_max_scene_change_count
+            <= self.settings.source_vision_salvage_max_scene_change_count
         ][: self.settings.source_segment_visual_candidate_count]
         selected_window = vision_windows[0] if vision_windows else viable_windows[0]
         visual_assessment = None
@@ -1487,6 +1487,10 @@ class SourceMediaAnalysisService:
                 "not a shot exchange. Set point_payoff_visible only when the sampled "
                 "sequence reaches an outcome or meaningful reaction. Score viral "
                 "moment strength as a complete visible story, not player fame. "
+                "Set coherent_single_moment true only when the ordered frames belong "
+                "to one tennis point and its immediate replay or reaction. Set it "
+                "false for compilations, rankings, or montages of unrelated points, "
+                "even if every individual frame contains tennis action. "
                 "A foreign watermark means a TikTok/YouTube/creator repost mark, "
                 "not a normal tournament scoreboard or broadcaster logo. Treat the "
                 "source as ranking_or_list_format when it visibly ranks, counts down, "
@@ -2507,14 +2511,44 @@ class SourceMediaAnalysisService:
     def _rejection_reason(self, analysis: SourceMediaAnalysis) -> str | None:
         if analysis.quality_score < self.settings.source_analysis_min_score:
             return "combined media quality score is too low"
-        if analysis.scene_change_count > self.settings.source_max_scene_change_count:
-            return "source contains too many transitions for one coherent tennis story"
         assessment = analysis.visual_assessment
+        visual_reason = None
         if assessment is not None:
-            return self._visual_rejection_reason(assessment)
+            visual_reason = self._visual_rejection_reason(assessment)
+            if (
+                visual_reason is not None
+                and visual_reason != FOREIGN_WATERMARK_REJECTION_REASON
+            ):
+                return visual_reason
         elif self.settings.source_vision_required:
             return "required local vision assessment is unavailable"
-        return None
+        if analysis.scene_change_count > self.settings.source_max_scene_change_count:
+            if (
+                analysis.scene_change_count
+                > self.settings.source_vision_salvage_max_scene_change_count
+            ):
+                return "source exceeds the high-edit transition safety ceiling"
+            if assessment is None:
+                return (
+                    "local vision did not confirm one coherent moment in the "
+                    "high-edit source"
+                )
+            if (
+                not assessment.coherent_single_moment
+                and not self._premium_high_edit_story(assessment)
+            ):
+                return (
+                    "local vision did not confirm one coherent moment in the "
+                    "high-edit source"
+                )
+            if assessment.content_type != "live_match":
+                return "high-edit source is not a coherent live-match sequence"
+            if (
+                not assessment.shot_exchange_visible
+                or not assessment.point_payoff_visible
+            ):
+                return "high-edit source does not preserve a complete point and payoff"
+        return visual_reason
 
     def _preview_rejection_reason(
         self,
@@ -2522,14 +2556,54 @@ class SourceMediaAnalysisService:
     ) -> str | None:
         """Apply semantic and continuity gates without penalizing preview resolution."""
 
-        if analysis.scene_change_count > self.settings.source_max_scene_change_count:
-            return "preview contains too many transitions for one coherent tennis story"
         assessment = analysis.visual_assessment
+        visual_reason = None
         if assessment is not None:
-            return self._visual_rejection_reason(assessment)
-        if self.settings.source_vision_required:
+            visual_reason = self._visual_rejection_reason(assessment)
+            if (
+                visual_reason is not None
+                and visual_reason != FOREIGN_WATERMARK_REJECTION_REASON
+            ):
+                return visual_reason
+        elif self.settings.source_vision_required:
             return "required local vision assessment is unavailable for preview"
-        return None
+        if analysis.scene_change_count > self.settings.source_max_scene_change_count:
+            if (
+                analysis.scene_change_count
+                > self.settings.source_vision_salvage_max_scene_change_count
+            ):
+                return "preview exceeds the high-edit transition safety ceiling"
+            if assessment is None or (
+                not assessment.coherent_single_moment
+                and not self._premium_high_edit_story(assessment)
+            ):
+                return (
+                    "local vision did not confirm one coherent moment in the "
+                    "high-edit preview"
+                )
+        return visual_reason
+
+    def _premium_high_edit_story(
+        self,
+        assessment: SourceVisualAssessment,
+    ) -> bool:
+        """Admit only exceptional action-led edits below the hard cut ceiling."""
+
+        return bool(
+            assessment.content_type == "live_match"
+            and assessment.tennis_court_visible
+            and assessment.active_point_visible
+            and assessment.multiple_players_visible
+            and assessment.shot_exchange_visible
+            and assessment.point_payoff_visible
+            and not assessment.large_obstructive_text
+            and not assessment.ranking_or_list_format
+            and not assessment.persistent_decorative_text
+            and assessment.action_score
+            >= self.settings.source_vision_high_edit_min_action_score
+            and assessment.viral_moment_score
+            >= self.settings.source_vision_high_edit_min_viral_score
+        )
 
     def _visual_rejection_reason(
         self,

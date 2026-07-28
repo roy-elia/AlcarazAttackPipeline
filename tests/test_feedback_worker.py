@@ -9,13 +9,16 @@ import pytest
 
 from config import Settings
 from feedback_worker import (
+    EXIT_ALREADY_RUNNING,
     EXIT_RETRYABLE_TELEGRAM,
     feedback_from_update,
+    main,
     run_feedback_loop,
 )
 from models import Platform
 from services.telegram import HumanApprovalService, RetryableTelegramError
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
+from scheduler import single_instance_lock
 
 
 def test_feedback_worker_scopes_replies_to_completed_review(tmp_path) -> None:
@@ -84,6 +87,18 @@ async def test_once_worker_reports_retryable_telegram_timeout_without_traceback(
     )
 
     assert result == EXIT_RETRYABLE_TELEGRAM
+
+
+@pytest.mark.asyncio
+async def test_feedback_worker_exits_when_another_listener_owns_lock(
+    tmp_path,
+) -> None:
+    lock_path = tmp_path / "feedback.lock"
+
+    with single_instance_lock(lock_path):
+        result = await main(("--once", "--lock-path", str(lock_path)))
+
+    assert result == EXIT_ALREADY_RUNNING
 
 
 @pytest.mark.asyncio

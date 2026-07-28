@@ -201,6 +201,7 @@ class YouTubeShortsPublisher:
         if approved_channel_identity is None:
             raise ValueError("live YouTube publishing requires an approved channel identity")
         latest_channel_identity = await self.fetch_channel_identity()
+        self.validate_expected_channel_identity(latest_channel_identity)
         if latest_channel_identity != approved_channel_identity:
             raise ValueError(
                 "YouTube channel identity changed after approval; review is required again"
@@ -260,11 +261,32 @@ class YouTubeShortsPublisher:
         snippet = item.get("snippet")
         if not isinstance(snippet, dict):
             raise ValueError("YouTube channel query did not return channel details")
-        return YouTubeChannelIdentity(
+        identity = YouTubeChannelIdentity(
             channel_id=item.get("id"),
             channel_title=snippet.get("title"),
             custom_url=snippet.get("customUrl"),
         )
+        self.validate_expected_channel_identity(identity)
+        return identity
+
+    def validate_expected_channel_identity(
+        self,
+        identity: YouTubeChannelIdentity,
+    ) -> None:
+        """Fail closed unless OAuth resolves to the configured destination channel."""
+
+        if self.settings.use_mock_publisher:
+            return
+        expected_channel_id = self.settings.youtube_expected_channel_id
+        if not expected_channel_id:
+            raise ValueError(
+                "live YouTube publishing requires YOUTUBE_EXPECTED_CHANNEL_ID"
+            )
+        if identity.channel_id != expected_channel_id:
+            raise ValueError(
+                "authenticated YouTube channel does not match "
+                "YOUTUBE_EXPECTED_CHANNEL_ID"
+            )
 
     def _ensure_shorts_marker(self, metadata: OptimizedMetadata) -> tuple[str, str]:
         """Ensure #Shorts appears in either title or description."""

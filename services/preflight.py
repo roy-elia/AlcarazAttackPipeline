@@ -15,7 +15,7 @@ from services.oauth_tokens import (
     TikTokOAuthCredentials,
     YouTubeOAuthCredentials,
 )
-from services.publisher import is_safe_visibility
+from services.publisher import YouTubeShortsPublisher, is_safe_visibility
 from services.youtube_performance import REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
 from services.rights_ledger import RightsLedger
 from services.gpu_tunnel import GpuTunnelError, GpuTunnelService
@@ -100,6 +100,8 @@ class PreflightService:
 
         if not self.settings.use_mock_publisher:
             self._validate_publisher(state)
+            if state.destination_platform == Platform.YOUTUBE_SHORTS:
+                await self._validate_youtube_destination_identity()
             checks.append(f"live {state.destination_platform.value} publishing configured")
 
         return checks or ["all selected services are mocked"]
@@ -217,6 +219,10 @@ class PreflightService:
                 "live publishing requires ALLOW_PUBLIC_POSTS=true for public visibility"
             )
         if platform == Platform.YOUTUBE_SHORTS:
+            if not self.settings.youtube_expected_channel_id:
+                raise ValueError(
+                    "live YouTube publishing requires YOUTUBE_EXPECTED_CHANNEL_ID"
+                )
             if not self._provider_token_ready("youtube"):
                 raise ValueError(
                     "live YouTube publishing requires YOUTUBE_ACCESS_TOKEN or a "
@@ -259,6 +265,15 @@ class PreflightService:
             else self.settings.tiktok_access_token
         )
         return bool(static)
+
+    async def _validate_youtube_destination_identity(self) -> None:
+        """Verify the OAuth token's channel before discovery or rendering starts."""
+
+        async with YouTubeShortsPublisher(
+            settings=self.settings,
+            client=self._client,
+        ) as publisher:
+            await publisher.fetch_channel_identity()
 
     def _validate_refresh_record_scopes(
         self,

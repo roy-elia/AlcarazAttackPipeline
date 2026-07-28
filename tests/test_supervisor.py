@@ -56,6 +56,245 @@ def test_build_cycle_commands_binds_one_unique_thread(tmp_path: Path) -> None:
     assert str((tmp_path / "runs").resolve()) in commands.approval
 
 
+def test_candidate_queue_dispatches_before_new_discovery(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def run(command: object, timeout: float, grace: float) -> int:
+        calls.append(tuple(command))
+        return 0
+
+    config = _config(tmp_path, candidate_queue_enabled=True)
+    commands = supervisor.build_cycle_commands(config, thread_id="queued-thread")
+    result = supervisor.run_supervised_cycle(
+        config,
+        run=run,
+        thread_id="queued-thread",
+    )
+
+    assert commands.queue_dispatch is not None
+    assert commands.queue_dispatch[1] == str(supervisor.PUBLISH_QUEUE_WORKER_SCRIPT)
+    assert commands.queue_dispatch[
+        commands.queue_dispatch.index("--destination") + 1
+    ] == "tiktok"
+    assert result == 0
+    assert calls[0][1] == str(supervisor.PUBLISH_QUEUE_WORKER_SCRIPT)
+    assert calls[1][1] == str(supervisor.SCHEDULER_SCRIPT)
+    assert calls[2][1] == str(supervisor.APPROVAL_WORKER_SCRIPT)
+
+
+def test_source_health_runs_before_queue_and_discovery(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def run(command: object, timeout: float, grace: float) -> int:
+        calls.append(tuple(command))
+        return 0
+
+    config = _config(
+        tmp_path,
+        source_registry_enabled=True,
+        candidate_queue_enabled=True,
+        pipeline_args=(
+            "--route",
+            "tiktok_to_youtube",
+            "--discovery-mode",
+            "profiles",
+            "--accounts",
+            "example_creator_a",
+            "example_creator_b",
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--checkpoint-db",
+            str(tmp_path / "checkpoint.sqlite"),
+        ),
+    )
+    commands = supervisor.build_cycle_commands(config, thread_id="health-thread")
+    result = supervisor.run_supervised_cycle(
+        config,
+        run=run,
+        thread_id="health-thread",
+    )
+
+    assert result == 0
+    assert commands.source_health is not None
+    assert calls[0][1] == str(supervisor.SOURCE_HEALTH_WORKER_SCRIPT)
+    assert calls[1][1] == str(supervisor.PUBLISH_QUEUE_WORKER_SCRIPT)
+    assert calls[2][1] == str(supervisor.SCHEDULER_SCRIPT)
+    assert calls[3][1] == str(supervisor.APPROVAL_WORKER_SCRIPT)
+
+
+def test_prospect_refresh_runs_before_health_and_never_blocks_existing_sources(
+    tmp_path: Path,
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    results = iter((1, 0, 0, 0))
+    alerts: list[tuple[str, str]] = []
+
+    def run(command: object, timeout: float, grace: float) -> int:
+        calls.append(tuple(command))
+        return next(results)
+
+    config = _config(
+        tmp_path,
+        source_registry_enabled=True,
+        source_prospect_refresh_enabled=True,
+        pipeline_args=(
+            "--route",
+            "tiktok_to_youtube",
+            "--discovery-mode",
+            "profiles",
+            "--accounts",
+            "example_creator_c",
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--checkpoint-db",
+            str(tmp_path / "checkpoint.sqlite"),
+        ),
+    )
+
+    result = supervisor.run_supervised_cycle(
+        config,
+        run=run,
+        notify=lambda kind, message: alerts.append((kind, message)),
+        thread_id="prospect-thread",
+    )
+
+    assert result == 0
+    assert calls[0][1] == str(supervisor.SOURCE_PROSPECT_WORKER_SCRIPT)
+    assert calls[1][1] == str(supervisor.SOURCE_HEALTH_WORKER_SCRIPT)
+    assert calls[2][1] == str(supervisor.SCHEDULER_SCRIPT)
+    assert calls[3][1] == str(supervisor.APPROVAL_WORKER_SCRIPT)
+    assert alerts == [
+        (
+            "error",
+            "Source prospect refresh failed; existing rights-cleared sources "
+            "will continue through the normal health and discovery cycle.",
+        )
+    ]
+
+
+def test_oauth_health_runs_before_source_health_and_blocks_on_failure(
+    tmp_path: Path,
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    alerts: list[tuple[str, str]] = []
+
+    def run(command: object, timeout: float, grace: float) -> int:
+        call = tuple(command)
+        calls.append(call)
+        if call[1] == str(supervisor.YOUTUBE_OAUTH_HEALTH_WORKER_SCRIPT):
+            return supervisor.EXIT_OAUTH_UNHEALTHY_ALERT
+        pytest.fail("OAuth failure must stop later workers")
+
+    result = supervisor.run_supervised_cycle(
+        _config(
+            tmp_path,
+            youtube_oauth_health_enabled=True,
+            source_registry_enabled=True,
+            pipeline_args=(
+                "--route",
+                "tiktok_to_youtube",
+                "--accounts",
+                "example_creator_b",
+            ),
+        ),
+        run=run,
+        notify=lambda kind, message: alerts.append((kind, message)),
+        thread_id="oauth-failure",
+    )
+
+    assert result == scheduler.EXIT_PIPELINE_ERROR
+    assert len(calls) == 1
+    assert calls[0][1] == str(supervisor.YOUTUBE_OAUTH_HEALTH_WORKER_SCRIPT)
+    assert alerts and alerts[0][0] == "error"
+
+
+def test_no_active_sources_skip_discovery_and_notify(tmp_path: Path) -> None:
+    alerts: list[tuple[str, str]] = []
+
+    result = supervisor.run_supervised_cycle(
+        _config(
+            tmp_path,
+            source_registry_enabled=True,
+            pipeline_args=(
+                "--route",
+                "tiktok_to_youtube",
+                "--accounts",
+                "example_creator_b",
+            ),
+        ),
+        run=lambda command, timeout, grace: supervisor.EXIT_NO_ACTIVE_SOURCES,
+        notify=lambda kind, message: alerts.append((kind, message)),
+        thread_id="no-sources",
+    )
+
+    assert result == scheduler.EXIT_PIPELINE_NO_SUITABLE_VIDEO
+    assert alerts and alerts[0][0] == "no_suitable_video"
+
+
+def test_no_candidate_backoff_is_exponential_bounded_and_resets(
+    tmp_path: Path,
+) -> None:
+    config = _config(
+        tmp_path,
+        interval_seconds=900,
+        jitter_seconds=60,
+        no_candidate_backoff_enabled=True,
+        no_candidate_max_backoff_seconds=7200,
+    )
+
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=1,
+        jitter=0,
+    ) == 900
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=2,
+        jitter=0,
+    ) == 1800
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=3,
+        jitter=0,
+    ) == 3600
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=4,
+        jitter=0,
+    ) == 7200
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=10,
+        jitter=0,
+    ) == 7200
+    assert supervisor._next_no_candidate_streak(
+        3,
+        scheduler.EXIT_PIPELINE_NO_SUITABLE_VIDEO,
+    ) == 4
+    assert supervisor._next_no_candidate_streak(4, 0) == 0
+
+
+def test_no_candidate_backoff_can_be_disabled(tmp_path: Path) -> None:
+    config = _config(
+        tmp_path,
+        interval_seconds=900,
+        jitter_seconds=0,
+        no_candidate_backoff_enabled=False,
+        no_candidate_max_backoff_seconds=7200,
+    )
+
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=20,
+        jitter=0,
+    ) == 900
+
+
+def test_sigterm_handler_routes_through_cleanup() -> None:
+    with pytest.raises(KeyboardInterrupt):
+        supervisor._raise_keyboard_interrupt(15, None)
+
+
 @pytest.mark.parametrize(
     "pipeline_args",
     [
@@ -212,6 +451,28 @@ def test_continuous_live_config_starts_feedback_worker() -> None:
     assert supervisor.should_start_feedback_worker(
         supervisor.SupervisorConfig(**{**config.__dict__, "once": True})
     ) is False
+
+
+def test_continuous_config_starts_dashboard_only_outside_once_mode() -> None:
+    config = supervisor.SupervisorConfig(
+        once=False,
+        dry_run=False,
+        interval_seconds=3600,
+        jitter_seconds=0,
+        pipeline_timeout_seconds=30,
+        approval_timeout_seconds=60,
+        terminate_grace_seconds=2,
+        lock_path=Path("supervisor.lock"),
+        scheduler_lock_path=Path("scheduler.lock"),
+        pipeline_args=("--accounts", "example_creator_a"),
+        feedback_worker_enabled=False,
+        operations_dashboard_enabled=True,
+    )
+
+    assert supervisor.should_start_operations_dashboard(config) is True
+    assert supervisor.should_start_operations_dashboard(
+        supervisor.SupervisorConfig(**{**config.__dict__, "once": True})
+    ) is False
     assert supervisor.should_start_feedback_worker(
         supervisor.SupervisorConfig(**{**config.__dict__, "dry_run": True})
     ) is False
@@ -257,6 +518,8 @@ def test_feedback_worker_uses_private_log_and_shell_free_child(
         assert tuple(calls["args"][0]) == (
             sys.executable,
             str(supervisor.FEEDBACK_WORKER_SCRIPT),
+            "--lock-path",
+            str(supervisor.DEFAULT_FEEDBACK_LOCK),
         )
         assert log_path.stat().st_mode & 0o777 == 0o600
     finally:

@@ -13,6 +13,7 @@ import json
 import os
 import random
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -24,6 +25,8 @@ from uuid import uuid4
 from scheduler import (
     AlreadyRunningError,
     DEFAULT_PIPELINE_ARGS,
+    EXIT_PIPELINE_ERROR,
+    EXIT_PIPELINE_NO_SUITABLE_VIDEO,
     EXIT_TIMEOUT,
     PROJECT_DIR,
     default_notifier,
@@ -37,10 +40,20 @@ SCHEDULER_SCRIPT = PROJECT_DIR / "scheduler.py"
 APPROVAL_WORKER_SCRIPT = PROJECT_DIR / "approval_worker.py"
 FEEDBACK_WORKER_SCRIPT = PROJECT_DIR / "feedback_worker.py"
 PERFORMANCE_WORKER_SCRIPT = PROJECT_DIR / "performance_worker.py"
+PUBLISH_QUEUE_WORKER_SCRIPT = PROJECT_DIR / "publish_queue_worker.py"
+SOURCE_HEALTH_WORKER_SCRIPT = PROJECT_DIR / "source_health_worker.py"
+SOURCE_PROSPECT_WORKER_SCRIPT = PROJECT_DIR / "source_prospect_worker.py"
+YOUTUBE_OAUTH_HEALTH_WORKER_SCRIPT = PROJECT_DIR / "youtube_oauth_health_worker.py"
+OPERATIONS_SCRIPT = PROJECT_DIR / "operations.py"
 DEFAULT_SUPERVISOR_LOCK = PROJECT_DIR / "runs" / "supervisor.lock"
 DEFAULT_SCHEDULER_LOCK = PROJECT_DIR / "runs" / "scheduler.lock"
 DEFAULT_FEEDBACK_LOG = PROJECT_DIR / "runs" / "telegram_feedback_worker.log"
+DEFAULT_FEEDBACK_LOCK = PROJECT_DIR / "runs" / "feedback_worker.lock"
+DEFAULT_OPERATIONS_LOG = PROJECT_DIR / "runs" / "operations_dashboard.log"
 EXIT_NO_PENDING_APPROVAL = 22
+EXIT_NO_ACTIVE_SOURCES = 23
+EXIT_OAUTH_UNHEALTHY_ALERT = 24
+EXIT_OAUTH_UNHEALTHY_SILENT = 25
 
 NotifyHook = Callable[[str, str], None]
 CommandRunner = Callable[[Sequence[str], float, float], int]
@@ -63,6 +76,17 @@ class SupervisorConfig:
     feedback_worker_enabled: bool = True
     performance_worker_enabled: bool = False
     performance_timeout_seconds: float = 120.0
+    candidate_queue_enabled: bool = False
+    source_registry_enabled: bool = False
+    source_health_timeout_seconds: float = 300.0
+    source_prospect_refresh_enabled: bool = False
+    source_prospect_timeout_seconds: float = 600.0
+    youtube_oauth_health_enabled: bool = False
+    youtube_oauth_health_timeout_seconds: float = 120.0
+    operations_dashboard_enabled: bool = False
+    operations_dashboard_port: int = 8787
+    no_candidate_backoff_enabled: bool = True
+    no_candidate_max_backoff_seconds: float = 2 * 60 * 60
 
 
 @dataclass
@@ -95,6 +119,10 @@ class CycleCommands:
     scheduler: tuple[str, ...]
     approval: tuple[str, ...]
     performance: tuple[str, ...] | None = None
+    queue_dispatch: tuple[str, ...] | None = None
+    source_health: tuple[str, ...] | None = None
+    source_prospects: tuple[str, ...] | None = None
+    oauth_health: tuple[str, ...] | None = None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -133,6 +161,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--no-feedback-worker",
         action="store_true",
         help="Do not manage the continuous Telegram feedback listener.",
+    )
+    parser.add_argument(
+        "--no-operations-dashboard",
+        action="store_true",
+        help="Do not manage the shared loopback operations dashboard.",
     )
     parser.add_argument("pipeline_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -213,11 +246,83 @@ def build_cycle_commands(
         if config.performance_worker_enabled
         else None
     )
+    destination = (
+        "youtube_shorts"
+        if parsed.route == "tiktok_to_youtube"
+        else "tiktok"
+    )
+    queue_dispatch_command = (
+        (
+            sys.executable,
+            str(PUBLISH_QUEUE_WORKER_SCRIPT),
+            "--destination",
+            destination,
+            "--runs-dir",
+            str(runs_dir),
+            "--timeout",
+            str(config.pipeline_timeout_seconds),
+            "--terminate-grace",
+            str(config.terminate_grace_seconds),
+        )
+        if config.candidate_queue_enabled
+        else None
+    )
+    source_health_command = (
+        (
+            sys.executable,
+            str(SOURCE_HEALTH_WORKER_SCRIPT),
+            "--source",
+            "tiktok",
+            "--destination",
+            "youtube_shorts",
+            "--runs-dir",
+            str(runs_dir),
+            "--accounts",
+            *parsed.accounts,
+        )
+        if (
+            config.source_registry_enabled
+            and parsed.route == "tiktok_to_youtube"
+            and parsed.accounts
+        )
+        else None
+    )
+    source_prospect_command = (
+        (
+            sys.executable,
+            str(SOURCE_PROSPECT_WORKER_SCRIPT),
+            "--runs-dir",
+            str(runs_dir),
+        )
+        if (
+            config.source_registry_enabled
+            and config.source_prospect_refresh_enabled
+            and parsed.route == "tiktok_to_youtube"
+        )
+        else None
+    )
+    oauth_health_command = (
+        (
+            sys.executable,
+            str(YOUTUBE_OAUTH_HEALTH_WORKER_SCRIPT),
+            "--runs-dir",
+            str(runs_dir),
+        )
+        if (
+            config.youtube_oauth_health_enabled
+            and parsed.route == "tiktok_to_youtube"
+        )
+        else None
+    )
     return CycleCommands(
         thread_id=cycle_thread_id,
         scheduler=scheduler_command,
         approval=approval_command,
         performance=performance_command,
+        queue_dispatch=queue_dispatch_command,
+        source_health=source_health_command,
+        source_prospects=source_prospect_command,
+        oauth_health=oauth_health_command,
     )
 
 
@@ -244,6 +349,26 @@ def run_supervised_cycle(
                         if commands.performance is not None
                         else None
                     ),
+                    "queue_dispatch_command": (
+                        shlex.join(commands.queue_dispatch)
+                        if commands.queue_dispatch is not None
+                        else None
+                    ),
+                    "source_health_command": (
+                        shlex.join(commands.source_health)
+                        if commands.source_health is not None
+                        else None
+                    ),
+                    "source_prospect_command": (
+                        shlex.join(commands.source_prospects)
+                        if commands.source_prospects is not None
+                        else None
+                    ),
+                    "oauth_health_command": (
+                        shlex.join(commands.oauth_health)
+                        if commands.oauth_health is not None
+                        else None
+                    ),
                 },
                 sort_keys=True,
             )
@@ -251,6 +376,67 @@ def run_supervised_cycle(
         return 0
 
     runner = run or _default_runner
+    if commands.oauth_health is not None:
+        oauth_health_result = runner(
+            commands.oauth_health,
+            config.youtube_oauth_health_timeout_seconds,
+            config.terminate_grace_seconds,
+        )
+        if oauth_health_result in {
+            EXIT_OAUTH_UNHEALTHY_ALERT,
+            EXIT_OAUTH_UNHEALTHY_SILENT,
+        }:
+            if oauth_health_result == EXIT_OAUTH_UNHEALTHY_ALERT:
+                _notify(
+                    notify,
+                    "error",
+                    "YouTube OAuth health is not ready. Discovery and queued "
+                    "publication were paused before any paid or external side effect.",
+                )
+            return EXIT_PIPELINE_ERROR
+        if oauth_health_result != 0:
+            _notify(
+                notify,
+                "error",
+                "YouTube OAuth health check failed unexpectedly; this cycle was "
+                "stopped before discovery.",
+            )
+            return oauth_health_result
+    if commands.source_prospects is not None:
+        prospect_result = runner(
+            commands.source_prospects,
+            config.source_prospect_timeout_seconds,
+            config.terminate_grace_seconds,
+        )
+        if prospect_result != 0:
+            _notify(
+                notify,
+                "error",
+                "Source prospect refresh failed; existing rights-cleared sources "
+                "will continue through the normal health and discovery cycle.",
+            )
+    if commands.source_health is not None:
+        source_health_result = runner(
+            commands.source_health,
+            config.source_health_timeout_seconds,
+            config.terminate_grace_seconds,
+        )
+        if source_health_result == EXIT_NO_ACTIVE_SOURCES:
+            _notify(
+                notify,
+                "no_suitable_video",
+                "No rights-cleared TikTok source profile is currently healthy; "
+                "the registry will retry quarantined profiles automatically.",
+            )
+            return 20
+        if source_health_result != 0:
+            _notify(
+                notify,
+                "error",
+                "Source health refresh failed; discovery was skipped to preserve "
+                "the rights-cleared source boundary.",
+            )
+            return source_health_result
     if commands.performance is not None:
         performance_result = runner(
             commands.performance,
@@ -263,6 +449,19 @@ def run_supervised_cycle(
                 "error",
                 "YouTube performance collection failed; the publishing cycle "
                 "will continue without learned metrics.",
+            )
+    if commands.queue_dispatch is not None:
+        queue_result = runner(
+            commands.queue_dispatch,
+            config.pipeline_timeout_seconds + config.terminate_grace_seconds + 30,
+            config.terminate_grace_seconds,
+        )
+        if queue_result != 0:
+            _notify(
+                notify,
+                "error",
+                "Approved candidate publication failed; the queue ledger retained "
+                "the terminal result for review.",
             )
     scheduler_result = runner(
         commands.scheduler,
@@ -299,6 +498,7 @@ def run_supervised_cycle(
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
     from config import get_settings
 
@@ -338,6 +538,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             settings.request_timeout_seconds
             * settings.youtube_performance_max_items_per_poll,
         ),
+        candidate_queue_enabled=settings.candidate_queue_enabled,
+        source_registry_enabled=settings.source_registry_enabled,
+        source_health_timeout_seconds=max(
+            120.0,
+            (settings.tiktok_local_discovery_timeout_seconds * 3) + 30,
+        ),
+        source_prospect_refresh_enabled=(
+            settings.source_registry_enabled
+            and settings.source_prospect_refresh_enabled
+        ),
+        source_prospect_timeout_seconds=max(
+            300.0,
+            settings.tiktok_local_discovery_timeout_seconds * 6,
+        ),
+        youtube_oauth_health_enabled=(
+            settings.youtube_oauth_health_enabled
+            and not settings.use_mock_publisher
+        ),
+        youtube_oauth_health_timeout_seconds=max(
+            60.0,
+            settings.request_timeout_seconds * 3,
+        ),
+        operations_dashboard_enabled=(
+            settings.operations_dashboard_enabled
+            and not args.no_operations_dashboard
+        ),
+        operations_dashboard_port=settings.operations_dashboard_port,
+        no_candidate_backoff_enabled=(
+            settings.supervisor_no_candidate_backoff_enabled
+        ),
+        no_candidate_max_backoff_seconds=(
+            settings.supervisor_no_candidate_max_backoff_seconds
+        ),
     )
     notify = default_notifier(settings)
 
@@ -348,10 +581,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     feedback_worker: ManagedWorker | None = None
+    operations_worker: ManagedWorker | None = None
+    consecutive_no_candidate_cycles = 0
     try:
         with single_instance_lock(config.lock_path):
             if should_start_feedback_worker(config):
                 feedback_worker = start_feedback_worker(DEFAULT_FEEDBACK_LOG)
+            if should_start_operations_dashboard(config):
+                operations_worker = start_operations_dashboard(
+                    DEFAULT_OPERATIONS_LOG,
+                    port=config.operations_dashboard_port,
+                )
             while True:
                 if should_start_feedback_worker(config):
                     feedback_worker = ensure_feedback_worker(
@@ -359,19 +599,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                         log_path=DEFAULT_FEEDBACK_LOG,
                         terminate_grace_seconds=config.terminate_grace_seconds,
                     )
+                if should_start_operations_dashboard(config):
+                    operations_worker = ensure_operations_dashboard(
+                        operations_worker,
+                        log_path=DEFAULT_OPERATIONS_LOG,
+                        port=config.operations_dashboard_port,
+                        terminate_grace_seconds=config.terminate_grace_seconds,
+                    )
                 result = run_supervised_cycle(config, notify=notify)
                 if config.once or config.dry_run:
                     return result
-                delay = max(
-                    1.0,
-                    config.interval_seconds
-                    + random.uniform(-config.jitter_seconds, config.jitter_seconds),
+                consecutive_no_candidate_cycles = _next_no_candidate_streak(
+                    consecutive_no_candidate_cycles,
+                    result,
+                )
+                delay = _next_cycle_delay(
+                    config,
+                    consecutive_no_candidate_cycles=(
+                        consecutive_no_candidate_cycles
+                    ),
                 )
                 print(
                     json.dumps(
                         {
                             "supervisor_exit_code": result,
                             "next_cycle_seconds": delay,
+                            "consecutive_no_candidate_cycles": (
+                                consecutive_no_candidate_cycles
+                            ),
                         },
                         sort_keys=True,
                     )
@@ -385,6 +640,57 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         if feedback_worker is not None:
             feedback_worker.stop(config.terminate_grace_seconds)
+        if operations_worker is not None:
+            operations_worker.stop(config.terminate_grace_seconds)
+
+
+def _next_no_candidate_streak(previous: int, result: int) -> int:
+    """Track only consecutive quality-exhaustion outcomes."""
+
+    if previous < 0:
+        raise ValueError("no-candidate streak cannot be negative")
+    if result == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
+        return previous + 1
+    return 0
+
+
+def _raise_keyboard_interrupt(_signum: int, _frame: object) -> None:
+    """Route LaunchAgent termination through the managed-worker cleanup block."""
+
+    raise KeyboardInterrupt
+
+
+def _next_cycle_delay(
+    config: SupervisorConfig,
+    *,
+    consecutive_no_candidate_cycles: int,
+    jitter: float | None = None,
+) -> float:
+    """Return a bounded exponential delay for repeated unchanged exhaustion."""
+
+    if consecutive_no_candidate_cycles < 0:
+        raise ValueError("no-candidate streak cannot be negative")
+    base_delay = config.interval_seconds
+    if (
+        config.no_candidate_backoff_enabled
+        and consecutive_no_candidate_cycles > 0
+    ):
+        exponent = min(consecutive_no_candidate_cycles - 1, 16)
+        base_delay = min(
+            config.interval_seconds * (2**exponent),
+            max(
+                config.interval_seconds,
+                config.no_candidate_max_backoff_seconds,
+            ),
+        )
+    jitter_value = (
+        random.uniform(-config.jitter_seconds, config.jitter_seconds)
+        if jitter is None
+        else jitter
+    )
+    if not -config.jitter_seconds <= jitter_value <= config.jitter_seconds:
+        raise ValueError("supervisor jitter is outside its configured bounds")
+    return max(1.0, base_delay + jitter_value)
 
 
 def _default_runner(
@@ -461,7 +767,12 @@ def start_feedback_worker(log_path: Path) -> ManagedWorker:
     os.chmod(resolved_log_path, 0o600)
     try:
         process = subprocess.Popen(
-            [sys.executable, str(FEEDBACK_WORKER_SCRIPT)],
+            [
+                sys.executable,
+                str(FEEDBACK_WORKER_SCRIPT),
+                "--lock-path",
+                str(DEFAULT_FEEDBACK_LOCK),
+            ],
             cwd=PROJECT_DIR,
             env=sanitized_environment(),
             stdin=subprocess.DEVNULL,
@@ -500,6 +811,77 @@ def ensure_feedback_worker(
         worker.stop(terminate_grace_seconds)
         print(json.dumps({"feedback_worker": "restarting"}, sort_keys=True))
     return start_feedback_worker(log_path)
+
+
+def should_start_operations_dashboard(config: SupervisorConfig) -> bool:
+    return (
+        config.operations_dashboard_enabled
+        and not config.once
+        and not config.dry_run
+    )
+
+
+def start_operations_dashboard(log_path: Path, *, port: int) -> ManagedWorker:
+    """Start the loopback-only read-only dashboard as a managed child."""
+
+    resolved_log_path = _project_path(log_path).expanduser().resolve()
+    resolved_log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(resolved_log_path.parent, 0o700)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(
+        resolved_log_path,
+        os.O_APPEND | os.O_CREAT | os.O_WRONLY | nofollow,
+        0o600,
+    )
+    log_handle = os.fdopen(fd, "ab", buffering=0)
+    os.chmod(resolved_log_path, 0o600)
+    try:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                str(OPERATIONS_SCRIPT),
+                "serve",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ],
+            cwd=PROJECT_DIR,
+            env=sanitized_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            shell=False,
+        )
+    except Exception:
+        log_handle.close()
+        raise
+    print(
+        json.dumps(
+            {
+                "operations_dashboard": "started",
+                "port": port,
+            },
+            sort_keys=True,
+        )
+    )
+    return ManagedWorker(process=process, log_handle=log_handle)
+
+
+def ensure_operations_dashboard(
+    worker: ManagedWorker | None,
+    *,
+    log_path: Path,
+    port: int,
+    terminate_grace_seconds: float,
+) -> ManagedWorker:
+    if worker is not None and worker.process.poll() is None:
+        return worker
+    if worker is not None:
+        worker.stop(terminate_grace_seconds)
+        print(json.dumps({"operations_dashboard": "restarting"}, sort_keys=True))
+    return start_operations_dashboard(log_path, port=port)
 
 
 if __name__ == "__main__":

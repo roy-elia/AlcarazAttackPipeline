@@ -329,6 +329,46 @@ def test_watermark_free_clip_plan_fills_duration_from_clean_source_windows() -> 
     assert all(clip.overlay_text is None for clip in clips)
 
 
+def test_watermark_free_clip_plan_stays_inside_vision_approved_window() -> None:
+    analysis = SourceMediaAnalysis(
+        duration_seconds=70,
+        width=1920,
+        height=1080,
+        fps=30,
+        has_audio=True,
+        mean_motion_score=12,
+        peak_motion_score=30,
+        recommended_start_time=10,
+        recommended_end_time=50,
+        technical_quality_score=90,
+    )
+    source = _brief().source.model_copy(
+        update={"duration_seconds": 70, "media_analysis": analysis}
+    )
+    brief = CreativeBrief(
+        source=source,
+        hook_text="Alcaraz return winner",
+        clips=[VideoEditClip(start_time=10, end_time=46)],
+        fact_checks=[],
+    )
+
+    clips = VideoRenderService._watermark_free_clip_plan(
+        brief,
+        (
+            renderer_module._WatermarkCleanupRegion(
+                start=17,
+                end=22,
+                y_position=1435,
+            ),
+        ),
+        source_duration_seconds=70,
+    )
+
+    assert sum(clip.duration_seconds for clip in clips) == 35
+    assert min(clip.start_time for clip in clips) >= 10
+    assert max(clip.end_time for clip in clips) <= 50
+
+
 def test_source_inpainting_region_mapping_preserves_vertical_source_coordinates() -> None:
     regions = (
         renderer_module._WatermarkCleanupRegion(

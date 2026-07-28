@@ -6,9 +6,11 @@ import argparse
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, Sequence
 
 from config import get_settings
+from scheduler import AlreadyRunningError, single_instance_lock
 from services.reviewer_feedback import (
     FeedbackStore,
     ReviewerFeedback,
@@ -20,6 +22,8 @@ from services.telegram_review_registry import TelegramReviewLink, TelegramReview
 
 
 EXIT_RETRYABLE_TELEGRAM = 75
+EXIT_ALREADY_RUNNING = 73
+DEFAULT_LOCK_PATH = Path("runs/feedback_worker.lock")
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -36,6 +40,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         default=2.0,
         help="Seconds between polls when no update is available.",
+    )
+    parser.add_argument(
+        "--lock-path",
+        type=Path,
+        default=DEFAULT_LOCK_PATH,
+        help="Private non-blocking singleton lock for the Telegram update consumer.",
     )
     args = parser.parse_args(argv)
     if args.interval <= 0:
@@ -114,15 +124,23 @@ async def poll_once(
 
 async def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    settings = get_settings()
-    registry = TelegramReviewRegistry.from_settings(settings)
-    async with HumanApprovalService(settings=settings) as service:
-        return await run_feedback_loop(
-            args=args,
-            settings=settings,
-            service=service,
-            registry=registry,
+    try:
+        with single_instance_lock(args.lock_path):
+            settings = get_settings()
+            registry = TelegramReviewRegistry.from_settings(settings)
+            async with HumanApprovalService(settings=settings) as service:
+                return await run_feedback_loop(
+                    args=args,
+                    settings=settings,
+                    service=service,
+                    registry=registry,
+                )
+    except AlreadyRunningError:
+        print(
+            json.dumps({"feedback_worker": "already_running"}),
+            flush=True,
         )
+        return EXIT_ALREADY_RUNNING
 
 
 async def run_feedback_loop(
