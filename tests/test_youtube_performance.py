@@ -37,6 +37,34 @@ def _settings(tmp_path: Path, **overrides: object) -> Settings:
     return Settings(**values, _env_file=None)
 
 
+def _live_settings(tmp_path: Path, **overrides: object) -> Settings:
+    """Build the deployed shape: a live publisher under the master mock flag.
+
+    Live publishing implies a live renderer and approval service, so the mocks
+    have to come off together. This mirrors the real deployment, where
+    MOCK_MODE stays true while every individual service mock is false.
+    """
+
+    values: dict[str, object] = {
+        "mock_mode": True,
+        "mock_publisher": False,
+        "mock_renderer": False,
+        "mock_telegram": False,
+        "telegram_bot_token": "test-bot-token",
+        "telegram_chat_id": "test-chat-id",
+        "telegram_allowed_user_ids": {1},
+        "source_rights_confirmed": True,
+        "approved_source_accounts": {"tenniscreator"},
+        "youtube_performance_enabled": True,
+        "youtube_access_token": "test-access-token",
+        "publish_ledger_path": tmp_path / "publish.sqlite",
+        "youtube_performance_ledger_path": tmp_path / "performance.sqlite",
+        "publisher_allow_test_endpoints": True,
+    }
+    values.update(overrides)
+    return Settings(**values, _env_file=None)
+
+
 def _published_record(
     ledger: PublishLedger,
     *,
@@ -74,7 +102,7 @@ def _published_record(
 async def test_collect_due_batches_statistics_and_records_analytics(
     tmp_path: Path,
 ) -> None:
-    settings = _settings(tmp_path)
+    settings = _live_settings(tmp_path)
     ledger = PublishLedger(settings=settings)
     record = _published_record(ledger)
     published_at = datetime.fromisoformat(str(record["updated_at"]))
@@ -143,7 +171,8 @@ async def test_collect_due_batches_statistics_and_records_analytics(
 async def test_collect_due_makes_no_request_outside_observation_window(
     tmp_path: Path,
 ) -> None:
-    settings = _settings(tmp_path)
+    # Live publisher, so the window is the only thing that can suppress the call.
+    settings = _live_settings(tmp_path)
     ledger = PublishLedger(settings=settings)
     record = _published_record(ledger)
     published_at = datetime.fromisoformat(str(record["updated_at"]))
@@ -159,6 +188,100 @@ async def test_collect_due_makes_no_request_outside_observation_window(
         ) as service:
             summary = await service.collect_due(
                 now=published_at + timedelta(hours=12)
+            )
+
+    assert summary.due == 0
+    assert summary.collected == 0
+
+
+@pytest.mark.asyncio
+async def test_collect_due_runs_when_only_the_master_mock_flag_is_set(
+    tmp_path: Path,
+) -> None:
+    """A live publisher under MOCK_MODE=true still produces measurable posts.
+
+    The collector used to gate on the bare master flag, so a deployment that
+    left MOCK_MODE=true while explicitly setting MOCK_PUBLISHER=false published
+    real Shorts and silently recorded nothing, permanently: an observation
+    window that closes unobserved can never be reopened.
+    """
+
+    settings = _live_settings(tmp_path)
+    assert settings.mock_mode is True
+    assert settings.use_mock_publisher is False
+    ledger = PublishLedger(settings=settings)
+    record = _published_record(ledger)
+    published_at = datetime.fromisoformat(str(record["updated_at"]))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": str(record["publication_id"]),
+                            "statistics": {
+                                "viewCount": "1200",
+                                "likeCount": "84",
+                                "commentCount": "7",
+                            },
+                        }
+                    ]
+                },
+            )
+        assert request.url.path.endswith("/reports")
+        return httpx.Response(
+            200,
+            json={
+                "columnHeaders": [
+                    {"name": "views"},
+                    {"name": "estimatedMinutesWatched"},
+                    {"name": "averageViewDuration"},
+                    {"name": "averageViewPercentage"},
+                    {"name": "likes"},
+                    {"name": "comments"},
+                    {"name": "subscribersGained"},
+                ],
+                "rows": [[1150, 410.0, 21.4, 61.2, 80, 6, 2]],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with YouTubePerformanceService(
+            settings=settings,
+            client=client,
+            publish_ledger=ledger,
+        ) as service:
+            summary = await service.collect_due(
+                now=published_at + timedelta(hours=25)
+            )
+
+    assert summary.due == 1
+    assert summary.collected == 1
+
+
+@pytest.mark.asyncio
+async def test_collect_due_stays_silent_when_the_publisher_is_mocked(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    assert settings.use_mock_publisher is True
+    ledger = PublishLedger(settings=settings)
+    record = _published_record(ledger)
+    published_at = datetime.fromisoformat(str(record["updated_at"]))
+
+    def forbidden(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("collector made a network request for a mocked publication")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+        async with YouTubePerformanceService(
+            settings=settings,
+            client=client,
+            publish_ledger=ledger,
+        ) as service:
+            summary = await service.collect_due(
+                now=published_at + timedelta(hours=25)
             )
 
     assert summary.due == 0

@@ -46,6 +46,10 @@ YOUTUBE_DATA_API_HOST = "www.googleapis.com"
 YOUTUBE_ANALYTICS_API_HOST = "youtubeanalytics.googleapis.com"
 YOUTUBE_VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
+# Channel-level analytics can be unavailable while public statistics still are:
+# the Analytics API may be disabled for the Cloud project, or the grant may not
+# carry the analytics scope. Neither is worth discarding a closing window over.
+_ANALYTICS_OPTIONAL_STATUS_CODES = frozenset({401, 403, 404})
 ANALYTICS_METRICS = (
     "views",
     "estimatedMinutesWatched",
@@ -106,6 +110,7 @@ class CollectionSummary:
     due: int
     collected: int
     missing: int
+    degraded: int = 0
 
 
 class YouTubePerformanceStore:
@@ -363,7 +368,7 @@ class YouTubePerformanceService:
         if (
             self._token_source is None
             and self.settings.youtube_performance_enabled
-            and not self.settings.mock_mode
+            and not self.settings.use_mock_publisher
         ):
             self._token_source = build_access_token_source(
                 "youtube", self.settings, client=self._client
@@ -390,7 +395,13 @@ class YouTubePerformanceService:
     ) -> CollectionSummary:
         """Collect only open, unobserved windows and return a safe summary."""
 
-        if not self.settings.youtube_performance_enabled or self.settings.mock_mode:
+        # Gate on the publisher mock, not the bare master flag: a live publisher
+        # with MOCK_MODE left on still produces real posts worth measuring, and
+        # use_mock_publisher already falls back to mock_mode when unset.
+        if (
+            not self.settings.youtube_performance_enabled
+            or self.settings.use_mock_publisher
+        ):
             return CollectionSummary(due=0, collected=0, missing=0)
         instant = _aware_utc(now or datetime.now(timezone.utc))
         self._require_performance_scopes()
@@ -403,12 +414,22 @@ class YouTubePerformanceService:
         )
         collected = 0
         missing = 0
+        degraded = 0
         for observation in due:
             public_metrics = statistics.get(observation.video_id)
             if public_metrics is None:
                 missing += 1
                 continue
-            analytics = await self._fetch_video_analytics(observation, instant)
+            try:
+                analytics = await self._fetch_video_analytics(observation, instant)
+            except httpx.HTTPStatusError as exc:
+                # An observation window closes permanently, so a channel-level
+                # analytics problem must not also cost us the public metrics.
+                # Record what is available and leave the analytics fields null.
+                if exc.response.status_code not in _ANALYTICS_OPTIONAL_STATUS_CODES:
+                    raise
+                analytics = {}
+                degraded += 1
             snapshot = YouTubePerformanceSnapshot(
                 video_id=observation.video_id,
                 thread_id=observation.thread_id,
@@ -441,7 +462,12 @@ class YouTubePerformanceService:
             )
             if self.store.record(snapshot):
                 collected += 1
-        return CollectionSummary(due=len(due), collected=collected, missing=missing)
+        return CollectionSummary(
+            due=len(due),
+            collected=collected,
+            missing=missing,
+            degraded=degraded,
+        )
 
     def _due_observations(self, now: datetime) -> list[DueObservation]:
         records = self.publish_ledger.successful_publications(

@@ -53,6 +53,7 @@ async def collect_once() -> dict[str, int]:
         "due": summary.due,
         "collected": summary.collected,
         "missing": summary.missing,
+        "degraded": summary.degraded,
     }
 
 
