@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, ClassVar, Iterator, Literal, TypeAlias, c
 from uuid import uuid4
 
 import httpx
+from pydantic import SecretStr
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 
@@ -49,6 +50,21 @@ def _utc(value: datetime) -> datetime:
 def _require_secret(value: str, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must not be empty")
+    return value
+
+
+def _settings_secret(settings: Any, name: str) -> str | None:
+    """Read one credential off settings, unwrapping SecretStr at the point of use.
+
+    Returns None for a blank value because bool(SecretStr("")) is True, which
+    would otherwise let an empty client secret pass the completeness check.
+    """
+
+    value = getattr(settings, name, None)
+    if isinstance(value, SecretStr):
+        value = value.get_secret_value()
+    if not isinstance(value, str) or not value.strip():
+        return None
     return value
 
 
@@ -160,7 +176,7 @@ class YouTubeOAuthCredentials:
         """Load credentials parsed by pydantic-settings without exposing them."""
 
         client_id = getattr(settings, "youtube_client_id", None)
-        client_secret = getattr(settings, "youtube_client_secret", None)
+        client_secret = _settings_secret(settings, "youtube_client_secret")
         if not client_id or not client_secret:
             raise OAuthTokenError("YouTube OAuth client configuration is incomplete")
         return cls(
@@ -207,7 +223,7 @@ class TikTokOAuthCredentials:
         """Load credentials parsed by pydantic-settings from the local env file."""
 
         client_key = getattr(settings, "tiktok_client_key", None)
-        client_secret = getattr(settings, "tiktok_client_secret", None)
+        client_secret = _settings_secret(settings, "tiktok_client_secret")
         if not client_key or not client_secret:
             raise OAuthTokenError("TikTok OAuth client configuration is incomplete")
         return cls(client_key=client_key, client_secret=client_secret)

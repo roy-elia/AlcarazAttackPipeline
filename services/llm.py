@@ -10,7 +10,7 @@ from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
-from config import Settings, get_settings
+from config import Settings, get_settings, secret_value
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
@@ -20,7 +20,8 @@ def create_chat_model(settings: Settings | None = None) -> BaseChatModel:
 
     resolved_settings = settings or get_settings()
     if resolved_settings.llm_provider == "openai":
-        if not resolved_settings.openai_api_key:
+        api_key = secret_value(resolved_settings.openai_api_key)
+        if api_key is None:
             raise ValueError(
                 "OPENAI_API_KEY is required when LLM_PROVIDER=openai and the "
                 "LLM agent mock is disabled"
@@ -28,7 +29,7 @@ def create_chat_model(settings: Settings | None = None) -> BaseChatModel:
         return ChatOpenAI(
             model=resolved_settings.openai_model,
             temperature=resolved_settings.openai_temperature,
-            api_key=resolved_settings.openai_api_key,
+            api_key=api_key,
         )
 
     if resolved_settings.llm_provider == "ollama":

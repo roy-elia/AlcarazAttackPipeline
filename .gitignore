@@ -5,6 +5,10 @@ __pycache__/
 .venv/
 .venv-vsr/
 .env
+.env.*
+.env~
+!.env.example
+!.env.*.example
 Youtube OAuth.json
 client_secret*.json
 .runs/

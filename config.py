@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from datetime import datetime, time as datetime_time, timezone
@@ -12,11 +13,42 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
+from pydantic import (
+    Field,
+    HttpUrl,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from models import Platform, RenderProvider, TikTokPrivacyLevel
 from services.tennis_calendar import normalize_tournament_name
+
+logger = logging.getLogger(__name__)
+
+_SETTINGS_SHAPED_ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*")
+_DOCUMENTED_PASSTHROUGH_ENV_KEYS = frozenset(
+    {
+        "TIKTOK_OPEN_ID",
+        "TIKTOK_REFRESH_EXPIRES_AT",
+        "TIKTOK_REFRESH_EXPIRES_IN",
+        "TIKTOK_REFRESH_TOKEN",
+        "TIKTOK_SCOPES",
+        "TIKTOK_TOKEN_EXPIRES_AT",
+        "TIKTOK_TOKEN_EXPIRES_IN",
+        "TIKTOK_TOKEN_TYPE",
+        "TIKTOK_TOKEN_URL",
+        "YOUTUBE_CLIENT_ID",
+        "YOUTUBE_REFRESH_TOKEN",
+        "YOUTUBE_SCOPES",
+        "YOUTUBE_TOKEN_EXPIRES_AT",
+        "YOUTUBE_TOKEN_EXPIRES_IN",
+        "YOUTUBE_TOKEN_TYPE",
+        "YOUTUBE_TOKEN_URL",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -104,6 +136,13 @@ class Settings(BaseSettings):
         default=Path("runs/publish_ledger.sqlite"),
         description="Private SQLite ledger used for atomic publish and source deduplication claims.",
     )
+    publish_claim_stale_seconds: int = Field(
+        default=3_600,
+        ge=60,
+        le=86_400,
+        description="Age after which an in-progress publish claim left behind by a killed "
+        "worker may be recovered instead of blocking the source forever.",
+    )
     rights_ledger_path: Path = Field(
         default=Path("runs/rights_ledger.sqlite"),
         description="Private SQLite ledger containing documented source reuse permissions.",
@@ -111,18 +150,6 @@ class Settings(BaseSettings):
     quality_benchmark_path: Path = Field(
         default=Path("runs/quality_reviews.sqlite"),
         description="Private local database of human-reviewed quality calibration examples.",
-    )
-    quality_benchmark_max_examples: int = Field(
-        default=1_000,
-        ge=10,
-        le=100_000,
-        description="Maximum number of reviewed examples retained for calibration.",
-    )
-    quality_benchmark_retention_days: int = Field(
-        default=365,
-        ge=1,
-        le=3650,
-        description="Maximum age of locally retained quality reviews.",
     )
     reviewer_feedback_path: Path = Field(
         default=Path("runs/reviewer_feedback.sqlite"),
@@ -143,10 +170,6 @@ class Settings(BaseSettings):
     telegram_review_registry_path: Path = Field(
         default=Path("runs/telegram_reviews.sqlite"),
         description="Private SQLite mapping of Telegram review messages to renders.",
-    )
-    quality_benchmark_cases_dir: Path = Field(
-        default=Path("runs/quality_benchmark_cases"),
-        description="Local directory of labeled gate-benchmark cases used for calibration.",
     )
     preflight_enabled: bool = Field(
         default=True,
@@ -349,7 +372,7 @@ class Settings(BaseSettings):
         ge=0,
         description="Per-destination daily post cap; 0 disables the scheduler frequency pre-gate.",
     )
-    openai_api_key: str | None = Field(
+    openai_api_key: SecretStr | None = Field(
         default=None,
         description="OpenAI API key used by LangChain OpenAI clients.",
     )
@@ -376,7 +399,7 @@ class Settings(BaseSettings):
         description="Base URL for the local Ollama server.",
     )
 
-    scraper_api_key: str | None = Field(
+    scraper_api_key: SecretStr | None = Field(
         default=None,
         description="API key for the selected scraping provider.",
     )
@@ -1085,26 +1108,21 @@ class Settings(BaseSettings):
         ),
     )
 
-    render_api_key: str | None = Field(
-        default=None,
-        description="API key for the selected cloud rendering provider.",
-    )
     render_provider: RenderProvider = Field(
         default=RenderProvider.REMOTION,
         description="Default rendering provider used by the renderer service.",
-    )
-    render_base_url: HttpUrl = Field(
-        default="https://api.shotstack.io",
-        description="Base URL for the cloud rendering provider API.",
-    )
-    render_submit_path: str = Field(
-        default="/render",
-        description="Endpoint path for submitting render jobs.",
     )
     render_output_dir: Path = Field(
         default=Path("runs"),
         description="Root directory the Remotion renderer writes MP4s into; also the "
         "containment root validated before local approval and publishing.",
+    )
+    render_output_retention_days: int = Field(
+        default=3,
+        ge=1,
+        le=365,
+        description="Age after which rendered run directories under the render output "
+        "root may be pruned; the audit trail keeps its own longer retention.",
     )
     remotion_project_dir: Path = Field(
         default=Path("watermark"),
@@ -1156,7 +1174,7 @@ class Settings(BaseSettings):
         default="disabled",
         description=(
             "Optional local or remote video-inpainting backend. It remains disabled unless "
-            "the operator explicitly enables it for rights-cleared source accounts.",
+            "the operator explicitly enables it for rights-cleared source accounts."
         ),
     )
     propainter_repo_dir: Path = Field(
@@ -1256,6 +1274,13 @@ class Settings(BaseSettings):
         description=(
             "VSR inpainting mode. STTN uses temporal background exposure and is the "
             "default for live-action tennis."
+        ),
+    )
+    vsr_noncommercial_use_confirmed: bool = Field(
+        default=False,
+        description=(
+            "Operator acknowledgement that the VSR backend and its checkpoints are "
+            "being used only non-commercially when no license record is configured."
         ),
     )
     vsr_license_reference: str | None = Field(
@@ -1399,6 +1424,12 @@ class Settings(BaseSettings):
         le=65_535,
         description="TCP port for the standalone GPU worker HTTP server.",
     )
+    gpu_worker_idle_exit_seconds: float = Field(
+        default=900.0,
+        ge=0,
+        description="Idle time after which the remote GPU worker exits so a rented pod "
+        "stops billing; zero disables the self-exit.",
+    )
     render_audio_normalization_enabled: bool = Field(
         default=True,
         description=(
@@ -1425,11 +1456,11 @@ class Settings(BaseSettings):
         description="Target loudness range used by the local FFmpeg pass.",
     )
 
-    telegram_bot_token: str | None = Field(
+    telegram_bot_token: SecretStr | None = Field(
         default=None,
         description="Telegram bot token used by the human approval service.",
     )
-    telegram_chat_id: str | None = Field(
+    telegram_chat_id: SecretStr | None = Field(
         default=None,
         description="Telegram chat ID that receives approval requests.",
     )
@@ -1451,6 +1482,12 @@ class Settings(BaseSettings):
         default=900.0,
         gt=0,
         description="Maximum time to wait for human approval before timing out.",
+    )
+    approval_publish_grace_seconds: float = Field(
+        default=900.0,
+        ge=0,
+        description="Extra supervisor budget beyond the review window so an approved "
+        "upload finishes instead of being killed mid-publish.",
     )
     telegram_max_video_bytes: int = Field(
         default=50 * 1024 * 1024,
@@ -1521,7 +1558,7 @@ class Settings(BaseSettings):
         description="Backoff before retrying a failed OAuth health check.",
     )
 
-    youtube_access_token: str | None = Field(
+    youtube_access_token: SecretStr | None = Field(
         default=None,
         description="OAuth access token for YouTube Data API v3 publishing.",
     )
@@ -1529,7 +1566,7 @@ class Settings(BaseSettings):
         default=None,
         description="OAuth desktop client ID for YouTube authorization.",
     )
-    youtube_client_secret: str | None = Field(
+    youtube_client_secret: SecretStr | None = Field(
         default=None,
         description="OAuth desktop client secret for YouTube authorization.",
     )
@@ -1611,7 +1648,7 @@ class Settings(BaseSettings):
         description="Delay between YouTube processing status requests.",
     )
 
-    tiktok_access_token: str | None = Field(
+    tiktok_access_token: SecretStr | None = Field(
         default=None,
         description="OAuth access token for TikTok Content Posting API.",
     )
@@ -1619,7 +1656,7 @@ class Settings(BaseSettings):
         default=None,
         description="TikTok developer app client key used for desktop OAuth.",
     )
-    tiktok_client_secret: str | None = Field(
+    tiktok_client_secret: SecretStr | None = Field(
         default=None,
         description="TikTok developer app client secret used for desktop OAuth.",
     )
@@ -1726,15 +1763,7 @@ class Settings(BaseSettings):
         description="Territory where publication rights must be valid.",
     )
     approved_source_accounts: Annotated[frozenset[str], NoDecode] = Field(
-        default_factory=lambda: frozenset(
-            {
-                "example_creator_b",
-                "example_creator_a",
-                "example_creator_h",
-                "example_creator_i",
-                "example_creator_c",
-            }
-        ),
+        default_factory=frozenset,
         description="Source accounts for which the operator has documented reuse rights.",
     )
     allow_public_posts: bool = Field(
@@ -2013,6 +2042,29 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator(
+        "scraper_api_key",
+        "telegram_bot_token",
+        "telegram_chat_id",
+        "youtube_access_token",
+        "youtube_client_secret",
+        "tiktok_access_token",
+        "tiktok_client_secret",
+        mode="before",
+    )
+    @classmethod
+    def normalize_optional_credentials(cls, value: object) -> object:
+        """Collapse a blank credential to None so SecretStr can never wrap "".
+
+        A SecretStr around an empty string is truthy, so leaving the blank in
+        place would turn "credential missing" into "credential present" for
+        every gate that tests these fields.
+        """
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("tiktok_oauth_redirect_uri")
     @classmethod
     def validate_tiktok_oauth_redirect_uri(cls, value: str) -> str:
@@ -2047,6 +2099,27 @@ class Settings(BaseSettings):
             raise ValueError(
                 "TIKTOK_OAUTH_REDIRECT_URI must be an exact loopback callback "
                 "or trusted https://*.trycloudflare.com/callback/ URL"
+            )
+        return value
+
+    @field_validator("telegram_api_base_url", "apify_api_base_url")
+    @classmethod
+    def validate_pinned_api_base_url(
+        cls,
+        value: HttpUrl,
+        info: ValidationInfo,
+    ) -> HttpUrl:
+        """Pin the two base URLs that carry a credential in their own request path."""
+
+        official_hosts = {
+            "telegram_api_base_url": "api.telegram.org",
+            "apify_api_base_url": "api.apify.com",
+        }
+        official_host = official_hosts[str(info.field_name)]
+        if value.scheme != "https" or value.host != official_host:
+            raise ValueError(
+                f"{str(info.field_name).upper()} must use the official "
+                f"https://{official_host} host"
             )
         return value
 
@@ -2269,6 +2342,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 "APPROVED_SOURCE_ACCOUNTS is required before live publishing"
             )
+        if not self.use_mock_publisher:
+            for field_name in (
+                "youtube_source_host_suffixes",
+                "tiktok_source_host_suffixes",
+            ):
+                if not getattr(self, field_name):
+                    raise ValueError(
+                        f"{field_name.upper()} cannot be emptied before live "
+                        "publishing; an empty suffix set disables the host allowlist"
+                    )
 
         if self.video_inpainting_backend in {
             "propainter_local",
@@ -2309,9 +2392,17 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "SOURCE_WATERMARK_CLEANUP_ACCOUNTS is required for video inpainting"
                 )
-            if not self.vsr_license_reference:
+            if (
+                not self.vsr_noncommercial_use_confirmed
+                and not self.vsr_license_reference
+            ):
                 raise ValueError(
-                    "VSR_LICENSE_REFERENCE is required for VSR video inpainting"
+                    "acknowledge non-commercial VSR use or configure "
+                    "VSR_LICENSE_REFERENCE"
+                )
+            if not self.use_mock_publisher and not self.vsr_license_reference:
+                raise ValueError(
+                    "live publishing with VSR requires VSR_LICENSE_REFERENCE"
                 )
 
         if self.video_inpainting_backend == "propainter_remote":
@@ -2595,8 +2686,59 @@ class Settings(BaseSettings):
         return self.scheduler_timezone
 
 
+def secret_value(secret: SecretStr | str | None) -> str | None:
+    """Return a credential's plaintext, or None when it is absent or blank.
+
+    Call this at the exact point of use. It exists because ``bool(SecretStr(""))``
+    is True, so a plain truthiness test on a secret field reports a missing
+    credential as present.
+    """
+
+    if secret is None:
+        return None
+    plaintext = secret.get_secret_value() if isinstance(secret, SecretStr) else secret
+    if not plaintext.strip():
+        return None
+    return plaintext
+
+
+def unknown_env_file_keys(env_file: Path) -> tuple[str, ...]:
+    """Return settings-shaped keys of one env file that match no Settings field.
+
+    Only key names are read; values never leave the file.
+    """
+
+    if not env_file.is_file():
+        return ()
+    known_keys = {name.upper() for name in Settings.model_fields}
+    unknown_keys: list[str] = []
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip().removeprefix("export ").strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        if not _SETTINGS_SHAPED_ENV_KEY.fullmatch(key):
+            continue
+        if key in known_keys or key in _DOCUMENTED_PASSTHROUGH_ENV_KEYS:
+            continue
+        if key not in unknown_keys:
+            unknown_keys.append(key)
+    return tuple(unknown_keys)
+
+
 @lru_cache
 def get_settings() -> Settings:
     """Return cached runtime settings."""
 
-    return Settings()
+    settings = Settings()
+    configured_env_file = settings.model_config.get("env_file")
+    if isinstance(configured_env_file, str):
+        ignored_keys = unknown_env_file_keys(Path(configured_env_file))
+        if ignored_keys:
+            logger.warning(
+                "ignoring %d unrecognized %s key(s) that match no setting: %s",
+                len(ignored_keys),
+                configured_env_file,
+                ", ".join(ignored_keys),
+            )
+    return settings

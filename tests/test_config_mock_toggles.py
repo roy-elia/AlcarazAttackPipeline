@@ -2,11 +2,62 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, time, timezone
+from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 
-from config import Settings
+from config import Settings, secret_value, unknown_env_file_keys
+from conftest import _AMBIENT_ENV_KEYS
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _pinned_requirements(path: Path) -> list[str]:
+    """Return the requirement lines of a pip requirements file."""
+
+    return [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+def test_ambient_environment_cannot_leak_into_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The autouse conftest fixture must strip every settings-shaped variable.
+
+    ``_env_file=None`` suppresses only the dotenv file; pydantic still reads
+    ``os.environ``. An operator who exported a field name in their shell would
+    otherwise silently override a default no test passed, and a safety test
+    could pass against settings it never asked for.
+    """
+
+    # Nothing a field could be exported under is missing from the fixture's list.
+    assert {name.upper() for name in Settings.model_fields} <= set(_AMBIENT_ENV_KEYS)
+
+    # The fixture has already run for this test, so the ambient environment is clean.
+    assert [key for key in _AMBIENT_ENV_KEYS if key in os.environ] == []
+    assert Settings(_env_file=None).source_rights_confirmed is False
+
+    # The hazard the fixture exists for is real: setting the variable after the
+    # fixture ran does reach the model, rights gate included.
+    monkeypatch.setenv("SOURCE_RIGHTS_CONFIRMED", "true")
+    assert Settings(_env_file=None).source_rights_confirmed is True
+
+
+def test_runtime_requirements_carry_no_test_only_pins() -> None:
+    """Token-holding runtime venvs must not install test tooling."""
+
+    runtime = _pinned_requirements(_REPOSITORY_ROOT / "requirements.txt")
+    development = _pinned_requirements(_REPOSITORY_ROOT / "requirements-dev.txt")
+
+    assert [line for line in runtime if line.startswith("pytest")] == []
+    assert [line for line in development if line.startswith("pytest==")]
+    assert [line for line in development if line.startswith("pytest-asyncio==")]
 
 
 def test_scheduler_audience_window_parses_local_time_and_timezone() -> None:
@@ -411,3 +462,127 @@ def test_blank_optional_gpu_worker_values_remain_disabled() -> None:
     assert settings.propainter_remote_url is None
     assert settings.propainter_remote_shared_secret is None
     assert settings.gpu_worker_shared_secret is None
+
+
+def test_approved_source_accounts_default_blocks_live_publishing() -> None:
+    assert Settings(_env_file=None).approved_source_accounts == frozenset()
+
+    with pytest.raises(ValueError, match="APPROVED_SOURCE_ACCOUNTS is required"):
+        Settings(
+            mock_mode=False,
+            source_rights_confirmed=True,
+            telegram_allowed_user_ids={12345},
+            _env_file=None,
+        )
+
+
+def test_live_publishing_rejects_emptied_source_host_suffixes() -> None:
+    with pytest.raises(ValueError, match="TIKTOK_SOURCE_HOST_SUFFIXES cannot be"):
+        Settings(
+            mock_mode=False,
+            source_rights_confirmed=True,
+            approved_source_accounts={"example_creator_e"},
+            telegram_allowed_user_ids={12345},
+            tiktok_source_host_suffixes="",
+            _env_file=None,
+        )
+
+
+def test_credential_bearing_api_base_urls_are_pinned() -> None:
+    with pytest.raises(ValueError, match="TELEGRAM_API_BASE_URL must use"):
+        Settings(telegram_api_base_url="http://api.telegram.org", _env_file=None)
+    with pytest.raises(ValueError, match="TELEGRAM_API_BASE_URL must use"):
+        Settings(telegram_api_base_url="https://api.telegram.org.evil.net", _env_file=None)
+    with pytest.raises(ValueError, match="APIFY_API_BASE_URL must use"):
+        Settings(apify_api_base_url="https://evil.example.com/v2", _env_file=None)
+
+
+def test_vsr_license_gate_mirrors_the_propainter_gate() -> None:
+    common = {
+        "video_inpainting_backend": "vsr_local",
+        "source_rights_confirmed": True,
+        "approved_source_accounts": {"licensed_source"},
+        "source_watermark_cleanup_accounts": {"licensed_source"},
+    }
+
+    acknowledged = Settings(
+        **common,
+        vsr_noncommercial_use_confirmed=True,
+        mock_mode=True,
+        _env_file=None,
+    )
+    assert acknowledged.vsr_license_reference is None
+
+    with pytest.raises(ValueError, match="live publishing with VSR"):
+        Settings(
+            **common,
+            vsr_noncommercial_use_confirmed=True,
+            mock_mode=False,
+            telegram_allowed_user_ids={12345},
+            _env_file=None,
+        )
+
+
+def test_unknown_env_file_keys_are_reported(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# comment\n"
+        "MOCK_MODE=true\n"
+        "export SOURCE_VISION_REQUIRE=true\n"
+        "YOUTUBE_REFRESH_TOKEN=passthrough\n"
+        "PUBLISHER_ALLOWED_VIDEO_HOSTS=stale\n",
+        encoding="utf-8",
+    )
+
+    assert unknown_env_file_keys(env_file) == (
+        "SOURCE_VISION_REQUIRE",
+        "PUBLISHER_ALLOWED_VIDEO_HOSTS",
+    )
+    assert unknown_env_file_keys(tmp_path / "missing.env") == ()
+
+
+def test_credential_settings_are_secret_and_reject_blanks() -> None:
+    """Credentials must redact themselves and never wrap an empty string.
+
+    A plain ``str`` credential is one careless log line, repr or exception away
+    from disclosure, and a blank one that survives parsing reads as configured
+    at every gate that tests it.
+    """
+
+    credential_fields = (
+        "scraper_api_key",
+        "telegram_bot_token",
+        "telegram_chat_id",
+        "youtube_access_token",
+        "youtube_client_secret",
+        "tiktok_access_token",
+        "tiktok_client_secret",
+        "propainter_remote_shared_secret",
+        "gpu_worker_shared_secret",
+    )
+    # The GPU secrets carry their own 32-byte minimum, so use one value that
+    # satisfies every field under test.
+    plaintext = "s3cret-value-padded-to-thirty-two-bytes"
+    populated = Settings(
+        _env_file=None,
+        **{name: plaintext for name in credential_fields},
+    )
+    blank = Settings(
+        _env_file=None,
+        **{name: "   " for name in credential_fields},
+    )
+
+    for name in credential_fields:
+        assert isinstance(getattr(populated, name), SecretStr), name
+        assert str(getattr(populated, name)) == "**********", name
+        assert secret_value(getattr(populated, name)) == plaintext, name
+        assert getattr(blank, name) is None, name
+
+    assert plaintext not in repr(populated)
+
+
+def test_secret_value_unwraps_only_usable_credentials() -> None:
+    assert secret_value(None) is None
+    assert secret_value(SecretStr("")) is None
+    assert secret_value(SecretStr("  \t ")) is None
+    assert secret_value(SecretStr(" token ")) == " token "
