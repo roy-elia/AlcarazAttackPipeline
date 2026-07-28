@@ -25,7 +25,9 @@ tennis footage between YouTube Shorts and TikTok.
    labels are capped at 1.5 seconds.
 5. Generates a grounded hook and destination metadata using free local Ollama.
 6. Sends the exact video, metadata, account, privacy, and interaction settings to
-   an authorized Telegram reviewer.
+   an authorized Telegram reviewer as two chat messages: the rendered video
+   carrying the Approve / Reject / Add feedback keyboard and a possibly truncated
+   caption, then a reply to it holding the untruncated post details.
 7. Publishes only after a digest-bound approval and records the typed provider
    result in a transactional deduplication ledger. Public posts include a
    verified permalink; private TikTok posts correctly remain URL-less.
@@ -219,11 +221,13 @@ Reject before the graph can publish.
 
 ### Phone quality feedback
 
-On each Telegram review, tap **Add feedback** or reply directly to the post-details
-message. Describe the problems in normal language, then tap **Reject**. The bot
-confirms the fixed quality categories it recognized and sends a completion update
-to the same chat. A rejection requires feedback; feedback text by itself can never
-approve or publish a video.
+A review arrives as two messages: the video, which carries the buttons, and a
+reply to it holding the full post details. Tap **Add feedback** under the video,
+or reply to the details message. Describe the problems in normal language, then
+tap **Reject**. The bot confirms the fixed quality categories it recognized and
+sends a completion update to the same chat. Nothing enforces that a rejection
+carries feedback — **Reject** works on its own, it just teaches the pipeline
+nothing. Feedback text by itself can never approve or publish a video.
 
 Sanitized feedback is kept in a private local SQLite database. Later runs use only
 fixed categories, plus a small capped signal from approved source accounts, to
@@ -404,9 +408,17 @@ Run the isolated queue canary and inspect the local operations projection:
 ```
 
 Set `OPERATIONS_DASHBOARD_ENABLED=true` to let the continuous macOS supervisor
-manage the dashboard at `http://127.0.0.1:8787`. The HTTP surface is read-only,
-rejects non-loopback binding and untrusted Host headers, and exposes only
-allowlisted counters and fixed health labels.
+manage the dashboard at `http://127.0.0.1:8787`. The HTTP surface takes no input
+that changes pipeline state: it rejects non-loopback binding and untrusted Host
+headers, exposes only allowlisted counters and fixed health labels, and no
+request creates, updates, or deletes a pipeline record.
+
+It is not a read-only database client, though. It opens the same private ledgers
+the workers write, over ordinary read-write connections. Most of those ledgers
+now carry a schema-version marker, so the migration DDL a request used to
+re-issue every time is skipped once the marker is current; a request that finds a
+stale marker still performs that one-time migration. Treat the dashboard as safe
+to poll, not as an isolated reader.
 
 The installer runs route preflight first, writes no credentials to the plist,
 starts the supervisor at login, restarts it after crashes, and keeps launch and

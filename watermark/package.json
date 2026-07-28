@@ -29,7 +29,7 @@
     "build": "remotion bundle",
     "upgrade": "remotion upgrade",
     "render:edit": "node scripts/renderEdit.mjs",
-    "lint": "eslint src && tsc"
+    "lint": "eslint src scripts && tsc"
   },
   "sideEffects": [
     "*.css"

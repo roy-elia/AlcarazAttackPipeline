@@ -11,6 +11,15 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Action pinning: every `uses:` below is pinned by mutable tag. A tag can be
+# repointed by whoever owns the action, so a compromised upstream would run in
+# this workflow with the checkout and the pip cache. Each `uses:` must be
+# replaced with the full 40-character commit SHA of the tag it currently
+# resolves to, keeping the tag as a trailing comment, for example:
+#   uses: actions/checkout@<40-hex-sha>  # v4.2.2
+# Resolving a SHA needs network access, so it is deliberately not done here.
+# `.github/dependabot.yml` keeps the pinned SHAs current once they are set.
+
 jobs:
   python:
     name: Python 3.11
@@ -28,6 +37,9 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: Install FFmpeg
         run: |
@@ -35,10 +47,23 @@ jobs:
           sudo apt-get install --yes ffmpeg
 
       - name: Install dependencies
-        run: python -m pip install --requirement requirements.txt
+        run: >-
+          python -m pip install
+          --requirement requirements.txt
+          --requirement requirements-dev.txt
+
+      - name: Install Ruff
+        # Not pinned yet: the linter belongs in requirements-dev.txt alongside
+        # pytest, which this change does not own. Pin it there and drop this step.
+        run: python -m pip install ruff
 
       - name: Compile Python
         run: python -m compileall -q .
+
+      - name: Lint
+        # Rule selection and per-rule suppressions live in ruff.toml so a local
+        # `ruff check .` reports exactly what CI reports.
+        run: ruff check .
 
       - name: Run tests
         run: python -m pytest -q

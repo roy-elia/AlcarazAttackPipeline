@@ -458,12 +458,21 @@ if [ -n "$APP_DIR" ]; then
     [ -n "$ckpt" ] && { finding INFO "Checkpoint/DB file(s) readable by others:"; printf '%s\n' "$ckpt" | sed 's/^/         /'; }
 
     # Dependency vulnerability audit hints (run the real audit on the server).
-    if [ -f "$APP_DIR/requirements.txt" ]; then
+    # Test tooling lives in requirements-dev.txt; a runtime host installs only
+    # requirements.txt, but wherever the dev file is present it is installed
+    # code too and must be audited alongside the runtime pins.
+    reqargs=""
+    for reqfile in requirements.txt requirements-dev.txt; do
+      [ -f "$APP_DIR/$reqfile" ] && reqargs="$reqargs -r $reqfile"
+    done
+    if [ -n "$reqargs" ]; then
       if have pip-audit; then
-        finding INFO "Running pip-audit on requirements.txt (may take a moment)..."
-        (cd "$APP_DIR" && pip-audit -r requirements.txt 2>/dev/null | sed 's/^/         /' | head -30)
+        finding INFO "Running pip-audit on$reqargs (may take a moment)..."
+        # Unquoted on purpose: $reqargs is a built-up argument list.
+        # shellcheck disable=SC2086
+        (cd "$APP_DIR" && pip-audit $reqargs 2>/dev/null | sed 's/^/         /' | head -30)
       else
-        finding INFO "Python deps present — audit them: pip install pip-audit && pip-audit -r requirements.txt"
+        finding INFO "Python deps present — audit them: pip install pip-audit && pip-audit$reqargs"
       fi
     fi
     [ -f "$APP_DIR/package.json" ] && finding INFO "Node project present — audit deps: npm audit (in $APP_DIR)"

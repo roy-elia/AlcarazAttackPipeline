@@ -11,15 +11,60 @@ The repository excludes runtime state and credentials from Git. Use
 The archive uses AES-256-GCM. Any modification or incorrect key causes
 verification to fail.
 
+## Keep the key and the archives apart
+
+Both defaults live inside the project directory:
+
+- key: `runs/.secrets/private-backup.key`
+- archives: `runs/backups/`
+
+That is convenient, and it is the one thing that can quietly undo the encryption.
+Anything that copies the project tree wholesale — a Time Machine run, an rsync to
+an external disk, a "copy the whole folder before I upgrade" — carries the
+ciphertext and the key that opens it in the same copy. At that point the archives
+are obfuscated, not encrypted, and their security is the security of whatever disk
+or cloud account received the copy.
+
+`backup_private_state.py create` detects this and prints
+`{"warning": "backup_key_stored_with_archives", ...}` to stderr whenever the key
+and the output directory share the project root. That warning is not noise.
+
+Keep them apart — put the key on a different volume from the archives:
+
+```bash
+.venv/bin/python backup_private_state.py init-key \
+  --key-file /Volumes/keyvault/alcaraz/private-backup.key
+
+.venv/bin/python backup_private_state.py create \
+  --key-file /Volumes/keyvault/alcaraz/private-backup.key \
+  --output-dir runs/backups
+```
+
+`verify` and `extract` take the same `--key-file`. Store a second copy of the key
+in a password manager: if the only copy lives on the machine being backed up, the
+backups are worthless in exactly the scenario they exist for.
+
+### macOS: exclude `runs/.secrets` from Time Machine
+
+Time Machine backs up the project directory by default, which is precisely what
+puts the key next to the ciphertext inside one restorable snapshot. Exclude the
+secrets directory:
+
+```bash
+sudo tmutil addexclusion ~/AlcarazAttackPipeline/runs/.secrets
+tmutil isexcluded ~/AlcarazAttackPipeline/runs/.secrets
+```
+
+The second command should report `[Excluded]`. Do this **after** a password
+manager holds a copy of the key — once excluded, Time Machine will not restore it.
+
 ## Create the key once
 
 ```bash
 .venv/bin/python backup_private_state.py init-key
 ```
 
-The default key is `runs/.secrets/private-backup.key`, with mode `0600`. Store a
-second copy of this key in a password manager or another secure location. Do not
-store the key beside an off-device backup.
+The default key is `runs/.secrets/private-backup.key`, with mode `0600`.
 
 ## Create and verify a backup
 
@@ -28,8 +73,25 @@ store the key beside an off-device backup.
 .venv/bin/python backup_private_state.py verify runs/backups/<archive>.aapbackup
 ```
 
-Backups default to `runs/backups/` and are excluded from Git. Copy the encrypted
-`.aapbackup` file to a separate trusted storage location after creation.
+Backups default to `runs/backups/` and are excluded from Git. Copy only the
+encrypted `.aapbackup` file to a separate trusted storage location after
+creation — not the surrounding `runs/` directory.
+
+## What consistency the archive gives you
+
+The manifest records `"consistency": "per_file"`, and that is the honest limit.
+
+Each SQLite database is snapshotted through SQLite's own backup API and must pass
+`PRAGMA quick_check`, so no individual database is captured torn or mid-write.
+But the files are captured one after another, not under a single global lock. A
+backup taken while the pipeline is running can hold a publish ledger from one
+instant and a candidate queue from a slightly later one: each file internally
+valid, the set not a single point in time.
+
+That matters when restoring state that cross-references other state — a candidate
+can appear queued in one ledger and already published in another. For a snapshot
+you can reason about across files, stop the supervisor first and back up while no
+run is in flight.
 
 ## Inspect a recovery safely
 

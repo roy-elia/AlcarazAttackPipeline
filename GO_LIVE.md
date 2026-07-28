@@ -145,10 +145,11 @@ TELEGRAM_CHAT_ID=...
 TELEGRAM_ALLOWED_USER_IDS=...
 ```
 
-The worker sends the actual rendered bytes plus a separate message containing the
-full title, caption, hashtags, destination settings, and controls. The resume is
-bound to SHA-256 fingerprints of both the video and those exact post details.
-Files too large for an in-chat review fail closed.
+The worker sends the actual rendered bytes, carrying the Approve / Reject / Add
+feedback keyboard, plus a reply to that message containing the full title,
+caption, hashtags, and destination settings. The resume is bound to SHA-256
+fingerprints of both the video and those exact post details. Files too large for
+an in-chat review fail closed.
 
 For quality feedback, reply to the exact details message or tap **Add feedback**,
 write what is wrong, and then tap **Reject**. The bot records the feedback and
@@ -332,7 +333,8 @@ After the host key is pinned in `~/.ssh/known_hosts`, deploy the private bundle:
 .venv/bin/python deploy_gpu_worker.py \
   --host <pod-public-ip> \
   --port <pod-external-ssh-port> \
-  --identity ~/.ssh/id_ed25519
+  --identity ~/.ssh/id_ed25519 \
+  --idle-exit-seconds 900
 ```
 
 The deployer generates the HMAC secret, uploads only the worker modules, pins the
@@ -367,11 +369,53 @@ PROPAINTER_PYTHON_BIN=/opt/propainter/bin/python
 PROPAINTER_NONCOMMERCIAL_USE_CONFIRMED=true
 ```
 
+`deploy_gpu_worker.py` also writes `GPU_WORKER_IDLE_EXIT_SECONDS` into the remote
+`.env` from `--idle-exit-seconds` (default `900`).
+
 The worker refuses non-loopback binding, unsigned/stale/replayed jobs, unsafe ZIP
-entries, oversized archives, and missing rights-grant references. The Mac sends
-only bounded crop PNGs and masks through SSH; source audio, full videos, platform
-tokens, Telegram credentials, and publishing credentials remain local. Identical
-retries reuse a short-lived signed result instead of repeating GPU inference.
+entries, and oversized archives. It also refuses to start without a ProPainter
+licence acknowledgement or a commercial-licence reference — but that check is
+syntactic. `PROPAINTER_COMMERCIAL_LICENSE_REFERENCE` is a free-text string; the
+worker confirms only that it is non-empty. It cannot tell a real grant from a
+revoked, expired, or invented one, and it never consults the rights ledger. Rights
+are enforced on the Mac, before anything reaches the GPU.
+
+The Mac sends only bounded crop PNGs and masks through SSH; source audio, full
+videos, platform tokens, Telegram credentials, and publishing credentials remain
+local. Identical retries reuse a short-lived signed result instead of repeating
+GPU inference.
+
+### Stop paying for the pod
+
+This is the largest recurring cost in the system and the easiest to leak. A pod
+bills by wall-clock hour; the actual inpainting takes minutes. A pod rented for a
+single render and left running costs more than every other component combined.
+
+Two separate things have to stop, and only the first is automatic:
+
+1. **The worker process.** With `GPU_WORKER_IDLE_EXIT_SECONDS` above zero the
+   worker exits once no job has been *accepted* for that many seconds. Health
+   probes do not count, so `/healthz` polling cannot keep a rented pod alive.
+   Setting it to `0` makes the worker resident forever — only do that on hardware
+   you own.
+2. **The pod itself.** Nothing in this repository stops, terminates, or
+   deprovisions the pod. The worker exiting frees the GPU, not the invoice. Stop
+   or terminate the pod in your provider's console or CLI after the run, and
+   confirm it in the billing view rather than assuming the idle exit handled it.
+
+After a render session:
+
+```bash
+# 1. Confirm the worker retired itself (expect no listener).
+ssh -p <pod-external-ssh-port> -i ~/.ssh/id_ed25519 root@<pod-public-ip> \
+  'ss -ltn "sport = :8765" || true'
+
+# 2. Stop or terminate the pod with the provider's own tooling, then verify
+#    in the billing console that it is no longer running.
+```
+
+Re-deploying is cheap: `deploy_gpu_worker.py` re-uploads the bundle and mints a
+fresh HMAC secret, so a stopped pod costs nothing to leave stopped between runs.
 
 ## Rung 4: One authorized live destination
 

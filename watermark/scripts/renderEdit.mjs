@@ -18,6 +18,46 @@ import { enableTailwind } from "@remotion/tailwind-v4";
 
 const emit = (payload) => process.stdout.write(JSON.stringify(payload) + "\n");
 
+// Remotion merges inputProps over the composition defaults key by key, so a
+// misspelled or renamed key is silently dropped and the default is rendered
+// instead. That would hand the reviewer a plausible-looking but wrong video, so
+// every received key has to exist in the composition's own defaultProps.
+const assertKnownKeys = (received, defaults, label) => {
+  if (received === null || typeof received !== "object") {
+    throw new Error(`${label} must be an object`);
+  }
+  if (defaults === null || typeof defaults !== "object") {
+    throw new Error(`composition defaults for ${label} are unavailable`);
+  }
+  const unknown = Object.keys(received).filter(
+    (key) => !Object.prototype.hasOwnProperty.call(defaults, key),
+  );
+  if (unknown.length > 0) {
+    throw new Error(
+      `${label} contains unknown key(s) [${unknown.join(", ")}]; ` +
+        "Remotion would have rendered the composition defaults instead",
+    );
+  }
+};
+
+const assertInputPropsMatchDefaults = (inputProps, defaultProps) => {
+  assertKnownKeys(inputProps, defaultProps, "inputProps");
+  if (!("clips" in inputProps)) {
+    return;
+  }
+  const clips = inputProps.clips;
+  if (!Array.isArray(clips)) {
+    throw new Error("inputProps.clips must be an array");
+  }
+  const defaultClips = defaultProps.clips;
+  if (!Array.isArray(defaultClips) || defaultClips.length === 0) {
+    throw new Error("composition defaults expose no clip shape to validate");
+  }
+  clips.forEach((clip, index) => {
+    assertKnownKeys(clip, defaultClips[0], `inputProps.clips[${index}]`);
+  });
+};
+
 const main = async () => {
   const jobPath = process.argv[2];
   if (!jobPath) {
@@ -66,6 +106,8 @@ const main = async () => {
     id: compositionId,
     inputProps,
   });
+
+  assertInputPropsMatchDefaults(inputProps, composition.defaultProps);
 
   await renderMedia({
     composition,

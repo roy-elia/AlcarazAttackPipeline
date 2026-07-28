@@ -1,4 +1,5 @@
 # Python 3.11+
+# Runtime dependencies only; test tooling lives in requirements-dev.txt.
 setuptools==83.0.0
 langgraph==1.2.8
 langgraph-checkpoint-sqlite==3.1.0
@@ -15,7 +16,5 @@ python-dotenv==1.2.2
 cryptography==49.0.0
 ffmpeg-python==0.2.0
 future==1.0.0
-pytest==9.1.1
-pytest-asyncio==1.4.0
 yt-dlp==2026.07.04
 yt-dlp-ejs==0.8.0

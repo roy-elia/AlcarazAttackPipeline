@@ -9,7 +9,10 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
-    "noUnusedLocals": true
+    "noUnusedLocals": true,
+    "allowJs": true,
+    "checkJs": true
   },
-  "exclude": ["remotion.config.ts"]
+  "include": ["src", "scripts"],
+  "exclude": ["node_modules", "remotion.config.ts"]
 }
