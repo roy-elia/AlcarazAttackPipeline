@@ -6,6 +6,7 @@ not contain API clients, orchestration nodes, or business workflow execution.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import Enum
 from typing import Literal
@@ -37,6 +38,17 @@ MAX_PACING_SECONDS = 2.0
 VERTICAL_ASPECT_RATIO = "9:16"
 VERTICAL_WIDTH = 1080
 VERTICAL_HEIGHT = 1920
+# Untrusted source titles and descriptions reach the optimizer prompt, so a
+# link, bare domain, @handle, or address planted there could otherwise be
+# republished verbatim in the operator's own title or caption.
+PROMOTIONAL_CONTACT_PATTERN = re.compile(
+    r"https?://\S+"
+    r"|www\.\S+"
+    r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}"
+    r"|@[A-Za-z0-9._]{2,}"
+    r"|\b[A-Za-z0-9-]+\.(?:com|net|org|io|ly|gg|tv|co)\b(?:/\S*)?",
+    re.IGNORECASE,
+)
 
 
 class StrictSchema(BaseModel):
@@ -83,13 +95,6 @@ class DiscoveryMode(str, Enum):
 
     PROFILES = "profiles"
     SEARCH = "search"
-
-
-class ScrapingProvider(str, Enum):
-    """Supported cloud scraping providers."""
-
-    SOCIAVAULT = "sociavault"
-    SCRAPEBADGER = "scrapebadger"
 
 
 class RenderProvider(str, Enum):
@@ -759,6 +764,41 @@ class OptimizedMetadata(StrictSchema):
         max_length=8,
         description="Platform-specific hashtag payload.",
     )
+    attribution: str | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "Source credit copied verbatim from the operator's rights grant when "
+            "the permission requires attribution."
+        ),
+    )
+
+    @field_validator("title", "caption")
+    @classmethod
+    def text_must_not_carry_contacts(cls, value: str) -> str:
+        """Reject links, handles, and addresses copied from untrusted source text."""
+
+        if PROMOTIONAL_CONTACT_PATTERN.search(value):
+            raise ValueError(
+                "title and caption cannot contain links, handles, or addresses"
+            )
+        return value
+
+    @field_validator("attribution")
+    @classmethod
+    def attribution_must_be_one_credit_line(cls, value: str | None) -> str | None:
+        """Bound the credit line without applying the contact check to it.
+
+        Attribution is authored by the operator in the rights ledger, not by the
+        model and not copied from scraped source text, so a handle such as
+        "via @account" is legitimate here and nowhere else in this schema.
+        """
+
+        if value is None:
+            return None
+        if not value.strip() or any(ord(character) < 32 for character in value):
+            raise ValueError("attribution must be a nonblank single-line credit")
+        return value
 
     @field_validator("tags")
     @classmethod
@@ -989,6 +1029,13 @@ class PipelineState(StrictSchema):
         default_factory=list,
         max_length=50,
         description="Source assets selected by the Scout agent.",
+    )
+    paid_scrape_started: bool | None = Field(
+        default=None,
+        description=(
+            "Whether discovery could issue a credentialed provider request; only "
+            "an explicit False settles the reserved scraper budget to zero."
+        ),
     )
     active_brief: CreativeBrief | None = Field(
         default=None,

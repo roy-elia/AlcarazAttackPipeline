@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +19,9 @@ from services.run_budget import (
     DailyCeilings,
     RunBudget,
 )
+
+
+OLD_DAY = datetime(2026, 7, 12, 12, 0, tzinfo=timezone.utc)
 
 
 def _ceilings(**overrides: object) -> DailyCeilings:
@@ -81,6 +85,80 @@ def test_committed_overreservation_correction_can_only_decrease(tmp_path) -> Non
             reservation.reservation_id,
             BudgetAmounts(scraper_runs=1, renders=1),
         )
+
+
+def test_gpu_seconds_and_youtube_quota_units_are_metered(tmp_path) -> None:
+    budget = RunBudget(tmp_path / "budget.sqlite", _ceilings())
+    reservation = budget.reserve(gpu_seconds=420, youtube_quota_units=1_608)
+
+    reserved = budget.usage().reserved
+    budget.commit(reservation.reservation_id)
+    committed = budget.usage().committed
+
+    assert reserved.gpu_seconds == 420
+    assert reserved.youtube_quota_units == 1_608
+    assert committed.as_dict()["gpu_seconds"] == 420
+    assert committed.as_dict()["youtube_quota_units"] == 1_608
+
+
+def test_zero_gpu_ceiling_meters_without_capping_but_a_positive_one_gates(
+    tmp_path,
+) -> None:
+    unmetered = RunBudget(tmp_path / "open.sqlite", _ceilings())
+    unmetered.reserve(gpu_seconds=10_000)
+
+    capped = RunBudget(tmp_path / "capped.sqlite", _ceilings(gpu_seconds=600))
+    capped.reserve(gpu_seconds=600)
+
+    assert unmetered.usage().reserved.gpu_seconds == 10_000
+    with pytest.raises(BudgetExceeded, match="GPU seconds"):
+        capped.reserve(gpu_seconds=1)
+
+
+def test_ledger_written_before_gpu_metering_is_widened_in_place(tmp_path) -> None:
+    path = tmp_path / "legacy.sqlite"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE reservations (
+            reservation_id TEXT PRIMARY KEY,
+            utc_day TEXT NOT NULL,
+            scraper_usd_micros INTEGER NOT NULL,
+            scraper_runs INTEGER NOT NULL,
+            renders INTEGER NOT NULL,
+            publish_attempts INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('reserved', 'committed', 'released')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE reservation_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reservation_id TEXT NOT NULL,
+            utc_day TEXT NOT NULL,
+            action TEXT NOT NULL CHECK (action IN ('reserve', 'commit', 'release')),
+            scraper_usd_micros INTEGER NOT NULL,
+            scraper_runs INTEGER NOT NULL,
+            renders INTEGER NOT NULL,
+            publish_attempts INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO reservations VALUES
+        ('legacy', '2026-07-12', 250000, 1, 1, 0, 'committed', 'then', 'then')
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    budget = RunBudget(path, _ceilings(), clock=lambda: OLD_DAY)
+
+    committed = budget.usage().committed
+    assert committed.renders == 1
+    assert committed.gpu_seconds == 0
+    assert budget.reserve(gpu_seconds=30).amounts.gpu_seconds == 30
 
 
 def test_lowered_ceiling_fails_closed_for_existing_usage(tmp_path) -> None:

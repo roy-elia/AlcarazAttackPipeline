@@ -16,7 +16,7 @@ from uuid import uuid4
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from config import Settings, get_settings
+from config import Settings, get_settings, secret_value
 from models import (
     OptimizedMetadata,
     Platform,
@@ -37,6 +37,8 @@ TIKTOK_CAPTION_LIMIT = 2200
 TIKTOK_MAX_SINGLE_CHUNK_BYTES = 64 * 1024 * 1024
 
 YOUTUBE_SAFE_PRIVACY_STATUSES = frozenset({"private", "unlisted"})
+YOUTUBE_MAX_STALLED_CHUNK_ATTEMPTS = 3
+YOUTUBE_PROCESSING_POLL_CEILING_SECONDS = 30.0
 YOUTUBE_API_HOST = "www.googleapis.com"
 YOUTUBE_UPLOAD_HOST_SUFFIXES = frozenset({"googleapis.com"})
 TIKTOK_API_HOST = "open.tiktokapis.com"
@@ -289,10 +291,14 @@ class YouTubeShortsPublisher:
             )
 
     def _ensure_shorts_marker(self, metadata: OptimizedMetadata) -> tuple[str, str]:
-        """Ensure #Shorts appears in either title or description."""
+        """Ensure #Shorts appears in either title or description.
+
+        The description is uncapped here, so any grant-required attribution can
+        simply be carried as its own line.
+        """
 
         title = metadata.title
-        description_parts = [metadata.caption, *metadata.hashtags]
+        description_parts = [metadata.caption, *metadata.hashtags, metadata.attribution]
         description = "\n".join(part for part in description_parts if part)
 
         if "#shorts" not in title.lower() and "#shorts" not in description.lower():
@@ -366,6 +372,7 @@ class YouTubeShortsPublisher:
 
         with source_path.open("rb") as handle:
             start = 0
+            stalled_attempts = 0
             while start < total_size:
                 await asyncio.to_thread(handle.seek, start)
                 chunk = await asyncio.to_thread(handle.read, chunk_size)
@@ -379,8 +386,17 @@ class YouTubeShortsPublisher:
                     end=end,
                     total_size=total_size,
                 )
-                if next_offset <= start or next_offset > total_size:
+                if next_offset < start or next_offset > total_size:
                     raise RuntimeError("YouTube resumable session returned an invalid offset")
+                if next_offset == start:
+                    # A transport blip can leave the session with nothing new persisted.
+                    # Replaying the identical byte range is safe, so retry a bounded number
+                    # of times rather than forcing the operator to reconcile a blip.
+                    stalled_attempts += 1
+                    if stalled_attempts >= YOUTUBE_MAX_STALLED_CHUNK_ATTEMPTS:
+                        raise RuntimeError("YouTube resumable session stopped accepting bytes")
+                    continue
+                stalled_attempts = 0
                 start = next_offset
 
         video_id = (response_payload or {}).get("id")
@@ -460,6 +476,9 @@ class YouTubeShortsPublisher:
         """Wait until YouTube reports processing success or a terminal failure."""
 
         deadline = time.monotonic() + self.settings.youtube_processing_timeout_seconds
+        # Processing usually takes minutes, so back off instead of spending a quota
+        # unit every configured interval for the whole wait.
+        delay = self.settings.youtube_processing_poll_interval_seconds
         while time.monotonic() < deadline:
             token = await self._access_token()
             response = await self._client.get(
@@ -483,7 +502,8 @@ class YouTubeShortsPublisher:
                 return
             if status in {"failed", "terminated"}:
                 raise RuntimeError(f"YouTube processing ended with status {status}")
-            await asyncio.sleep(self.settings.youtube_processing_poll_interval_seconds)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, YOUTUBE_PROCESSING_POLL_CEILING_SECONDS)
         raise TimeoutError("YouTube video processing did not complete in time")
 
     @staticmethod
@@ -515,9 +535,10 @@ class YouTubeShortsPublisher:
     async def _access_token(self) -> str:
         if self._token_source is not None:
             return await self._token_source.access_token()
-        if not self.settings.youtube_access_token:
+        token = secret_value(self.settings.youtube_access_token)
+        if token is None:
             raise ValueError("YOUTUBE_ACCESS_TOKEN is required for YouTube publishing")
-        return self.settings.youtube_access_token
+        return token
 
 
 class TikTokPublisher:
@@ -690,7 +711,17 @@ class TikTokPublisher:
 
     def _build_caption(self, metadata: OptimizedMetadata) -> str:
         caption_parts = [metadata.caption, *metadata.hashtags]
-        return " ".join(part for part in caption_parts if part).strip()
+        caption = " ".join(part for part in caption_parts if part).strip()
+        if not metadata.attribution:
+            return caption
+        caption = f"{caption} {metadata.attribution}".strip()
+        if _utf16_code_unit_length(caption) > TIKTOK_CAPTION_LIMIT:
+            # The credit is a licence condition, so refuse the post rather than
+            # trimming the attribution away to fit TikTok's caption limit.
+            raise ValueError(
+                "TikTok caption cannot fit the required source attribution"
+            )
+        return caption
 
     async def _initialize_tiktok_upload(
         self,
@@ -938,9 +969,10 @@ class TikTokPublisher:
     async def _access_token(self) -> str:
         if self._token_source is not None:
             return await self._token_source.access_token()
-        if not self.settings.tiktok_access_token:
+        token = secret_value(self.settings.tiktok_access_token)
+        if token is None:
             raise ValueError("TIKTOK_ACCESS_TOKEN is required for TikTok publishing")
-        return self.settings.tiktok_access_token
+        return token
 
 
 class PublishingService:

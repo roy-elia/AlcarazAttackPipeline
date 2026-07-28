@@ -6,9 +6,17 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from config import Settings
-from models import DiscoveryMode, PipelineState, Platform
+from models import (
+    DiscoveryMode,
+    PipelineState,
+    Platform,
+    TikTokCreatorOptions,
+    TikTokPrivacyLevel,
+)
+import services.preflight as preflight_module
 from services.preflight import PreflightService
 from services.oauth_tokens import (
     OAuthTokenStore,
@@ -42,6 +50,38 @@ def _live_profile_settings(tmp_path, *, accounts: set[str]) -> Settings:
         rights_ledger_path=tmp_path / "rights.sqlite",
         _env_file=None,
     )
+
+
+def _live_scraper_settings(tmp_path, *, account: str, **overrides: object) -> Settings:
+    """Live-scraper settings whose named profile already holds route rights.
+
+    A live scrape downloads real third-party media whatever the publisher route
+    is, so preflight now clears named-profile rights before any discovery call.
+    """
+
+    settings = Settings(
+        mock_mode=True,
+        mock_scraper=False,
+        approved_source_accounts={account},
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        _env_file=None,
+        **overrides,
+    )
+    RightsLedger(settings.rights_ledger_path).add(
+        _grant(
+            account=account,
+            source=Platform.YOUTUBE_SHORTS,
+            destination=Platform.TIKTOK,
+        )
+    )
+    RightsLedger(settings.rights_ledger_path).add(
+        _grant(
+            account=account,
+            source=Platform.TIKTOK,
+            destination=Platform.YOUTUBE_SHORTS,
+        )
+    )
+    return settings
 
 
 def _grant(*, account: str, source: Platform, destination: Platform) -> RightsGrant:
@@ -244,8 +284,8 @@ async def test_youtube_destination_identity_mismatch_fails_before_work(
 
 
 @pytest.mark.asyncio
-async def test_missing_live_scraper_key_fails_before_discovery() -> None:
-    settings = Settings(mock_mode=True, mock_scraper=False, _env_file=None)
+async def test_missing_live_scraper_key_fails_before_discovery(tmp_path) -> None:
+    settings = _live_scraper_settings(tmp_path, account="licensed_tennis")
     state = PipelineState(
         source_platform=Platform.TIKTOK,
         destination_platform=Platform.YOUTUBE_SHORTS,
@@ -257,23 +297,38 @@ async def test_missing_live_scraper_key_fails_before_discovery() -> None:
 
 
 @pytest.mark.asyncio
-async def test_local_youtube_discovery_needs_no_scraper_key() -> None:
-    settings = Settings(mock_mode=True, mock_scraper=False, _env_file=None)
+async def test_local_youtube_discovery_needs_no_scraper_key(tmp_path) -> None:
+    settings = _live_scraper_settings(tmp_path, account="example_creator_e")
 
     async with PreflightService(settings=settings) as preflight:
         checks = await preflight.validate(_state())
 
-    assert checks == ["local YouTube discovery available"]
+    assert "local YouTube discovery available" in checks
+    assert not any("SCRAPER_API_KEY" in check for check in checks)
 
 
 @pytest.mark.asyncio
-async def test_explicit_youtube_apify_fallback_requires_key() -> None:
-    settings = Settings(
-        mock_mode=True,
-        mock_scraper=False,
+async def test_live_scraper_rejects_named_profile_without_route_rights(
+    tmp_path,
+) -> None:
+    """A mock publisher is still a real download, so rights gate the scrape."""
+
+    settings = _live_scraper_settings(tmp_path, account="example_creator_e").model_copy(
+        update={"approved_source_accounts": frozenset()}
+    )
+
+    async with PreflightService(settings=settings) as preflight:
+        with pytest.raises(ValueError, match="APPROVED_SOURCE_ACCOUNTS"):
+            await preflight.validate(_state())
+
+
+@pytest.mark.asyncio
+async def test_explicit_youtube_apify_fallback_requires_key(tmp_path) -> None:
+    settings = _live_scraper_settings(
+        tmp_path,
+        account="example_creator_e",
         scraper_provider="apify",
         youtube_apify_fallback_enabled=True,
-        _env_file=None,
     )
 
     async with PreflightService(settings=settings) as preflight:
@@ -405,3 +460,181 @@ async def test_public_tiktok_refresh_record_requires_video_list_scope(tmp_path) 
     async with PreflightService(settings=settings) as preflight:
         with pytest.raises(ValueError, match="video.list"):
             preflight._provider_token_ready("tiktok")
+
+
+def _live_tiktok_publisher_settings(tmp_path, *, token_path) -> Settings:
+    """Build live TikTok publishing settings backed by a refresh-token store."""
+
+    return Settings(
+        mock_mode=True,
+        mock_renderer=False,
+        mock_publisher=False,
+        mock_telegram=False,
+        telegram_bot_token="test-token",
+        telegram_chat_id="1",
+        telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts={"licensed_source"},
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_client_key="client-key",
+        tiktok_client_secret="client-secret",
+        oauth_refresh_enabled=True,
+        oauth_token_store_path=token_path,
+        _env_file=None,
+    )
+
+
+def _bootstrap_tiktok_destination(tmp_path, *, refresh_expires_at) -> Settings:
+    token_path = tmp_path / "oauth" / "tokens.json"
+    OAuthTokenStore(token_path).save(
+        TikTokTokenRecord(
+            access_token="access",
+            refresh_token="refresh",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            refresh_expires_at=refresh_expires_at,
+            scopes=("video.publish",),
+        )
+    )
+    settings = _live_tiktok_publisher_settings(tmp_path, token_path=token_path)
+    RightsLedger(settings.rights_ledger_path).add(
+        _grant(
+            account="licensed_source",
+            source=Platform.YOUTUBE_SHORTS,
+            destination=Platform.TIKTOK,
+        )
+    )
+    return settings
+
+
+def test_expired_tiktok_refresh_token_fails_before_any_paid_work(tmp_path) -> None:
+    settings = _bootstrap_tiktok_destination(
+        tmp_path,
+        refresh_expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+    )
+
+    with pytest.raises(ValueError, match="authorize_tiktok.py"):
+        PreflightService(settings=settings)._validate_publisher(_state())
+
+
+def test_short_tiktok_refresh_window_warns_without_blocking(tmp_path) -> None:
+    settings = _bootstrap_tiktok_destination(
+        tmp_path,
+        refresh_expires_at=datetime.now(timezone.utc) + timedelta(days=3, hours=1),
+    )
+
+    warning = PreflightService(settings=settings)._validate_publisher(_state())
+
+    assert warning is not None
+    assert "expires in 3 day(s)" in warning
+    assert "authorize_tiktok.py" in warning
+
+
+def test_healthy_tiktok_refresh_window_reports_no_warning(tmp_path) -> None:
+    settings = _bootstrap_tiktok_destination(
+        tmp_path,
+        refresh_expires_at=datetime.now(timezone.utc) + timedelta(days=200),
+    )
+
+    assert PreflightService(settings=settings)._validate_publisher(_state()) is None
+
+
+@pytest.mark.asyncio
+async def test_unavailable_tiktok_privacy_level_fails_before_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """The privacy level is pure config, so it must fail before any spend."""
+
+    class PublicOnlyTikTokPublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "PublicOnlyTikTokPublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_creator_options(self):
+            return TikTokCreatorOptions(
+                creator_username="mock",
+                creator_nickname="Mock TikTok Account",
+                privacy_level_options=[TikTokPrivacyLevel.PUBLIC_TO_EVERYONE],
+                comment_disabled=False,
+                duet_disabled=False,
+                stitch_disabled=False,
+                max_video_post_duration_sec=600,
+            )
+
+    settings = _bootstrap_tiktok_destination(
+        tmp_path,
+        refresh_expires_at=datetime.now(timezone.utc) + timedelta(days=200),
+    )
+    monkeypatch.setattr(preflight_module, "TikTokPublisher", PublicOnlyTikTokPublisher)
+
+    async with PreflightService(settings=settings) as preflight:
+        with pytest.raises(ValueError, match="privacy level is unavailable"):
+            await preflight._validate_tiktok_privacy_level()
+
+
+def test_blank_static_access_token_does_not_read_as_configured(tmp_path) -> None:
+    """A blank access token must not satisfy the publisher gate.
+
+    ``_provider_token_ready`` used to answer ``bool(static)``. A SecretStr that
+    wraps whitespace is truthy, so a truthiness test would report a credential
+    that cannot authenticate anything as present. Settings drops blanks at the
+    boundary, so ``model_copy`` is what installs the value the gate must reject.
+    """
+
+    settings = Settings(
+        mock_mode=False,
+        mock_telegram=False,
+        telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts={"example_creator_e"},
+        youtube_access_token="tok",
+        tiktok_access_token="tok",
+        youtube_expected_channel_id="UC0000000000000000000000",
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        _env_file=None,
+    )
+    blank = settings.model_copy(
+        update={
+            "youtube_access_token": SecretStr("   "),
+            "tiktok_access_token": SecretStr(""),
+        }
+    )
+
+    # The trap: the blank token still passes a plain truthiness test.
+    assert bool(blank.youtube_access_token) is True
+
+    assert PreflightService(settings=settings)._provider_token_ready("youtube") is True
+    assert PreflightService(settings=settings)._provider_token_ready("tiktok") is True
+    assert PreflightService(settings=blank)._provider_token_ready("youtube") is False
+    assert PreflightService(settings=blank)._provider_token_ready("tiktok") is False
+
+
+@pytest.mark.asyncio
+async def test_blank_scraper_api_key_still_blocks_paid_discovery(tmp_path) -> None:
+    """The paid-discovery gate must reject a key that carries no credential."""
+
+    settings = _live_scraper_settings(
+        tmp_path,
+        account="example_creator_e",
+        scraper_provider="apify",
+        scraper_api_key="paid-key",
+    )
+    blank = settings.model_copy(update={"scraper_api_key": SecretStr("   ")})
+
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        discovery_mode=DiscoveryMode.PROFILES,
+    )
+
+    async with PreflightService(settings=blank) as preflight:
+        with pytest.raises(ValueError, match="paid discovery requires SCRAPER_API_KEY"):
+            await preflight.validate(state)

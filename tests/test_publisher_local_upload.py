@@ -9,6 +9,7 @@ and would publish publicly, so it can only be checked by the operator.
 from __future__ import annotations
 
 import json
+from typing import Callable
 
 import httpx
 import pytest
@@ -22,6 +23,8 @@ from models import (
     YouTubeChannelIdentity,
 )
 from services.publisher import (
+    YOUTUBE_MAX_STALLED_CHUNK_ATTEMPTS,
+    YOUTUBE_PROCESSING_POLL_CEILING_SECONDS,
     TikTokPublisher,
     YouTubeShortsPublisher,
     enforce_visibility_policy,
@@ -170,6 +173,162 @@ async def test_youtube_uploads_local_file_in_chunks(tmp_path) -> None:
     assert sum(size for _, size in puts) == 600_000
     assert puts[0][0] == "bytes 0-262143/600000"
     assert puts[-1][0].endswith("/600000")
+
+
+def _youtube_session_handler(
+    content_put: Callable[[httpx.Request, str], httpx.Response],
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Serve the identity/session/processing calls and delegate the content PUTs."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/channels"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "UC0000000000000000000000",
+                            "snippet": {
+                                "title": "Alcaraz Channel",
+                                "customUrl": "@alcaraz",
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and request.url.path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                headers={"Location": "https://upload.example/session"},
+                json={},
+            )
+        if request.method == "PUT":
+            content_range = request.headers["Content-Range"]
+            if content_range.startswith("bytes */"):
+                # Status query: 308 without a Range header means nothing persisted.
+                return httpx.Response(308)
+            return content_put(request, content_range)
+        if request.method == "GET" and request.url.path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                json={"items": [{"processingDetails": {"processingStatus": "succeeded"}}]},
+            )
+        return httpx.Response(404)
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_youtube_first_chunk_blip_replays_instead_of_reconciling(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 300_000)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_chunk_size_bytes=256 * 1024,
+    )
+
+    ranges: list[str] = []
+
+    def content_put(request: httpx.Request, content_range: str) -> httpx.Response:
+        ranges.append(content_range)
+        if len(ranges) == 1:
+            raise httpx.ConnectError("connection reset")
+        total = int(content_range.split("/")[1])
+        end = int(content_range.split(" ")[1].split("-")[1].split("/")[0])
+        if end + 1 >= total:
+            return httpx.Response(200, json={"id": "vid-blip"})
+        return httpx.Response(308)
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_youtube_session_handler(content_put))
+    )
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video),
+        metadata,
+        approved_channel_identity=_channel_identity(),
+    )
+    await publisher.aclose()
+
+    assert str(result.share_url) == "https://youtube.com/shorts/vid-blip"
+    assert ranges[0] == "bytes 0-262143/300000"
+    assert ranges[1] == "bytes 0-262143/300000"
+    assert ranges[-1] == "bytes 262144-299999/300000"
+
+
+@pytest.mark.asyncio
+async def test_youtube_processing_poll_backs_off_to_a_ceiling(tmp_path, monkeypatch) -> None:
+    settings = _live_settings(tmp_path, youtube_access_token="tok")
+    statuses = ["processing"] * 8 + ["succeeded"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"items": [{"processingDetails": {"processingStatus": statuses.pop(0)}}]},
+        )
+
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    monkeypatch.setattr("services.publisher.asyncio.sleep", fake_sleep)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    await publisher._wait_for_youtube_processing("vid-xyz")
+    await publisher.aclose()
+
+    assert delays[:4] == [5.0, 10.0, 20.0, 30.0]
+    assert max(delays) == YOUTUBE_PROCESSING_POLL_CEILING_SECONDS
+    assert len(delays) == 8
+    assert not statuses
+
+
+@pytest.mark.asyncio
+async def test_youtube_session_that_never_persists_bytes_fails_closed(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 300_000)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_chunk_size_bytes=256 * 1024,
+    )
+
+    ranges: list[str] = []
+
+    def content_put(request: httpx.Request, content_range: str) -> httpx.Response:
+        ranges.append(content_range)
+        raise httpx.ConnectError("connection reset")
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_youtube_session_handler(content_put))
+    )
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    with pytest.raises(RuntimeError, match="stopped accepting bytes"):
+        await publisher.publish_short(
+            str(video),
+            metadata,
+            approved_channel_identity=_channel_identity(),
+        )
+    await publisher.aclose()
+
+    assert len(ranges) == YOUTUBE_MAX_STALLED_CHUNK_ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -761,6 +920,142 @@ async def test_unaudited_tiktok_rejects_public_per_run_consent(tmp_path) -> None
             approved_creator_options=_creator_options(),
             approved_post_consent=_consent(privacy_level="PUBLIC_TO_EVERYONE"),
             is_first_post=False,
+        )
+    await publisher.aclose()
+
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_youtube_description_carries_the_grant_attribution(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 10_000)
+    settings = _live_settings(tmp_path, youtube_access_token="tok")
+    snippets: list[dict] = []
+
+    def content_put(request: httpx.Request, _content_range: str) -> httpx.Response:
+        return httpx.Response(200, json={"id": "vid-attribution"})
+
+    session_handler = _youtube_session_handler(content_put)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/videos"):
+            snippets.append(json.loads(request.content)["snippet"])
+        return session_handler(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis"],
+        attribution="Clip via @example_creator_a",
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video),
+        metadata,
+        approved_channel_identity=_channel_identity(),
+    )
+    await publisher.aclose()
+
+    assert str(result.share_url) == "https://youtube.com/shorts/vid-attribution"
+    assert "Clip via @example_creator_a" in snippets[0]["description"]
+
+
+@pytest.mark.asyncio
+async def test_tiktok_caption_carries_the_grant_attribution(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+    )
+
+    init_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "creator_info/query" in request.url.path:
+            return httpx.Response(200, json={"data": _creator_options().model_dump(mode="json")})
+        if request.method == "POST" and "publish/video/init" in request.url.path:
+            init_bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "publish_id": "pub-1",
+                        "upload_url": "https://tiktok-upload.example/put",
+                    }
+                },
+            )
+        if request.method == "PUT":
+            return httpx.Response(201)
+        if request.method == "POST" and "publish/status/fetch" in request.url.path:
+            return httpx.Response(200, json={"data": {"status": "PUBLISH_COMPLETE"}})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="Great point - timing or movement?",
+        hashtags=["#tennis"],
+        attribution="Clip via @example_creator_a",
+    )
+    publisher = TikTokPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_video(
+        str(video),
+        metadata,
+        approved_creator_options=_creator_options(),
+        approved_post_consent=_consent(),
+        is_first_post=True,
+    )
+    await publisher.aclose()
+
+    assert result.publication_id == "pub-1"
+    assert init_bodies[0]["post_info"]["title"] == (
+        "Great point - timing or movement? #tennis Clip via @example_creator_a"
+    )
+
+
+@pytest.mark.asyncio
+async def test_tiktok_refuses_to_drop_attribution_that_does_not_fit(tmp_path) -> None:
+    """The credit is a licence condition, so an over-length caption must fail."""
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="A" * 2_195,
+        attribution="Clip via @example_creator_a",
+    )
+    publisher = TikTokPublisher(settings=settings, client=client)
+
+    with pytest.raises(ValueError, match="required source attribution"):
+        await publisher.publish_video(
+            str(video),
+            metadata,
+            approved_creator_options=_creator_options(),
+            approved_post_consent=_consent(),
+            is_first_post=True,
         )
     await publisher.aclose()
 

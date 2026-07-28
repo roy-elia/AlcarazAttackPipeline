@@ -27,6 +27,7 @@ from models import (
     SourceVisualAssessment,
     TikTokCreatorOptions,
     TikTokPostConsent,
+    TikTokPrivacyLevel,
     VideoEditClip,
 )
 from services.publish_ledger import PublishLedger
@@ -36,6 +37,7 @@ from services.media_analysis import (
     CandidateAnalysisResult,
     SourceCandidateRejection,
 )
+from services.media_analysis_cache import SourceRejectionCache
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.tennis_calendar import TournamentContext
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
@@ -93,8 +95,45 @@ def _youtube_candidate(
     )
 
 
+_SCOUT_RIGHTS_ACCOUNTS = frozenset(
+    {"tennistv", "atptour", "example_creator_b", "wimbledon", "example_creator_c", "example_creator_e"}
+)
+
+
+def _clear_scout_rights(settings: Settings) -> None:
+    """Grant every fake scout account so these tests exercise selection, not rights.
+
+    A live scraper downloads real third-party media whatever the publisher route
+    is, so the scout rights filter now runs on mock-publisher dry runs too.
+    """
+
+    ledger = RightsLedger(settings.rights_ledger_path)
+    now = datetime.now(timezone.utc)
+    for account in sorted(_SCOUT_RIGHTS_ACCOUNTS):
+        for source_platform, destination_platform in (
+            (Platform.YOUTUBE_SHORTS, Platform.TIKTOK),
+            (Platform.TIKTOK, Platform.YOUTUBE_SHORTS),
+        ):
+            ledger.add(
+                RightsGrant(
+                    source_account=account,
+                    source_platform=source_platform,
+                    destination_platforms=frozenset({destination_platform}),
+                    licensor="Test licensor",
+                    evidence_reference="test-rights-record",
+                    valid_from=now - timedelta(days=1),
+                    valid_until=now + timedelta(days=1),
+                    territories=frozenset({"worldwide"}),
+                    derivative_edits_allowed=True,
+                    commercial_use_allowed=True,
+                    audio_cleared=True,
+                    graphics_cleared=True,
+                )
+            )
+
+
 def _youtube_fallback_settings(tmp_path) -> Settings:
-    return Settings(
+    settings = Settings(
         mock_mode=True,
         mock_scraper=False,
         mock_renderer=True,
@@ -109,8 +148,13 @@ def _youtube_fallback_settings(tmp_path) -> Settings:
         youtube_search_max_results_per_query=3,
         youtube_search_max_total_results=6,
         youtube_search_allowed_accounts={"tennistv", "atptour"},
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        approved_source_accounts=_SCOUT_RIGHTS_ACCOUNTS,
+        source_analysis_cache_dir=tmp_path / "analysis-cache",
         _env_file=None,
     )
+    _clear_scout_rights(settings)
+    return settings
 
 
 @pytest.mark.asyncio
@@ -231,6 +275,89 @@ async def test_scout_does_not_search_when_profile_pool_passes_media_selection(
     assert update["current_stage"] == PipelineStage.SCOUTED.value
     assert [item["source_id"] for item in update["scouted_videos"]] == ["profile001"]
     assert events == ["profiles", "analyze:profile001"]
+    # A local-only route can prove no paid Actor run was started, which lets
+    # run_pipeline release the worst-case Apify reservation.
+    assert update["paid_scrape_started"] is False
+
+
+@pytest.mark.asyncio
+async def test_scout_skips_sources_a_previous_verdict_already_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """The verdict skip list must run before any candidate is downloaded."""
+
+    stale = _youtube_candidate("stalereject")
+    fresh = _youtube_candidate("freshcandidate")
+    analyzed_ids: list[str] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [stale, fresh]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    class AcceptingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "AcceptingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            analyzed_ids.extend(video.source_id or "" for video in videos)
+            return videos, []
+
+    settings = _youtube_fallback_settings(tmp_path)
+    SourceRejectionCache(settings).record(
+        stale,
+        reason="combined media quality score is too low",
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", AcceptingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+        )
+    )
+
+    assert analyzed_ids == ["freshcandidate"]
+    assert [item["source_id"] for item in update["scouted_videos"]] == [
+        "freshcandidate"
+    ]
+    assert any(
+        "rejected by an unexpired local analysis verdict" in log
+        for log in update["logs"]
+    )
 
 
 @pytest.mark.asyncio
@@ -676,7 +803,10 @@ async def test_scout_searches_after_empty_accepted_pool_and_deduplicates_initial
     assert analyzer_instances == 1
     assert len(captured_as_of) == 2
     assert captured_as_of[0] is captured_as_of[1]
-    assert captured_vision_limits == [2, None]
+    # One candidate costs one vision slot, so the main pool keeps three of the
+    # four and the fallback search runs against a reserved pool of its own
+    # instead of sharing (and finding empty) the already-spent main pool.
+    assert captured_vision_limits == [3, 1]
     assert any("wimbledon-2026 (recent)" in log for log in update["logs"])
 
 
@@ -1794,6 +1924,260 @@ async def test_optimizer_falls_back_when_local_model_json_is_malformed(
 
 
 @pytest.mark.asyncio
+async def test_optimizer_drops_promotional_tokens_from_local_model_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    raw_output = json.dumps(
+        {
+            "platform": "tiktok",
+            "title": "Alcaraz return winner bit.ly/xyz",
+            "caption": (
+                "Alcaraz reads the return early. Follow @rivalhandle on "
+                "www.rival.tv and mail promo@rival.net for more."
+            ),
+        }
+    )
+
+    class PromotionalStructuredLlm:
+        async def ainvoke(self, _prompt: object) -> object:
+            raise OutputParserException(
+                "title contains a link",
+                llm_output=raw_output,
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: PromotionalStructuredLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-optimizer-promo",
+            output_path="runs/render-optimizer-promo/video.mp4",
+            content_sha256="d" * 64,
+        ),
+    )
+
+    update = await pipeline_graph.optimize_node(state)
+
+    metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
+    assert metadata.title == "Alcaraz return winner"
+    assert "@rivalhandle" not in metadata.caption
+    assert "rival.tv" not in metadata.caption
+    assert "promo@rival.net" not in metadata.caption
+    assert "Alcaraz reads the return early." in metadata.caption
+
+
+@pytest.mark.asyncio
+async def test_publication_options_reject_unavailable_tiktok_privacy_level(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    """Preflight now blocks this before discovery; this stays the last gate."""
+
+    class PublicOnlyTikTokPublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "PublicOnlyTikTokPublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_creator_options(self) -> TikTokCreatorOptions:
+            return TikTokCreatorOptions(
+                creator_username="mock",
+                creator_nickname="Mock TikTok Account",
+                privacy_level_options=[TikTokPrivacyLevel.PUBLIC_TO_EVERYONE],
+                comment_disabled=False,
+                duet_disabled=False,
+                stitch_disabled=False,
+                max_video_post_duration_sec=600,
+            )
+
+    monkeypatch.setattr(pipeline_graph, "TikTokPublisher", PublicOnlyTikTokPublisher)
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+    )
+
+    update = await pipeline_graph.publication_options_node(state)
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert "tiktok_post_consent" not in update
+    assert "privacy level is unavailable" in update["logs"][-1]
+
+
+@pytest.mark.asyncio
+async def test_render_stops_before_rendering_when_duration_exceeds_tiktok_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    class ShortLimitTikTokPublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "ShortLimitTikTokPublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_creator_options(self) -> TikTokCreatorOptions:
+            return TikTokCreatorOptions(
+                creator_username="mock",
+                creator_nickname="Mock TikTok Account",
+                privacy_level_options=[TikTokPrivacyLevel.SELF_ONLY],
+                comment_disabled=False,
+                duet_disabled=False,
+                stitch_disabled=False,
+                max_video_post_duration_sec=15,
+            )
+
+    class UnusedVideoRenderService:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("render must not start for a rejected destination")
+
+    monkeypatch.setattr(pipeline_graph, "TikTokPublisher", ShortLimitTikTokPublisher)
+    monkeypatch.setattr(pipeline_graph, "VideoRenderService", UnusedVideoRenderService)
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+    )
+
+    update = await pipeline_graph.render_node(state)
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert "render_output" not in update
+    assert "planned duration" in update["logs"][-1]
+
+
+@pytest.mark.asyncio
+async def test_render_records_source_mark_cleanup_for_the_approval_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    class InpaintingVideoRenderService:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "InpaintingVideoRenderService":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def render_video(
+            self,
+            brief: CreativeBrief,
+            *,
+            run_dir: object = None,
+            destination_platform: Platform | None = None,
+        ) -> RenderedAsset:
+            return RenderedAsset(
+                provider=RenderProvider.REMOTION,
+                render_id="render-disclosure",
+                output_path="runs/render-disclosure/video.mp4",
+                content_sha256="e" * 64,
+                processing_notes=[
+                    "Applied rights-gated ProPainter inpainting to 1 bounded "
+                    "source region(s)."
+                ],
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "VideoRenderService",
+        InpaintingVideoRenderService,
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            render_output_dir=tmp_path / "renders",
+            source_watermark_cleanup_accounts={"example_creator_e"},
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+    )
+
+    update = await pipeline_graph.render_node(state)
+
+    processing_notes = update["render_output"]["processing_notes"]
+    assert "ProPainter inpainting" in processing_notes[0]
+    assert "cleaned the configured center-bottom source mark" in processing_notes[1]
+
+    summary = pipeline_graph._brief_summary(
+        PipelineState.model_validate(
+            {
+                **state.model_dump(mode="json", exclude_computed_fields=True),
+                **update,
+            }
+        )
+    )
+    assert "Processing applied:" in summary
+    assert "ProPainter inpainting" in summary
+    assert "cleaned the configured center-bottom source mark" in summary
+
+
+@pytest.mark.asyncio
 async def test_graph_interrupts_and_resumes_with_mocks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -2267,3 +2651,379 @@ async def test_publish_preflight_failure_does_not_poison_ledger(
         Platform.TIKTOK,
         "render-preflight-failure",
     ) is None
+
+
+@pytest.mark.asyncio
+async def test_publish_claim_binds_the_reviewed_approval_digest(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    source_asset: SourceVideoAsset,
+    creative_brief: CreativeBrief,
+) -> None:
+    """The ledger compares approval_sha256 on reopen, so the claim must set it."""
+
+    class ClaimThenFailPublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "ClaimThenFailPublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def dispatch_to_platforms(self, *args: object, **kwargs: object) -> object:
+            kwargs["before_external_side_effect"](Platform.TIKTOK)
+            raise ValueError("provider timed out after the claim")
+
+    settings = Settings(
+        mock_mode=True,
+        publish_ledger_path=tmp_path / "ledger.sqlite",
+        audit_runs_dir=tmp_path,
+        _env_file=None,
+    )
+    monkeypatch.setattr(pipeline_graph, "PublishingService", ClaimThenFailPublisher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+    state = PipelineState(
+        current_stage=PipelineStage.APPROVED,
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[source_asset],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-approval-digest",
+            output_path="runs/render-approval-digest.mp4",
+            content_sha256="a" * 64,
+        ),
+        approval_status=ApprovalDecision.APPROVED,
+        optimized_metadata={
+            Platform.TIKTOK: OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title="Approved title",
+                caption="Approved caption",
+            )
+        },
+        tiktok_creator_options=TikTokCreatorOptions(
+            creator_username="mock",
+            creator_nickname="Mock",
+            privacy_level_options=["SELF_ONLY"],
+            comment_disabled=False,
+            duet_disabled=False,
+            stitch_disabled=False,
+            max_video_post_duration_sec=600,
+        ),
+        tiktok_post_consent=TikTokPostConsent(
+            confirmed=True,
+            privacy_level="SELF_ONLY",
+        ),
+    )
+
+    with pytest.raises(ValueError, match="after the claim"):
+        await pipeline_graph.publish_node(state)
+
+    record = PublishLedger(settings=settings).record_for(
+        "local",
+        Platform.TIKTOK,
+        "render-approval-digest",
+    )
+    assert record is not None
+    assert record["approval_sha256"] == pipeline_graph._approval_payload_sha256(state)
+
+
+def test_processing_disclosure_block_stays_within_the_approval_budget(
+    creative_brief: CreativeBrief,
+) -> None:
+    """A chatty render must not push the details message past Telegram's limit."""
+
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-chatty",
+            output_path="runs/render-chatty.mp4",
+            content_sha256="b" * 64,
+            processing_notes=[f"{index} " + "n" * 400 for index in range(20)],
+        ),
+    )
+
+    block = pipeline_graph._processing_notes_summary(state)
+
+    assert block.startswith("\n\nProcessing applied:\n")
+    assert len(block) <= pipeline_graph.PROCESSING_NOTES_SUMMARY_MAX_LENGTH + 80
+    # Nothing is dropped silently: the count is named and the run log has them all.
+    assert "further note(s) in the run log" in block
+    assert block.splitlines()[3].startswith("- 0 nnn")
+
+
+def test_short_processing_disclosures_are_shown_in_full(
+    creative_brief: CreativeBrief,
+) -> None:
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-normal",
+            output_path="runs/render-normal.mp4",
+            content_sha256="c" * 64,
+            processing_notes=[
+                "Applied rights-gated ProPainter inpainting to 1 bounded source region(s).",
+                "ProPainter licence basis: reviewed-test-license.",
+            ],
+        ),
+    )
+
+    block = pipeline_graph._processing_notes_summary(state)
+
+    assert "further note(s)" not in block
+    assert "- Applied rights-gated ProPainter inpainting to 1 bounded source region(s)." in block
+    assert "- ProPainter licence basis: reviewed-test-license." in block
+
+
+def _attribution_settings(tmp_path, **updates) -> Settings:
+    """Live-publisher settings whose rights ledger lives under tmp_path."""
+
+    return Settings(
+        mock_mode=True,
+        audit_enabled=False,
+        audit_runs_dir=tmp_path,
+        publish_ledger_path=tmp_path / "publish.sqlite",
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        _env_file=None,
+    ).model_copy(update={"mock_publisher": False, **updates})
+
+
+def _attribution_grant(**updates: object) -> RightsGrant:
+    now = datetime.now(timezone.utc)
+    values: dict[str, object] = {
+        "source_account": "example_creator_e",
+        "source_platform": Platform.YOUTUBE_SHORTS,
+        "destination_platforms": frozenset({Platform.TIKTOK}),
+        "licensor": "Test licensor",
+        "evidence_reference": "test-rights-record",
+        "valid_from": now - timedelta(days=1),
+        "valid_until": now + timedelta(days=1),
+        "territories": frozenset({"worldwide"}),
+        "derivative_edits_allowed": True,
+        "commercial_use_allowed": True,
+        "audio_cleared": True,
+        "graphics_cleared": True,
+        "attribution_required": True,
+        "attribution_text": "Clip via @example_creator_e",
+    }
+    values.update(updates)
+    return RightsGrant(**values)
+
+
+def _approved_tiktok_state(
+    creative_brief: CreativeBrief,
+    *,
+    attribution: str | None = None,
+) -> PipelineState:
+    return PipelineState(
+        current_stage=PipelineStage.APPROVED,
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-attribution",
+            output_path="runs/render-attribution.mp4",
+            content_sha256="d" * 64,
+        ),
+        approval_status=ApprovalDecision.APPROVED,
+        optimized_metadata={
+            Platform.TIKTOK: OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title="Approved title",
+                caption="Approved caption",
+                attribution=attribution,
+            )
+        },
+        tiktok_creator_options=TikTokCreatorOptions(
+            creator_username="mock",
+            creator_nickname="Mock",
+            privacy_level_options=["SELF_ONLY"],
+            comment_disabled=False,
+            duet_disabled=False,
+            stitch_disabled=False,
+            max_video_post_duration_sec=600,
+        ),
+        tiktok_post_consent=TikTokPostConsent(
+            confirmed=True,
+            privacy_level="SELF_ONLY",
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_optimizer_attaches_grant_attribution_before_approval(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    """The reviewer must see the credit line the publisher will insist on."""
+
+    settings = _attribution_settings(tmp_path)
+    RightsLedger(settings.rights_ledger_path).add(_attribution_grant())
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-attribution",
+            output_path="runs/render-attribution.mp4",
+            content_sha256="d" * 64,
+        ),
+    )
+
+    update = await pipeline_graph.optimize_node(state)
+
+    metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
+    assert metadata.attribution == "Clip via @example_creator_e"
+    reviewed = state.model_copy(
+        update={"optimized_metadata": {Platform.TIKTOK: metadata}}
+    )
+    assert "Attribution: Clip via @example_creator_e" in pipeline_graph._brief_summary(reviewed)
+
+
+@pytest.mark.asyncio
+async def test_optimizer_adds_no_attribution_without_the_grant_condition(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    settings = _attribution_settings(tmp_path)
+    RightsLedger(settings.rights_ledger_path).add(
+        _attribution_grant(attribution_required=False, attribution_text=None)
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-attribution",
+            output_path="runs/render-attribution.mp4",
+            content_sha256="d" * 64,
+        ),
+    )
+
+    update = await pipeline_graph.optimize_node(state)
+
+    metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
+    assert metadata.attribution is None
+    assert "Attribution:" not in pipeline_graph._metadata_summary(
+        state.model_copy(update={"optimized_metadata": {Platform.TIKTOK: metadata}})
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_fails_closed_when_required_attribution_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    settings = _attribution_settings(tmp_path)
+    RightsLedger(settings.rights_ledger_path).add(_attribution_grant())
+
+    class UnreachablePublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("publisher must not run without required attribution")
+
+    monkeypatch.setattr(pipeline_graph, "PublishingService", UnreachablePublisher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.publish_node(_approved_tiktok_state(creative_brief))
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert "requires source attribution" in update["logs"][-1]
+
+
+@pytest.mark.asyncio
+async def test_publish_passes_the_approved_attribution_to_the_publisher(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    settings = _attribution_settings(tmp_path)
+    RightsLedger(settings.rights_ledger_path).add(_attribution_grant())
+    dispatched: list[str | None] = []
+
+    class CapturingPublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "CapturingPublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def dispatch_to_platforms(self, *args: object, **kwargs: object) -> object:
+            kwargs["revalidate_rights"]()
+            dispatched.append(kwargs["metadata"].attribution)
+            raise ValueError("stopped after the attribution gate")
+
+    monkeypatch.setattr(pipeline_graph, "PublishingService", CapturingPublisher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+    state = _approved_tiktok_state(creative_brief, attribution="Clip via @example_creator_e")
+
+    with pytest.raises(ValueError, match="stopped after the attribution gate"):
+        await pipeline_graph.publish_node(state)
+
+    assert dispatched == ["Clip via @example_creator_e"]
+
+
+@pytest.mark.asyncio
+async def test_publish_revalidation_blocks_a_newly_attributed_grant(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    """A grant re-issued with an attribution condition must stop the upload."""
+
+    settings = _attribution_settings(tmp_path)
+    ledger = RightsLedger(settings.rights_ledger_path)
+    ledger.add(_attribution_grant(attribution_required=False, attribution_text=None))
+
+    class RightsChangingPublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "RightsChangingPublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def dispatch_to_platforms(self, *args: object, **kwargs: object) -> object:
+            ledger.add(
+                _attribution_grant(
+                    valid_until=datetime.now(timezone.utc) + timedelta(days=30)
+                )
+            )
+            kwargs["revalidate_rights"]()
+            raise AssertionError("revalidation must reject the missing attribution")
+
+    monkeypatch.setattr(pipeline_graph, "PublishingService", RightsChangingPublisher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    with pytest.raises(PermissionError, match="requires source attribution"):
+        await pipeline_graph.publish_node(_approved_tiktok_state(creative_brief))

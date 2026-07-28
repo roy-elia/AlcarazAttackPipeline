@@ -17,7 +17,7 @@ import httpx
 from pydantic import Field
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from config import Settings, get_settings
+from config import Settings, get_settings, secret_value
 from models import Platform, StrictSchema
 from services.checkpoint_security import (
     dedicated_storage_path,
@@ -619,11 +619,12 @@ class YouTubePerformanceService:
     async def _access_token(self) -> str:
         if self._token_source is not None:
             return await self._token_source.access_token()
-        if not self.settings.youtube_access_token:
+        token = secret_value(self.settings.youtube_access_token)
+        if token is None:
             raise ValueError(
                 "YouTube performance collection requires a YouTube access token"
             )
-        return self.settings.youtube_access_token
+        return token
 
     def _api_url(
         self,

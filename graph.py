@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover - compatibility for newer LangGraph alia
 from agents.strategist import run_strategist
 from agents.trend_intelligence import run_trend_intelligence
 from models import (
+    PROMOTIONAL_CONTACT_PATTERN,
     ApprovalDecision,
     DiscoveryMode,
     OptimizedMetadata,
@@ -52,8 +53,9 @@ from services.media_analysis import (
     SourceCandidateRejection,
     SourceMediaAnalysisService,
 )
+from services.media_analysis_cache import SourceRejectionCache
 from services.preflight import PreflightService
-from services.rights_ledger import RightsLedger
+from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
 from services.candidate_queue import CandidateQueue
 from services.telegram_review_registry import TelegramReviewRegistry
@@ -70,6 +72,10 @@ SAFE_THREAD_ID_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
 SCOUT_NO_CANDIDATES_LOG = "Scout found no source videos that met the quality gates."
 OPTIMIZED_TITLE_MAX_LENGTH = 100
 OPTIMIZED_CAPTION_MAX_LENGTH = 2_200
+# Keep the approval disclosure block small next to the metadata block, which
+# already dominates Telegram's 4096-character details message.
+PROCESSING_NOTE_MAX_LENGTH = 200
+PROCESSING_NOTES_SUMMARY_MAX_LENGTH = 600
 OPTIMIZED_HASHTAG_MAX_COUNT = 8
 OPTIMIZED_HASHTAG_MAX_LENGTH = 50
 GROUNDED_PLAYER_NAMES = frozenset(
@@ -144,6 +150,38 @@ class _ScoutSelection:
     watermarked_rejections: list[SourceCandidateRejection]
 
 
+@dataclass(frozen=True)
+class _ScoutLedgers:
+    """Private stores opened once per scout invocation and shared by every pool.
+
+    Each of these is a synchronous sqlite open with a 30s busy timeout, and the
+    scout runs up to three qualification pools (preferred profiles, clean-source
+    replacement, fallback search) inside one async node.
+    """
+
+    rights: RightsLedger | None
+    publish: PublishLedger
+    queue: CandidateQueue | None
+    rejections: SourceRejectionCache
+
+    @classmethod
+    def open(cls, settings: Any) -> "_ScoutLedgers":
+        return cls(
+            rights=(
+                None
+                if settings.use_mock_scraper
+                else RightsLedger(settings.rights_ledger_path)
+            ),
+            publish=PublishLedger(settings=settings),
+            queue=(
+                CandidateQueue(settings=settings)
+                if settings.candidate_queue_enabled
+                else None
+            ),
+            rejections=SourceRejectionCache(settings),
+        )
+
+
 async def preflight_node(state: PipelineState) -> dict:
     """Validate this route before a scraper can launch a paid Actor run."""
 
@@ -181,6 +219,15 @@ async def scout_node(state: PipelineState) -> dict:
     primary_youtube_search_completed = False
     used_clean_source_substitution = False
     source_pool_label = state.discovery_mode.value
+    # Opened once here and reused by every qualification pool below.
+    scout_ledgers = _ScoutLedgers.open(settings)
+    # run_pipeline settles the worst-case Apify reservation against this flag and
+    # only releases it on an explicit False, so report it on every exit path.
+    # A route that cannot reach a credentialed provider provably started no run.
+    paid_scrape_started = (
+        not settings.use_mock_scraper
+        and settings.discovery_may_use_paid_provider(state.source_platform)
+    )
 
     async with AsyncExitStack() as stack:
         scraper = await stack.enter_async_context(ScraperService(settings=settings))
@@ -205,6 +252,7 @@ async def scout_node(state: PipelineState) -> dict:
         except Exception as exc:  # noqa: BLE001 - redact provider details at graph boundary
             update = {
                 "current_stage": PipelineStage.FAILED.value,
+                "paid_scrape_started": paid_scrape_started,
                 "logs": [
                     *state.logs,
                     f"Scout discovery failed with {exc.__class__.__name__}.",
@@ -241,11 +289,10 @@ async def scout_node(state: PipelineState) -> dict:
         initial_source_keys = {
             canonical_source_key(video) for video in discovered_videos
         }
-        fallback_vision_reserve = (
-            2
-            if settings.source_preview_enabled and settings.source_vision_enabled
-            else 1
-        )
+        # One candidate costs exactly one vision slot whether or not it is
+        # previewed first, so reserving a single slot keeps a later clean-source
+        # or fallback search able to inspect one candidate of its own.
+        fallback_vision_reserve = 1
         reserve_vision_for_fallback = (
             state.discovery_mode == DiscoveryMode.PROFILES
             and settings.uses_local_youtube_discovery(state.source_platform)
@@ -255,6 +302,12 @@ async def scout_node(state: PipelineState) -> dict:
             )
             and settings.source_vision_enabled
             and settings.source_vision_candidate_limit > fallback_vision_reserve
+        )
+        # The clean-source and fallback searches reuse this one analyzer, so they
+        # need an explicit pool of their own: passing None would make them share
+        # the main pool's already-spent counter.
+        recovery_vision_limit = (
+            fallback_vision_reserve if reserve_vision_for_fallback else None
         )
         selection = await _qualify_scout_candidates(
             discovered_videos,
@@ -266,6 +319,7 @@ async def scout_node(state: PipelineState) -> dict:
                 if reserve_vision_for_fallback
                 else None
             ),
+            ledgers=scout_ledgers,
         )
         quality_logs = [*search_logs, *selection.logs]
 
@@ -391,10 +445,12 @@ async def scout_node(state: PipelineState) -> dict:
                         state=state,
                         settings=settings,
                         analyzer=analyzer,
+                        uncached_vision_limit=recovery_vision_limit,
                         allow_stale_sources=(
                             matcher is not None and not used_official_alternative
                         ),
                         preferred_windows=replacement_preferred_windows,
+                        ledgers=scout_ledgers,
                     )
                     quality_logs.extend(replacement_selection.logs)
                     selection = replacement_selection
@@ -472,6 +528,8 @@ async def scout_node(state: PipelineState) -> dict:
                     state=state,
                     settings=settings,
                     analyzer=analyzer,
+                    uncached_vision_limit=recovery_vision_limit,
+                    ledgers=scout_ledgers,
                 )
                 quality_logs.extend(fallback_selection.logs)
                 selection = fallback_selection
@@ -502,6 +560,7 @@ async def scout_node(state: PipelineState) -> dict:
             )
         update = {
             "current_stage": PipelineStage.FAILED.value,
+            "paid_scrape_started": paid_scrape_started,
             "logs": [
                 *state.logs,
                 *quality_logs,
@@ -521,6 +580,7 @@ async def scout_node(state: PipelineState) -> dict:
             for video in scouted_videos
         ],
         "current_stage": PipelineStage.SCOUTED.value,
+        "paid_scrape_started": paid_scrape_started,
         "logs": [
             *state.logs,
             f"Scout selected {len(scouted_videos)} {state.source_platform.value} "
@@ -578,9 +638,12 @@ async def _qualify_scout_candidates(
     uncached_vision_limit: int | None = None,
     allow_stale_sources: bool = False,
     preferred_windows: dict[str, HighlightWindow] | None = None,
+    ledgers: _ScoutLedgers | None = None,
 ) -> _ScoutSelection:
     """Apply the same gates to preferred-profile and fallback search pools."""
 
+    if ledgers is None:
+        ledgers = _ScoutLedgers.open(settings)
     qualified, logs = filter_source_quality(
         videos,
         settings=settings,
@@ -590,9 +653,12 @@ async def _qualify_scout_candidates(
         allow_stale_sources=allow_stale_sources,
     )
     exhausted_only_by_rights = False
-    if not settings.use_mock_publisher:
+    # A live scrape downloads real third-party footage, so the reuse-rights
+    # filter has to follow the scraper route, not the publisher route: a mock
+    # publisher is still a real download and a real render.
+    rights_ledger = ledgers.rights
+    if rights_ledger is not None:
         before_rights_count = len(qualified)
-        rights_ledger = RightsLedger(settings.rights_ledger_path)
         rights_rejected_accounts: set[str] = set()
         rights_qualified: list[SourceVideoAsset] = []
         for video in qualified:
@@ -626,13 +692,13 @@ async def _qualify_scout_candidates(
                 )
             logs.append(rights_log)
 
-    published_source_keys = PublishLedger(settings=settings).successful_source_keys(
+    published_source_keys = ledgers.publish.successful_source_keys(
         source_platform=state.source_platform,
         destination_platform=state.destination_platform,
     )
     queued_source_keys: set[str] = set()
-    if settings.candidate_queue_enabled:
-        queued_source_keys = CandidateQueue(settings=settings).queued_source_keys(
+    if ledgers.queue is not None:
+        queued_source_keys = ledgers.queue.queued_source_keys(
             source_platform=state.source_platform,
             destination_platform=state.destination_platform,
         )
@@ -647,6 +713,19 @@ async def _qualify_scout_candidates(
         logs.append(
             f"Filtered {before_history_count - len(qualified)} sources already "
             f"published or queued for {state.destination_platform.value}."
+        )
+
+    # The analysis cache is keyed on the downloaded file's digest, so only this
+    # source-id skip list can spare a repeat download of a source an unchanged
+    # set of gates already rejected.
+    before_rejection_history_count = len(qualified)
+    qualified = [
+        video for video in qualified if not ledgers.rejections.is_rejected(video)
+    ]
+    if before_rejection_history_count != len(qualified):
+        logs.append(
+            f"Filtered {before_rejection_history_count - len(qualified)} sources "
+            "rejected by an unexpired local analysis verdict."
         )
 
     if (
@@ -802,6 +881,18 @@ async def render_node(state: PipelineState) -> dict:
         raise ValueError("render_node requires state.active_brief")
 
     settings = get_settings()
+    # publication_options_node revalidates these limits before approval, but a
+    # mismatch discovered there discards a finished render, so spend the free
+    # creator-info query first.
+    destination_block = await _destination_capability_block(state, settings)
+    if destination_block is not None:
+        update = {
+            "current_stage": PipelineStage.FAILED.value,
+            "logs": [*state.logs, destination_block],
+        }
+        _audit_transition("render_blocked", state, update)
+        return update
+
     # The renderer's existing development bypass reads MOCK_MODE directly from
     # the process environment, while Settings loads it from .env. Keep those
     # two views aligned at the orchestration boundary.
@@ -824,26 +915,35 @@ async def render_node(state: PipelineState) -> dict:
         if rendered_asset.error_message
         else PipelineStage.RENDERING
     )
-    update = {
-        "render_output": rendered_asset.model_dump(
-            mode="json",
-            exclude_computed_fields=True,
+    # The deterministic mark excision reports itself here rather than through
+    # the renderer, so keep it with the renderer's own notes: the approval
+    # summary discloses every alteration from this one list.
+    processing_notes = [
+        *rendered_asset.processing_notes,
+        *(
+            [
+                "Renderer cleaned the configured center-bottom source mark for "
+                f"@{state.active_brief.source.origin_account.lstrip('@')}."
+            ]
+            if state.active_brief.source.origin_account.casefold().lstrip("@")
+            in settings.source_watermark_cleanup_accounts
+            else []
         ),
+    ]
+    render_output = rendered_asset.model_dump(
+        mode="json",
+        exclude_computed_fields=True,
+    )
+    # RenderedAsset caps processing_notes at 20 entries.
+    render_output["processing_notes"] = processing_notes[:20]
+    update = {
+        "render_output": render_output,
         "current_stage": current_stage.value,
         "logs": [
             *state.logs,
             f"Renderer submitted job {rendered_asset.render_id} via "
             f"{rendered_asset.provider.value}.",
-            *rendered_asset.processing_notes,
-            *(
-                [
-                    "Renderer cleaned the configured center-bottom source mark for "
-                    f"@{state.active_brief.source.origin_account.lstrip('@')}."
-                ]
-                if state.active_brief.source.origin_account.casefold().lstrip("@")
-                in settings.source_watermark_cleanup_accounts
-                else []
-            ),
+            *processing_notes,
         ],
     }
     _audit_transition(
@@ -858,6 +958,33 @@ async def render_node(state: PipelineState) -> dict:
         },
     )
     return update
+
+
+async def _destination_capability_block(
+    state: PipelineState,
+    settings: Any,
+) -> str | None:
+    """Return the reason the destination would reject this post, before rendering."""
+
+    if state.destination_platform != Platform.TIKTOK:
+        return None
+    try:
+        async with TikTokPublisher(settings=settings) as publisher:
+            creator_options = await publisher.fetch_creator_options()
+    except Exception as exc:  # noqa: BLE001 - provider details stay outside graph state
+        return (
+            "TikTok publication options could not be loaded before rendering "
+            f"({exc.__class__.__name__})."
+        )
+    target_duration = sum(
+        clip.duration_seconds for clip in state.active_brief.clips
+    ) if state.active_brief is not None else 0.0
+    if target_duration > creator_options.max_video_post_duration_sec:
+        return "TikTok account does not allow a video of the planned duration."
+    # The privacy-level membership test is pure configuration and now runs in
+    # preflight, before any discovery spend. publication_options_node still
+    # repeats it as the last gate before the reviewed consent is built.
+    return None
 
 
 def human_approval_node(state: PipelineState) -> dict:
@@ -949,12 +1076,21 @@ async def optimize_node(state: PipelineState) -> dict:
         )
         hashtags = list(dict.fromkeys(["#tennis", *trend_hashtags, "#alcaraz"]))[:8]
         tags = list(dict.fromkeys(["tennis", *trend_tags, "alcaraz"]))[:15]
-        metadata = OptimizedMetadata(
-            platform=state.destination_platform,
-            title=state.active_brief.hook_text,
-            caption=f"{state.active_brief.hook_text}. What changed the point?",
-            tags=tags,
-            hashtags=hashtags,
+        title = _bounded_text(
+            state.active_brief.hook_text,
+            fallback="Tennis highlight",
+            max_length=OPTIMIZED_TITLE_MAX_LENGTH,
+        )
+        metadata = _with_required_attribution(
+            OptimizedMetadata(
+                platform=state.destination_platform,
+                title=title,
+                caption=f"{title}. What changed the point?",
+                tags=tags,
+                hashtags=hashtags,
+            ),
+            state,
+            settings,
         )
         merged_metadata = {**state.optimized_metadata, state.destination_platform: metadata}
         update = {
@@ -1073,6 +1209,7 @@ async def optimize_node(state: PipelineState) -> dict:
     if not metadata_grounded:
         metadata = _fallback_optimized_metadata(state)
         metadata_repaired = True
+    metadata = _with_required_attribution(metadata, state, settings)
 
     if not metadata_grounded:
         optimizer_log = (
@@ -1115,6 +1252,50 @@ async def optimize_node(state: PipelineState) -> dict:
         },
     )
     return update
+
+
+def _required_attribution_text(state: PipelineState, settings: Any) -> str | None:
+    """Return the credit line the active grant obliges this post to carry."""
+
+    if settings.use_mock_publisher or state.active_brief is None:
+        return None
+    grant = RightsLedger(settings.rights_ledger_path).active_grant_for(
+        source_account=state.active_brief.source.origin_account,
+        source_platform=state.active_brief.source.platform,
+        destination_platform=state.destination_platform,
+        destination_territory=settings.destination_territory,
+    )
+    if grant is None or not grant.attribution_required:
+        return None
+    return grant.attribution_text
+
+
+def _with_required_attribution(
+    metadata: OptimizedMetadata,
+    state: PipelineState,
+    settings: Any,
+) -> OptimizedMetadata:
+    """Attach grant-required attribution before the approval message is built.
+
+    The reviewer has to see the exact credit line that publish_node will refuse
+    to post without, so this runs while the metadata is still being generated.
+    """
+
+    attribution = _required_attribution_text(state, settings)
+    if attribution is None:
+        return metadata
+    return metadata.model_copy(update={"attribution": attribution})
+
+
+def _attribution_satisfied(
+    grant: RightsGrant,
+    metadata: OptimizedMetadata,
+) -> bool:
+    """Return whether the approved metadata carries the credit the grant requires."""
+
+    if not grant.attribution_required:
+        return True
+    return metadata.attribution == grant.attribution_text
 
 
 def _repair_optimizer_output(
@@ -1256,10 +1437,17 @@ def _compact_text(value: str) -> str:
 def _bounded_text(value: object, *, fallback: str, max_length: int) -> str:
     """Return nonblank text clamped to a strict schema boundary."""
 
-    candidate = value.strip() if isinstance(value, str) else ""
-    if not candidate:
-        candidate = fallback.strip()
-    return candidate[:max_length].rstrip()
+    candidate = _without_contact_tokens(value) if isinstance(value, str) else ""
+    # Clamping can splice a bare domain back together, so re-check the tail.
+    clamped = _without_contact_tokens(candidate[:max_length])
+    return clamped or fallback.strip()[:max_length]
+
+
+def _without_contact_tokens(value: str) -> str:
+    """Drop link, handle, and address tokens that OptimizedMetadata rejects."""
+
+    stripped = PROMOTIONAL_CONTACT_PATTERN.sub("", value)
+    return re.sub(r"[ \t]{2,}", " ", stripped).strip()
 
 
 def _normalized_hashtags(value: object, fallback: list[str]) -> list[str]:
@@ -1496,12 +1684,26 @@ async def _publish_node(
     is_first_post = True
     revalidate_rights: Callable[[], None] | None = None
     if not settings.use_mock_publisher:
-        grant = RightsLedger(settings.rights_ledger_path).require_active_grant(
+        # One sqlite open for this node; require_active_grant re-reads the
+        # database on every call, so reuse keeps the revalidation just as fresh.
+        rights_ledger = RightsLedger(settings.rights_ledger_path)
+        grant = rights_ledger.require_active_grant(
             source_account=state.active_brief.source.origin_account,
             source_platform=state.active_brief.source.platform,
             destination_platform=state.destination_platform,
             destination_territory=settings.destination_territory,
         )
+        if not _attribution_satisfied(grant, metadata):
+            update = {
+                "current_stage": PipelineStage.FAILED.value,
+                "logs": [
+                    *state.logs,
+                    "Publish failed: the active permission requires source "
+                    "attribution that the approved metadata does not carry.",
+                ],
+            }
+            _audit_transition("pipeline_failed", state, update)
+            return update
         _audit_transition(
             "publish_rights_verified",
             state,
@@ -1518,12 +1720,17 @@ async def _publish_node(
         def revalidate_rights() -> None:
             """Re-verify the exact-source grant immediately before the upload."""
 
-            RightsLedger(settings.rights_ledger_path).require_active_grant(
+            revalidated = rights_ledger.require_active_grant(
                 source_account=_rights_source_account,
                 source_platform=_rights_source_platform,
                 destination_platform=_rights_destination_platform,
                 destination_territory=settings.destination_territory,
             )
+            if not _attribution_satisfied(revalidated, metadata):
+                raise PermissionError(
+                    "the active permission requires source attribution that the "
+                    "approved metadata does not carry"
+                )
 
     claim_started = False
 
@@ -1541,6 +1748,9 @@ async def _publish_node(
             render_id=state.render_output.render_id,
             content_sha256=state.render_output.content_sha256,
             allow_reconciliation_retry=allow_reconciliation_retry,
+            # Bind the claim to the exact post options the reviewer approved so a
+            # reconciliation retry cannot reopen it under different details.
+            approval_sha256=_approval_payload_sha256(state),
             origin_account=state.active_brief.source.origin_account,
             source_id=state.active_brief.source.source_id,
             hook_text=state.active_brief.hook_text,
@@ -1858,9 +2068,39 @@ def _brief_summary(state: PipelineState) -> str:
         f"Engagement score: {source.engagement_score}\n"
         f"Clip count: {len(state.active_brief.clips)}\n"
         f"Target duration: {total_duration}s"
+        f"{_processing_notes_summary(state)}"
         f"{_destination_options_summary(state)}"
         f"{_metadata_summary(state)}"
     )
+
+
+def _processing_notes_summary(state: PipelineState) -> str:
+    """Disclose every renderer alteration of the source footage to the reviewer.
+
+    RenderedAsset allows 20 unbounded notes, and the approval details message
+    raises rather than truncates past Telegram's 4096-character limit, so an
+    unusually chatty render would abort the review instead of asking for it.
+    The block is bounded here, and anything dropped is named rather than hidden:
+    render_node also appends every note verbatim to the run log.
+    """
+
+    notes = (
+        state.render_output.processing_notes if state.render_output is not None else []
+    )
+    if not notes:
+        return ""
+    disclosures: list[str] = []
+    used = 0
+    for index, note in enumerate(notes):
+        line = f"- {' '.join(note.split())[:PROCESSING_NOTE_MAX_LENGTH]}"
+        if used + len(line) + 1 > PROCESSING_NOTES_SUMMARY_MAX_LENGTH:
+            disclosures.append(
+                f"- (+{len(notes) - index} further note(s) in the run log)"
+            )
+            break
+        disclosures.append(line)
+        used += len(line) + 1
+    return "\n\nProcessing applied:\n" + "\n".join(disclosures)
 
 
 def _metadata_summary(state: PipelineState) -> str:
@@ -1871,12 +2111,16 @@ def _metadata_summary(state: PipelineState) -> str:
         return ""
     hashtags = " ".join(metadata.hashtags)
     tags = ", ".join(metadata.tags)
+    attribution = (
+        f"\nAttribution: {metadata.attribution}" if metadata.attribution else ""
+    )
     return (
         "\n\n"
         f"Title: {metadata.title}\n"
         f"Caption: {metadata.caption}\n"
         f"Hashtags: {hashtags}\n"
         f"Tags: {tags}"
+        f"{attribution}"
     )
 
 

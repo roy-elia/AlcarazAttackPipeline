@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import httpx
 import pytest
@@ -10,6 +12,7 @@ import pytest
 from config import Settings
 from models import PipelineState, Platform, SourceVideoAsset
 from services.preflight import PreflightService
+from services.rights_ledger import RightsGrant, RightsLedger
 from services.scraper import (
     ScraperService,
     TikTokProfileDiscoveryError,
@@ -301,9 +304,131 @@ async def test_local_tiktok_mode_never_falls_back_to_paid_search(tmp_path) -> No
     await service.aclose()
 
 
+def _paid_search_settings(tmp_path, **overrides: object) -> Settings:
+    """Build live-publishing settings whose only discovery mode is paid search."""
+
+    values: dict[str, object] = {
+        "mock_mode": True,
+        "mock_scraper": False,
+        "mock_publisher": False,
+        "mock_telegram": False,
+        "mock_renderer": False,
+        "telegram_allowed_user_ids": {1},
+        "source_rights_confirmed": True,
+        "approved_source_accounts": {"example_creator_c"},
+        "publisher_allow_test_endpoints": True,
+        "youtube_expected_channel_id": "UC0000000000000000000000",
+        "scraper_provider": "apify",
+        "tiktok_discovery_provider": "configured",
+        "scraper_api_key": "apify-secret",
+        "scraper_cache_enabled": False,
+        "scraper_cache_dir": tmp_path / "scraper-cache",
+        "rights_ledger_path": tmp_path / "private" / "rights.sqlite",
+        "_env_file": None,
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def _tiktok_route_grant() -> RightsGrant:
+    now = datetime.now(timezone.utc)
+    return RightsGrant(
+        source_account="@example_creator_c",
+        source_platform=Platform.TIKTOK,
+        destination_platforms=frozenset({Platform.YOUTUBE_SHORTS}),
+        licensor="Authorized rights holder",
+        evidence_reference="contract-v1 stored in password manager",
+        valid_from=now - timedelta(days=1),
+        valid_until=now + timedelta(days=30),
+        territories=frozenset({"worldwide"}),
+        derivative_edits_allowed=True,
+        commercial_use_allowed=True,
+        audio_cleared=True,
+        graphics_cleared=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_paid_search_is_refused_without_an_active_route_grant(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScraperService(settings=_paid_search_settings(tmp_path))
+
+    async def unreachable(**kwargs: object) -> list[dict[str, Any]]:
+        raise AssertionError("the paid Actor must not be started")
+
+    monkeypatch.setattr(service, "_run_apify_actor", unreachable)
+
+    with pytest.raises(ValueError, match="paid search discovery is blocked"):
+        await service.search_recent_videos(["tennis rally"], Platform.TIKTOK)
+    await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_paid_search_proceeds_once_a_route_grant_is_active(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _paid_search_settings(tmp_path)
+    RightsLedger(settings.rights_ledger_path).add(_tiktok_route_grant())
+    service = ScraperService(settings=settings)
+
+    async def run_actor(**kwargs: object) -> dict[str, Any]:
+        return {
+            "items": [
+                {
+                    "authorMeta": {"name": "licensed_tennis"},
+                    "webVideoUrl": (
+                        "https://www.tiktok.com/@licensed_tennis/video/123456"
+                    ),
+                    "duration": 38,
+                    "playCount": 900_000,
+                    "diggCount": 30_000,
+                    "commentCount": 4_000,
+                    "shareCount": 8_000,
+                    "collectCount": 12_000,
+                    "id": "123456",
+                    "text": "Championship point with an impossible diving volley.",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(service, "_run_apify_actor", run_actor)
+
+    videos = await service.search_recent_videos(["tennis rally"], Platform.TIKTOK)
+    await service.aclose()
+
+    assert [video.source_id for video in videos] == ["123456"]
+
+
+@pytest.mark.asyncio
+async def test_paid_search_gate_is_inactive_while_publishing_is_mocked(tmp_path) -> None:
+    settings = _paid_search_settings(
+        tmp_path,
+        mock_publisher=True,
+        mock_telegram=True,
+        mock_renderer=True,
+    )
+    service = ScraperService(settings=settings)
+
+    service._require_publishable_search_route(Platform.TIKTOK)
+    await service.aclose()
+
+    assert not settings.rights_ledger_path.exists()
+
+
 @pytest.mark.asyncio
 async def test_local_tiktok_preflight_needs_no_scraper_api_key(tmp_path) -> None:
-    settings = _settings(tmp_path, scraper_api_key=None)
+    settings = _settings(
+        tmp_path,
+        scraper_api_key=None,
+        approved_source_accounts={"example_creator_c"},
+        rights_ledger_path=tmp_path / "private" / "rights.sqlite",
+    )
+    # A live scraper reaches real third-party media, so the named-profile reuse
+    # gate applies even when the route needs no paid credentials.
+    RightsLedger(settings.rights_ledger_path).add(_tiktok_route_grant())
     state = PipelineState(
         source_platform=Platform.TIKTOK,
         destination_platform=Platform.YOUTUBE_SHORTS,

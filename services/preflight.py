@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from config import Settings, get_settings
+from config import Settings, get_settings, secret_value
 from models import DiscoveryMode, PipelineState, Platform
 from services.oauth_tokens import (
     OAuthTokenError,
     OAuthTokenStore,
     TikTokOAuthCredentials,
+    TikTokTokenRecord,
     YouTubeOAuthCredentials,
 )
-from services.publisher import YouTubeShortsPublisher, is_safe_visibility
+from services.publisher import (
+    TikTokPublisher,
+    YouTubeShortsPublisher,
+    is_safe_visibility,
+)
 from services.youtube_performance import REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
 from services.rights_ledger import RightsLedger
 from services.gpu_tunnel import GpuTunnelError, GpuTunnelService
@@ -29,6 +35,7 @@ YOUTUBE_UPLOAD_SCOPES = frozenset(
 )
 TIKTOK_PUBLISH_SCOPE = "video.publish"
 TIKTOK_PUBLIC_QUERY_SCOPE = "video.list"
+TIKTOK_REFRESH_WARNING_WINDOW = timedelta(days=14)
 
 
 class PreflightService:
@@ -57,9 +64,11 @@ class PreflightService:
             raise ValueError("source and destination platforms must be different")
 
         checks: list[str] = []
-        if not self.settings.use_mock_publisher:
-            checks.append(self._validate_named_source_profiles(state))
         if not self.settings.use_mock_scraper:
+            # A live scrape downloads and renders real third-party footage
+            # whatever the publisher route is, so named-profile rights follow
+            # the scraper, not the publisher.
+            checks.append(self._validate_named_source_profiles(state))
             if self.settings.uses_local_youtube_discovery(state.source_platform):
                 self._validate_local_youtube_discovery()
                 checks.append("local YouTube discovery available")
@@ -67,7 +76,7 @@ class PreflightService:
                 self._validate_local_youtube_discovery()
                 checks.append("local TikTok profile discovery available")
             if self.settings.discovery_may_use_paid_provider(state.source_platform):
-                if not self.settings.scraper_api_key:
+                if secret_value(self.settings.scraper_api_key) is None:
                     raise ValueError("paid discovery requires SCRAPER_API_KEY")
                 checks.append("paid scraper credentials present")
 
@@ -92,17 +101,24 @@ class PreflightService:
                 checks.append("local tennis vision model available")
 
         if not self.settings.use_mock_telegram:
-            if not self.settings.telegram_bot_token or not self.settings.telegram_chat_id:
+            if (
+                secret_value(self.settings.telegram_bot_token) is None
+                or secret_value(self.settings.telegram_chat_id) is None
+            ):
                 raise ValueError("live approval requires Telegram bot token and chat id")
             if not self.settings.telegram_allowed_user_ids:
                 raise ValueError("live approval requires an allowed Telegram reviewer")
             checks.append("Telegram approval configuration present")
 
         if not self.settings.use_mock_publisher:
-            self._validate_publisher(state)
+            warning = self._validate_publisher(state)
             if state.destination_platform == Platform.YOUTUBE_SHORTS:
                 await self._validate_youtube_destination_identity()
+            if state.destination_platform == Platform.TIKTOK:
+                await self._validate_tiktok_privacy_level()
             checks.append(f"live {state.destination_platform.value} publishing configured")
+            if warning is not None:
+                checks.append(warning)
 
         return checks or ["all selected services are mocked"]
 
@@ -163,7 +179,7 @@ class PreflightService:
 
     async def _validate_llm(self) -> None:
         if self.settings.llm_provider == "openai":
-            if not self.settings.openai_api_key:
+            if secret_value(self.settings.openai_api_key) is None:
                 raise ValueError("live OpenAI text generation requires OPENAI_API_KEY")
             return
         await self._validate_ollama_model(self.settings.ollama_model)
@@ -202,7 +218,9 @@ class PreflightService:
         if any(not path.is_file() for path in required_paths):
             raise ValueError("Remotion project files are incomplete")
 
-    def _validate_publisher(self, state: PipelineState) -> None:
+    def _validate_publisher(self, state: PipelineState) -> str | None:
+        """Validate live publishing and return an optional operator warning."""
+
         if not self.settings.source_rights_confirmed:
             raise ValueError("live publishing requires SOURCE_RIGHTS_CONFIRMED=true")
         if not RightsLedger(self.settings.rights_ledger_path).has_any_active_route_grant(
@@ -228,7 +246,7 @@ class PreflightService:
                     "live YouTube publishing requires YOUTUBE_ACCESS_TOKEN or a "
                     "bootstrapped OAuth refresh token"
                 )
-            return
+            return None
         if not self.settings.tiktok_publish_enabled:
             raise ValueError("live TikTok publishing requires TIKTOK_PUBLISH_ENABLED=true")
         if not self.settings.tiktok_post_options_confirmed:
@@ -238,6 +256,34 @@ class PreflightService:
                 "live TikTok publishing requires TIKTOK_ACCESS_TOKEN or a "
                 "bootstrapped OAuth refresh token"
             )
+        return self._tiktok_refresh_window()
+
+    def _tiktok_refresh_window(self) -> str | None:
+        """Fail on an expired TikTok refresh token and warn before it expires.
+
+        TikTok refresh tokens rotate only when they are used, so an idle
+        destination can pass its refresh window unnoticed and then fail deep
+        inside a cycle that has already paid for discovery and rendering. The
+        expiry test uses the same skew as the refresh-time check in
+        services/oauth_tokens.py so the two never disagree.
+        """
+
+        if not self.settings.oauth_refresh_enabled:
+            return None
+        record = OAuthTokenStore(self.settings.oauth_token_store_path).load("tiktok")
+        if not isinstance(record, TikTokTokenRecord) or record.refresh_expires_at is None:
+            return None
+        remaining = record.refresh_expires_at - datetime.now(timezone.utc)
+        if remaining <= timedelta(seconds=self.settings.oauth_expiry_skew_seconds):
+            raise ValueError(
+                "the TikTok OAuth refresh token has expired; re-run authorize_tiktok.py"
+            )
+        if remaining <= TIKTOK_REFRESH_WARNING_WINDOW:
+            return (
+                f"WARNING: the TikTok OAuth refresh token expires in {remaining.days} day(s); "
+                "re-run authorize_tiktok.py before then"
+            )
+        return None
 
     def _provider_token_ready(self, provider: str) -> bool:
         """Local (no-network) check that a usable access-token path is configured."""
@@ -264,7 +310,29 @@ class PreflightService:
             if provider == "youtube"
             else self.settings.tiktok_access_token
         )
-        return bool(static)
+        # bool(SecretStr("")) is True, so an emptiness test is what keeps a blank
+        # access token from reading as a configured one.
+        return secret_value(static) is not None
+
+    async def _validate_tiktok_privacy_level(self) -> None:
+        """Reject a configured privacy level this account cannot post at.
+
+        This is a pure configuration test against the account's current
+        permissions, so it belongs before discovery: the same check inside
+        publication_options_node only fires after a full cycle has already been
+        scouted, rendered, and paid for. The per-run duration assertion stays in
+        the graph because it needs state.active_brief.
+        """
+
+        async with TikTokPublisher(
+            settings=self.settings,
+            client=self._client,
+        ) as publisher:
+            creator_options = await publisher.fetch_creator_options()
+        if self.settings.tiktok_privacy_level not in creator_options.privacy_level_options:
+            raise ValueError(
+                "configured TikTok privacy level is unavailable for this account"
+            )
 
     async def _validate_youtube_destination_identity(self) -> None:
         """Verify the OAuth token's channel before discovery or rendering starts."""

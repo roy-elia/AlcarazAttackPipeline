@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -138,6 +140,54 @@ def test_grant_territories_must_be_explicit() -> None:
         RightsGrant(**values)
 
 
+def test_attribution_condition_round_trips_through_the_ledger(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    ledger.add(
+        _grant(attribution_required=True, attribution_text="Clip via @example_creator_a")
+    )
+
+    stored = ledger.require_active_grant(
+        source_account="example_creator_a",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        destination_territory="cyprus",
+    )
+
+    assert stored.attribution_required is True
+    assert stored.attribution_text == "Clip via @example_creator_a"
+
+
+def test_grants_default_to_no_attribution_condition() -> None:
+    grant = _grant()
+
+    assert grant.attribution_required is False
+    assert grant.attribution_text is None
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"attribution_required": True},
+        {"attribution_required": True, "attribution_text": "   "},
+        {"attribution_text": "Clip via @example_creator_a"},
+    ],
+)
+def test_attribution_condition_and_credit_line_cannot_be_separated(updates) -> None:
+    with pytest.raises(ValueError, match="attribution"):
+        _grant(**updates)
+
+
+def test_grants_stored_before_attribution_existed_still_load() -> None:
+    payload = _grant().model_dump(mode="json")
+    payload.pop("attribution_required")
+    payload.pop("attribution_text")
+
+    restored = RightsGrant.model_validate_json(json.dumps(payload))
+
+    assert restored.attribution_required is False
+    assert restored.attribution_text is None
+
+
 def test_ledger_uses_dedicated_leaf_without_chmodding_configured_parent(tmp_path) -> None:
     configured_parent = tmp_path / "shared-runs"
     configured_parent.mkdir(mode=0o755)
@@ -168,3 +218,35 @@ def test_symlinked_sqlite_sidecar_is_rejected_before_connection(tmp_path) -> Non
 
     with pytest.raises(ValueError, match="symlink"):
         ledger.list_grants()
+
+
+def test_naive_created_at_rows_are_reported_for_deliberate_re_issue(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    validated = ledger.add(_grant())
+    raw = _grant(source_account="rawwriter")
+    connection = sqlite3.connect(ledger.path)
+    connection.execute(
+        """
+        INSERT INTO rights_grants (
+            grant_id, source_account, source_platform, grant_json,
+            valid_from, valid_until, revoked_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+        """,
+        (
+            raw.grant_id,
+            raw.source_account,
+            raw.source_platform.value,
+            raw.model_dump_json(),
+            raw.valid_from.isoformat(),
+            raw.valid_until.isoformat(),
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    reported = ledger.grants_with_naive_created_at()
+
+    assert [row["grant_id"] for row in reported] == [raw.grant_id]
+    assert validated.grant_id not in {row["grant_id"] for row in reported}
+    assert reported[0]["source_account"] == "rawwriter"

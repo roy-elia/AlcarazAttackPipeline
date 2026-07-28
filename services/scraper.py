@@ -16,8 +16,9 @@ from urllib.parse import quote
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from config import Settings, get_settings
+from config import Settings, get_settings, secret_value
 from models import Platform, SourceVideoAsset
+from services.rights_ledger import RightsLedger
 from services.scrape_cache import ScrapeResultCache
 from services.subprocess_security import (
     communicate_with_cleanup,
@@ -1420,6 +1421,34 @@ class ScraperService:
         normalized = account.casefold().lstrip("@")
         return normalized in allowed
 
+    def _require_publishable_search_route(self, platform: Platform) -> None:
+        """Refuse the only paid discovery mode when nothing it finds could publish.
+
+        Search returns unknown authors, so an account allowlist cannot be applied
+        before the Actor is charged. The ledger check that can be applied first is
+        the route: with no active grant from this source platform to any
+        destination, every search result is unusable and the spend is wasted.
+        """
+
+        if self.settings.use_mock_publisher:
+            return
+        ledger = RightsLedger(self.settings.rights_ledger_path)
+        if any(
+            ledger.has_any_active_route_grant(
+                source_platform=platform,
+                destination_platform=destination,
+                destination_territory=self.settings.destination_territory,
+            )
+            for destination in Platform
+            if destination != platform
+        ):
+            return
+        raise ValueError(
+            "paid search discovery is blocked: the permission ledger holds no "
+            "active grant for any route out of this source platform, so no "
+            "search result could be published"
+        )
+
     async def search_recent_videos(
         self,
         queries: list[str],
@@ -1448,6 +1477,7 @@ class ScraperService:
             )
         if self.settings.scraper_provider != "apify":
             raise ValueError("search discovery currently requires SCRAPER_PROVIDER=apify")
+        self._require_publishable_search_route(platform)
 
         cache_identity = "search:" + "|".join(sorted(normalized_queries))
         actor_id = self.settings.apify_tiktok_actor_id
@@ -1485,13 +1515,13 @@ class ScraperService:
     ) -> httpx.Response:
         """Make the outbound scraping provider request."""
 
-        if not self.settings.scraper_api_key:
+        if secret_value(self.settings.scraper_api_key) is None:
             raise ValueError("SCRAPER_API_KEY is required to fetch recent videos")
 
         url = self._url(self.settings.scraper_recent_videos_path)
         response = await self._client.get(
             url,
-            headers={"Authorization": f"Bearer {self.settings.scraper_api_key}"},
+            headers={"Authorization": f"Bearer {self._require_api_key()}"},
             params={
                 "account": account,
                 "platform": platform.value,
@@ -1526,7 +1556,7 @@ class ScraperService:
     ) -> dict[str, Any]:
         """Start one charge-capped Actor run, then poll that exact run and dataset."""
 
-        if not self.settings.scraper_api_key:
+        if secret_value(self.settings.scraper_api_key) is None:
             raise ValueError("SCRAPER_API_KEY is required to run the Apify scraper")
         encoded_actor_id = self._apify_actor_id(actor_id)
         response = await self._start_apify_actor(encoded_actor_id, actor_input)
@@ -1566,7 +1596,7 @@ class ScraperService:
                     "restartOnError": "false",
                 },
                 headers={
-                    "Authorization": f"Bearer {self.settings.scraper_api_key}",
+                    "Authorization": f"Bearer {self._require_api_key()}",
                     "Content-Type": "application/json; charset=UTF-8",
                 },
                 json=actor_input,
@@ -1635,7 +1665,7 @@ class ScraperService:
         response = await self._client.get(
             self._apify_url(f"/actor-runs/{quote(run_id, safe='')}"),
             params={"waitForFinish": wait_seconds},
-            headers={"Authorization": f"Bearer {self.settings.scraper_api_key}"},
+            headers={"Authorization": f"Bearer {self._require_api_key()}"},
             timeout=wait_seconds + 10,
         )
         _raise_for_retryable_status(response)
@@ -1656,7 +1686,7 @@ class ScraperService:
         response = await self._client.get(
             self._apify_url(f"/datasets/{quote(dataset_id, safe='')}/items"),
             params={"clean": "true", "limit": self.settings.apify_max_items},
-            headers={"Authorization": f"Bearer {self.settings.scraper_api_key}"},
+            headers={"Authorization": f"Bearer {self._require_api_key()}"},
         )
         _raise_for_retryable_status(response)
         response.raise_for_status()
@@ -1742,6 +1772,14 @@ class ScraperService:
                 "and rips a clean return winner before the opponent can recover."
             ),
         )
+
+    def _require_api_key(self) -> str:
+        """Unwrap the provider key at the point of use, failing closed when blank."""
+
+        api_key = secret_value(self.settings.scraper_api_key)
+        if api_key is None:
+            raise ValueError("SCRAPER_API_KEY is required for live scraping requests")
+        return api_key
 
     def _url(self, path: str) -> str:
         base_url = str(self.settings.scraper_base_url).rstrip("/")

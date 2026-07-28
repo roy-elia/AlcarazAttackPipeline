@@ -16,6 +16,15 @@ from uuid import uuid4
 
 MICRO_USD = Decimal("0.000001")
 ReservationState = Literal["reserved", "committed", "released"]
+_INTEGER_RESOURCES = (
+    "scraper_runs",
+    "renders",
+    "publish_attempts",
+    "gpu_seconds",
+    "youtube_quota_units",
+)
+# Recorded for visibility but only capped once a positive ceiling is configured.
+_UNCAPPED_BY_DEFAULT_RESOURCES = ("gpu_seconds", "youtube_quota_units")
 
 
 class BudgetExceeded(RuntimeError):
@@ -34,16 +43,22 @@ class BudgetExceeded(RuntimeError):
 
 @dataclass(frozen=True)
 class BudgetAmounts:
-    """A bundle of independently limited pipeline resources."""
+    """A bundle of independently limited pipeline resources.
+
+    GPU seconds and YouTube quota units are the two largest real cost drivers
+    outside paid scraping, so they are recorded alongside scraper USD.
+    """
 
     scraper_usd: Decimal = Decimal("0")
     scraper_runs: int = 0
     renders: int = 0
     publish_attempts: int = 0
+    gpu_seconds: int = 0
+    youtube_quota_units: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "scraper_usd", _decimal_usd(self.scraper_usd))
-        for field_name in ("scraper_runs", "renders", "publish_attempts"):
+        for field_name in _INTEGER_RESOURCES:
             value = getattr(self, field_name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{field_name} must be a non-negative integer")
@@ -54,6 +69,8 @@ class BudgetAmounts:
             scraper_runs=self.scraper_runs + other.scraper_runs,
             renders=self.renders + other.renders,
             publish_attempts=self.publish_attempts + other.publish_attempts,
+            gpu_seconds=self.gpu_seconds + other.gpu_seconds,
+            youtube_quota_units=self.youtube_quota_units + other.youtube_quota_units,
         )
 
     def __sub__(self, other: "BudgetAmounts") -> "BudgetAmounts":
@@ -62,6 +79,8 @@ class BudgetAmounts:
             scraper_runs=self.scraper_runs - other.scraper_runs,
             renders=self.renders - other.renders,
             publish_attempts=self.publish_attempts - other.publish_attempts,
+            gpu_seconds=self.gpu_seconds - other.gpu_seconds,
+            youtube_quota_units=self.youtube_quota_units - other.youtube_quota_units,
         )
 
     def as_dict(self) -> dict[str, str | int]:
@@ -70,12 +89,20 @@ class BudgetAmounts:
             "scraper_runs": self.scraper_runs,
             "renders": self.renders,
             "publish_attempts": self.publish_attempts,
+            "gpu_seconds": self.gpu_seconds,
+            "youtube_quota_units": self.youtube_quota_units,
         }
 
 
 @dataclass(frozen=True)
 class DailyCeilings(BudgetAmounts):
-    """Hard UTC-day ceilings; zero disables the corresponding resource."""
+    """Hard UTC-day ceilings; zero disables the corresponding resource.
+
+    GPU seconds and YouTube quota units are the exception: no configured
+    ceiling exists for them yet, so a zero ceiling leaves them metered but
+    uncapped instead of disabled. Give either a positive ceiling to turn it
+    into the same hard gate as the other resources.
+    """
 
 
 DailyBudgetLimits = DailyCeilings
@@ -118,6 +145,12 @@ class BudgetSnapshot:
                     - self.allocated.publish_attempts,
                 )
             ),
+            gpu_seconds=max(0, self.ceilings.gpu_seconds - self.allocated.gpu_seconds),
+            youtube_quota_units=max(
+                0,
+                self.ceilings.youtube_quota_units
+                - self.allocated.youtube_quota_units,
+            ),
         )
 
 
@@ -148,6 +181,8 @@ class RunBudget:
         scraper_runs: int = 0,
         renders: int = 0,
         publish_attempts: int = 0,
+        gpu_seconds: int = 0,
+        youtube_quota_units: int = 0,
         reservation_id: str | None = None,
     ) -> Reservation:
         """Atomically reserve capacity for the current UTC day."""
@@ -158,6 +193,8 @@ class RunBudget:
             scraper_runs=scraper_runs,
             renders=renders,
             publish_attempts=publish_attempts,
+            gpu_seconds=gpu_seconds,
+            youtube_quota_units=youtube_quota_units,
         )
         day = self._utc_day()
         identifier = reservation_id or uuid4().hex
@@ -184,8 +221,9 @@ class RunBudget:
                 """
                 INSERT INTO reservations (
                     reservation_id, utc_day, scraper_usd_micros, scraper_runs,
-                    renders, publish_attempts, state, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?)
+                    renders, publish_attempts, gpu_seconds, youtube_quota_units,
+                    state, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)
                 """,
                 (identifier, day.isoformat(), *values, now, now),
             )
@@ -233,7 +271,8 @@ class RunBudget:
                 """
                 UPDATE reservations
                 SET scraper_usd_micros = ?, scraper_runs = ?, renders = ?,
-                    publish_attempts = ?, state = 'committed', updated_at = ?
+                    publish_attempts = ?, gpu_seconds = ?, youtube_quota_units = ?,
+                    state = 'committed', updated_at = ?
                 WHERE reservation_id = ? AND state = 'reserved'
                 """,
                 (*values, now, reservation_id),
@@ -269,7 +308,8 @@ class RunBudget:
                 """
                 UPDATE reservations
                 SET scraper_usd_micros = ?, scraper_runs = ?, renders = ?,
-                    publish_attempts = ?, updated_at = ?
+                    publish_attempts = ?, gpu_seconds = ?, youtube_quota_units = ?,
+                    updated_at = ?
                 WHERE reservation_id = ? AND state = 'committed'
                 """,
                 (*values, now, reservation_id),
@@ -339,6 +379,9 @@ class RunBudget:
                     scraper_runs INTEGER NOT NULL CHECK (scraper_runs >= 0),
                     renders INTEGER NOT NULL CHECK (renders >= 0),
                     publish_attempts INTEGER NOT NULL CHECK (publish_attempts >= 0),
+                    gpu_seconds INTEGER NOT NULL DEFAULT 0 CHECK (gpu_seconds >= 0),
+                    youtube_quota_units INTEGER NOT NULL DEFAULT 0
+                        CHECK (youtube_quota_units >= 0),
                     state TEXT NOT NULL CHECK (state IN ('reserved', 'committed', 'released')),
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -354,11 +397,30 @@ class RunBudget:
                     scraper_runs INTEGER NOT NULL,
                     renders INTEGER NOT NULL,
                     publish_attempts INTEGER NOT NULL,
+                    gpu_seconds INTEGER NOT NULL DEFAULT 0,
+                    youtube_quota_units INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (reservation_id) REFERENCES reservations (reservation_id)
                 );
                 """
             )
+            self._add_missing_resource_columns(connection)
+
+    @staticmethod
+    def _add_missing_resource_columns(connection: sqlite3.Connection) -> None:
+        """Widen a ledger written before GPU and YouTube quota metering existed."""
+
+        for table in ("reservations", "reservation_events"):
+            present = {
+                str(row["name"])
+                for row in connection.execute(f"PRAGMA table_info({table})")
+            }
+            for column in _UNCAPPED_BY_DEFAULT_RESOURCES:
+                if column not in present:
+                    connection.execute(
+                        f"ALTER TABLE {table} "
+                        f"ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                    )
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -402,7 +464,9 @@ class RunBudget:
                    COALESCE(SUM(scraper_usd_micros), 0) AS scraper_usd_micros,
                    COALESCE(SUM(scraper_runs), 0) AS scraper_runs,
                    COALESCE(SUM(renders), 0) AS renders,
-                   COALESCE(SUM(publish_attempts), 0) AS publish_attempts
+                   COALESCE(SUM(publish_attempts), 0) AS publish_attempts,
+                   COALESCE(SUM(gpu_seconds), 0) AS gpu_seconds,
+                   COALESCE(SUM(youtube_quota_units), 0) AS youtube_quota_units
             FROM reservations
             WHERE utc_day = ? AND state IN ('reserved', 'committed')
               AND (? IS NULL OR reservation_id != ?)
@@ -440,8 +504,9 @@ class RunBudget:
             """
             INSERT INTO reservation_events (
                 reservation_id, utc_day, action, scraper_usd_micros,
-                scraper_runs, renders, publish_attempts, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                scraper_runs, renders, publish_attempts, gpu_seconds,
+                youtube_quota_units, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 reservation_id,
@@ -472,9 +537,8 @@ class RunBudget:
             return value
         return date.fromisoformat(value)
 
-    @staticmethod
     def _assert_capacity(
-        day: date, requested: BudgetAmounts, available: BudgetAmounts
+        self, day: date, requested: BudgetAmounts, available: BudgetAmounts
     ) -> None:
         resources = (
             ("scraper USD", requested.scraper_usd, available.scraper_usd),
@@ -486,7 +550,20 @@ class RunBudget:
                 available.publish_attempts,
             ),
         )
+        metered = (
+            ("GPU seconds", "gpu_seconds"),
+            ("YouTube quota units", "youtube_quota_units"),
+        )
         for name, requested_value, available_value in resources:
+            if requested_value > available_value:
+                raise BudgetExceeded(day, name, requested_value, available_value)
+        for name, field_name in metered:
+            # A zero ceiling records the resource without capping it, because no
+            # operator-facing ceiling for these two exists yet.
+            if not getattr(self.ceilings, field_name):
+                continue
+            requested_value = getattr(requested, field_name)
+            available_value = getattr(available, field_name)
             if requested_value > available_value:
                 raise BudgetExceeded(day, name, requested_value, available_value)
 
@@ -501,12 +578,16 @@ def _coerce_amounts(
     scraper_runs: int,
     renders: int,
     publish_attempts: int,
+    gpu_seconds: int,
+    youtube_quota_units: int,
 ) -> BudgetAmounts:
     keyword_amounts = BudgetAmounts(
         scraper_usd=scraper_usd,
         scraper_runs=scraper_runs,
         renders=renders,
         publish_attempts=publish_attempts,
+        gpu_seconds=gpu_seconds,
+        youtube_quota_units=youtube_quota_units,
     )
     if amounts is not None and keyword_amounts != BudgetAmounts():
         raise ValueError("pass either amounts or resource keyword values, not both")
@@ -526,20 +607,20 @@ def _decimal_usd(value: Decimal | str | float | int) -> Decimal:
 
 
 def _amounts_fit_within(actual: BudgetAmounts, ceiling: BudgetAmounts) -> bool:
-    return (
-        actual.scraper_usd <= ceiling.scraper_usd
-        and actual.scraper_runs <= ceiling.scraper_runs
-        and actual.renders <= ceiling.renders
-        and actual.publish_attempts <= ceiling.publish_attempts
+    return actual.scraper_usd <= ceiling.scraper_usd and all(
+        getattr(actual, field_name) <= getattr(ceiling, field_name)
+        for field_name in _INTEGER_RESOURCES
     )
 
 
-def _database_amounts(amounts: BudgetAmounts) -> tuple[int, int, int, int]:
+def _database_amounts(amounts: BudgetAmounts) -> tuple[int, int, int, int, int, int]:
     return (
         int(amounts.scraper_usd / MICRO_USD),
         amounts.scraper_runs,
         amounts.renders,
         amounts.publish_attempts,
+        amounts.gpu_seconds,
+        amounts.youtube_quota_units,
     )
 
 
@@ -549,6 +630,8 @@ def _amounts_from_row(row: sqlite3.Row) -> BudgetAmounts:
         scraper_runs=int(row["scraper_runs"]),
         renders=int(row["renders"]),
         publish_attempts=int(row["publish_attempts"]),
+        gpu_seconds=int(row["gpu_seconds"]),
+        youtube_quota_units=int(row["youtube_quota_units"]),
     )
 
 

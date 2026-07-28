@@ -21,6 +21,15 @@ from services.checkpoint_security import (
 )
 
 
+def _is_naive_timestamp(value: str) -> bool:
+    """Return whether a stored timestamp is unparseable or lacks a timezone."""
+
+    try:
+        return datetime.fromisoformat(value).tzinfo is None
+    except (TypeError, ValueError):
+        return True
+
+
 class RightsGrant(StrictSchema):
     """A documented permission grant for one source account."""
 
@@ -87,6 +96,15 @@ class RightsGrant(StrictSchema):
         ...,
         description="Whether visible broadcast and third-party graphics are cleared.",
     )
+    attribution_required: bool = Field(
+        default=False,
+        description="Whether the permission obliges published posts to credit the source.",
+    )
+    attribution_text: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Exact operator-authored credit line to publish with the post.",
+    )
     revoked_at: datetime | None = Field(
         default=None,
         description="UTC-aware revocation time, when the grant has been withdrawn.",
@@ -118,6 +136,16 @@ class RightsGrant(StrictSchema):
             raise ValueError("valid_until must be after valid_from")
         if self.source_platform in self.destination_platforms:
             raise ValueError("source and destination platforms must be different")
+        return self
+
+    @model_validator(mode="after")
+    def validate_attribution(self) -> "RightsGrant":
+        """Keep an attribution condition and its exact credit line inseparable."""
+
+        if self.attribution_required and not (self.attribution_text or "").strip():
+            raise ValueError("attribution_required permissions must carry attribution_text")
+        if self.attribution_text is not None and not self.attribution_required:
+            raise ValueError("attribution_text requires attribution_required")
         return self
 
     def is_active_for(
@@ -221,6 +249,24 @@ class RightsLedger:
         with self._connection() as connection:
             rows = connection.execute(query).fetchall()
         return [RightsGrant.model_validate_json(row["grant_json"]) for row in rows]
+
+    def grants_with_naive_created_at(self) -> list[dict[str, str | None]]:
+        """Return rows whose created_at lacks a timezone, read-only.
+
+        Every sanctioned write goes through add(), which stores an aware
+        ISO-8601 created_at. A naive timestamp therefore marks a row that was
+        inserted outside the RightsGrant validators and has to be re-issued
+        deliberately rather than trusted.
+        """
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT grant_id, source_account, source_platform, created_at, revoked_at
+                FROM rights_grants ORDER BY created_at DESC
+                """
+            ).fetchall()
+        return [dict(row) for row in rows if _is_naive_timestamp(row["created_at"])]
 
     def active_grant_for(
         self,
