@@ -14,8 +14,10 @@ from urllib.parse import urlsplit
 from config import Settings, get_settings
 from models import Platform
 from services.candidate_queue import CandidateQueue
-from services.checkpoint_security import dedicated_storage_path
-from services.operations_status import OperationsStatusService
+from services.operations_status import (
+    DEFAULT_LAUNCH_AGENT_LABEL,
+    OperationsStatusService,
+)
 
 
 HTML = b"""<!doctype html>
@@ -46,14 +48,16 @@ ul{margin:0;padding-left:20px;color:#f0b45d}.healthy{color:#3fb950}.degraded{col
 th,td{padding:9px;font-size:12px}th:first-child,td:first-child{width:56%}}"""
 
 JS = b"""const text=(v)=>v===null||v===undefined?'--':String(v);
-const metric=(label,value)=>`<div class="metric"><span>${label}</span><b>${text(value)}</b></div>`;
+const ESCAPES={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'};
+const esc=(v)=>text(v).replace(/[&<>"']/g,(c)=>ESCAPES[c]);
+const metric=(label,value)=>`<div class="metric"><span>${esc(label)}</span><b>${esc(value)}</b></div>`;
 async function refresh(){const r=await fetch('/api/v1/status',{cache:'no-store'});const s=await r.json();
 const overall=document.getElementById('overall');overall.textContent=s.overall_state;overall.className='state '+s.overall_state;
 document.getElementById('safety').innerHTML=metric('YouTube public',s.safety.youtube_public_enabled)+metric('Human approval',s.safety.human_approval_required)+metric('Local time',s.schedule.local_time)+metric('Publish window',s.schedule.publication_start+'-'+s.schedule.publication_end);
 document.getElementById('readiness').innerHTML=metric('Supervisor',s.agent.healthy?'running':'offline')+metric('YouTube OAuth',s.youtube_oauth.ready?'ready':s.youtube_oauth.reason_code)+metric('Approved queue',s.queue.youtube_ready+'/'+s.queue.target_depth)+metric('TikTok public',s.safety.tiktok_public_ready?'ready':'blocked');
 const c=s.source_health.counts;document.getElementById('sources').innerHTML=metric('Healthy',c.healthy||0)+metric('Active tracked',s.source_health.enabled_total)+metric('Relevant prospects',s.source_prospects.relevant)+metric('Retired prospects',s.source_prospects.retired_irrelevant);
-document.getElementById('runs').innerHTML=s.recent_runs.map(x=>`<tr><td>${text(x.timestamp)}</td><td>${text(x.stage)}</td><td>${text(x.outcome)}</td></tr>`).join('');
-document.getElementById('alerts').innerHTML=(s.alerts.length?s.alerts:['none']).map(x=>`<li>${x}</li>`).join('');}
+document.getElementById('runs').innerHTML=s.recent_runs.map(x=>`<tr><td>${esc(x.timestamp)}</td><td>${esc(x.stage)}</td><td>${esc(x.outcome)}</td></tr>`).join('');
+document.getElementById('alerts').innerHTML=(s.alerts.length?s.alerts:['none']).map(x=>`<li>${esc(x)}</li>`).join('');}
 refresh();setInterval(refresh,10000);"""
 
 
@@ -63,10 +67,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     status = subparsers.add_parser("status")
     status.add_argument("--json", action="store_true")
     status.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    # Each route runs under its own LaunchAgent label, so the dashboard has to be
+    # told which supervisor it is watching.
+    status.add_argument("--launch-agent-label", default=DEFAULT_LAUNCH_AGENT_LABEL)
     serve = subparsers.add_parser("serve")
     serve.add_argument("--bind", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=None)
     serve.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    serve.add_argument("--launch-agent-label", default=DEFAULT_LAUNCH_AGENT_LABEL)
     canary = subparsers.add_parser("canary")
     canary.add_argument("target", choices=("queue",))
     return parser.parse_args(argv)
@@ -82,6 +90,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     service = OperationsStatusService(
         settings,
         runs_dir=args.runs_dir.expanduser().resolve(),
+        launch_agent_label=args.launch_agent_label,
     )
     if args.command == "status":
         snapshot = service.snapshot()
@@ -110,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 def run_queue_canary(settings: Settings) -> dict[str, Any]:
     """Exercise queue semantics in an isolated directory with no workers/providers."""
 
-    production_path = dedicated_storage_path(settings.candidate_queue_path, "ledgers")
+    production_path = CandidateQueue.storage_path(settings)
     checks: list[str] = []
     now = datetime.now(timezone.utc)
     canary_parent = settings.audit_runs_dir.expanduser().resolve().parent

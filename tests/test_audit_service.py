@@ -150,6 +150,61 @@ def test_pruning_refuses_unmarked_audit_root(tmp_path) -> None:
     assert (service.runs_dir / "owned").exists()
 
 
+def test_pruning_ignores_render_named_directory_without_run_artifacts(
+    tmp_path,
+) -> None:
+    # Render outputs live under render_output_dir/<thread>/, never in the audit
+    # tree, so a bare render-shaped directory here is not a recognizable run.
+    settings = Settings(
+        audit_enabled=True,
+        audit_runs_dir=tmp_path,
+        audit_retention_days=1,
+        _env_file=None,
+    )
+    service = AuditService(settings=settings)
+    service.record_event("owned", "started")
+    stray = service.runs_dir / "remotion-abcdef123456"
+    stray.mkdir()
+    (stray / "remotion-abcdef123456.mp4").write_bytes(b"video")
+
+    expired = time.time() - (3 * 86_400)
+    os.utime(service.runs_dir / "owned", (expired, expired))
+    os.utime(stray, (expired, expired))
+
+    assert service.prune_expired_runs() == 1
+    assert stray.exists()
+
+
+def test_worker_logs_rotate_in_place_without_moving_the_live_inode(tmp_path) -> None:
+    settings = Settings(
+        audit_enabled=True,
+        audit_runs_dir=tmp_path,
+        audit_max_file_bytes=64 * 1024,
+        _env_file=None,
+    )
+    service = AuditService(settings=settings)
+    oversized = tmp_path / "com.alcarazattack.pipeline.stderr.log"
+    oversized.write_bytes(b"e" * (70 * 1024))
+    small = tmp_path / "telegram_feedback_worker.log"
+    small.write_bytes(b"ok\n")
+    # A launchd worker holds an append descriptor for its whole lifetime, so the
+    # rotation has to leave that inode in place.
+    handle = os.open(oversized, os.O_WRONLY | os.O_APPEND)
+
+    try:
+        assert service.rotate_worker_logs() == 1
+        os.write(handle, b"still writing\n")
+    finally:
+        os.close(handle)
+
+    rotated = tmp_path / "com.alcarazattack.pipeline.stderr.log.1"
+    assert rotated.stat().st_size == 70 * 1024
+    assert oversized.read_bytes() == b"still writing\n"
+    assert stat.S_IMODE(rotated.stat().st_mode) == 0o600
+    assert small.read_bytes() == b"ok\n"
+    assert service.rotate_worker_logs() == 0
+
+
 def test_audit_snapshot_rejects_symlink_target(tmp_path) -> None:
     settings = Settings(audit_enabled=True, audit_runs_dir=tmp_path, _env_file=None)
     service = AuditService(settings=settings)

@@ -19,6 +19,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 
 
 SCHEMA_VERSION = 2
+DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 
 
 class OperationsStatusService:
@@ -29,7 +30,7 @@ class OperationsStatusService:
         settings: Settings | None = None,
         *,
         runs_dir: Path | None = None,
-        launch_agent_label: str = "com.alcarazattack.pipeline.tiktok-to-youtube",
+        launch_agent_label: str = DEFAULT_LAUNCH_AGENT_LABEL,
     ) -> None:
         self.settings = settings or get_settings()
         self.runs_dir = (runs_dir or self.settings.audit_runs_dir).expanduser().resolve()

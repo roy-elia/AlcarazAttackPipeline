@@ -32,6 +32,7 @@ _FAILURE_REASON_CODES = frozenset(
     }
 )
 _PROSPECT_REASON_CODES = _FAILURE_REASON_CODES | {"no_tennis_candidates"}
+SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -608,6 +609,12 @@ class SourceRegistry:
         migrate_legacy_sqlite(self.requested_path, self.path, category="ledgers")
         secure_private_file(self.path, category="ledgers")
         with self._connection() as connection:
+            if self._schema_version(connection) == SCHEMA_VERSION:
+                return
+            connection.execute("BEGIN IMMEDIATE")
+            if self._schema_version(connection) == SCHEMA_VERSION:
+                connection.rollback()
+                return
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS source_health (
@@ -679,6 +686,17 @@ class SourceRegistry:
                     ADD COLUMN consecutive_irrelevant INTEGER NOT NULL DEFAULT 0
                     """
                 )
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.commit()
+
+    @staticmethod
+    def _schema_version(connection: sqlite3.Connection) -> int:
+        """Read the migration marker that keeps dashboard reads off the write path."""
+
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if version not in (0, SCHEMA_VERSION):
+            raise RuntimeError(f"unsupported source registry schema: {version}")
+        return version
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:

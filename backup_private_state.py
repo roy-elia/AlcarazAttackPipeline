@@ -11,6 +11,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import sys
 import tarfile
 import tempfile
 from dataclasses import asdict, dataclass
@@ -148,6 +149,7 @@ def create_backup(
 
     output = _absolute_path(output_dir)
     _ensure_private_directory(output)
+    _warn_when_key_travels_with_archives(_absolute_path(key_path), output, root)
     timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     filename = timestamp.strftime("alcaraz-state-%Y%m%dT%H%M%S.%fZ.aapbackup")
     destination = output / filename
@@ -178,6 +180,7 @@ def create_backup(
         manifest: dict[str, object] = {
             "format_version": FORMAT_VERSION,
             "created_at": timestamp.isoformat(),
+            "consistency": "per_file",
             "entries": [asdict(entry) for entry in entries],
         }
         manifest_bytes = json.dumps(
@@ -233,6 +236,29 @@ def extract_backup(path: Path, key_path: Path, output_dir: Path) -> dict[str, ob
         shutil.rmtree(destination, ignore_errors=True)
         raise
     return manifest
+
+
+def _warn_when_key_travels_with_archives(
+    key_path: Path,
+    output_dir: Path,
+    project_root: Path,
+) -> None:
+    """Warn when copying one project directory would carry key and ciphertext."""
+
+    shared = Path(os.path.commonpath((key_path, output_dir)))
+    if shared != project_root and project_root not in shared.parents:
+        return
+    print(
+        json.dumps(
+            {
+                "warning": "backup_key_stored_with_archives",
+                "key_file": str(key_path),
+                "output_dir": str(output_dir),
+                "action": "copy only the .aapbackup file off-device",
+            }
+        ),
+        file=sys.stderr,
+    )
 
 
 def _snapshot_sqlite(source: Path, destination: Path) -> None:

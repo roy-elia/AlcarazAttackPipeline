@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
+import services.source_registry as source_registry
 from config import Settings
 from models import Platform
-from services.source_registry import SourceRegistry
+from services.source_registry import SCHEMA_VERSION, SourceRegistry
 
 
 NOW = datetime(2026, 7, 26, 12, 0, tzinfo=timezone.utc)
@@ -233,3 +237,48 @@ def test_operator_disable_removes_source_without_deleting_health_history(
     assert health is not None
     assert health.enabled is False
     assert health.tennis_candidate_count == 3
+
+
+def test_reopening_the_registry_runs_no_schema_writes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    registry = _registry(tmp_path)
+    registry.register_many(
+        ["first"],
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=NOW,
+    )
+    with sqlite3.connect(registry.path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+    statements: list[str] = []
+    real_connect = sqlite3.connect
+
+    def _tracing_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        connection = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(source_registry.sqlite3, "connect", _tracing_connect)
+    reopened = _registry(tmp_path)
+
+    assert not any(
+        "CREATE TABLE" in statement or "CREATE INDEX" in statement
+        for statement in statements
+    )
+    assert reopened.active_accounts(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=NOW,
+    ) == ["first"]
+
+
+def test_registry_refuses_an_unknown_schema_version(tmp_path: Path) -> None:
+    registry = _registry(tmp_path)
+    with sqlite3.connect(registry.path) as connection:
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+
+    with pytest.raises(RuntimeError, match="unsupported source registry schema"):
+        _registry(tmp_path)

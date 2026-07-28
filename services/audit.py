@@ -37,6 +37,17 @@ SENSITIVE_KEY_PATTERN = re.compile(
 )
 TELEGRAM_TOKEN_PATTERN = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b")
 BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
+URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+WORKER_LOG_SUFFIX = ".log"
+ROTATED_LOG_SUFFIX = ".1"
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def safe_thread_component(thread_id: str) -> str:
+    """Return the single on-disk directory component for one thread id."""
+
+    safe_thread_id = SAFE_THREAD_ID_PATTERN.sub("_", thread_id).strip("._")
+    return safe_thread_id or "unknown"
 
 
 class AuditService:
@@ -139,7 +150,7 @@ class AuditService:
                 except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError):
                     continue
                 try:
-                    recognizable = self._recognizable_run(candidate_fd, name)
+                    recognizable = self._recognizable_run(candidate_fd)
                     expired = os.fstat(candidate_fd).st_mtime < cutoff
                 finally:
                     os.close(candidate_fd)
@@ -151,12 +162,71 @@ class AuditService:
         finally:
             os.close(root_fd)
 
+    def rotate_worker_logs(self) -> int:
+        """Bound the supervisor and LaunchAgent logs that no writer rotates itself.
+
+        These files sit beside the audit tree rather than inside it, and launchd
+        and the supervisor hold an append descriptor for the life of the worker,
+        so the content is copied aside and the original truncated in place
+        instead of being renamed out from under a live writer.
+        """
+
+        root = self.configured_runs_dir.expanduser()
+        if root.is_symlink():
+            raise ValueError("runs directory must not be a symlink")
+        try:
+            names = sorted(os.listdir(root))
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return 0
+        rotated = 0
+        for name in names:
+            if not name.endswith(WORKER_LOG_SUFFIX):
+                continue
+            path = root / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.stat().st_size <= self.settings.audit_max_file_bytes:
+                continue
+            if self._rotate_log_in_place(path):
+                rotated += 1
+        return rotated
+
+    @staticmethod
+    def _rotate_log_in_place(path: Path) -> bool:
+        try:
+            fd = os.open(path, os.O_RDWR | _NOFOLLOW)
+        except OSError:
+            return False
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            rotated_path = path.with_name(f"{path.name}{ROTATED_LOG_SUFFIX}")
+            rotated_fd = os.open(
+                rotated_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW,
+                0o600,
+            )
+            try:
+                os.fchmod(rotated_fd, 0o600)
+                offset = 0
+                while True:
+                    chunk = os.pread(fd, 1024 * 1024, offset)
+                    if not chunk:
+                        break
+                    os.write(rotated_fd, chunk)
+                    offset += len(chunk)
+            finally:
+                os.close(rotated_fd)
+            os.ftruncate(fd, 0)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+        return True
+
     def _run_dir(self, thread_id: str) -> Path:
         ensure_dedicated_storage_directory(self.configured_runs_dir, "audit")
-        safe_thread_id = SAFE_THREAD_ID_PATTERN.sub("_", thread_id).strip("._")
-        if not safe_thread_id:
-            safe_thread_id = "unknown"
-        return self.runs_dir / safe_thread_id
+        return self.runs_dir / safe_thread_component(thread_id)
 
     def _ensure_private_dir(self, path: Path) -> None:
         ensure_private_subdirectory(
@@ -314,9 +384,10 @@ class AuditService:
         os.close(fd)
 
     @staticmethod
-    def _recognizable_run(directory_fd: int, name: str) -> bool:
-        if name.startswith(("remotion-", "mock-render-")):
-            return True
+    def _recognizable_run(directory_fd: int) -> bool:
+        # Render outputs are never children of the audit tree - they live under
+        # render_output_dir/<thread>/<render id>/ and are swept on their own
+        # (much shorter) retention by the cache maintenance service.
         for filename in ("run.json", "events.jsonl", "latest_state.json"):
             try:
                 metadata = os.stat(
@@ -334,15 +405,25 @@ class AuditService:
     def _redact_string(value: str) -> str:
         redacted = TELEGRAM_TOKEN_PATTERN.sub("[redacted-token]", value)
         redacted = BEARER_PATTERN.sub("Bearer [redacted]", redacted)
+        return URL_PATTERN.sub(
+            lambda match: AuditService._redact_url(match.group(0)),
+            redacted,
+        )
+
+    @staticmethod
+    def _redact_url(value: str) -> str:
+        """Drop credentials, query strings and fragments from one URL."""
+
         try:
-            parsed = urlsplit(redacted)
+            parsed = urlsplit(value)
+            host = parsed.hostname
+            port = parsed.port
         except ValueError:
-            return redacted
-        if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
-            return redacted
-        host = parsed.hostname
+            return value
+        if not host:
+            return value
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        if parsed.port is not None:
-            host = f"{host}:{parsed.port}"
+        if port is not None:
+            host = f"{host}:{port}"
         return urlunsplit((parsed.scheme, host, parsed.path, "", ""))

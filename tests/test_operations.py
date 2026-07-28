@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import urllib.error
 import urllib.request
@@ -10,6 +11,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import operations
+import services.candidate_queue as candidate_queue
 import services.operations_status as operations_status
 from config import Settings
 from models import PipelineStage, Platform
@@ -185,6 +187,43 @@ def test_status_excludes_disabled_sources_from_active_health_counts(
     }
 
 
+def test_status_snapshot_never_rebuilds_the_shared_queue_schema(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+    service = OperationsStatusService(settings, runs_dir=runs_dir)
+    service.snapshot()
+
+    statements: list[str] = []
+    real_connect = sqlite3.connect
+
+    def _tracing_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        connection = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(candidate_queue.sqlite3, "connect", _tracing_connect)
+    service.snapshot()
+
+    assert not any(
+        "DROP INDEX" in statement or "DELETE FROM approved_candidates" in statement
+        for statement in statements
+    )
+
+
 def test_http_surface_rejects_untrusted_host_and_sets_security_headers() -> None:
     class FakeStatus:
         def snapshot(self) -> dict[str, object]:
@@ -215,3 +254,56 @@ def test_http_surface_rejects_untrusted_host_and_sets_security_headers() -> None
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_launch_agent_label_is_threaded_from_the_command_line(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    inspected: list[str] = []
+
+    def _record(label: str) -> dict[str, object]:
+        inspected.append(label)
+        return {"installed": True, "loaded": True, "healthy": True, "state": "running"}
+
+    monkeypatch.setattr(operations_status, "inspect_status", _record)
+    monkeypatch.setattr(operations, "get_settings", lambda: settings)
+
+    default_args = operations.parse_args(["status", "--json"])
+    assert default_args.launch_agent_label == (
+        operations_status.DEFAULT_LAUNCH_AGENT_LABEL
+    )
+
+    operations.main(
+        [
+            "status",
+            "--json",
+            "--runs-dir",
+            str(runs_dir),
+            "--launch-agent-label",
+            "com.alcarazattack.pipeline.youtube-to-tiktok",
+        ]
+    )
+
+    # The other route runs under its own label, so the dashboard must be able to
+    # watch that supervisor instead of the hardcoded one.
+    assert inspected == ["com.alcarazattack.pipeline.youtube-to-tiktok"]
+
+
+def test_dashboard_script_escapes_every_interpolated_value() -> None:
+    script = operations.JS.decode("utf-8")
+
+    assert "${text(" not in script
+    assert "${x}" not in script
+    for interpolation in (
+        "${esc(label)}",
+        "${esc(value)}",
+        "${esc(x.timestamp)}",
+        "${esc(x.stage)}",
+        "${esc(x.outcome)}",
+        "${esc(x)}",
+    ):
+        assert interpolation in script

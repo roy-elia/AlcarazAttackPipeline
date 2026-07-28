@@ -50,6 +50,7 @@ def test_create_verify_and_extract_private_state(tmp_path: Path) -> None:
     assert backup.stat().st_mode & 0o777 == 0o600
     assert backup.read_bytes()[:1] != b"{"
     assert len(manifest["entries"]) == 3
+    assert manifest["consistency"] == "per_file"
     verified = verify_backup(backup, key_path)
     assert verified == manifest
 
@@ -85,6 +86,35 @@ def test_tampered_backup_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="authentication failed"):
         verify_backup(backup, key_path)
+
+
+def test_key_stored_beside_archives_is_reported(tmp_path: Path, capsys) -> None:
+    project = tmp_path / "project"
+    runs = project / "runs"
+    runs.mkdir(parents=True)
+    (project / ".env").write_text("MOCK_MODE=true\n", encoding="utf-8")
+    key_path = runs / ".secrets" / "private-backup.key"
+    initialize_key(key_path)
+
+    create_backup(
+        project_root=project,
+        key_path=key_path,
+        output_dir=runs / "backups",
+    )
+    colocated = capsys.readouterr().err
+
+    assert "backup_key_stored_with_archives" in colocated
+    assert str(key_path.resolve()) in colocated
+
+    outside_key = tmp_path / "outside" / "private-backup.key"
+    initialize_key(outside_key)
+    create_backup(
+        project_root=project,
+        key_path=outside_key,
+        output_dir=runs / "backups",
+    )
+
+    assert capsys.readouterr().err == ""
 
 
 def test_key_permissions_are_enforced(tmp_path: Path) -> None:
