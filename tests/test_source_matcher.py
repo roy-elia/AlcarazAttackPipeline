@@ -21,6 +21,7 @@ from services.source_matcher import (
     extract_tennis_context_terms,
     find_sequence_alignment,
     fingerprint_rgb_frame,
+    frame_similarity,
     sequence_similarity,
 )
 
@@ -189,6 +190,26 @@ def test_sequence_similarity_rejects_static_lookalike() -> None:
         min_aligned_frames=10,
         min_source_coverage=0.5,
     ) == 0.0
+
+
+def test_frame_similarity_stays_exact_for_identical_and_flat_frames() -> None:
+    # The luma correlation reuses precomputed moments; identical and constant
+    # frames must still score exactly 1.0 rather than drifting past the clamp.
+    textured = fingerprint_rgb_frame(_rgb_frame(3))
+    flat = fingerprint_rgb_frame(bytes([120]) * FINGERPRINT_FRAME_BYTES)
+
+    assert frame_similarity(textured, textured) == 1.0
+    assert frame_similarity(flat, flat) == 1.0
+    assert frame_similarity(flat, textured) < 1.0
+
+
+def test_fingerprint_luma_moments_match_a_direct_computation() -> None:
+    fingerprint = fingerprint_rgb_frame(_rgb_frame(7))
+
+    assert fingerprint.luma_sum == sum(fingerprint.luma)
+    assert fingerprint.luma_square_sum == sum(
+        value * value for value in fingerprint.luma
+    )
 
 
 def test_context_extraction_only_returns_reviewed_tennis_terms() -> None:

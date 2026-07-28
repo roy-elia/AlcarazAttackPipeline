@@ -25,7 +25,10 @@ from services.media_analysis import (
     WindowVisualAssessment,
 )
 from services.highlight_miner import HighlightWindow
-from services.media_analysis_cache import SourceMediaAnalysisCache
+from services.media_analysis_cache import (
+    SourceMediaAnalysisCache,
+    SourceRejectionCache,
+)
 from services.quality_benchmark import ReviewDecision
 from services.quality_calibration import (
     BenchmarkCase,
@@ -206,11 +209,15 @@ async def test_cached_analysis_without_vision_is_recomputed_when_vision_is_enabl
     async def fake_video_signal(
         _path: Path,
         _duration: float,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[float], None]:
         return [(float(index), 8.0) for index in range(36)], [], [], None
 
     async def fake_audio_signal(
         _path: Path,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[float, list[tuple[float, float]]]:
         return -18.0, [(float(index), -18.0) for index in range(36)]
 
@@ -231,6 +238,74 @@ async def test_cached_analysis_without_vision_is_recomputed_when_vision_is_enabl
     assert load_calls == 1
     assert vision_calls == 1
     assert result.visual_assessment is not None
+
+
+@pytest.mark.asyncio
+async def test_cached_verdict_is_reused_only_for_the_same_preferred_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_vision_enabled=False,
+        source_analysis_cache_enabled=True,
+        source_min_mean_motion=0,
+        _env_file=None,
+    )
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = settings
+    service._analysis_cache = SourceMediaAnalysisCache(settings)
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_a",
+        video_url="https://youtube.com/shorts/window-cache",
+        source_id="window-cache",
+        view_count=10,
+        comment_count=1,
+        save_count=0,
+        audio_id="rally",
+        raw_transcript="A complete tennis point.",
+    )
+    cached = _analysis(active_point=True)
+    probe_calls = 0
+
+    async def fake_probe(_path: Path) -> dict[str, object]:
+        nonlocal probe_calls
+        probe_calls += 1
+        raise ValueError("the cached verdict should have been reused")
+
+    monkeypatch.setattr(service._analysis_cache, "load", lambda *_args: cached)
+    monkeypatch.setattr(service, "_probe", fake_probe)
+
+    def _window(start: float, end: float) -> HighlightWindow:
+        return HighlightWindow(
+            start_time=start,
+            end_time=end,
+            score=1.0,
+            mean_motion=8.0,
+            peak_motion=20.0,
+            mean_audio_db=-18.0,
+            peak_audio_db=-10.0,
+            scene_change_count=1,
+        )
+
+    reused = await service.analyze_file(
+        tmp_path / "source.mp4",
+        source,
+        preferred_window=_window(0.0, 36.0),
+    )
+
+    assert reused == cached
+    assert probe_calls == 0
+
+    with pytest.raises(ValueError):
+        await service.analyze_file(
+            tmp_path / "source.mp4",
+            source,
+            preferred_window=_window(4.0, 40.0),
+        )
+
+    assert probe_calls == 1
 
 
 def test_repeated_account_watermark_feedback_covers_unseen_source() -> None:
@@ -413,6 +488,7 @@ def _preview_settings(tmp_path) -> Settings:
         source_preview_enabled=True,
         source_preview_cache_dir=tmp_path / "previews",
         source_cache_dir=tmp_path / "sources",
+        source_analysis_cache_dir=tmp_path / "analysis-cache",
         source_segment_mining_enabled=True,
         source_segment_max_duration_seconds=240,
         source_vision_enabled=True,
@@ -832,6 +908,169 @@ async def test_rejected_non_preview_candidate_does_not_remain_cached(
     assert downloader.full_approvals == 0
 
 
+@pytest.mark.asyncio
+async def test_deterministic_rejection_is_recorded_in_the_skip_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path)
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        return _window_analysis(active_point=False)
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert result.accepted == ()
+    assert SourceRejectionCache(settings).is_rejected(_long_source()) is True
+
+
+@pytest.mark.asyncio
+async def test_branded_rejection_stays_out_of_the_skip_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Clean-source substitution needs the branded source again next cycle."""
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+    branded = _window_analysis(active_point=True).model_copy(
+        update={"visual_assessment": _visual_assessment(foreign_watermark_visible=True)}
+    )
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        return branded
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert [rejection.reason for rejection in result.rejected] == [
+        FOREIGN_WATERMARK_REJECTION_REASON
+    ]
+    assert SourceRejectionCache(settings).is_rejected(_long_source()) is False
+
+
+def _vision_budget_settings(tmp_path) -> Settings:
+    """Reproduce the shipped budget: four analysed candidates, two vision slots."""
+
+    return _preview_settings(tmp_path).model_copy(
+        update={
+            "source_vision_candidate_limit": 2,
+            "source_analysis_candidate_limit": 4,
+            "source_analysis_accepted_limit": 2,
+        }
+    )
+
+
+def _reserving_analyzer(service, calls: list[tuple[str, bool]]):
+    """Mirror analyze_file: charge the vision budget on every analysis pass."""
+
+    async def fake_analyze(
+        _path,
+        source: SourceVideoAsset,
+        *,
+        preview_mode: bool = False,
+        preferred_window: HighlightWindow | None = None,
+    ) -> SourceMediaAnalysis:
+        service._reserve_vision_candidate()
+        calls.append((source.source_id or "", preview_mode))
+        return _window_analysis(active_point=True)
+
+    return fake_analyze
+
+
+@pytest.mark.asyncio
+async def test_preview_and_full_passes_cost_one_vision_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    service = SourceMediaAnalysisService(
+        settings=_vision_budget_settings(tmp_path),
+        downloader=downloader,
+    )
+    calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(service, "analyze_file", _reserving_analyzer(service, calls))
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert calls == [("longpreview", True), ("longpreview", False)]
+    assert service._vision_candidate_count == 1
+    assert len(result.accepted) == 1
+
+
+@pytest.mark.asyncio
+async def test_second_candidate_is_still_analysed_at_the_shipped_vision_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    service = SourceMediaAnalysisService(
+        settings=_vision_budget_settings(tmp_path),
+        downloader=downloader,
+    )
+    second = _long_source().model_copy(update={"source_id": "secondpreview"})
+    calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(service, "analyze_file", _reserving_analyzer(service, calls))
+
+    result = await service.analyze_candidates_detailed([_long_source(), second])
+    await service.aclose()
+
+    assert [source_id for source_id, _preview in calls] == [
+        "longpreview",
+        "longpreview",
+        "secondpreview",
+        "secondpreview",
+    ]
+    assert service._vision_candidate_count == 2
+    assert len(result.accepted) == 2
+    assert not any("Stopped local analysis" in log for log in result.logs)
+
+
+@pytest.mark.asyncio
+async def test_fallback_search_pool_keeps_its_own_vision_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    service = SourceMediaAnalysisService(
+        settings=_vision_budget_settings(tmp_path),
+        downloader=downloader,
+    )
+    second = _long_source().model_copy(update={"source_id": "secondpreview"})
+    fallback = _long_source().model_copy(update={"source_id": "fallbackpreview"})
+    calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(service, "analyze_file", _reserving_analyzer(service, calls))
+
+    main = await service.analyze_candidates_detailed(
+        [_long_source(), second],
+        uncached_vision_limit=1,
+    )
+    fallback_result = await service.analyze_candidates_detailed(
+        [fallback],
+        uncached_vision_limit=1,
+    )
+    await service.aclose()
+
+    # The reserved main pool stops at its own budget instead of draining the
+    # global ceiling that the later fallback search still needs.
+    assert len(main.accepted) == 1
+    assert any("source-pool vision limit" in log for log in main.logs)
+    assert len(fallback_result.accepted) == 1
+    assert ("fallbackpreview", True) in calls
+    assert service._vision_candidate_count == 2
+
+
 def test_preview_resolution_gate_allows_360p_only_in_preview_mode() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(
@@ -912,9 +1151,11 @@ def test_uncached_vision_candidate_limit_is_enforced() -> None:
     )
     service._vision_candidate_count = 0
 
-    service._reserve_vision_candidate()
-    service._reserve_vision_candidate()
+    for _candidate in range(2):
+        service._vision_reserved_for_candidate = False
+        service._reserve_vision_candidate()
 
+    service._vision_reserved_for_candidate = False
     with pytest.raises(VisionCandidateLimitReached):
         service._reserve_vision_candidate()
 
@@ -978,6 +1219,37 @@ async def test_ollama_request_retries_schema_server_error_with_json_mode() -> No
     assert client.payloads[1]["format"] == "json"
 
 
+@pytest.mark.asyncio
+async def test_structured_vision_requests_share_one_bounded_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    payloads: list[dict[str, object]] = []
+
+    async def fake_chat(payload: dict[str, object]) -> httpx.Response:
+        payloads.append(payload)
+        return httpx.Response(
+            200,
+            json={"message": {"content": None}},
+            request=httpx.Request("POST", "http://ollama/api/chat"),
+        )
+
+    monkeypatch.setattr(service, "_request_ollama_chat", fake_chat)
+
+    with pytest.raises(ValueError, match="Ollama watermark response"):
+        await service._request_watermark_confirmation(images=["frame"])
+    with pytest.raises(ValueError, match="Ollama framing response"):
+        await service._request_framing_confirmation(images=["frame"])
+
+    assert [payload["format"] for payload in payloads] == [
+        WatermarkConfirmation.model_json_schema(),
+        FramingConfirmation.model_json_schema(),
+    ]
+    assert [payload["options"]["num_predict"] for payload in payloads] == [120, 300]
+    assert all(payload["keep_alive"] == "5m" for payload in payloads)
+
+
 def test_source_pool_vision_reservation_preserves_global_capacity() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(
@@ -989,9 +1261,11 @@ def test_source_pool_vision_reservation_preserves_global_capacity() -> None:
     service._vision_pool_start = 0
     service._vision_pool_limit = 2
 
-    service._reserve_vision_candidate()
-    service._reserve_vision_candidate()
+    for _candidate in range(2):
+        service._vision_reserved_for_candidate = False
+        service._reserve_vision_candidate()
 
+    service._vision_reserved_for_candidate = False
     with pytest.raises(VisionCandidateLimitReached, match="source-pool"):
         service._reserve_vision_candidate()
     assert service._vision_candidate_count == 2
@@ -1452,6 +1726,147 @@ async def test_video_signal_scan_captures_real_scene_cut_timestamp(tmp_path) -> 
     assert any(2.8 <= timestamp <= 3.2 for timestamp in scene_times)
 
 
+@pytest.mark.asyncio
+async def test_bounded_video_signal_scan_reports_absolute_timestamps(tmp_path) -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is not installed")
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(mock_mode=True, _env_file=None)
+    path = tmp_path / "bounded-scene-cut.mp4"
+    await service._run_process(
+        [
+            service.settings.ffmpeg_bin,
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180:r=30:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x180:r=30:d=6",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[out]",
+            "-map",
+            "[out]",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            str(path),
+        ]
+    )
+
+    motion, _black, scene_times, _blur = await service._analyze_video_signal(
+        path,
+        12.0,
+        scan_window=(4.0, 4.0),
+    )
+
+    assert motion
+    assert all(3.9 <= timestamp <= 8.1 for timestamp, _value in motion)
+    assert any(5.8 <= timestamp <= 6.2 for timestamp in scene_times)
+
+
+def test_bounded_scan_window_pads_and_clamps_the_preview_window() -> None:
+    window = HighlightWindow(
+        start_time=1.0,
+        end_time=37.0,
+        score=1.0,
+        mean_motion=8.0,
+        peak_motion=20.0,
+        mean_audio_db=-18.0,
+        peak_audio_db=-10.0,
+        scene_change_count=1,
+    )
+
+    assert SourceMediaAnalysisService._bounded_scan_window(None, duration=900.0) is None
+    assert SourceMediaAnalysisService._bounded_scan_window(
+        window,
+        duration=900.0,
+    ) == (0.0, 39.0)
+
+
+@pytest.mark.asyncio
+async def test_preview_selected_window_bounds_the_full_quality_scan(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        source_segment_max_duration_seconds=900,
+        source_analysis_cache_enabled=False,
+        source_vision_enabled=False,
+        source_min_mean_motion=0,
+        _env_file=None,
+    )
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = settings
+    service._analysis_cache = SourceMediaAnalysisCache(settings)
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_a",
+        video_url="https://youtube.com/shorts/bounded-scan",
+        source_id="bounded-scan",
+        view_count=10,
+        comment_count=1,
+        save_count=0,
+        audio_id="rally",
+        raw_transcript="A complete tennis point.",
+    )
+    commands: list[list[str]] = []
+
+    async def fake_probe(_path: Path) -> dict[str, object]:
+        return {
+            "duration_seconds": 600.0,
+            "width": 1920,
+            "height": 1080,
+            "fps": 30.0,
+            "bitrate_bps": 5_000_000,
+            "has_audio": True,
+        }
+
+    async def fake_run_process(command: list[str]) -> tuple[bytes, bytes]:
+        commands.append(command)
+        lines = [
+            f"[Parsed_metadata_8 @ 0x0] frame:0 pts:0 pts_time:{offset:.2f}\n"
+            "[Parsed_metadata_8 @ 0x0] lavfi.signalstats.YAVG=9.000\n"
+            for offset in (0.0, 0.5, 1.0, 1.5, 2.0)
+        ]
+        return b"", "".join(lines).encode("utf-8")
+
+    monkeypatch.setattr(service, "_probe", fake_probe)
+    monkeypatch.setattr(service, "_run_process", fake_run_process)
+
+    preferred = HighlightWindow(
+        start_time=300.0,
+        end_time=336.0,
+        score=1.0,
+        mean_motion=8.0,
+        peak_motion=20.0,
+        mean_audio_db=-18.0,
+        peak_audio_db=-10.0,
+        scene_change_count=1,
+    )
+    analysis = await service.analyze_file(
+        tmp_path / "source.mp4",
+        source,
+        preferred_window=preferred,
+    )
+
+    assert analysis.recommended_start_time == 300.0
+    assert analysis.recommended_end_time == 336.0
+    assert len(commands) == 2
+    for command in commands:
+        assert command[command.index("-ss") + 1] == "298.000"
+        assert command[command.index("-t") + 1] == "40.000"
+        assert command.index("-ss") < command.index("-i")
+        assert command.index("-t") < command.index("-i")
+
+
 def test_scene_scan_coalesces_duplicate_ffmpeg_cut_events() -> None:
     scene_times = SourceMediaAnalysisService._coalesce_scene_change_times(
         [6.86, 8.46, 10.50, 10.54, 25.22, 29.80, 29.82]
@@ -1517,6 +1932,8 @@ async def test_analyze_file_uses_safe_alternate_mined_window(
     async def fake_video_signal(
         _path: object,
         _duration: float,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[
         list[tuple[float, float]],
         list[tuple[float, float]],
@@ -1527,6 +1944,8 @@ async def test_analyze_file_uses_safe_alternate_mined_window(
 
     async def fake_audio_signal(
         _path: object,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[float, list[tuple[float, float]]]:
         return -25.0, [(float(second), -25.0) for second in range(180)]
 
@@ -1610,11 +2029,15 @@ async def test_analyze_file_limits_vision_to_top_mined_window(
     async def fake_video_signal(
         _path: object,
         _duration: float,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[float], None]:
         return [(float(second), 10.0) for second in range(180)], [], [], None
 
     async def fake_audio_signal(
         _path: object,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[float, list[tuple[float, float]]]:
         return -25.0, [(float(second), -25.0) for second in range(180)]
 
@@ -1707,11 +2130,15 @@ async def test_analyze_file_uses_vision_to_salvage_coherent_high_edit_source(
     async def fake_video_signal(
         _path: object,
         _duration: float,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[float], None]:
         return [(float(second), 10.0) for second in range(36)], [], [], None
 
     async def fake_audio_signal(
         _path: object,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[float, list[tuple[float, float]]]:
         return -20.0, [(float(second), -20.0) for second in range(36)]
 
@@ -2721,6 +3148,33 @@ def test_window_black_ratio_ignores_black_intro_outside_selected_segment() -> No
     )
 
     assert ratio == pytest.approx(1 / 36)
+
+
+def test_black_intervals_are_parsed_at_their_reported_offsets() -> None:
+    output = (
+        "[blackdetect @ 0x0] black_start:1.5 black_end:3.0 black_duration:1.5\n"
+    )
+
+    assert SourceMediaAnalysisService._parse_black_intervals(
+        output,
+        duration=300.0,
+        offset=60.0,
+    ) == [(61.5, 63.0)]
+
+
+def test_duration_only_black_report_fails_every_mined_window_closed() -> None:
+    # A build that reports black_duration without black_start/black_end cannot
+    # locate its black frames, so no window may pass the black-frame gate.
+    intervals = SourceMediaAnalysisService._parse_black_intervals(
+        "[blackdetect @ 0x0] black_duration:4\n",
+        duration=300.0,
+    )
+
+    assert SourceMediaAnalysisService._black_ratio_for_window(
+        intervals,
+        start_time=60.0,
+        end_time=95.0,
+    ) == pytest.approx(1.0)
 
 
 def test_audio_samples_are_parsed_with_timestamps() -> None:

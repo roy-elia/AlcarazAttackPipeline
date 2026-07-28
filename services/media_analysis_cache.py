@@ -14,7 +14,36 @@ from models import SourceMediaAnalysis, SourceVideoAsset
 from services.media_integrity import sha256_file
 
 
-ANALYSIS_CACHE_VERSION = "source-analysis-v17-temporal-match-context"
+ANALYSIS_CACHE_VERSION = "source-analysis-v18-window-bounded-scan"
+REJECTION_CACHE_VERSION = "source-rejection-v1"
+REJECTION_CACHE_DIRNAME = "rejected"
+
+
+def _source_identity(source: SourceVideoAsset) -> str:
+    """Return the stable 'platform:source_id' key used by both caches."""
+
+    return f"{source.platform.value}:{source.source_id or str(source.video_url)}"
+
+
+def _write_private_json(path: Path, payload: dict[str, object]) -> None:
+    """Atomically write owner-only JSON into an owner-only directory."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        raise ValueError("source analysis cache directory must not be a symlink")
+    path.parent.chmod(0o700)
+    temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp_path.replace(path)
+        path.chmod(0o600)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 class SourceMediaAnalysisCache:
@@ -55,11 +84,6 @@ class SourceMediaAnalysisCache:
     ) -> None:
         if not self.settings.source_analysis_cache_enabled:
             return
-        path = self._path(source)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.parent.is_symlink():
-            raise ValueError("source analysis cache directory must not be a symlink")
-        path.parent.chmod(0o700)
         payload = {
             "created_at": time.time(),
             "source_sha256": sha256_file(media_path),
@@ -69,65 +93,138 @@ class SourceMediaAnalysisCache:
                 exclude_computed_fields=True,
             ),
         }
-        temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, separators=(",", ":"))
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            temp_path.replace(path)
-            path.chmod(0o600)
-        finally:
-            temp_path.unlink(missing_ok=True)
+        _write_private_json(self._path(source), payload)
 
     def _path(self, source: SourceVideoAsset) -> Path:
-        identity = (
-            f"{source.platform.value}:"
-            f"{source.source_id or str(source.video_url)}"
-        )
-        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(
+            _source_identity(source).encode("utf-8")
+        ).hexdigest()
         root = self.settings.source_analysis_cache_dir.expanduser()
         if root.is_symlink():
             raise ValueError("source analysis cache directory must not be a symlink")
         return root.resolve() / f"{digest}.json"
 
     def _settings_fingerprint(self) -> str:
-        settings_payload = {
-            "version": ANALYSIS_CACHE_VERSION,
-            "vision_enabled": self.settings.source_vision_enabled,
-            "vision_required": self.settings.source_vision_required,
-            "vision_model": self.settings.source_vision_model,
-            "vision_frame_count": self.settings.source_vision_frame_count,
-            "vision_frame_width": self.settings.source_vision_frame_width,
-            "vision_context_tokens": self.settings.source_vision_context_tokens,
-            "vision_min_vertical_fit": (
-                self.settings.source_vision_min_vertical_fit_score
-            ),
-            "motion_sample_fps": self.settings.source_motion_sample_fps,
-            "max_scene_changes": self.settings.source_max_scene_change_count,
-            "segment_mining_enabled": self.settings.source_segment_mining_enabled,
-            "segment_max_duration": (
-                self.settings.source_segment_max_duration_seconds
-            ),
-            "segment_target_duration": (
-                self.settings.source_segment_target_duration_seconds
-            ),
-            "segment_scan_stride": (
-                self.settings.source_segment_scan_stride_seconds
-            ),
-            "segment_visual_candidates": (
-                self.settings.source_segment_visual_candidate_count
-            ),
-            "preview_enabled": self.settings.source_preview_enabled,
-            "preview_max_height": self.settings.source_preview_max_height,
-            "min_mean_motion": self.settings.source_min_mean_motion,
-            "max_black_ratio": self.settings.source_max_black_frame_ratio,
+        return _analysis_settings_fingerprint(self.settings)
+
+
+def _analysis_settings_fingerprint(settings: Settings) -> str:
+    """Fingerprint every setting that changes how a source is analysed."""
+
+    settings_payload = {
+        "version": ANALYSIS_CACHE_VERSION,
+        "vision_enabled": settings.source_vision_enabled,
+        "vision_required": settings.source_vision_required,
+        "vision_model": settings.source_vision_model,
+        "vision_frame_count": settings.source_vision_frame_count,
+        "vision_frame_width": settings.source_vision_frame_width,
+        "vision_context_tokens": settings.source_vision_context_tokens,
+        "vision_min_vertical_fit": settings.source_vision_min_vertical_fit_score,
+        "motion_sample_fps": settings.source_motion_sample_fps,
+        "max_scene_changes": settings.source_max_scene_change_count,
+        "segment_mining_enabled": settings.source_segment_mining_enabled,
+        "segment_max_duration": settings.source_segment_max_duration_seconds,
+        "segment_target_duration": settings.source_segment_target_duration_seconds,
+        "segment_scan_stride": settings.source_segment_scan_stride_seconds,
+        "segment_visual_candidates": settings.source_segment_visual_candidate_count,
+        "preview_enabled": settings.source_preview_enabled,
+        "preview_max_height": settings.source_preview_max_height,
+        "min_mean_motion": settings.source_min_mean_motion,
+        "max_black_ratio": settings.source_max_black_frame_ratio,
+    }
+    return _fingerprint(settings_payload)
+
+
+def _fingerprint(payload: dict[str, object]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class SourceRejectionCache:
+    """Skip sources a local verdict already rejected, before paying to download them.
+
+    The analysis cache is keyed on the media file's SHA-256, so it can only be
+    consulted after the download it exists to avoid. This skip list is keyed on
+    'platform:source_id' instead, plus a fingerprint of the settings that produced
+    the verdict, so tightening or relaxing a gate reopens previously rejected
+    sources on the next cycle. It shares the analysis cache's TTL.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    def is_rejected(self, source: SourceVideoAsset) -> bool:
+        """Return whether an unexpired verdict under these settings rejected it."""
+
+        return self.rejection_reason(source) is not None
+
+    def rejection_reason(self, source: SourceVideoAsset) -> str | None:
+        if not self.settings.source_analysis_cache_enabled:
+            return None
+        path = self._path(source)
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if time.time() - float(payload["created_at"]) > (
+                self.settings.source_analysis_cache_ttl_seconds
+            ):
+                return None
+            if payload["settings_fingerprint"] != self._settings_fingerprint():
+                return None
+            reason = payload["reason"]
+            return str(reason) if reason else None
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return None
+
+    def record(self, source: SourceVideoAsset, *, reason: str) -> None:
+        """Persist one deterministic negative verdict for this exact source."""
+
+        if not self.settings.source_analysis_cache_enabled:
+            return
+        path = self._path(source)
+        # _write_private_json hardens the file's own directory; the shared cache
+        # root above it is created here so it never lands with default modes.
+        path.parent.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.parent.chmod(0o700)
+        payload = {
+            "created_at": time.time(),
+            "settings_fingerprint": self._settings_fingerprint(),
+            "source_identity": _source_identity(source),
+            "reason": reason[:300],
         }
-        encoded = json.dumps(
-            settings_payload,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        _write_private_json(path, payload)
+
+    def _path(self, source: SourceVideoAsset) -> Path:
+        digest = hashlib.sha256(
+            _source_identity(source).encode("utf-8")
+        ).hexdigest()
+        root = self.settings.source_analysis_cache_dir.expanduser()
+        if root.is_symlink():
+            raise ValueError("source analysis cache directory must not be a symlink")
+        return root.resolve() / REJECTION_CACHE_DIRNAME / f"{digest}.json"
+
+    def _settings_fingerprint(self) -> str:
+        """Cover the analysis inputs plus the thresholds that decide a verdict."""
+
+        return _fingerprint(
+            {
+                "version": REJECTION_CACHE_VERSION,
+                "analysis": _analysis_settings_fingerprint(self.settings),
+                "min_score": self.settings.source_analysis_min_score,
+                "vision_salvage_max_scene_changes": (
+                    self.settings.source_vision_salvage_max_scene_change_count
+                ),
+                "vision_min_action_score": (
+                    self.settings.source_vision_min_action_score
+                ),
+                "vision_min_viral_moment_score": (
+                    self.settings.source_vision_min_viral_moment_score
+                ),
+                "rights_confirmed": self.settings.source_rights_confirmed,
+                "inpainting_backend": self.settings.video_inpainting_backend,
+                "watermark_cleanup_accounts": sorted(
+                    self.settings.source_watermark_cleanup_accounts
+                ),
+            }
+        )

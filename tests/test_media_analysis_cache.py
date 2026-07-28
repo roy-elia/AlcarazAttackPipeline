@@ -6,7 +6,10 @@ import stat
 
 from config import Settings
 from models import Platform, SourceMediaAnalysis, SourceVideoAsset
-from services.media_analysis_cache import SourceMediaAnalysisCache
+from services.media_analysis_cache import (
+    SourceMediaAnalysisCache,
+    SourceRejectionCache,
+)
 
 
 def _settings(tmp_path, **overrides: object) -> Settings:
@@ -114,3 +117,58 @@ def test_analysis_cache_rejects_changed_segment_mining_settings(tmp_path) -> Non
     )
 
     assert changed.load(_source(), media_path) is None
+
+
+def test_rejection_skip_list_is_reachable_without_the_media_file(tmp_path) -> None:
+    """The verdict cache needs the download; this skip list must not."""
+
+    settings = _settings(tmp_path)
+    cache = SourceRejectionCache(settings)
+
+    assert cache.is_rejected(_source()) is False
+
+    cache.record(_source(), reason="combined media quality score is too low")
+
+    assert cache.is_rejected(_source()) is True
+    assert cache.rejection_reason(_source()) == (
+        "combined media quality score is too low"
+    )
+    # The analysis cache globs *.json in its own directory; keep them apart.
+    assert list(settings.source_analysis_cache_dir.glob("*.json")) == []
+    rejection_files = list(
+        (settings.source_analysis_cache_dir / "rejected").glob("*.json")
+    )
+    assert len(rejection_files) == 1
+    assert stat.S_IMODE(rejection_files[0].stat().st_mode) == 0o600
+    assert stat.S_IMODE(rejection_files[0].parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(settings.source_analysis_cache_dir.stat().st_mode) == 0o700
+
+
+def test_rejection_skip_list_reopens_a_source_after_a_gate_change(tmp_path) -> None:
+    SourceRejectionCache(_settings(tmp_path)).record(
+        _source(),
+        reason="combined media quality score is too low",
+    )
+
+    relaxed = SourceRejectionCache(_settings(tmp_path, source_analysis_min_score=1))
+
+    assert relaxed.is_rejected(_source()) is False
+
+
+def test_rejection_skip_list_expires_with_the_analysis_cache_ttl(tmp_path) -> None:
+    settings = _settings(tmp_path, source_analysis_cache_ttl_seconds=0)
+    cache = SourceRejectionCache(settings)
+
+    cache.record(_source(), reason="source is not a live tennis match")
+
+    assert cache.is_rejected(_source()) is False
+
+
+def test_rejection_skip_list_is_disabled_with_the_analysis_cache(tmp_path) -> None:
+    settings = _settings(tmp_path, source_analysis_cache_enabled=False)
+    cache = SourceRejectionCache(settings)
+
+    cache.record(_source(), reason="source is not a live tennis match")
+
+    assert cache.is_rejected(_source()) is False
+    assert not (settings.source_analysis_cache_dir / "rejected").exists()

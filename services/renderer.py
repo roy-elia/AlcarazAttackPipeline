@@ -69,6 +69,9 @@ _WATERMARK_TAIL_SECONDS = 3.25
 _WATERMARK_SOURCE_END_GUARD_SECONDS = 2.5
 _WATERMARK_CLEANUP_WIDTH = 330
 _WATERMARK_CLEANUP_HEIGHT = 160
+_WATERMARK_MIN_BRIGHT_PIXELS = 2_500
+_WATERMARK_MAX_BRIGHT_PIXELS = 13_000
+_WATERMARK_BRIGHT_TABLE = bytes(1 if value > 127 else 0 for value in range(256))
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,9 +202,15 @@ class VideoRenderService:
             render_source_path = source_path
 
             if self._should_clean_source_watermark(brief):
+                scan_start, scan_end = self._source_scan_window(
+                    brief,
+                    duration_seconds=source_media.duration_seconds,
+                )
                 source_regions = await self._detect_source_watermark_regions(
                     source_path,
                     duration_seconds=source_media.duration_seconds,
+                    scan_start=scan_start,
+                    scan_end=scan_end,
                 )
                 inpainting_regions = self._source_inpainting_regions(
                     source_regions,
@@ -237,6 +246,10 @@ class VideoRenderService:
                         processing_notes.append(
                             f"Applied rights-gated {inpainting_backend_label} inpainting to "
                             f"{len(inpainting_regions)} bounded source region(s)."
+                        )
+                        processing_notes.append(
+                            f"{inpainting_backend_label} licence basis: "
+                            f"{self._inpainting_licence_reference()}."
                         )
                     else:
                         processing_notes.append(
@@ -314,10 +327,13 @@ class VideoRenderService:
             )
 
         try:
-            await self._clean_configured_source_watermark(
-                output_path,
-                brief,
-                duration_seconds=render_duration_seconds,
+            processing_notes.extend(
+                await self._clean_configured_source_watermark(
+                    output_path,
+                    brief,
+                    duration_seconds=render_duration_seconds,
+                    destination_platform=destination_platform,
+                )
             )
             if self.settings.render_audio_normalization_enabled:
                 await self._normalize_audio(output_path)
@@ -354,12 +370,25 @@ class VideoRenderService:
         brief: CreativeBrief,
         *,
         duration_seconds: float | None = None,
-    ) -> None:
+        destination_platform: Platform | None = None,
+    ) -> tuple[str, ...]:
         """Remove detected source-mark windows with clean timeline edits."""
 
         source_account = brief.source.origin_account.casefold().lstrip("@")
         if not self._should_clean_source_watermark(brief):
-            return
+            return ()
+
+        # Excising the mark is as destructive to the source creator's credit as
+        # inpainting it, so it needs the same active exact-source grant.
+        excision_grant = self._source_excision_grant(
+            brief,
+            destination_platform=destination_platform,
+        )
+        if excision_grant is None:
+            return (
+                "Source-mark excision skipped because no active exact-source rights "
+                f"grant covered this route for @{source_account}.",
+            )
 
         resolved_duration = (
             duration_seconds
@@ -377,7 +406,7 @@ class VideoRenderService:
             duration_seconds=resolved_duration,
         )
         if not regions:
-            return
+            return ()
 
         cleaned_path = output_path.with_name(f"{output_path.stem}.cleaned.mp4")
         cleaned_path.unlink(missing_ok=True)
@@ -385,6 +414,9 @@ class VideoRenderService:
             regions,
             duration_seconds=resolved_duration,
         )
+        # Capped CRF: the excised short is already the delivery candidate, so
+        # bounding it here keeps the separate delivery transcode from running.
+        delivery_bitrate = self._delivery_video_bitrate(resolved_duration)
         command = [
             self.settings.ffmpeg_bin,
             "-hide_banner",
@@ -405,6 +437,10 @@ class VideoRenderService:
             "veryfast",
             "-crf",
             "18",
+            "-maxrate",
+            str(delivery_bitrate),
+            "-bufsize",
+            str(delivery_bitrate * 2),
             "-c:a",
             "aac",
             "-b:a",
@@ -426,6 +462,12 @@ class VideoRenderService:
             output_path.chmod(0o600)
         finally:
             cleaned_path.unlink(missing_ok=True)
+
+        return (
+            f"Excised the configured center-bottom source mark for @{source_account} "
+            f"from {len(regions)} rendered window(s) under rights grant "
+            f"{excision_grant.grant_id}.",
+        )
 
     def _should_clean_source_watermark(self, brief: CreativeBrief) -> bool:
         """Require evidence before applying destructive source-mark cleanup.
@@ -517,34 +559,90 @@ class VideoRenderService:
             duration_seconds=duration_seconds,
         )
 
+    @staticmethod
+    def _source_scan_window(
+        brief: CreativeBrief,
+        *,
+        duration_seconds: float,
+    ) -> tuple[float, float]:
+        """Bound the source scan to the window the clip plan can actually use.
+
+        ``_watermark_free_clip_plan`` only consults regions inside the approved
+        window, so decoding the rest of a long source buys nothing and costs
+        roughly 86 KiB of buffered mask per scanned frame. The window is padded
+        by the detector's own lead/tail so an animation that straddles an edge
+        still produces its full region.
+        """
+
+        analysis = brief.source.media_analysis
+        approved_start = (
+            analysis.recommended_start_time if analysis is not None else 0.0
+        )
+        approved_end = (
+            analysis.recommended_end_time if analysis is not None else duration_seconds
+        )
+        window_start = max(
+            approved_start,
+            min(clip.start_time for clip in brief.clips),
+        )
+        window_end = max(
+            window_start,
+            min(
+                approved_end,
+                duration_seconds - _WATERMARK_SOURCE_END_GUARD_SECONDS,
+            ),
+        )
+        return (
+            max(0.0, window_start - _WATERMARK_TAIL_SECONDS),
+            min(duration_seconds, window_end + _WATERMARK_LEAD_SECONDS),
+        )
+
     async def _detect_source_watermark_regions(
         self,
         source_path: Path,
         *,
         duration_seconds: float,
+        scan_start: float = 0.0,
+        scan_end: float | None = None,
     ) -> tuple[_WatermarkCleanupRegion, ...]:
         """Detect source-time mark windows after mirroring the vertical render fit."""
 
+        window_start = max(0.0, min(scan_start, max(0.0, duration_seconds)))
+        window_end = (
+            max(0.0, duration_seconds)
+            if scan_end is None
+            else max(window_start, min(scan_end, max(0.0, duration_seconds)))
+        )
+        window_duration = window_end - window_start
+
+        # Decimate before scaling: a full-length source would otherwise be
+        # rescaled to 1080x1920 at its native frame rate only to have most of
+        # those frames discarded, which alone can exhaust the analysis timeout.
         mask_filter = (
+            f"fps={_WATERMARK_SCAN_FPS},"
             "scale=1080:1920:force_original_aspect_ratio=decrease,"
             "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
-            f"fps={_WATERMARK_SCAN_FPS},"
             f"crop={_WATERMARK_SCAN_WIDTH}:{_WATERMARK_SCAN_HEIGHT}:"
             f"{_WATERMARK_SCAN_X}:{_WATERMARK_SCAN_Y},"
             "format=yuv444p,"
             "geq=lum='if(gt(lum(X,Y),170)*lt(abs(cb(X,Y)-128),40)*"
             "lt(abs(cr(X,Y)-128),40),255,0)':cb=128:cr=128,format=gray"
         )
+        max_frames = math.ceil(window_duration * _WATERMARK_SCAN_FPS) + 1
         command = [
             self.settings.ffmpeg_bin,
             "-hide_banner",
             "-loglevel",
             "error",
+            "-ss",
+            f"{window_start:.3f}",
             "-i",
             str(source_path),
             "-vf",
             mask_filter,
             "-an",
+            "-frames:v",
+            str(max_frames),
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -559,9 +657,22 @@ class VideoRenderService:
         )
         if process.returncode != 0:
             raise RuntimeError("source watermark timing analysis failed")
-        return self._watermark_regions_from_mask_bytes(
+        if len(stdout) > max_frames * _WATERMARK_SCAN_WIDTH * _WATERMARK_SCAN_HEIGHT:
+            raise RuntimeError("source watermark timing analysis exceeded its frame bound")
+        regions = await asyncio.to_thread(
+            self._watermark_regions_from_mask_bytes,
             stdout,
-            duration_seconds=duration_seconds,
+            duration_seconds=window_duration,
+        )
+        if not window_start:
+            return regions
+        return tuple(
+            _WatermarkCleanupRegion(
+                start=region.start + window_start,
+                end=region.end + window_start,
+                y_position=region.y_position,
+            )
+            for region in regions
         )
 
     def _source_inpainting_grant(
@@ -575,9 +686,27 @@ class VideoRenderService:
         if (
             self.settings.video_inpainting_backend
             not in {"propainter_local", "propainter_remote", "vsr_local"}
-            or destination_platform is None
-            or not self.settings.source_rights_confirmed
         ):
+            return None
+        return self._source_excision_grant(
+            brief,
+            destination_platform=destination_platform,
+        )
+
+    def _source_excision_grant(
+        self,
+        brief: CreativeBrief,
+        *,
+        destination_platform: Platform | None,
+    ) -> RightsGrant | None:
+        """Require the exact source route to have active derivative-edit rights.
+
+        Timeline excision removes the source creator's identifying mark just as
+        permanently as inpainting does, so both alterations fail closed on the
+        same ledger lookup.
+        """
+
+        if destination_platform is None or not self.settings.source_rights_confirmed:
             return None
         source_account = brief.source.origin_account.casefold().lstrip("@")
         if (
@@ -591,6 +720,12 @@ class VideoRenderService:
             destination_platform=destination_platform,
             destination_territory=self.settings.destination_territory,
         )
+
+    def _inpainting_licence_reference(self) -> str:
+        """Return the non-secret licence basis recorded with an applied repair."""
+
+        reference = getattr(self._inpainting_adapter, "license_reference", None)
+        return reference or "unrecorded"
 
     @staticmethod
     def _source_inpainting_regions(
@@ -821,6 +956,16 @@ class VideoRenderService:
 
         width = _WATERMARK_SCAN_WIDTH
         height = _WATERMARK_SCAN_HEIGHT
+        # A frame is only ever accepted when its bright-pixel total falls in
+        # this band, so counting it in C first skips the interpreted integral
+        # image for the overwhelming majority of frames.
+        bright_total = bytes(frame).translate(_WATERMARK_BRIGHT_TABLE).count(1)
+        if not (
+            _WATERMARK_MIN_BRIGHT_PIXELS
+            <= bright_total
+            <= _WATERMARK_MAX_BRIGHT_PIXELS
+        ):
+            return None
         stride = width + 1
         integral = [0] * (stride * (height + 1))
         for y_position in range(height):
@@ -1042,6 +1187,17 @@ class VideoRenderService:
         finally:
             normalized_path.unlink(missing_ok=True)
 
+    def _delivery_video_bitrate(self, duration_seconds: float) -> int:
+        """Return the video bitrate that keeps a muxed review file deliverable."""
+
+        target_total_bps = int(
+            self.settings.telegram_max_video_bytes
+            * 8
+            * 0.88
+            / max(duration_seconds, 1.0)
+        )
+        return max(500_000, target_total_bps - 256_000)
+
     async def _fit_for_approval_delivery(
         self,
         output_path: Path,
@@ -1055,8 +1211,7 @@ class VideoRenderService:
             return
         delivery_path = output_path.with_name(f"{output_path.stem}.delivery.mp4")
         delivery_path.unlink(missing_ok=True)
-        target_total_bps = int(maximum_bytes * 8 * 0.88 / duration_seconds)
-        video_bitrate = max(500_000, target_total_bps - 256_000)
+        video_bitrate = self._delivery_video_bitrate(duration_seconds)
         command = [
             self.settings.ffmpeg_bin,
             "-hide_banner",

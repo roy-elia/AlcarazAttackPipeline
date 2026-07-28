@@ -7,7 +7,7 @@ import math
 import re
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Sequence
@@ -112,6 +112,18 @@ class FrameFingerprint:
     edge_hash: int
     luma: bytes
     mean_rgb: tuple[int, int, int]
+    # Alignment compares every source frame against every candidate frame, so
+    # the luma moments are derived once here instead of on each comparison.
+    luma_sum: int = field(init=False, repr=False, compare=False)
+    luma_square_sum: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "luma_sum", sum(self.luma))
+        object.__setattr__(
+            self,
+            "luma_square_sum",
+            sum(value * value for value in self.luma),
+        )
 
 
 @dataclass(frozen=True)
@@ -282,7 +294,10 @@ class SameMomentMatcher:
                     duration=scan_seconds,
                     max_frames=math.ceil(scan_seconds * FINGERPRINT_SAMPLE_FPS),
                 )
-                alignment = find_sequence_alignment(
+                # Alignment is a dense |source|x|candidate| comparison; keep it
+                # off the event loop so concurrent route work is not stalled.
+                alignment = await asyncio.to_thread(
+                    find_sequence_alignment,
                     profile.fingerprints,
                     fingerprints,
                     min_aligned_frames=(
@@ -597,7 +612,7 @@ def frame_similarity(left: FrameFingerprint, right: FrameFingerprint) -> float:
     edge_score = 1.0 - (
         (left.edge_hash ^ right.edge_hash).bit_count() / FINGERPRINT_EDGE_BITS
     )
-    luma_score = _normalized_luma_correlation(left.luma, right.luma)
+    luma_score = _normalized_luma_correlation(left, right)
     color_distance = sum(
         abs(left_value - right_value)
         for left_value, right_value in zip(left.mean_rgb, right.mean_rgb)
@@ -705,19 +720,26 @@ def find_sequence_alignment(
     )
 
 
-def _normalized_luma_correlation(left: bytes, right: bytes) -> float:
-    left_mean = sum(left) / len(left)
-    right_mean = sum(right) / len(right)
-    numerator = sum(
-        (left_value - left_mean) * (right_value - right_mean)
-        for left_value, right_value in zip(left, right)
+def _normalized_luma_correlation(
+    left: FrameFingerprint,
+    right: FrameFingerprint,
+) -> float:
+    count = len(left.luma)
+    numerator = (
+        sum(
+            left_value * right_value
+            for left_value, right_value in zip(left.luma, right.luma)
+        )
+        - left.luma_sum * right.luma_sum / count
     )
-    left_energy = sum((value - left_mean) ** 2 for value in left)
-    right_energy = sum((value - right_mean) ** 2 for value in right)
-    denominator = math.sqrt(left_energy * right_energy)
-    if denominator == 0:
-        return 1.0 if left == right else 0.0
-    return max(0.0, min(1.0, (numerator / denominator + 1.0) / 2.0))
+    left_energy = left.luma_square_sum - left.luma_sum**2 / count
+    right_energy = right.luma_square_sum - right.luma_sum**2 / count
+    if left_energy <= 0 or right_energy <= 0:
+        return 1.0 if left.luma == right.luma else 0.0
+    return max(
+        0.0,
+        min(1.0, (numerator / math.sqrt(left_energy * right_energy) + 1.0) / 2.0),
+    )
 
 
 def _motion_mask(previous: FrameFingerprint, current: FrameFingerprint) -> int:

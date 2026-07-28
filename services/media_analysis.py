@@ -13,11 +13,11 @@ import sys
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence, TypeVar
 from uuid import uuid4
 
 import httpx
-from pydantic import Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from config import Settings, get_settings
 from models import (
@@ -31,7 +31,10 @@ from models import (
 )
 from services.downloader import SourceDownloadService
 from services.highlight_miner import HighlightSegmentMiner, HighlightWindow, TimedSample
-from services.media_analysis_cache import SourceMediaAnalysisCache
+from services.media_analysis_cache import (
+    SourceMediaAnalysisCache,
+    SourceRejectionCache,
+)
 from services.reviewer_feedback import (
     feedback_requires_clean_source_substitution,
     feedback_requires_watermark_scan,
@@ -117,6 +120,11 @@ OCR_EVENT_ALIASES = {
 FOREIGN_WATERMARK_REJECTION_REASON = (
     "local vision found a foreign social watermark"
 )
+# Lead-in and lead-out kept around a preview-selected window so the bounded
+# scan still produces a first tblend difference and a full blackdetect run.
+WINDOW_SCAN_PAD_SECONDS = 2.0
+
+_StructuredVision = TypeVar("_StructuredVision", bound=BaseModel)
 
 
 @dataclass(frozen=True)
@@ -290,6 +298,8 @@ class SourceMediaAnalysisService:
             self.settings
         )
         self._vision_candidate_count = 0
+        self._vision_reserved_for_candidate = False
+        self._rejection_cache = SourceRejectionCache(self.settings)
 
     async def __aenter__(self) -> "SourceMediaAnalysisService":
         return self
@@ -337,6 +347,10 @@ class SourceMediaAnalysisService:
         self._vision_pool_limit = uncached_vision_limit
         try:
             for video in list(videos)[: self.settings.source_analysis_candidate_limit]:
+                # One candidate costs exactly one vision slot no matter how many
+                # analyze_file calls it makes: the preview pass and the full-quality
+                # revalidation of the same source are one semantic decision.
+                self._vision_reserved_for_candidate = False
                 identifier = video.source_id or video.origin_account
                 requested_window = (
                     preferred_windows.get(self._same_moment_source_key(video))
@@ -410,6 +424,7 @@ class SourceMediaAnalysisService:
                                     match_profile=match_profile,
                                 )
                             )
+                            self._record_negative_verdict(video, preview_rejection)
                             if self._downloader.has_fresh_cached_source(video):
                                 await self._downloader.discard_cached_source(video)
                             logs.append(
@@ -524,6 +539,7 @@ class SourceMediaAnalysisService:
                             match_profile=match_profile,
                         )
                     )
+                    self._record_negative_verdict(video, rejection_reason)
                     if full_cache_acquired:
                         await self._downloader.discard_cached_source(video)
                     if self._is_mined_source(analysis):
@@ -572,6 +588,7 @@ class SourceMediaAnalysisService:
         finally:
             self._vision_pool_start = previous_pool_start
             self._vision_pool_limit = previous_pool_limit
+            self._vision_reserved_for_candidate = False
 
         return CandidateAnalysisResult(
             accepted=tuple(accepted),
@@ -640,6 +657,26 @@ class SourceMediaAnalysisService:
             return False
         account = source.origin_account.casefold().lstrip("@")
         return account in self.settings.source_watermark_cleanup_accounts
+
+    def _record_negative_verdict(
+        self,
+        source: SourceVideoAsset,
+        reason: str,
+    ) -> None:
+        """Persist a deterministic verdict so the next cycle skips the download.
+
+        Creator-branding rejections are deliberately not persisted: they are the
+        only input to the clean-source substitution search, which needs the local
+        same-moment profile rebuilt from the media each cycle.
+        """
+
+        if reason == FOREIGN_WATERMARK_REJECTION_REASON:
+            return
+        try:
+            self._rejection_cache.record(source, reason=reason)
+        except (OSError, ValueError):
+            # A skip-list write is an optimization; never fail a cycle over it.
+            return
 
     def _source_can_use_inpainting(self, source: SourceVideoAsset) -> bool:
         """Return whether this exact source may proceed to rights-gated repair."""
@@ -764,9 +801,12 @@ class SourceMediaAnalysisService:
     ) -> SourceMediaAnalysis:
         """Probe one local video and choose its strongest contiguous render window."""
 
-        if not preview_mode and preferred_window is None:
+        if not preview_mode:
             cached = self._analysis_cache.load(source, path)
-            if cached is not None:
+            if cached is not None and self._cached_analysis_covers_window(
+                cached,
+                preferred_window,
+            ):
                 if not (
                     self.settings.source_vision_enabled
                     and cached.visual_assessment is None
@@ -785,14 +825,18 @@ class SourceMediaAnalysisService:
             preview_mode=preview_mode,
         )
 
+        scan_window = self._bounded_scan_window(preferred_window, duration=duration)
         (
             motion_samples,
             black_intervals,
             scene_change_times,
             blur_score,
-        ) = await self._analyze_video_signal(path, duration)
+        ) = await self._analyze_video_signal(path, duration, scan_window=scan_window)
         if probe["has_audio"]:
-            mean_audio_db, audio_samples = await self._analyze_audio_signal(path)
+            mean_audio_db, audio_samples = await self._analyze_audio_signal(
+                path,
+                scan_window=scan_window,
+            )
         else:
             mean_audio_db, audio_samples = None, []
         if preferred_window is None:
@@ -941,6 +985,36 @@ class SourceMediaAnalysisService:
             scene_change_count=analysis.scene_change_count,
         )
 
+    @staticmethod
+    def _cached_analysis_covers_window(
+        cached: SourceMediaAnalysis,
+        preferred: HighlightWindow | None,
+    ) -> bool:
+        """Reuse a stored verdict only when it already decided the wanted window."""
+
+        if preferred is None:
+            return True
+        return (
+            cached.recommended_start_time == round(preferred.start_time, 3)
+            and cached.recommended_end_time == round(preferred.end_time, 3)
+        )
+
+    @staticmethod
+    def _bounded_scan_window(
+        preferred: HighlightWindow | None,
+        *,
+        duration: float,
+    ) -> tuple[float, float] | None:
+        """Restrict the deterministic scan to an already-selected render window."""
+
+        if preferred is None:
+            return None
+        start = max(0.0, preferred.start_time - WINDOW_SCAN_PAD_SECONDS)
+        end = min(duration, preferred.end_time + WINDOW_SCAN_PAD_SECONDS)
+        if end - start <= 0:
+            return None
+        return start, end - start
+
     def _rebuild_exact_window(
         self,
         preferred: HighlightWindow,
@@ -994,6 +1068,10 @@ class SourceMediaAnalysisService:
     def _reserve_vision_candidate(self) -> None:
         """Consume one uncached semantic candidate before calling local Ollama."""
 
+        if getattr(self, "_vision_reserved_for_candidate", False):
+            # The preview pass already paid for this candidate; the full-quality
+            # revalidation of the same source must not double-charge the budget.
+            return
         pool_limit = getattr(self, "_vision_pool_limit", None)
         pool_start = getattr(self, "_vision_pool_start", None)
         if (
@@ -1010,6 +1088,7 @@ class SourceMediaAnalysisService:
                 f"{self.settings.source_vision_candidate_limit}"
             )
         self._vision_candidate_count += 1
+        self._vision_reserved_for_candidate = True
 
     async def _probe(self, path: Path) -> dict[str, Any]:
         command = [
@@ -1074,6 +1153,8 @@ class SourceMediaAnalysisService:
         self,
         path: Path,
         duration: float,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[
         list[TimedSample],
         list[tuple[float, float]],
@@ -1093,6 +1174,7 @@ class SourceMediaAnalysisService:
             "-hide_banner",
             "-nostats",
             "-xerror",
+            *self._scan_window_input_options(scan_window),
             "-i",
             str(path),
             "-vf",
@@ -1104,10 +1186,15 @@ class SourceMediaAnalysisService:
         ]
         _stdout, stderr = await self._run_process(command)
         output = stderr.decode("utf-8", errors="replace")
-        samples = self._parse_motion_samples(output)
-        black_intervals = self._parse_black_intervals(output, duration=duration)
+        offset = scan_window[0] if scan_window is not None else 0.0
+        samples = self._parse_motion_samples(output, offset=offset)
+        black_intervals = self._parse_black_intervals(
+            output,
+            duration=duration,
+            offset=offset,
+        )
         scene_change_times = self._coalesce_scene_change_times(
-            float(match.group("time"))
+            float(match.group("time")) + offset
             for match in SCENE_TIME_PATTERN.finditer(output)
         )
         blur_match = BLUR_MEAN_PATTERN.search(output)
@@ -1123,13 +1210,16 @@ class SourceMediaAnalysisService:
     async def _analyze_audio_signal(
         self,
         path: Path,
+        *,
+        scan_window: tuple[float, float] | None = None,
     ) -> tuple[float | None, list[TimedSample]]:
-        """Sample one-second audio energy while retaining the whole-file mean."""
+        """Sample one-second audio energy while retaining the scanned mean."""
 
         command = [
             self.settings.ffmpeg_bin,
             "-hide_banner",
             "-nostats",
+            *self._scan_window_input_options(scan_window),
             "-i",
             str(path),
             "-af",
@@ -1148,7 +1238,19 @@ class SourceMediaAnalysisService:
         output = stderr.decode("utf-8", errors="replace")
         match = AUDIO_MEAN_PATTERN.search(output)
         mean_audio_db = float(match.group("value")) if match else None
-        return mean_audio_db, self._parse_audio_samples(output)
+        offset = scan_window[0] if scan_window is not None else 0.0
+        return mean_audio_db, self._parse_audio_samples(output, offset=offset)
+
+    @staticmethod
+    def _scan_window_input_options(
+        scan_window: tuple[float, float] | None,
+    ) -> list[str]:
+        """Bound an FFmpeg analysis pass to the interval that will be rendered."""
+
+        if scan_window is None:
+            return []
+        start, span = scan_window
+        return ["-ss", f"{start:.3f}", "-t", f"{span:.3f}"]
 
     async def _assess_highlight_windows_with_local_vision(
         self,
@@ -1364,25 +1466,31 @@ class SourceMediaAnalysisService:
         # content through the same Pydantic models in each caller.
         return await post_with_timeout({**payload, "format": "json"})
 
-    async def _request_highlight_window_selection(
+    async def _request_structured_vision(
         self,
+        model: type[_StructuredVision],
         *,
         prompt: str,
         images: list[str],
-    ) -> HighlightWindowSelection:
+        num_predict: int,
+        response_label: str,
+        schema: dict[str, Any] | None = None,
+    ) -> _StructuredVision:
+        """Run one bounded structured-output round-trip against local Ollama."""
+
         response = await self._request_ollama_chat(
             {
                 "model": self.settings.source_vision_model,
                 "messages": [
                     {"role": "user", "content": prompt, "images": images}
                 ],
-                "format": HighlightWindowSelection.model_json_schema(),
+                "format": model.model_json_schema() if schema is None else schema,
                 "stream": False,
                 "think": False,
                 "options": {
                     "temperature": 0,
                     "seed": 0,
-                    "num_predict": 900,
+                    "num_predict": num_predict,
                     "num_ctx": self.settings.source_vision_context_tokens,
                 },
                 "keep_alive": "5m",
@@ -1393,8 +1501,24 @@ class SourceMediaAnalysisService:
         message = payload.get("message") if isinstance(payload, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
-            raise ValueError("Ollama highlight response did not contain JSON content")
-        return HighlightWindowSelection.model_validate_json(content)
+            raise ValueError(
+                f"Ollama {response_label} response did not contain JSON content"
+            )
+        return model.model_validate_json(content)
+
+    async def _request_highlight_window_selection(
+        self,
+        *,
+        prompt: str,
+        images: list[str],
+    ) -> HighlightWindowSelection:
+        return await self._request_structured_vision(
+            HighlightWindowSelection,
+            prompt=prompt,
+            images=images,
+            num_predict=900,
+            response_label="highlight",
+        )
 
     def _choose_assessed_highlight_window(
         self,
@@ -1696,49 +1820,27 @@ class SourceMediaAnalysisService:
     ) -> PointPayoffConfirmation:
         """Inspect only final frames to resolve a contradictory payoff flag."""
 
-        response = await self._request_ollama_chat(
-            {
-                "model": self.settings.source_vision_model,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": (
-                            "Inspect only these ordered frames around the strongest "
-                            "late audio or motion peak in a tennis sequence. An image "
-                            "may be a chronological contact sheet read left-to-right, "
-                            "top-to-bottom. Decide whether the point visibly concludes, a "
-                            "result is visible, or a player/crowd shows a clear "
-                            "post-point reaction such as laughing, smiling, celebrating, "
-                            "or disappointment. Ordinary exertion while the ball remains "
-                            "live is not a payoff. Set point_still_in_progress only when "
-                            "the same point remains live through the whole sequence and "
-                            "no panel shows its conclusion. If a conclusion or reaction "
-                            "appears and a later panel begins a new point, that is still "
-                            "a valid payoff: set point_still_in_progress to false. Return "
-                            "only the required structured JSON."
-                        ),
-                        "images": images,
-                    }
-                ],
-                "format": PointPayoffConfirmation.model_json_schema(),
-                "stream": False,
-                "think": False,
-                "options": {
-                    "temperature": 0,
-                    "seed": 0,
-                    "num_predict": 160,
-                    "num_ctx": self.settings.source_vision_context_tokens,
-                },
-                "keep_alive": "5m",
-            },
+        return await self._request_structured_vision(
+            PointPayoffConfirmation,
+            prompt=(
+                "Inspect only these ordered frames around the strongest "
+                "late audio or motion peak in a tennis sequence. An image "
+                "may be a chronological contact sheet read left-to-right, "
+                "top-to-bottom. Decide whether the point visibly concludes, a "
+                "result is visible, or a player/crowd shows a clear "
+                "post-point reaction such as laughing, smiling, celebrating, "
+                "or disappointment. Ordinary exertion while the ball remains "
+                "live is not a payoff. Set point_still_in_progress only when "
+                "the same point remains live through the whole sequence and "
+                "no panel shows its conclusion. If a conclusion or reaction "
+                "appears and a later panel begins a new point, that is still "
+                "a valid payoff: set point_still_in_progress to false. Return "
+                "only the required structured JSON."
+            ),
+            images=images,
+            num_predict=160,
+            response_label="payoff",
         )
-        response.raise_for_status()
-        payload = response.json()
-        message = payload.get("message") if isinstance(payload, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise ValueError("Ollama payoff response did not contain JSON content")
-        return PointPayoffConfirmation.model_validate_json(content)
 
     async def _payoff_contact_images(
         self,
@@ -1830,46 +1932,24 @@ class SourceMediaAnalysisService:
     ) -> CreatorTextConfirmation:
         """Classify visible text without treating normal event graphics as overlays."""
 
-        response = await self._request_ollama_chat(
-            {
-                "model": self.settings.source_vision_model,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": (
-                            "Inspect these chronological tennis contact sheets only for "
-                            "text and graphics. Normal broadcast graphics include a "
-                            "compact match scorebug, small broadcaster logo, court-side "
-                            "sponsor boards, and an event or city name painted behind a "
-                            "baseline. Set only_normal_broadcast_graphics when all visible "
-                            "text fits those categories and does not cover the players or "
-                            "ball. Unsafe creator overlays include large captions over "
-                            "the action, rankings/countdowns, decorative titles repeated "
-                            "across panels, and social-media usernames or watermarks. "
-                            "Return only the required structured JSON."
-                        ),
-                        "images": images,
-                    }
-                ],
-                "format": CreatorTextConfirmation.model_json_schema(),
-                "stream": False,
-                "think": False,
-                "options": {
-                    "temperature": 0,
-                    "seed": 0,
-                    "num_predict": 180,
-                    "num_ctx": self.settings.source_vision_context_tokens,
-                },
-                "keep_alive": "5m",
-            },
+        return await self._request_structured_vision(
+            CreatorTextConfirmation,
+            prompt=(
+                "Inspect these chronological tennis contact sheets only for "
+                "text and graphics. Normal broadcast graphics include a "
+                "compact match scorebug, small broadcaster logo, court-side "
+                "sponsor boards, and an event or city name painted behind a "
+                "baseline. Set only_normal_broadcast_graphics when all visible "
+                "text fits those categories and does not cover the players or "
+                "ball. Unsafe creator overlays include large captions over "
+                "the action, rankings/countdowns, decorative titles repeated "
+                "across panels, and social-media usernames or watermarks. "
+                "Return only the required structured JSON."
+            ),
+            images=images,
+            num_predict=180,
+            response_label="creator-text",
         )
-        response.raise_for_status()
-        payload = response.json()
-        message = payload.get("message") if isinstance(payload, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise ValueError("Ollama creator-text response did not contain JSON content")
-        return CreatorTextConfirmation.model_validate_json(content)
 
     def _assessment_needs_framing_confirmation(
         self,
@@ -1927,47 +2007,25 @@ class SourceMediaAnalysisService:
     ) -> FramingConfirmation:
         """Confirm a borderline score without relaxing strong framing rejections."""
 
-        response = await self._request_ollama_chat(
-            {
-                "model": self.settings.source_vision_model,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": (
-                            "Perform a focused framing review of these ordered tennis "
-                            "frames. The final 9:16 renderer uses object-fit contain "
-                            "with black bars and never crops, zooms, squeezes, or "
-                            "stretches. A 3:4, 4:5, landscape, or portrait source is "
-                            "safe when the players and playable court retain natural "
-                            "proportions and the already-confirmed court action remains "
-                            "followable after contain scaling. It is unsafe when the "
-                            "source itself is already "
-                            "tightly cropped, zoomed, squeezed, distorted, or loses a "
-                            "side of the point. Decide only from visible evidence and "
-                            "return the required structured JSON."
-                        ),
-                        "images": images,
-                    }
-                ],
-                "format": FramingConfirmation.model_json_schema(),
-                "stream": False,
-                "think": False,
-                "options": {
-                    "temperature": 0,
-                    "seed": 0,
-                    "num_predict": 300,
-                    "num_ctx": self.settings.source_vision_context_tokens,
-                },
-                "keep_alive": "5m",
-            },
+        return await self._request_structured_vision(
+            FramingConfirmation,
+            prompt=(
+                "Perform a focused framing review of these ordered tennis "
+                "frames. The final 9:16 renderer uses object-fit contain "
+                "with black bars and never crops, zooms, squeezes, or "
+                "stretches. A 3:4, 4:5, landscape, or portrait source is "
+                "safe when the players and playable court retain natural "
+                "proportions and the already-confirmed court action remains "
+                "followable after contain scaling. It is unsafe when the "
+                "source itself is already "
+                "tightly cropped, zoomed, squeezed, distorted, or loses a "
+                "side of the point. Decide only from visible evidence and "
+                "return the required structured JSON."
+            ),
+            images=images,
+            num_predict=300,
+            response_label="framing",
         )
-        response.raise_for_status()
-        payload = response.json()
-        message = payload.get("message") if isinstance(payload, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise ValueError("Ollama framing response did not contain JSON content")
-        return FramingConfirmation.model_validate_json(content)
 
     async def _request_visual_assessment(
         self,
@@ -1978,31 +2036,14 @@ class SourceMediaAnalysisService:
     ) -> SourceVisualAssessment:
         """Request one strict local vision assessment from Ollama."""
 
-        response = await self._request_ollama_chat(
-            {
-                "model": self.settings.source_vision_model,
-                "messages": [
-                    {"role": "user", "content": prompt, "images": images}
-                ],
-                "format": schema,
-                "stream": False,
-                "think": False,
-                "options": {
-                    "temperature": 0,
-                    "seed": 0,
-                    "num_predict": 500,
-                    "num_ctx": self.settings.source_vision_context_tokens,
-                },
-                "keep_alive": "5m",
-            },
+        return await self._request_structured_vision(
+            SourceVisualAssessment,
+            prompt=prompt,
+            images=images,
+            num_predict=500,
+            response_label="vision",
+            schema=schema,
         )
-        response.raise_for_status()
-        payload = response.json()
-        message = payload.get("message") if isinstance(payload, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise ValueError("Ollama vision response did not contain JSON content")
-        return SourceVisualAssessment.model_validate_json(content)
 
     async def _request_watermark_confirmation(
         self,
@@ -2011,44 +2052,22 @@ class SourceMediaAnalysisService:
     ) -> WatermarkConfirmation:
         """Ask a minimal fail-closed question about visible source branding."""
 
-        response = await self._request_ollama_chat(
-            {
-                "model": self.settings.source_vision_model,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": (
-                            "Inspect only the visible marks in these frames. A foreign "
-                            "social watermark is a TikTok logo, YouTube Shorts logo, "
-                            "repost-app mark, editor mark, creator @handle, or creator "
-                            "logo. ATP Tour, Tennis TV, Wimbledon, tournament sponsors, "
-                            "scoreboards, and broadcaster graphics are normal broadcast "
-                            "branding, not foreign social watermarks. Report the exact "
-                            "mark as evidence when foreign_social_watermark_visible is "
-                            "true. Return only the required structured JSON."
-                        ),
-                        "images": images,
-                    }
-                ],
-                "format": WatermarkConfirmation.model_json_schema(),
-                "stream": False,
-                "think": False,
-                "options": {
-                    "temperature": 0,
-                    "seed": 0,
-                    "num_predict": 120,
-                    "num_ctx": self.settings.source_vision_context_tokens,
-                },
-                "keep_alive": "5m",
-            },
+        return await self._request_structured_vision(
+            WatermarkConfirmation,
+            prompt=(
+                "Inspect only the visible marks in these frames. A foreign "
+                "social watermark is a TikTok logo, YouTube Shorts logo, "
+                "repost-app mark, editor mark, creator @handle, or creator "
+                "logo. ATP Tour, Tennis TV, Wimbledon, tournament sponsors, "
+                "scoreboards, and broadcaster graphics are normal broadcast "
+                "branding, not foreign social watermarks. Report the exact "
+                "mark as evidence when foreign_social_watermark_visible is "
+                "true. Return only the required structured JSON."
+            ),
+            images=images,
+            num_predict=120,
+            response_label="watermark",
         )
-        response.raise_for_status()
-        payload = response.json()
-        message = payload.get("message") if isinstance(payload, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise ValueError("Ollama watermark response did not contain JSON content")
-        return WatermarkConfirmation.model_validate_json(content)
 
     async def _creator_watermark_visible_with_native_ocr(
         self,
@@ -2167,18 +2186,22 @@ class SourceMediaAnalysisService:
                 raise ValueError("too few frames were extracted for context OCR")
             for frame_path in frame_paths:
                 frame_path.chmod(0o600)
-            temporal_contexts = []
-            for index in range(1, MATCH_CONTEXT_OCR_FRAME_COUNT + 1):
-                same_time_frames = [
-                    frame_dir / f"full-{index:02d}.jpg",
-                    frame_dir / f"top-{index:02d}.jpg",
-                ]
-                temporal_contexts.append(
-                    self._parse_ocr_match_context(
-                        await self._native_ocr_text(same_time_frames)
+            # Each timestamp needs its own OCR pass so tournament agreement can
+            # be counted per sample, but the passes are independent processes.
+            ocr_texts = await asyncio.gather(
+                *(
+                    self._native_ocr_text(
+                        [
+                            frame_dir / f"full-{index:02d}.jpg",
+                            frame_dir / f"top-{index:02d}.jpg",
+                        ]
                     )
+                    for index in range(1, MATCH_CONTEXT_OCR_FRAME_COUNT + 1)
                 )
-            return self._combine_ocr_match_contexts(temporal_contexts)
+            )
+            return self._combine_ocr_match_contexts(
+                [self._parse_ocr_match_context(text) for text in ocr_texts]
+            )
         finally:
             shutil.rmtree(frame_dir, ignore_errors=True)
 
@@ -2773,13 +2796,17 @@ class SourceMediaAnalysisService:
         return 0
 
     @staticmethod
-    def _parse_motion_samples(output: str) -> list[tuple[float, float]]:
+    def _parse_motion_samples(
+        output: str,
+        *,
+        offset: float = 0.0,
+    ) -> list[tuple[float, float]]:
         samples: list[tuple[float, float]] = []
         pending_time: float | None = None
         for line in output.splitlines():
             time_match = MOTION_TIME_PATTERN.search(line)
             if time_match:
-                pending_time = float(time_match.group("time"))
+                pending_time = float(time_match.group("time")) + offset
             value_match = MOTION_VALUE_PATTERN.search(line)
             if value_match and pending_time is not None:
                 samples.append((pending_time, float(value_match.group("value"))))
@@ -2787,13 +2814,17 @@ class SourceMediaAnalysisService:
         return samples
 
     @staticmethod
-    def _parse_audio_samples(output: str) -> list[TimedSample]:
+    def _parse_audio_samples(
+        output: str,
+        *,
+        offset: float = 0.0,
+    ) -> list[TimedSample]:
         samples: list[TimedSample] = []
         pending_time: float | None = None
         for line in output.splitlines():
             time_match = MOTION_TIME_PATTERN.search(line)
             if time_match:
-                pending_time = float(time_match.group("time"))
+                pending_time = float(time_match.group("time")) + offset
             value_match = AUDIO_LEVEL_PATTERN.search(line)
             if value_match and pending_time is not None:
                 samples.append((pending_time, float(value_match.group("value"))))
@@ -2805,23 +2836,29 @@ class SourceMediaAnalysisService:
         output: str,
         *,
         duration: float,
+        offset: float = 0.0,
     ) -> list[tuple[float, float]]:
         intervals = [
-            (float(match.group("start")), float(match.group("end")))
+            (
+                float(match.group("start")) + offset,
+                float(match.group("end")) + offset,
+            )
             for match in BLACK_INTERVAL_PATTERN.finditer(output)
         ]
         if intervals:
             return intervals
 
         # Older FFmpeg builds can omit start/end while still reporting duration.
-        # Conservatively attribute that duration to the beginning of the source.
+        # Their black frames cannot be located, so fail the whole source closed
+        # rather than attribute the duration to t=0, which a mined window that
+        # starts later would silently pass.
         black_duration = sum(
             float(match.group("value"))
             for match in BLACK_DURATION_PATTERN.finditer(output)
         )
         if black_duration <= 0:
             return []
-        return [(0.0, min(duration, black_duration))]
+        return [(0.0, duration)]
 
     @staticmethod
     def _black_ratio_for_window(
