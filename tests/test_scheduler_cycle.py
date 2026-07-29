@@ -1011,3 +1011,110 @@ def test_scheduler_reserves_for_the_backup_discovery_pass(tmp_path) -> None:
     assert reserved_without.scraper_runs == 1
     assert reserved_with.scraper_runs == 2
     assert reserved_with.scraper_usd == reserved_without.scraper_usd * 2
+
+
+def _tiered_registry(tmp_path, registered: list[str]):
+    """Build a registry holding every account, as a long-running one would."""
+
+    from models import Platform
+    from services.source_registry import SourceRegistry
+
+    root = tmp_path.resolve()
+    settings = Settings(
+        mock_mode=True,
+        source_registry_enabled=True,
+        tiktok_discovery_provider="yt_dlp",
+        source_registry_path=root / "reg.sqlite",
+        _env_file=None,
+    )
+    registry = SourceRegistry(settings, runs_dir=root)
+    registry.register_many(
+        registered,
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+    return settings, root, registry
+
+
+def _tiered_invocation(root, primaries: list[str], backups: list[str]):
+    argv = ["--accounts", *primaries]
+    if backups:
+        argv += ["--backup-accounts", *backups]
+    argv += [
+        "--source-platform",
+        "tiktok",
+        "--destination-platform",
+        "youtube_shorts",
+        "--runs-dir",
+        str(root),
+    ]
+    return scheduler.resolve_pipeline_invocation(argv)
+
+
+def test_registry_rewrite_keeps_the_configured_source_tiers(tmp_path) -> None:
+    """The registry must not write healthy backups into the primary tier.
+
+    active_accounts returns every healthy account. Writing that whole list into
+    --accounts re-introduces a configured backup as a primary, which trips the
+    "a backup cannot repeat a primary" rule and fails the entire cycle.
+    """
+
+    settings, root, _ = _tiered_registry(
+        tmp_path,
+        ["example_creator_d", "example_creator_b_0", "example_creator_c", "example_creator_h", "example_creator_i"],
+    )
+    invocation = _tiered_invocation(
+        root, ["example_creator_d", "example_creator_b_0"], ["example_creator_c"]
+    )
+
+    resolved = scheduler.resolve_registry_invocation(invocation, settings)
+
+    assert resolved.discovery_targets == ("example_creator_d", "example_creator_b_0")
+    # Newly registered accounts join the backup tier rather than displacing the
+    # operator's chosen primaries.
+    assert set(resolved.backup_targets) == {"example_creator_c", "example_creator_h", "example_creator_i"}
+
+
+def test_registry_rewrite_is_unchanged_without_a_backup_tier(tmp_path) -> None:
+    settings, root, _ = _tiered_registry(
+        tmp_path, ["example_creator_d", "example_creator_b_0", "example_creator_c"]
+    )
+    invocation = _tiered_invocation(
+        root, ["example_creator_d", "example_creator_b_0", "example_creator_c"], []
+    )
+
+    resolved = scheduler.resolve_registry_invocation(invocation, settings)
+
+    assert set(resolved.discovery_targets) == {
+        "example_creator_d",
+        "example_creator_b_0",
+        "example_creator_c",
+    }
+    assert resolved.backup_targets == ()
+
+
+def test_quarantined_primaries_promote_the_healthy_backups(tmp_path) -> None:
+    """Tiering is a preference, not a reason for the route to go dark."""
+
+    from models import Platform
+
+    settings, root, registry = _tiered_registry(
+        tmp_path, ["example_creator_d", "example_creator_b_0", "example_creator_c"]
+    )
+    # Quarantine both primaries the way a real probe would: registering an
+    # account leaves it due, so only a recorded failure takes it out of rotation.
+    for account in ("example_creator_d", "example_creator_b_0"):
+        registry.record_failure(
+            account,
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            error_type="profile_empty",
+        )
+    invocation = _tiered_invocation(
+        root, ["example_creator_d", "example_creator_b_0"], ["example_creator_c"]
+    )
+
+    resolved = scheduler.resolve_registry_invocation(invocation, settings)
+
+    assert resolved.discovery_targets == ("example_creator_c",)
+    assert resolved.backup_targets == ()

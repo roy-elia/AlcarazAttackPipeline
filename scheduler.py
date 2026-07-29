@@ -682,7 +682,9 @@ def resolve_registry_invocation(
         return invocation
     registry = SourceRegistry(settings, runs_dir=invocation.runs_dir)
     registry.register_many(
-        invocation.discovery_targets,
+        # Both tiers are tracked, so a quarantined backup is skipped for the
+        # same reasons a quarantined primary is.
+        [*invocation.discovery_targets, *invocation.backup_targets],
         source_platform=invocation.source,
         destination_platform=invocation.destination,
         now=now,
@@ -696,11 +698,41 @@ def resolve_registry_invocation(
         raise ValueError(
             "source registry has no healthy or due TikTok profiles for YouTube"
         )
+    if not invocation.backup_targets:
+        updated = _replace_option_values(
+            invocation.pipeline_args,
+            "--accounts",
+            accounts,
+        )
+        return resolve_pipeline_invocation(updated)
+
+    # With tiers configured the registry must respect them, or the healthy
+    # backups it returns would be written straight into --accounts and collide
+    # with the "a backup cannot repeat a primary" rule, failing the whole cycle.
+    configured_primaries = {
+        account.strip().casefold().lstrip("@")
+        for account in invocation.discovery_targets
+    }
+    primary_accounts = [
+        account
+        for account in accounts
+        if account.strip().casefold().lstrip("@") in configured_primaries
+    ]
+    backup_accounts = [
+        account
+        for account in accounts
+        if account.strip().casefold().lstrip("@") not in configured_primaries
+    ]
+    if not primary_accounts:
+        # Tiering is a preference, not a reason to go dark: with every primary
+        # quarantined, the healthy backups become this cycle's primary tier.
+        primary_accounts, backup_accounts = backup_accounts, []
     updated = _replace_option_values(
         invocation.pipeline_args,
         "--accounts",
-        accounts,
+        primary_accounts,
     )
+    updated = _replace_option_values(updated, "--backup-accounts", backup_accounts)
     return resolve_pipeline_invocation(updated)
 
 
