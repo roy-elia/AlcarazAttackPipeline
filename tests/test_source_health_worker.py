@@ -214,3 +214,60 @@ async def test_worker_reprobes_one_cooled_profile_when_queue_is_starved(
     )
     assert older is not None
     assert older.health_state == "healthy"
+
+
+def test_handle_drift_alerts_once_on_the_threshold_crossing() -> None:
+    """A renamed or emptied handle is otherwise silent.
+
+    The account stays configured and quarantined and the route simply runs on
+    fewer sources, which is exactly how three wrong handles went unnoticed.
+    Alerting on the crossing fires once per drift event rather than every probe.
+    """
+
+    from source_health_worker import (
+        HANDLE_DRIFT_FAILURE_THRESHOLD,
+        _handle_drift_accounts,
+    )
+
+    class _Health:
+        def __init__(self, account, reason, failures, enabled=True):
+            self.account = account
+            self.reason_code = reason
+            self.consecutive_failures = failures
+            self.enabled = enabled
+
+    health = [
+        _Health("example_creator_a", "profile_empty", HANDLE_DRIFT_FAILURE_THRESHOLD),
+        _Health("example_creator_h", "profile_restricted", HANDLE_DRIFT_FAILURE_THRESHOLD),
+        # Below the threshold: a transient blip must stay quiet.
+        _Health("example_creator_b", "profile_empty", HANDLE_DRIFT_FAILURE_THRESHOLD - 1),
+        # Already alerted on a previous cycle.
+        _Health("stale", "profile_empty", HANDLE_DRIFT_FAILURE_THRESHOLD + 1),
+        # Not a handle-drift reason.
+        _Health("slow", "probe_timeout", HANDLE_DRIFT_FAILURE_THRESHOLD),
+        # Disabled accounts are not the operator's problem.
+        _Health("off", "profile_empty", HANDLE_DRIFT_FAILURE_THRESHOLD, enabled=False),
+    ]
+    probed = ["example_creator_a", "example_creator_h", "example_creator_b", "stale", "slow", "off"]
+
+    assert _handle_drift_accounts(health, probed) == [
+        ("example_creator_a", "profile_empty"),
+        ("example_creator_h", "profile_restricted"),
+    ]
+
+
+def test_handle_drift_ignores_accounts_not_probed_this_cycle() -> None:
+    """Only a probe that just happened can be a crossing."""
+
+    from source_health_worker import (
+        HANDLE_DRIFT_FAILURE_THRESHOLD,
+        _handle_drift_accounts,
+    )
+
+    class _Health:
+        account = "example_creator_a"
+        reason_code = "profile_empty"
+        consecutive_failures = HANDLE_DRIFT_FAILURE_THRESHOLD
+        enabled = True
+
+    assert _handle_drift_accounts([_Health()], []) == []

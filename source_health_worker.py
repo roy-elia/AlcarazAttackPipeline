@@ -16,9 +16,42 @@ from services.rights_ledger import RightsLedger
 from services.scraper import ScraperService, TikTokProfileDiscoveryError
 from services.source_quality import source_content_score
 from services.source_registry import SourceRegistry
+from services.telegram import default_scheduler_notifier
 
 
 EXIT_NO_ACTIVE_SOURCES = 23
+# A handle that has been renamed, deleted or made private fails this way every
+# probe. Three consecutive failures separates that from a transient provider
+# blip, and matches the threshold prospect refresh already uses.
+HANDLE_DRIFT_FAILURE_THRESHOLD = 3
+HANDLE_DRIFT_REASON_CODES = frozenset({"profile_empty", "profile_restricted"})
+
+
+def _handle_drift_accounts(
+    health: Sequence[object],
+    probed: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Return accounts whose probe just crossed the handle-drift threshold.
+
+    Alerting on the crossing rather than on the state fires exactly once per
+    drift event: the next probe leaves the counter above the threshold. That is
+    the same anti-alert-fatigue shape the OAuth health verdict uses.
+    """
+
+    probed_accounts = {account.casefold() for account in probed}
+    drifted: list[tuple[str, str]] = []
+    for item in health:
+        reason = getattr(item, "reason_code", None)
+        if reason not in HANDLE_DRIFT_REASON_CODES:
+            continue
+        if not getattr(item, "enabled", False):
+            continue
+        if getattr(item, "consecutive_failures", 0) != HANDLE_DRIFT_FAILURE_THRESHOLD:
+            continue
+        if item.account.casefold() not in probed_accounts:
+            continue
+        drifted.append((item.account, str(reason)))
+    return sorted(drifted)
 
 
 def _failure_reason_code(exc: Exception) -> str:
@@ -155,6 +188,19 @@ async def main(argv: Sequence[str] | None = None) -> int:
         destination_platform=destination,
     )
     enabled_health = [item for item in health if item.enabled]
+    drifted = _handle_drift_accounts(health, due)
+    if drifted:
+        # A renamed or emptied handle is silent otherwise: the account stays
+        # configured and quarantined, and the route just runs on fewer sources
+        # until somebody investigates by hand.
+        notifier = default_scheduler_notifier(settings)
+        notifier(
+            "error",
+            "Source handle(s) unreachable for "
+            f"{HANDLE_DRIFT_FAILURE_THRESHOLD} consecutive probes: "
+            + ", ".join(f"{account} ({reason})" for account, reason in drifted)
+            + ". Check whether the account was renamed, emptied or made private.",
+        )
     counts: dict[str, int] = {}
     reason_counts: dict[str, int] = {}
     for item in enabled_health:
@@ -174,6 +220,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 "health_counts": counts,
                 "reason_counts": reason_counts,
                 "disabled_sources": len(health) - len(enabled_health),
+                "handle_drift": [account for account, _reason in drifted],
             },
             sort_keys=True,
         )
