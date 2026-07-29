@@ -834,6 +834,26 @@ class Settings(BaseSettings):
         le=3650,
         description="Maximum known source age accepted for current-trend discovery.",
     )
+    source_min_age_days: float = Field(
+        default=0.0,
+        ge=0,
+        le=3650,
+        description=(
+            "Minimum known source age required before a named-profile candidate "
+            "becomes eligible. Reposting a creator's clip the moment it appears "
+            "reads as instant copying; holding it for a few days keeps the "
+            "destination channel on a deliberate schedule. 0 disables the hold "
+            "and preserves the historical one-day future-dating tolerance."
+        ),
+    )
+    primary_source_ignores_max_age: bool = Field(
+        default=False,
+        description=(
+            "Exempt sources published by a PRIMARY target account from "
+            "MAX_SOURCE_AGE_DAYS so the licensed back catalogue stays usable. "
+            "Backup-tier and search-discovered sources keep the ceiling."
+        ),
+    )
     source_download_timeout_seconds: float = Field(
         default=180.0,
         gt=0,
@@ -2163,6 +2183,31 @@ class Settings(BaseSettings):
                 "CANDIDATE_PREPARATION_WINDOW_START must differ from "
                 "SCHEDULER_POSTING_WINDOW_END"
             )
+        # The ceiling always still applies to at least the backup tier and to
+        # every search-discovered source, so a floor at or above it would leave
+        # those pools permanently empty. Fail closed at startup rather than
+        # discovering it as a silent nightly no-candidate run.
+        if self.source_min_age_days >= self.max_source_age_days:
+            raise ValueError(
+                "SOURCE_MIN_AGE_DAYS must be less than MAX_SOURCE_AGE_DAYS "
+                f"({self.source_min_age_days:g} >= {self.max_source_age_days:g}); "
+                "no source could ever fall inside the eligible age window"
+            )
+        # The provider window is the real ceiling on a paid route: the Apify
+        # actor is asked for posts no older than APIFY_OLDEST_POST_AGE_DAYS, so
+        # a floor at or above it leaves an empty window even though the floor is
+        # below MAX_SOURCE_AGE_DAYS.
+        if self.source_min_age_days >= self.apify_oldest_post_age_days and any(
+            self.discovery_may_use_paid_provider(platform)
+            for platform in (Platform.YOUTUBE_SHORTS, Platform.TIKTOK)
+        ):
+            raise ValueError(
+                "SOURCE_MIN_AGE_DAYS must be less than APIFY_OLDEST_POST_AGE_DAYS "
+                f"({self.source_min_age_days:g} >= {self.apify_oldest_post_age_days:g}) "
+                "when a paid discovery provider is reachable; the actor would only "
+                "ever return posts the age floor holds back"
+            )
+
         if (
             self.source_registry_enabled
             and self.tiktok_discovery_provider != "yt_dlp"

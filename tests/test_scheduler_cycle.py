@@ -959,3 +959,55 @@ def test_child_environment_addresses_every_run_scoped_store(
     )
     assert settings.publish_ledger_path == runs_dir / "publish_ledger.sqlite"
     assert set(environment) <= scheduler._application_environment_keys()
+
+
+def test_scheduler_reserves_for_the_backup_discovery_pass(tmp_path) -> None:
+    """The scheduler gate must see the same worst case the child reserves.
+
+    run_pipeline reserves two discovery passes when a backup tier exists. If the
+    scheduler resolves only the primary tier, its daily ceiling is computed
+    against a smaller worst case than the cycle can actually spend.
+    """
+
+    settings = Settings(
+        mock_mode=True,
+        mock_scraper=False,
+        scraper_provider="apify",
+        tiktok_discovery_provider="configured",
+        scraper_api_key="apify-secret",
+        apify_max_total_charge_usd=0.5,
+        _env_file=None,
+    )
+    route = [
+        "--source-platform",
+        "tiktok",
+        "--destination-platform",
+        "youtube_shorts",
+    ]
+
+    with_backups = scheduler.resolve_pipeline_invocation(
+        ["--accounts", "example_creator_a", "--backup-accounts", "example_creator_b", *route]
+    )
+    without_backups = scheduler.resolve_pipeline_invocation(
+        ["--accounts", "example_creator_a", *route]
+    )
+
+    assert with_backups.backup_targets == ("example_creator_b",)
+    assert without_backups.backup_targets == ()
+
+    _, reserved_with = scheduler._derive_budget_configuration(
+        settings,
+        with_backups.discovery_targets,
+        source_platform=with_backups.source,
+        backup_targets=with_backups.backup_targets,
+    )
+    _, reserved_without = scheduler._derive_budget_configuration(
+        settings,
+        without_backups.discovery_targets,
+        source_platform=without_backups.source,
+        backup_targets=without_backups.backup_targets,
+    )
+
+    assert reserved_without.scraper_runs == 1
+    assert reserved_with.scraper_runs == 2
+    assert reserved_with.scraper_usd == reserved_without.scraper_usd * 2

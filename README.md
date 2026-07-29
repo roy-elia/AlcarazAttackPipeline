@@ -324,6 +324,88 @@ For the opposite route, install a second, independently locked supervisor and se
   --interval 900 --jitter 60 --no-sidecars
 ```
 
+#### Primary and backup source accounts
+
+Named-profile discovery has two tiers. `--accounts` is the primary set and is
+always used. `--backup-accounts` is a second set that is tried only when the
+primaries produce no publishable candidate, and it is tried in the *same* cycle
+so a failed primary pass does not waste the run:
+
+```bash
+.venv/bin/python manage_launch_agent.py \
+  --label com.alcarazattack.pipeline.youtube-to-tiktok \
+  install --route youtube_to_tiktok --discovery-mode profiles \
+  --accounts example_creator_a example_creator_b \
+  --backup-accounts example_creator_c example_creator_h example_creator_i \
+  --interval 900 --jitter 60 --no-sidecars
+```
+
+`run_pipeline.py` takes the same `--accounts` / `--backup-accounts` pair, and
+`manage_launch_agent.py` bakes both into the generated plist, which stays
+credential-free.
+
+Rules worth knowing before you configure the tiers:
+
+- Backups are never blended into the primary pool and can never outrank a
+  primary; they only replace an empty primary result.
+- An account is primary or backup, never both, and both tiers must be unique.
+- Backups pass exactly the same gates as primaries: metadata quality, the
+  reuse-rights ledger, publish-history dedup, candidate-queue dedup, and the
+  negative-verdict rejection cache.
+- Preflight runs the same named-profile checks on both tiers
+  (`APPROVED_SOURCE_ACCOUNTS` membership plus an active rights grant for the
+  route) but acts on them differently. An unusable **primary** fails the run
+  before any discovery request starts. An unusable **backup** is *dropped from
+  the tier* for that run and reported as a `WARNING:` line in the audited
+  preflight log; a backup is optional by construction, so one lapsed grant must
+  not take a fully-licensed route dark. A dropped backup is never scraped, and
+  the Scout's per-video rights filter would reject its sources anyway.
+- If any tier tried this cycle was excluded *only* by the reuse-rights gate, the
+  run does **not** escalate to backups and does **not** widen to the free
+  YouTube search. A rights rejection must never widen the search.
+- Backups apply to profile discovery only, and require a non-empty primary tier.
+  Both rules are enforced in `PipelineState`, not only in the CLI, so a
+  hand-built state or a checkpoint resume cannot make the backup tier the
+  route's only discovery pool.
+- The run budget reserves **two** discovery passes whenever backups are
+  configured, because the backup tier issues its own `fetch_recent_profiles`
+  call and each call starts one charge-capped Apify Actor run. The second pass
+  is refunded at settlement when the cycle never reached it.
+
+#### Source age scheduling
+
+Two settings control when a discovered source becomes eligible:
+
+```dotenv
+# Hold a source for a week before it can be reposted.
+SOURCE_MIN_AGE_DAYS=7
+# Let the PRIMARY accounts' back catalogue stay eligible.
+PRIMARY_SOURCE_IGNORES_MAX_AGE=true
+MAX_SOURCE_AGE_DAYS=90
+```
+
+- `SOURCE_MIN_AGE_DAYS` stops the channel reposting a source the moment it
+  appears. Held candidates are reported in the scout logs as
+  `Held N source(s) younger than X days`.
+- `PRIMARY_SOURCE_IGNORES_MAX_AGE` exempts sources whose origin account is one
+  of the `--accounts` primaries from `MAX_SOURCE_AGE_DAYS`. Backup-tier and
+  search-discovered sources keep the ceiling. Handles are matched
+  case-insensitively with a leading `@` ignored.
+- `SOURCE_MIN_AGE_DAYS` must be less than `MAX_SOURCE_AGE_DAYS` or startup fails
+  closed — the ceiling still applies to the backup tier and to search discovery,
+  so an empty window would leave nothing that could ever qualify.
+- The same-moment replacement and official-alternative paths are exempt from
+  `SOURCE_MIN_AGE_DAYS`. They look for official footage of a moment a branded
+  source just posted, so the material is routinely brand new and holding it
+  would disable clean-source substitution outright. Nothing is reposted from the
+  creator on those paths, so the copycat-avoidance schedule does not apply.
+  (Same-moment verification additionally lifts the ceiling; the
+  official-alternative path keeps it.)
+- A source is never reposted to the same destination twice. The publish ledger
+  holds `UNIQUE (source_platform, source_key, destination_platform)` on disk and
+  the Scout excludes every already-published or already-queued source key before
+  selection, so the guarantee survives process restarts and checkpoint resumes.
+
 The TikTok daily goal requires `PUBLIC_TO_EVERYONE` privacy, explicit public-post
 opt-in, enabled publishing, and a TikTok-approved Direct Post client. Both routes
 share the cost and publication ledgers but use distinct process locks, allowing

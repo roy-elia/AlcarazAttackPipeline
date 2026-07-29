@@ -138,9 +138,129 @@ def test_named_profile_rights_check_passes_for_matching_route(tmp_path) -> None:
         target_accounts=["@licensed_source"],
     )
 
-    message = PreflightService(settings=settings)._validate_named_source_profiles(state)
+    checks = PreflightService(settings=settings)._validate_named_source_profiles(state)
 
-    assert "active rights cover 1 named source profile" in message
+    assert "active rights cover 1 primary source profile" in " ".join(checks)
+
+
+def _unlicensed_backup_state(tmp_path, *, backup: str) -> tuple[object, PipelineState]:
+    """A route whose primary is fully licensed and whose one backup is not."""
+
+    settings = _live_profile_settings(
+        tmp_path,
+        accounts={"licensed_source", "lapsed_backup"},
+    )
+    RightsLedger(settings.rights_ledger_path).add(
+        _grant(
+            account="licensed_source",
+            source=Platform.YOUTUBE_SHORTS,
+            destination=Platform.TIKTOK,
+        )
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        discovery_mode=DiscoveryMode.PROFILES,
+        target_accounts=["licensed_source"],
+        backup_accounts=[backup],
+    )
+    return settings, state
+
+
+@pytest.mark.parametrize(
+    ("backup", "expected_detail"),
+    [
+        # An allowlisted backup whose grant lapsed, and one that was never
+        # allowlisted at all. Neither may take the licensed primary offline.
+        ("lapsed_backup", "no active rights grant for this route"),
+        ("unknown_backup", "not in APPROVED_SOURCE_ACCOUNTS"),
+    ],
+)
+def test_unusable_backup_is_dropped_instead_of_failing_the_route(
+    tmp_path,
+    backup: str,
+    expected_detail: str,
+) -> None:
+    """A backup is optional by construction, so one lapsed grant costs that
+    account rather than taking a fully-licensed route dark."""
+
+    settings, state = _unlicensed_backup_state(tmp_path, backup=backup)
+    service = PreflightService(settings=settings)
+
+    checks = service._validate_named_source_profiles(state)
+
+    assert service.unusable_backup_accounts == (backup,)
+    joined = " ".join(checks)
+    assert "active rights cover 1 primary source profile" in joined
+    assert "0 of 1 backup source profile(s) hold active rights" in joined
+    # Reported loudly enough for an operator scanning the audited run logs.
+    assert "WARNING: dropped 1 unusable backup source profile(s)" in joined
+    assert expected_detail in joined
+    assert backup in joined
+
+
+@pytest.mark.parametrize("bad_primary", ["lapsed_primary", "unknown_primary"])
+def test_unusable_primary_still_fails_preflight_before_any_discovery(
+    tmp_path,
+    bad_primary: str,
+) -> None:
+    """A primary without cover is fatal: the route cannot legitimately produce
+    anything, so no discovery request may start."""
+
+    settings = _live_profile_settings(
+        tmp_path,
+        accounts={"licensed_backup", "lapsed_primary"},
+    )
+    RightsLedger(settings.rights_ledger_path).add(
+        _grant(
+            account="licensed_backup",
+            source=Platform.YOUTUBE_SHORTS,
+            destination=Platform.TIKTOK,
+        )
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        discovery_mode=DiscoveryMode.PROFILES,
+        target_accounts=[bad_primary],
+        backup_accounts=["licensed_backup"],
+    )
+
+    with pytest.raises(ValueError, match=bad_primary):
+        PreflightService(settings=settings)._validate_named_source_profiles(state)
+
+
+def test_fully_licensed_backup_tier_passes_the_same_named_profile_check(
+    tmp_path,
+) -> None:
+    settings = _live_profile_settings(
+        tmp_path,
+        accounts={"licensed_source", "licensed_backup"},
+    )
+    for account in ("licensed_source", "licensed_backup"):
+        RightsLedger(settings.rights_ledger_path).add(
+            _grant(
+                account=account,
+                source=Platform.YOUTUBE_SHORTS,
+                destination=Platform.TIKTOK,
+            )
+        )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        discovery_mode=DiscoveryMode.PROFILES,
+        target_accounts=["licensed_source"],
+        backup_accounts=["licensed_backup"],
+    )
+    service = PreflightService(settings=settings)
+
+    checks = service._validate_named_source_profiles(state)
+
+    joined = " ".join(checks)
+    assert "active rights cover 1 primary source profile" in joined
+    assert "1 of 1 backup source profile(s) hold active rights" in joined
+    assert "WARNING" not in joined
+    assert service.unusable_backup_accounts == ()
 
 
 def test_search_discovery_defers_profile_rights_check(tmp_path) -> None:
@@ -152,9 +272,11 @@ def test_search_discovery_defers_profile_rights_check(tmp_path) -> None:
         target_accounts=["tennis match point"],
     )
 
-    message = PreflightService(settings=settings)._validate_named_source_profiles(state)
+    checks = PreflightService(settings=settings)._validate_named_source_profiles(state)
 
-    assert message == "source profile rights deferred until discovered assets are known"
+    assert checks == [
+        "source profile rights deferred until discovered assets are known"
+    ]
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,7 @@ from models import (
     VideoEditClip,
 )
 from services.publish_ledger import PublishLedger
+from services.source_quality import canonical_source_key
 from services.highlight_miner import HighlightWindow
 from services.media_analysis import (
     FOREIGN_WATERMARK_REJECTION_REASON,
@@ -1639,6 +1640,816 @@ async def test_scout_does_not_search_around_reuse_rights_rejection(
     assert update["current_stage"] == PipelineStage.FAILED.value
     assert any("reuse-rights controls" in log for log in update["logs"])
     assert any("unlicensed" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_backup_accounts_are_not_scraped_when_primaries_succeed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Backups are an escalation, never a blended pool."""
+
+    primary = _youtube_candidate("primary001")
+    requested_accounts: list[list[str]] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            requested_accounts.append(list(accounts))
+            return [primary]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("an accepted primary must suppress every recovery")
+
+    class AcceptingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "AcceptingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            return videos, []
+
+    settings = _youtube_fallback_settings(tmp_path)
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", AcceptingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+            backup_accounts=["example_creator_b"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == ["primary001"]
+    assert requested_accounts == [["example_creator_a"]]
+    assert not any("escalating to" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_backup_accounts_run_in_the_same_cycle_when_primaries_produce_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A wasted primary pass must not waste the whole cycle."""
+
+    primary_rejected = _youtube_candidate("primary002")
+    shared = _youtube_candidate("shared777")
+    backup_accepted = _youtube_candidate("backup003", account="atptour")
+    requested_accounts: list[list[str]] = []
+    captured_vision_limits: list[int | None] = []
+    analyzer_instances = 0
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            requested_accounts.append(list(accounts))
+            if accounts == ["example_creator_a"]:
+                return [primary_rejected, shared]
+            return [shared, backup_accepted]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("an accepted backup must suppress the broad search")
+
+    class RejectThenAcceptAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            nonlocal analyzer_instances
+            analyzer_instances += 1
+            return None
+
+        async def __aenter__(self) -> "RejectThenAcceptAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            captured_vision_limits.append(uncached_vision_limit)
+            source_ids = [video.source_id or "" for video in videos]
+            if "backup003" in source_ids:
+                return videos, []
+            return [], []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_vision_enabled": True,
+            "source_vision_candidate_limit": 5,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(
+        pipeline_graph,
+        "SourceMediaAnalysisService",
+        RejectThenAcceptAnalyzer,
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+            backup_accounts=["example_creator_b", "wimbledon"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == ["backup003"]
+    # One scout invocation, both tiers, and the backup profiles were fetched as
+    # a separate request rather than blended into the primary pool.
+    assert requested_accounts == [["example_creator_a"], ["example_creator_b", "wimbledon"]]
+    assert analyzer_instances == 1
+    assert any(
+        "1 primary source account(s) produced no quality-approved clip" in log
+        and "escalating to 2 backup account(s)" in log
+        for log in update["logs"]
+    )
+    assert any(
+        "Filtered 1 backup results already seen in primary-profile discovery" in log
+        for log in update["logs"]
+    )
+    assert any(
+        "came from the backup account tier" in log for log in update["logs"]
+    )
+    # The backup pass gets a reserved slot of its own: it neither starves the
+    # main pool nor double-charges it. Five slots minus one fallback reserve
+    # minus one backup reserve leaves three for the primary pool.
+    assert captured_vision_limits == [3, 1]
+
+
+@pytest.mark.asyncio
+async def test_backup_accounts_cannot_bypass_the_reuse_rights_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """The backup tier goes through the same qualification gates as primaries."""
+
+    primary_rejected = _youtube_candidate("primary004", account="licensed")
+    unlicensed_backup = _youtube_candidate("backup005", account="unlicensed")
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            if accounts == ["licensed"]:
+                return [primary_rejected]
+            return [unlicensed_backup]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    class RejectingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "RejectingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            assert all(video.source_id != "backup005" for video in videos), (
+                "an unlicensed backup must never reach media analysis"
+            )
+            return [], []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "source_rights_confirmed": True,
+            "approved_source_accounts": frozenset({"licensed"}),
+            "rights_ledger_path": tmp_path / "backup-rights.sqlite",
+        }
+    )
+    now = datetime.now(timezone.utc)
+    RightsLedger(settings.rights_ledger_path).add(
+        RightsGrant(
+            source_account="licensed",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platforms=frozenset({Platform.TIKTOK}),
+            licensor="Test licensor",
+            evidence_reference="test-rights-record",
+            valid_from=now - timedelta(days=1),
+            valid_until=now + timedelta(days=1),
+            territories=frozenset({"worldwide"}),
+            derivative_edits_allowed=True,
+            commercial_use_allowed=True,
+            audio_cleared=True,
+            graphics_cleared=True,
+        )
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", RejectingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["licensed"],
+            backup_accounts=["unlicensed"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert any("escalating to 1 backup account(s)" in log for log in update["logs"])
+    assert any(
+        "outside the approved reuse-rights account list" in log
+        and "unlicensed" in log
+        for log in update["logs"]
+    )
+    assert not any(
+        item.get("source_id") == "backup005"
+        for item in update.get("scouted_videos", [])
+    )
+
+
+@pytest.mark.asyncio
+async def test_rights_only_exhaustion_of_primaries_does_not_escalate_to_backups(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A rights rejection must never trigger a wider search, backups included."""
+
+    unauthorized = _youtube_candidate("rights900", account="unlicensed")
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            assert accounts == ["unlicensed"], (
+                "a rights-only exhaustion must not reach the backup tier"
+            )
+            return [unauthorized]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("fallback must not route around missing rights")
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "source_rights_confirmed": True,
+            "source_analysis_enabled": False,
+            "approved_source_accounts": frozenset({"licensed"}),
+            "rights_ledger_path": tmp_path / "rights-only.sqlite",
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["unlicensed"],
+            backup_accounts=["licensed"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert any(
+        "Backup source accounts were not tried because the primary sources "
+        "were excluded only by reuse-rights controls" in log
+        for log in update["logs"]
+    )
+    assert not any("escalating to" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_age_held_primaries_do_not_escalate_to_the_backup_tier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Waiting is not the same as exhausted.
+
+    When every primary candidate is inside the SOURCE_MIN_AGE_DAYS hold the
+    sources exist and are licensed, they are simply not due yet. Escalating
+    would spend the backup tier on a scheduling pause and post from the backups
+    more often than the operator configured.
+    """
+
+    fresh = _youtube_candidate("held900", account="tennistv").model_copy(
+        update={"published_at": datetime.now(timezone.utc) - timedelta(hours=6)}
+    )
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            assert accounts == ["tennistv"], (
+                "an age hold must not reach the backup tier"
+            )
+            return [fresh]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError("an age hold must not widen the search either")
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_analysis_enabled": False,
+            "source_min_age_days": 7.0,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["tennistv"],
+            backup_accounts=["example_creator_c"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert any(
+        "held by the source age schedule, not exhausted" in log
+        for log in update["logs"]
+    )
+    assert not any("escalating to" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_preflight_node_drops_an_unusable_backup_and_keeps_the_route_running(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A lapsed BACKUP grant must cost that account, not the whole route.
+
+    The dropped account is removed from the state, so it is never scraped, and
+    the surviving primary tier still runs.
+    """
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "approved_source_accounts": frozenset({"licensed", "lapsed_backup"}),
+            "rights_ledger_path": tmp_path / "preflight-drop.sqlite",
+        }
+    )
+    now = datetime.now(timezone.utc)
+    RightsLedger(settings.rights_ledger_path).add(
+        RightsGrant(
+            source_account="licensed",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platforms=frozenset({Platform.TIKTOK}),
+            licensor="Test licensor",
+            evidence_reference="test-rights-record",
+            valid_from=now - timedelta(days=1),
+            valid_until=now + timedelta(days=1),
+            territories=frozenset({"worldwide"}),
+            derivative_edits_allowed=True,
+            commercial_use_allowed=True,
+            audio_cleared=True,
+            graphics_cleared=True,
+        )
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.preflight_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["licensed"],
+            backup_accounts=["lapsed_backup", "unknown_backup"],
+        )
+    )
+
+    assert update.get("current_stage") != PipelineStage.FAILED.value
+    assert update["backup_accounts"] == []
+    assert any(
+        "WARNING: dropped 2 unusable backup source profile(s)" in log
+        for log in update["logs"]
+    )
+    assert any("lapsed_backup" in log for log in update["logs"])
+
+
+@pytest.mark.asyncio
+async def test_preflight_node_still_fails_on_an_unusable_primary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A primary without cover fails the run before any discovery request."""
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "approved_source_accounts": frozenset({"licensed_backup"}),
+            "rights_ledger_path": tmp_path / "preflight-primary.sqlite",
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.preflight_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["unlicensed_primary"],
+            backup_accounts=["licensed_backup"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert any("Preflight failed" in log for log in update["logs"])
+    assert "backup_accounts" not in update
+
+
+@pytest.mark.asyncio
+async def test_rights_exhaustion_in_the_backup_pass_still_suppresses_wider_search(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Reassigning ``selection`` to the backup tier must not lose a tier's rights
+    verdict.
+
+    The branch that decides whether to run the free YouTube fallback search
+    reads one accumulated flag, so a rights-only exhaustion in ANY tier tried
+    this cycle keeps suppressing the wider search. Otherwise the reuse-rights
+    gate becomes a routing hint: run out of rights, get a broader search.
+    """
+
+    # The primary is dropped for a NON-rights reason, so the backup pass is
+    # allowed to run at all; the backup is then blocked purely by rights.
+    primary_licensed = _youtube_candidate("primary900", account="licensed")
+    unlicensed_backup = _youtube_candidate("backup900", account="unlicensed")
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            if accounts == ["licensed"]:
+                return [primary_licensed]
+            return [unlicensed_backup]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            raise AssertionError(
+                "a rights-only exhaustion must never widen the search"
+            )
+
+    class RejectingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "RejectingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            return [], ["Rejected on local media quality, not rights."]
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "source_rights_confirmed": True,
+            "approved_source_accounts": frozenset({"licensed"}),
+            "rights_ledger_path": tmp_path / "backup-rights-flag.sqlite",
+        }
+    )
+    now = datetime.now(timezone.utc)
+    RightsLedger(settings.rights_ledger_path).add(
+        RightsGrant(
+            source_account="licensed",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platforms=frozenset({Platform.TIKTOK}),
+            licensor="Test licensor",
+            evidence_reference="test-rights-record",
+            valid_from=now - timedelta(days=1),
+            valid_until=now + timedelta(days=1),
+            territories=frozenset({"worldwide"}),
+            derivative_edits_allowed=True,
+            commercial_use_allowed=True,
+            audio_cleared=True,
+            graphics_cleared=True,
+        )
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", RejectingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["licensed"],
+            backup_accounts=["unlicensed"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    # The backup pass ran (so the flag came from the backup tier's verdict)...
+    assert any("escalating to 1 backup account(s)" in log for log in update["logs"])
+    # ...and the wider search was still suppressed by the rights verdict.
+    assert any(
+        "fallback search was not run because the preferred sources were "
+        "excluded only by reuse-rights controls" in log
+        for log in update["logs"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_backup_scrape_flag_reports_whether_the_second_pass_ran(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Budget settlement refunds the reserved second discovery pass on an
+    explicit False, so scout must report the flag on every exit path."""
+
+    primary = _youtube_candidate("primary950")
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [primary] if accounts == ["example_creator_a"] else []
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={"source_analysis_enabled": False, "mock_renderer": True}
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+            backup_accounts=["example_creator_b"],
+        )
+    )
+
+    # The primary succeeded, so the second reserved pass was never spent.
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert update["backup_scrape_started"] is False
+
+
+@pytest.mark.asyncio
+async def test_published_source_is_never_reselected_for_that_destination(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Regression guard for the existing repetition guarantee.
+
+    The publish ledger is the durable record: a successful attempt holds
+    UNIQUE (source_platform, source_key, destination_platform), and Scout
+    excludes every successful source key before a candidate can be selected.
+    Because the ledger is a file on disk and Scout reloads it on each
+    invocation, this holds across process restarts and checkpoint resumes just
+    as it does inside one process. Nothing here is a second mechanism - the
+    test only proves the one that exists.
+    """
+
+    republished = _youtube_candidate("already-posted")
+    fresh = _youtube_candidate("never-posted")
+    ledger_path = tmp_path / "repetition.sqlite"
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [republished, fresh]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_analysis_enabled": False,
+            "publish_ledger_path": ledger_path,
+        }
+    )
+
+    # A previous cycle, in a previous process: claim and publish the source.
+    previous_cycle_ledger = PublishLedger(settings=settings)
+    published_key = canonical_source_key(republished)
+    previous_cycle_ledger.claim(
+        thread_id="previous-thread",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key=published_key,
+        destination_platform=Platform.TIKTOK,
+        render_id="render-previous",
+        content_sha256="a" * 64,
+    )
+    previous_cycle_ledger.mark_success(
+        "previous-thread",
+        Platform.TIKTOK,
+        "render-previous",
+        "https://www.tiktok.com/@aceralert/video/1",
+    )
+
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["tennistv"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == ["never-posted"]
+    assert any(
+        "Filtered 1 sources already published or queued for tiktok" in log
+        for log in update["logs"]
+    )
+    # A fresh reader - the stand-in for a later process or a checkpoint resume -
+    # sees the same durable exclusion.
+    assert PublishLedger(settings=settings).successful_source_keys(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+    ) == {published_key}
+    # And the ledger's UNIQUE (source_platform, source_key, destination_platform)
+    # refuses to hand out a second claim, so even a bug upstream of the Scout
+    # filter cannot turn into a repeat post.
+    second_claim = PublishLedger(settings=settings).claim(
+        thread_id="new-thread",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key=published_key,
+        destination_platform=Platform.TIKTOK,
+        render_id="render-new",
+        content_sha256="b" * 64,
+    )
+    assert second_claim["claimed"] is False
+    assert second_claim["status"] == "success"
+
+
+def test_canonical_source_key_is_stable_across_the_analysis_paths() -> None:
+    """The key a publish is recorded under must be the key discovery computes.
+
+    The preview and full-download paths both reach the candidate through
+    ``model_copy`` updates that touch duration, dimensions and media analysis -
+    never ``platform``, ``source_id`` or ``video_url`` - so a re-discovered
+    video maps to the same key and stays excluded.
+    """
+
+    discovered = _youtube_candidate("stable123")
+    after_preview = discovered.model_copy(
+        update={"media_analysis": None, "duration_seconds": 41.0}
+    )
+    after_full_download = discovered.model_copy(
+        update={"duration_seconds": 41.0, "source_width": 1080, "source_height": 1920}
+    )
+    # Provider query noise on the URL must not create a second identity either.
+    requeried = discovered.model_copy(
+        update={
+            "video_url": "https://www.youtube.com/shorts/stable123?feature=share",
+            "view_count": discovered.view_count + 5_000,
+        }
+    )
+
+    keys = {
+        canonical_source_key(video)
+        for video in (discovered, after_preview, after_full_download, requeried)
+    }
+    assert keys == {"youtube_shorts:stable123"}
 
 
 @pytest.mark.asyncio

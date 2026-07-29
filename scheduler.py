@@ -133,6 +133,8 @@ class PipelineInvocation:
     destination: Platform
     runs_dir: Path
     budget_db_path: Path
+    # Last with a default so existing positional constructions keep working.
+    backup_targets: tuple[str, ...] = ()
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -627,6 +629,7 @@ def resolve_pipeline_invocation(pipeline_args: Sequence[str]) -> PipelineInvocat
     """Parse the real child CLI once so every scheduler gate uses its semantics."""
 
     from run_pipeline import (
+        _resolve_backup_accounts,
         _resolve_discovery_targets,
         _resolve_platforms,
         parse_args as parse_pipeline_args,
@@ -635,11 +638,21 @@ def resolve_pipeline_invocation(pipeline_args: Sequence[str]) -> PipelineInvocat
     normalized = tuple(_normalize_pipeline_args(pipeline_args))
     child_args = parse_pipeline_args(normalized)
     source, destination = _resolve_platforms(child_args)
-    _, targets = _resolve_discovery_targets(child_args, source_platform=source)
+    mode, targets = _resolve_discovery_targets(child_args, source_platform=source)
+    # The child reserves for two discovery passes when a backup tier exists, so
+    # the scheduler's pre-flight reservation has to see the same tier or its
+    # daily ceiling is computed against a smaller worst case than is spendable.
+    backup_targets = _resolve_backup_accounts(
+        child_args,
+        source_platform=source,
+        discovery_mode=mode,
+        discovery_targets=list(targets),
+    )
     runs_dir = _project_path(Path(child_args.runs_dir)).resolve()
     return PipelineInvocation(
         pipeline_args=normalized,
         discovery_targets=tuple(targets),
+        backup_targets=tuple(backup_targets),
         source=source,
         destination=destination,
         runs_dir=runs_dir,
@@ -772,6 +785,7 @@ def _derive_budget_configuration(
     discovery_targets: Sequence[str],
     *,
     source_platform: Platform,
+    backup_targets: Sequence[str] = (),
 ) -> tuple[DailyCeilings, BudgetAmounts]:
     from run_pipeline import _required_budget_amounts
 
@@ -786,6 +800,7 @@ def _derive_budget_configuration(
             settings,
             list(discovery_targets),
             source_platform=source_platform,
+            backup_targets=list(backup_targets),
         )
         if settings.run_budget_enabled and not settings.use_mock_scraper
         else BudgetAmounts()
@@ -916,6 +931,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings,
         invocation.discovery_targets,
         source_platform=invocation.source,
+        backup_targets=invocation.backup_targets,
     )
     try:
         retry_until_post = _daily_post_goal_enabled(settings, invocation)

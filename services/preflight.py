@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -38,6 +39,14 @@ TIKTOK_PUBLIC_QUERY_SCOPE = "video.list"
 TIKTOK_REFRESH_WARNING_WINDOW = timedelta(days=14)
 
 
+@dataclass(frozen=True)
+class _NamedProfileProblems:
+    """Named profiles in one tier that cannot legitimately be used on this route."""
+
+    missing_allowlist: tuple[str, ...]
+    missing_route: tuple[str, ...]
+
+
 class PreflightService:
     """Validate only the services selected by the current mock/live route."""
 
@@ -49,6 +58,9 @@ class PreflightService:
         self.settings = settings or get_settings()
         self._client = client or httpx.AsyncClient(timeout=5.0)
         self._owns_client = client is None
+        # Backups whose rights do not cover this route. Populated by validate()
+        # so the caller can drop them from the tier instead of failing the run.
+        self.unusable_backup_accounts: tuple[str, ...] = ()
 
     async def __aenter__(self) -> "PreflightService":
         return self
@@ -64,11 +76,12 @@ class PreflightService:
             raise ValueError("source and destination platforms must be different")
 
         checks: list[str] = []
+        self.unusable_backup_accounts = ()
         if not self.settings.use_mock_scraper:
             # A live scrape downloads and renders real third-party footage
             # whatever the publisher route is, so named-profile rights follow
             # the scraper, not the publisher.
-            checks.append(self._validate_named_source_profiles(state))
+            checks.extend(self._validate_named_source_profiles(state))
             if self.settings.uses_local_youtube_discovery(state.source_platform):
                 self._validate_local_youtube_discovery()
                 checks.append("local YouTube discovery available")
@@ -122,25 +135,92 @@ class PreflightService:
 
         return checks or ["all selected services are mocked"]
 
-    def _validate_named_source_profiles(self, state: PipelineState) -> str:
+    def _validate_named_source_profiles(self, state: PipelineState) -> list[str]:
         """Reject named profiles whose rights do not cover this exact route.
 
         Search discovery cannot know the originating account until results arrive,
         so it is still filtered in the Scout node. Named profile discovery is
         different: checking it here prevents a live provider request that could
         never produce a publishable asset.
+
+        The two tiers fail differently on purpose. A PRIMARY without cover is
+        fatal: the route cannot legitimately produce anything, so nothing should
+        be scraped. A BACKUP is optional by construction, so one lapsed grant
+        drops that account from the tier and is reported loudly; taking the
+        whole route dark would strand fully-licensed primaries until somebody
+        read the logs. Dropping does not weaken the rights gate - the Scout's
+        per-video filter rejects those same sources, and a dropped backup is
+        never scraped at all.
         """
 
-        if state.discovery_mode != DiscoveryMode.PROFILES or not state.target_accounts:
-            return "source profile rights deferred until discovered assets are known"
+        if state.discovery_mode != DiscoveryMode.PROFILES or not (
+            state.target_accounts or state.backup_accounts
+        ):
+            return ["source profile rights deferred until discovered assets are known"]
 
         ledger = RightsLedger(self.settings.rights_ledger_path)
-        missing_allowlist: list[str] = []
-        missing_route: list[str] = []
-        for account in state.target_accounts:
+        primary_problems = self._unusable_named_profiles(state, state.target_accounts, ledger)
+        if primary_problems.missing_allowlist:
+            raise ValueError(
+                "named source profile(s) are not in APPROVED_SOURCE_ACCOUNTS: "
+                + ", ".join(primary_problems.missing_allowlist)
+            )
+        if primary_problems.missing_route:
+            raise ValueError(
+                "named source profile(s) lack an active rights grant for route "
+                f"{state.source_platform.value} -> {state.destination_platform.value}: "
+                + ", ".join(primary_problems.missing_route)
+                + ". No discovery request was started."
+            )
+
+        backup_problems = self._unusable_named_profiles(state, state.backup_accounts, ledger)
+        unusable = (*backup_problems.missing_allowlist, *backup_problems.missing_route)
+        self.unusable_backup_accounts = unusable
+        usable_backup_count = len(state.backup_accounts) - len(unusable)
+
+        checks = [
+            f"active rights cover {len(state.target_accounts)} primary source "
+            f"profile(s) for {state.source_platform.value} -> "
+            f"{state.destination_platform.value}"
+        ]
+        if state.backup_accounts:
+            checks.append(
+                f"{usable_backup_count} of {len(state.backup_accounts)} backup "
+                "source profile(s) hold active rights for this route"
+            )
+        if unusable:
+            detail = []
+            if backup_problems.missing_allowlist:
+                detail.append(
+                    "not in APPROVED_SOURCE_ACCOUNTS: "
+                    + ", ".join(backup_problems.missing_allowlist)
+                )
+            if backup_problems.missing_route:
+                detail.append(
+                    "no active rights grant for this route: "
+                    + ", ".join(backup_problems.missing_route)
+                )
+            checks.append(
+                f"WARNING: dropped {len(unusable)} unusable backup source "
+                "profile(s) from this run; the primary tier is unaffected. "
+                + "; ".join(detail)
+            )
+        return checks
+
+    def _unusable_named_profiles(
+        self,
+        state: PipelineState,
+        accounts: list[str],
+        ledger: RightsLedger,
+    ) -> "_NamedProfileProblems":
+        """Split one tier's handles into allowlist misses and route-rights misses."""
+
+        missing_allowlist: set[str] = set()
+        missing_route: set[str] = set()
+        for account in accounts:
             normalized = account.casefold().lstrip("@")
             if normalized not in self.settings.approved_source_accounts:
-                missing_allowlist.append(normalized)
+                missing_allowlist.add(normalized)
                 continue
             if (
                 ledger.active_grant_for(
@@ -151,23 +231,10 @@ class PreflightService:
                 )
                 is None
             ):
-                missing_route.append(normalized)
-
-        if missing_allowlist:
-            raise ValueError(
-                "named source profile(s) are not in APPROVED_SOURCE_ACCOUNTS: "
-                + ", ".join(sorted(set(missing_allowlist)))
-            )
-        if missing_route:
-            raise ValueError(
-                "named source profile(s) lack an active rights grant for route "
-                f"{state.source_platform.value} -> {state.destination_platform.value}: "
-                + ", ".join(sorted(set(missing_route)))
-                + ". No discovery request was started."
-            )
-        return (
-            f"active rights cover {len(state.target_accounts)} named source profile(s) "
-            f"for {state.source_platform.value} -> {state.destination_platform.value}"
+                missing_route.add(normalized)
+        return _NamedProfileProblems(
+            missing_allowlist=tuple(sorted(missing_allowlist)),
+            missing_route=tuple(sorted(missing_route)),
         )
 
     @staticmethod

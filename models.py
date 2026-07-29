@@ -1025,6 +1025,15 @@ class PipelineState(StrictSchema):
             "empty is valid for account-less broad YouTube discovery."
         ),
     )
+    backup_accounts: list[str] = Field(
+        default_factory=list,
+        max_length=25,
+        description=(
+            "Second-tier profile identifiers tried in the same cycle only when "
+            "target_accounts produce no publishable candidate. Never blended "
+            "into the primary pool and never used to outrank it."
+        ),
+    )
     scouted_videos: list[SourceVideoAsset] = Field(
         default_factory=list,
         max_length=50,
@@ -1035,6 +1044,14 @@ class PipelineState(StrictSchema):
         description=(
             "Whether discovery could issue a credentialed provider request; only "
             "an explicit False settles the reserved scraper budget to zero."
+        ),
+    )
+    backup_scrape_started: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the backup tier issued a second discovery request. The "
+            "reservation covers two passes whenever backups are configured, so "
+            "only an explicit False refunds the second pass at settlement."
         ),
     )
     active_brief: CreativeBrief | None = Field(
@@ -1094,17 +1111,78 @@ class PipelineState(StrictSchema):
 
         return self.destination_platform
 
-    @field_validator("target_accounts")
+    @field_validator("target_accounts", "backup_accounts")
     @classmethod
-    def target_accounts_must_be_unique(cls, value: list[str]) -> list[str]:
+    def target_accounts_must_be_unique(
+        cls,
+        value: list[str],
+        info: ValidationInfo,
+    ) -> list[str]:
         """Avoid duplicate Scout requests for the same source account."""
 
+        field_name = info.field_name or "target_accounts"
         if any(len(account) > 200 for account in value):
             raise ValueError("target account identifiers cannot exceed 200 characters")
-        normalized_accounts = [account.casefold() for account in value]
+        normalized_accounts = [
+            account.strip().casefold().lstrip("@") for account in value
+        ]
         if len(set(normalized_accounts)) != len(normalized_accounts):
-            raise ValueError("target_accounts must be unique")
+            raise ValueError(f"{field_name} must be unique")
         return value
+
+    @model_validator(mode="after")
+    def backup_accounts_require_a_primary_profile_tier(self) -> "PipelineState":
+        """Keep the backup tier an escalation, never a discovery pool of its own.
+
+        The CLI already rejects both shapes, but PipelineState is the
+        fail-closed layer: the graph re-validates a merged payload on every
+        audit transition and LangGraph replays this state on checkpoint resume,
+        so a hand-built or resumed state must not be able to reach the Scout
+        with backups and no primaries. With empty primaries the Scout's backup
+        block fires on the first pass and the second tier silently becomes the
+        only source pool that ever runs.
+        """
+
+        if not self.backup_accounts:
+            return self
+        if not self.target_accounts:
+            raise ValueError(
+                "backup_accounts requires a non-empty target_accounts; backups "
+                "are an escalation tier, not a discovery source of their own"
+            )
+        if self.discovery_mode != DiscoveryMode.PROFILES:
+            raise ValueError(
+                "backup_accounts is supported only for "
+                f"{DiscoveryMode.PROFILES.value} discovery, not "
+                f"{self.discovery_mode.value}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def backup_accounts_must_not_shadow_primaries(self) -> "PipelineState":
+        """Keep the two discovery tiers disjoint.
+
+        An account listed in both tiers would be discovered twice in the same
+        cycle and would let a backup masquerade as a primary, so a source is
+        either always used or only used as an escalation, never both.
+        """
+
+        primary_accounts = {
+            account.strip().casefold().lstrip("@") for account in self.target_accounts
+        }
+        overlapping = sorted(
+            {
+                account.strip().casefold().lstrip("@")
+                for account in self.backup_accounts
+                if account.strip().casefold().lstrip("@") in primary_accounts
+            }
+        )
+        if overlapping:
+            raise ValueError(
+                "backup_accounts cannot repeat a primary target account: "
+                + ", ".join(overlapping)
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_stage_requirements(self) -> "PipelineState":

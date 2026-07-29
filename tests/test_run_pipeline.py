@@ -11,6 +11,7 @@ import pytest
 
 import run_pipeline
 from config import Settings
+from models import Platform
 from services.audit import AuditService
 
 
@@ -19,6 +20,155 @@ def test_sigterm_handler_routes_through_the_budget_commit() -> None:
     # is settled instead of leaking a render slot for the rest of the day.
     with pytest.raises(KeyboardInterrupt):
         run_pipeline._raise_keyboard_interrupt(signal.SIGTERM, None)
+
+
+def _apify_tiktok_settings() -> Settings:
+    """A route where discovery is one charge-capped Apify Actor run per pass."""
+
+    return Settings(
+        mock_mode=True,
+        mock_scraper=False,
+        scraper_provider="apify",
+        tiktok_discovery_provider="configured",
+        apify_max_total_charge_usd=0.5,
+        _env_file=None,
+    )
+
+
+def test_backup_tier_reserves_a_second_discovery_pass_on_an_apify_route() -> None:
+    """scout_node calls fetch_recent_profiles a second time for the backup tier,
+    and ScraperService starts one charge-capped Actor run per call.
+
+    The local/Apify branch pins the count at one request per pass whatever the
+    account list length, so appending backup names to the primary list changed
+    the reservation by nothing and the daily scraper ceilings stopped being real
+    ceilings.
+    """
+
+    settings = _apify_tiktok_settings()
+
+    primary_only = run_pipeline._required_budget_amounts(
+        settings,
+        ["example_creator_a"],
+        source_platform=Platform.TIKTOK,
+    )
+    with_backups = run_pipeline._required_budget_amounts(
+        settings,
+        ["example_creator_a"],
+        source_platform=Platform.TIKTOK,
+        backup_targets=["example_creator_b", "example_creator_c", "example_creator_h"],
+    )
+
+    assert primary_only.scraper_runs == 1
+    assert with_backups.scraper_runs == 2
+    assert primary_only.scraper_usd == Decimal("0.5")
+    assert with_backups.scraper_usd == Decimal("1.0")
+    # Renders and publish attempts are per-cycle, not per-pass.
+    assert with_backups.renders == primary_only.renders
+    assert with_backups.publish_attempts == primary_only.publish_attempts
+
+
+def test_empty_backup_tier_leaves_the_reservation_untouched() -> None:
+    settings = _apify_tiktok_settings()
+
+    baseline = run_pipeline._required_budget_amounts(
+        settings,
+        ["example_creator_a"],
+        source_platform=Platform.TIKTOK,
+    )
+    explicit_empty = run_pipeline._required_budget_amounts(
+        settings,
+        ["example_creator_a"],
+        source_platform=Platform.TIKTOK,
+        backup_targets=[],
+    )
+
+    assert explicit_empty == baseline
+    assert explicit_empty.scraper_runs == 1
+
+
+def test_generic_provider_still_reserves_one_request_per_account_per_tier() -> None:
+    """The per-account branch must keep counting accounts, in both tiers."""
+
+    settings = Settings(
+        mock_mode=True,
+        mock_scraper=False,
+        scraper_provider="generic",
+        tiktok_discovery_provider="configured",
+        _env_file=None,
+    )
+
+    amounts = run_pipeline._required_budget_amounts(
+        settings,
+        ["a", "b", "c"],
+        source_platform=Platform.TIKTOK,
+        backup_targets=["d", "e"],
+    )
+
+    assert amounts.scraper_runs == 5
+
+
+def test_unused_backup_pass_is_refunded_at_settlement() -> None:
+    """An unused second pass must not commit the second Actor run."""
+
+    settings = _apify_tiktok_settings()
+    reserved = run_pipeline._required_budget_amounts(
+        settings,
+        ["example_creator_a"],
+        source_platform=Platform.TIKTOK,
+        backup_targets=["example_creator_b"],
+    )
+    backup_amounts = run_pipeline._backup_pass_budget_amounts(
+        settings,
+        source_platform=Platform.TIKTOK,
+        backup_targets=["example_creator_b"],
+    )
+
+    not_reached = run_pipeline._actual_budget_amounts(
+        reserved,
+        {"paid_scrape_started": True, "backup_scrape_started": False},
+        backup_amounts=backup_amounts,
+    )
+    reached = run_pipeline._actual_budget_amounts(
+        reserved,
+        {"paid_scrape_started": True, "backup_scrape_started": True},
+        backup_amounts=backup_amounts,
+    )
+    # Silence from the graph commits the worst case, same rule as the primary
+    # pass: only an explicit "it did not run" releases the reservation.
+    silent = run_pipeline._actual_budget_amounts(
+        reserved,
+        {"paid_scrape_started": True},
+        backup_amounts=backup_amounts,
+    )
+
+    assert reserved.scraper_runs == 2
+    assert (not_reached.scraper_runs, not_reached.scraper_usd) == (1, Decimal("0.5"))
+    assert (reached.scraper_runs, reached.scraper_usd) == (2, Decimal("1.0"))
+    assert (silent.scraper_runs, silent.scraper_usd) == (2, Decimal("1.0"))
+
+
+def test_no_paid_request_still_refunds_both_reserved_passes() -> None:
+    settings = _apify_tiktok_settings()
+    reserved = run_pipeline._required_budget_amounts(
+        settings,
+        ["example_creator_a"],
+        source_platform=Platform.TIKTOK,
+        backup_targets=["example_creator_b"],
+    )
+
+    actual = run_pipeline._actual_budget_amounts(
+        reserved,
+        {"paid_scrape_started": False, "backup_scrape_started": False},
+        backup_amounts=run_pipeline._backup_pass_budget_amounts(
+            settings,
+            source_platform=Platform.TIKTOK,
+            backup_targets=["example_creator_b"],
+        ),
+    )
+
+    assert actual.scraper_runs == 0
+    assert actual.scraper_usd == Decimal("0")
 
 
 def test_actual_budget_releases_scraper_spend_when_no_paid_request_ran() -> None:

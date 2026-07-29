@@ -43,6 +43,7 @@ class LaunchAgentSpec:
     label: str = DEFAULT_LABEL
     route: str = "youtube_to_tiktok"
     accounts: tuple[str, ...] = ("example_creator_a", "example_creator_b")
+    backup_accounts: tuple[str, ...] = ()
     discovery_mode: str = "profiles"
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
     jitter_seconds: int = DEFAULT_JITTER_SECONDS
@@ -60,7 +61,7 @@ class LaunchAgentSpec:
                 raise LaunchAgentError(
                     "search discovery is supported only for tiktok_to_youtube"
                 )
-            if self.accounts:
+            if self.accounts or self.backup_accounts:
                 raise LaunchAgentError(
                     "search discovery cannot include source accounts"
                 )
@@ -68,6 +69,22 @@ class LaunchAgentSpec:
             raise LaunchAgentError("profile discovery requires source accounts")
         if any(_ACCOUNT_PATTERN.fullmatch(account) is None for account in self.accounts):
             raise LaunchAgentError("source account list is invalid")
+        if any(
+            _ACCOUNT_PATTERN.fullmatch(account) is None
+            for account in self.backup_accounts
+        ):
+            raise LaunchAgentError("backup source account list is invalid")
+        primary_accounts = {account.casefold() for account in self.accounts}
+        if any(
+            account.casefold() in primary_accounts for account in self.backup_accounts
+        ):
+            raise LaunchAgentError(
+                "backup source accounts cannot repeat a primary source account"
+            )
+        if len({account.casefold() for account in self.backup_accounts}) != len(
+            self.backup_accounts
+        ):
+            raise LaunchAgentError("backup source accounts must be unique")
         if self.interval_seconds < 300:
             raise LaunchAgentError("launch interval must be at least 300 seconds")
         if self.jitter_seconds < 0 or self.jitter_seconds >= self.interval_seconds:
@@ -112,6 +129,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--accounts",
         nargs="+",
         default=None,
+    )
+    install.add_argument(
+        "--backup-accounts",
+        nargs="*",
+        default=None,
+        help=(
+            "Second-tier source accounts baked into the plist. They are used "
+            "only when the primary --accounts produce no publishable candidate "
+            "in a cycle."
+        ),
     )
     install.add_argument(
         "--discovery-mode",
@@ -163,6 +190,8 @@ def build_program_arguments(spec: LaunchAgentSpec) -> list[str]:
     ]
     if spec.accounts:
         pipeline_arguments.extend(["--accounts", *spec.accounts])
+    if spec.backup_accounts:
+        pipeline_arguments.extend(["--backup-accounts", *spec.backup_accounts])
     arguments = [
         str(PYTHON_BIN),
         "-u",
@@ -234,6 +263,8 @@ def preflight_command(spec: LaunchAgentSpec) -> list[str]:
     ]
     if spec.accounts:
         command.extend(["--accounts", *spec.accounts])
+    if spec.backup_accounts:
+        command.extend(["--backup-accounts", *spec.backup_accounts])
     command.append("--preflight-only")
     return command
 
@@ -572,6 +603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 label=args.label,
                 route=args.route,
                 accounts=accounts,
+                backup_accounts=tuple(args.backup_accounts or ()),
                 discovery_mode=discovery_mode,
                 interval_seconds=args.interval,
                 jitter_seconds=args.jitter,

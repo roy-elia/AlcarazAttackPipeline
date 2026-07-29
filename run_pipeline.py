@@ -74,6 +74,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--backup-accounts",
+        nargs="*",
+        default=[],
+        help=(
+            "Second-tier source accounts used only when --accounts produce no "
+            "publishable candidate, tried in the same cycle. Comma-separated "
+            "values are also accepted."
+        ),
+    )
+    parser.add_argument(
         "--broad-youtube-search",
         action="store_true",
         help=(
@@ -146,20 +156,53 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _discovery_request_count(
+    settings,
+    discovery_targets: list[str],
+    *,
+    source_platform: Platform,
+) -> int:
+    """Return the provider requests one discovery pass over this tier issues.
+
+    Local yt-dlp discovery and the Apify actor each cover a whole tier in a
+    single charge-capped run; the generic provider is queried once per account.
+    """
+
+    local_youtube = settings.uses_local_youtube_discovery(source_platform)
+    if local_youtube or settings.scraper_provider == "apify":
+        return 1
+    return max(1, len(discovery_targets))
+
+
 def _required_budget_amounts(
     settings,
     discovery_targets: list[str],
     *,
     source_platform: Platform,
+    backup_targets: list[str] | None = None,
 ) -> BudgetAmounts:
-    """Return the exact worst-case resources used by one discovery invocation."""
+    """Return the exact worst-case resources used by one pipeline invocation.
 
-    local_youtube = settings.uses_local_youtube_discovery(source_platform)
-    request_count = (
-        1
-        if local_youtube or settings.scraper_provider == "apify"
-        else max(1, len(discovery_targets))
+    A configured backup tier is a SECOND ``fetch_recent_profiles`` call inside
+    the same cycle, and ScraperService starts one charge-capped Actor run per
+    call. Appending backup names to the primary list is not enough: the local
+    and Apify branches pin the count at one request per pass regardless of how
+    many accounts they cover, so the second pass has to be reserved as its own
+    pass or the daily scraper ceilings stop being real ceilings. Renders and
+    publish attempts are per-cycle, not per-pass, so they are counted once.
+    """
+
+    request_count = _discovery_request_count(
+        settings,
+        discovery_targets,
+        source_platform=source_platform,
     )
+    if backup_targets:
+        request_count += _discovery_request_count(
+            settings,
+            backup_targets,
+            source_platform=source_platform,
+        )
     paid_discovery = settings.discovery_may_use_paid_provider(source_platform)
     return BudgetAmounts(
         # Decimal arithmetic avoids float drift that the ledger's 6-decimal cap rejects.
@@ -179,6 +222,7 @@ def _acquire_run_budget(
     discovery_targets: list[str],
     *,
     source_platform: Platform,
+    backup_targets: list[str] | None = None,
 ) -> tuple[RunBudget | None, Reservation | None]:
     if not settings.run_budget_enabled or settings.use_mock_scraper:
         return None, None
@@ -193,6 +237,7 @@ def _acquire_run_budget(
         settings,
         discovery_targets,
         source_platform=source_platform,
+        backup_targets=backup_targets,
     )
     try:
         return budget, budget.reserve(amounts)
@@ -200,18 +245,57 @@ def _acquire_run_budget(
         return budget, None
 
 
+def _backup_pass_budget_amounts(
+    settings,
+    *,
+    source_platform: Platform,
+    backup_targets: list[str] | None,
+) -> BudgetAmounts:
+    """Return only the discovery share the backup tier added to a reservation."""
+
+    if not backup_targets:
+        return BudgetAmounts(scraper_usd=Decimal("0"), scraper_runs=0, renders=0)
+    request_count = _discovery_request_count(
+        settings,
+        backup_targets,
+        source_platform=source_platform,
+    )
+    paid_discovery = settings.discovery_may_use_paid_provider(source_platform)
+    return BudgetAmounts(
+        scraper_usd=(
+            Decimal(str(settings.apify_max_total_charge_usd)) * request_count
+            if paid_discovery
+            else Decimal("0")
+        ),
+        scraper_runs=request_count,
+        renders=0,
+        publish_attempts=0,
+    )
+
+
 def _actual_budget_amounts(
     reserved: BudgetAmounts,
     result: dict[str, Any],
+    *,
+    backup_amounts: BudgetAmounts | None = None,
 ) -> BudgetAmounts:
     """Reduce a worst-case reservation to resources proven to have run."""
 
     # Absent or unknown discovery spend commits the full reservation: only an
     # explicit "no paid request was issued" from the graph releases it.
     paid_scrape_started = result.get("paid_scrape_started") is not False
+    scraper_usd = reserved.scraper_usd if paid_scrape_started else Decimal("0")
+    scraper_runs = reserved.scraper_runs if paid_scrape_started else 0
+    if paid_scrape_started and backup_amounts is not None:
+        # Same rule one level down: the backup pass's share is released only on
+        # an explicit "the backup tier was not scraped" from the graph. Silence
+        # commits it.
+        if result.get("backup_scrape_started") is False:
+            scraper_usd -= backup_amounts.scraper_usd
+            scraper_runs -= backup_amounts.scraper_runs
     return BudgetAmounts(
-        scraper_usd=reserved.scraper_usd if paid_scrape_started else Decimal("0"),
-        scraper_runs=reserved.scraper_runs if paid_scrape_started else 0,
+        scraper_usd=max(scraper_usd, Decimal("0")),
+        scraper_runs=max(scraper_runs, 0),
         renders=reserved.renders if result.get("render_output") is not None else 0,
         publish_attempts=reserved.publish_attempts,
     )
@@ -282,11 +366,18 @@ async def main(argv: Sequence[str] | None = None) -> int:
         args,
         source_platform=source_platform,
     )
+    backup_targets = _resolve_backup_accounts(
+        args,
+        source_platform=source_platform,
+        discovery_mode=discovery_mode,
+        discovery_targets=discovery_targets,
+    )
     initial_state = PipelineState(
         source_platform=source_platform,
         discovery_mode=discovery_mode,
         destination_platform=destination_platform,
         target_accounts=discovery_targets,
+        backup_accounts=backup_targets,
     )
     config = _thread_config(thread_id)
     settings = get_settings()
@@ -306,16 +397,21 @@ async def main(argv: Sequence[str] | None = None) -> int:
             "destination_platform": destination_platform.value,
             "discovery_mode": discovery_mode.value,
             "discovery_targets": discovery_targets,
+            "backup_discovery_targets": backup_targets,
             "checkpoint_db": str(checkpoint_db),
             "maintenance": maintenance,
         },
         state=initial_state,
     )
 
+    # The backup tier can issue its own profile request inside the same cycle,
+    # so it is reserved as a second discovery pass rather than spent outside the
+    # reservation. Settlement refunds it when the graph never reached it.
     budget, reservation = _acquire_run_budget(
         settings,
         discovery_targets,
         source_platform=source_platform,
+        backup_targets=backup_targets,
     )
     if budget is not None and reservation is None:
         audit.record_event(thread_id=thread_id, event_type="run_budget_exhausted",
@@ -333,7 +429,22 @@ async def main(argv: Sequence[str] | None = None) -> int:
             actual = (
                 reservation.amounts
                 if result is None
-                else _actual_budget_amounts(reservation.amounts, result)
+                else _actual_budget_amounts(
+                    reservation.amounts,
+                    result,
+                    backup_amounts=_backup_pass_budget_amounts(
+                        settings,
+                        source_platform=source_platform,
+                        # Settle against the tier that could actually be
+                        # scraped. Preflight drops backups whose grant lapsed
+                        # and writes the survivors back into state, so the
+                        # configured list would refund a share for accounts the
+                        # run was never able to reach.
+                        backup_targets=list(
+                            result.get("backup_accounts") or backup_targets
+                        ),
+                    ),
+                )
             )
             budget.commit(reservation.reservation_id, actual)
 
@@ -348,6 +459,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
         "destination_platform": destination_platform.value,
         "discovery_mode": discovery_mode.value,
         "discovery_targets": discovery_targets,
+        "backup_discovery_targets": backup_targets,
         "interrupted": "__interrupt__" in result,
         "interrupt": _interrupt_payload(result),
     }
@@ -401,6 +513,7 @@ async def _run_preflight_only(
         "destination_platform": state.destination_platform.value,
         "discovery_mode": state.discovery_mode.value,
         "discovery_targets": state.target_accounts,
+        "backup_discovery_targets": state.backup_accounts,
     }
     try:
         async with PreflightService(settings=settings) as preflight:
@@ -533,17 +646,70 @@ def _resolve_discovery_targets(
         return DiscoveryMode.PROFILES, []
 
     accounts = _normalize_accounts(raw_accounts)
-    if source_platform == Platform.YOUTUBE_SHORTS:
-        accounts = list(
-            dict.fromkeys(
-                YOUTUBE_PROFILE_ALIASES.get(
-                    account.casefold().lstrip("@"),
-                    account.lstrip("@"),
-                )
-                for account in accounts
+    return mode, _canonical_profile_names(accounts, source_platform=source_platform)
+
+
+def _canonical_profile_names(
+    accounts: list[str],
+    *,
+    source_platform: Platform,
+) -> list[str]:
+    """Apply the YouTube profile aliases and drop repeats, order preserved."""
+
+    if source_platform != Platform.YOUTUBE_SHORTS:
+        return accounts
+    return list(
+        dict.fromkeys(
+            YOUTUBE_PROFILE_ALIASES.get(
+                account.casefold().lstrip("@"),
+                account.lstrip("@"),
             )
+            for account in accounts
         )
-    return mode, accounts
+    )
+
+
+def _resolve_backup_accounts(
+    args: argparse.Namespace,
+    *,
+    source_platform: Platform,
+    discovery_mode: DiscoveryMode,
+    discovery_targets: list[str],
+) -> list[str]:
+    """Normalize the optional second discovery tier and keep it disjoint.
+
+    The backup tier is an escalation from the primary tier, so it is only
+    meaningful for named-profile discovery that actually has primaries.
+    """
+
+    raw_backups = list(getattr(args, "backup_accounts", []) or [])
+    if not raw_backups:
+        return []
+    if discovery_mode != DiscoveryMode.PROFILES:
+        raise ValueError(
+            "--backup-accounts is only supported for profile discovery"
+        )
+    if not discovery_targets:
+        raise ValueError(
+            "--backup-accounts requires primary --accounts; backups are an "
+            "escalation tier, not a discovery source of their own"
+        )
+    backups = _canonical_profile_names(
+        _normalize_accounts(raw_backups),
+        source_platform=source_platform,
+    )
+    # Same normalisation as every other account comparison in the codebase:
+    # '@Handle' and 'handle' are the same account, so they cannot straddle tiers.
+    primaries = {account.strip().casefold().lstrip("@") for account in discovery_targets}
+    overlapping = sorted(
+        {name for name in backups if name.strip().casefold().lstrip("@") in primaries}
+    )
+    if overlapping:
+        raise ValueError(
+            "--backup-accounts cannot repeat a primary --accounts entry: "
+            + ", ".join(overlapping)
+        )
+    return backups
 
 
 def _raise_keyboard_interrupt(_signum: int, _frame: object) -> None:

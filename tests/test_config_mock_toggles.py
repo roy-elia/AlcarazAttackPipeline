@@ -612,3 +612,96 @@ def test_short_action_windows_are_configurable() -> None:
             source_segment_target_duration_seconds=14,
             _env_file=None,
         )
+
+
+def test_source_age_policy_defaults_preserve_existing_behaviour() -> None:
+    settings = Settings(mock_mode=True, _env_file=None)
+
+    assert settings.source_min_age_days == 0.0
+    assert settings.primary_source_ignores_max_age is False
+
+
+def test_source_age_window_is_configurable_for_a_deliberate_schedule() -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_min_age_days=7,
+        max_source_age_days=90,
+        primary_source_ignores_max_age=True,
+        _env_file=None,
+    )
+
+    assert settings.source_min_age_days == 7.0
+    assert settings.primary_source_ignores_max_age is True
+
+
+def test_an_empty_source_age_window_fails_closed_at_startup() -> None:
+    """A floor at or above the ceiling leaves no source that could ever qualify.
+
+    The ceiling still applies to the backup tier and to every search-discovered
+    source even when the primary tier is exempted, so this is an error whatever
+    PRIMARY_SOURCE_IGNORES_MAX_AGE is set to.
+    """
+
+    for ignores_max_age in (False, True):
+        with pytest.raises(ValidationError) as excinfo:
+            Settings(
+                mock_mode=True,
+                source_min_age_days=90,
+                max_source_age_days=90,
+                primary_source_ignores_max_age=ignores_max_age,
+                _env_file=None,
+            )
+        assert "SOURCE_MIN_AGE_DAYS must be less than MAX_SOURCE_AGE_DAYS" in str(
+            excinfo.value
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            mock_mode=True,
+            source_min_age_days=120,
+            max_source_age_days=90,
+            _env_file=None,
+        )
+
+
+def test_negative_source_min_age_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(mock_mode=True, source_min_age_days=-1, _env_file=None)
+
+
+def test_age_floor_cannot_exceed_the_paid_provider_discovery_window() -> None:
+    """MAX_SOURCE_AGE_DAYS is not the real ceiling on a paid route.
+
+    The Apify actor is asked for posts no older than APIFY_OLDEST_POST_AGE_DAYS,
+    so a floor at or above that leaves an empty window even while the floor is
+    comfortably below MAX_SOURCE_AGE_DAYS.
+    """
+
+    with pytest.raises(ValidationError, match="APIFY_OLDEST_POST_AGE_DAYS"):
+        Settings(
+            mock_mode=True,
+            source_min_age_days=45.0,
+            max_source_age_days=90,
+            apify_oldest_post_age_days=30,
+            youtube_discovery_provider="configured",
+            scraper_provider="apify",
+            youtube_apify_fallback_enabled=True,
+            _env_file=None,
+        )
+
+    # The same floor is fine when no paid provider is reachable.
+    free_route = Settings(
+        mock_mode=True,
+        source_min_age_days=45.0,
+        max_source_age_days=90,
+        apify_oldest_post_age_days=30,
+        youtube_discovery_provider="yt_dlp",
+        tiktok_discovery_provider="yt_dlp",
+        _env_file=None,
+    )
+    assert free_route.source_min_age_days == 45.0
+
+    # And the operator's configured week is accepted against the default window.
+    assert Settings(
+        mock_mode=True, source_min_age_days=7.0, _env_file=None
+    ).source_min_age_days == 7.0

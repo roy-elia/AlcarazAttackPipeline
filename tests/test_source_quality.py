@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from config import Settings
 from models import Platform, SourceVideoAsset
 from services.source_quality import (
     filter_source_quality,
+    normalize_account_name,
     source_content_score,
     source_looks_preedited,
     source_quality_sort_key,
@@ -290,3 +291,198 @@ def test_viral_score_rewards_stakes_and_unusual_visible_action_signals() -> None
         complete_moment,
         settings=_settings(),
     ) > source_viral_potential_score(routine, settings=_settings())
+
+
+def _aged_source(
+    *,
+    url_id: str,
+    account: str,
+    age_days: float,
+) -> SourceVideoAsset:
+    """A source that passes every non-age gate, published ``age_days`` ago."""
+
+    return SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account=account,
+        video_url=f"https://www.youtube.com/shorts/{url_id}",
+        source_id=url_id,
+        duration_seconds=36,
+        view_count=600_000,
+        like_count=25_000,
+        comment_count=800,
+        save_count=250,
+        audio_id=url_id,
+        raw_transcript="Alcaraz saves match point with an unreal passing shot winner.",
+        published_at=datetime.now(timezone.utc) - timedelta(days=age_days),
+    )
+
+
+def test_source_min_age_holds_a_freshly_posted_candidate() -> None:
+    """The operator posts on a deliberate schedule, not the instant a source lands."""
+
+    settings = _settings().model_copy(update={"source_min_age_days": 7.0})
+    fresh = _aged_source(url_id="fresh", account="example_creator_f", age_days=2)
+    ripe = _aged_source(url_id="ripe", account="example_creator_f", age_days=9)
+
+    filtered, logs = filter_source_quality([fresh, ripe], settings=settings)
+
+    assert [video.source_id for video in filtered] == ["ripe"]
+    # B5: an operator reading the scout logs can see why it was held back.
+    assert any("Held 1 source(s) younger than 7 days" in log for log in logs)
+
+
+def test_default_min_age_keeps_the_historical_future_dating_tolerance() -> None:
+    """SOURCE_MIN_AGE_DAYS=0 must not change behaviour for anybody."""
+
+    settings = _settings()
+    slightly_future = _aged_source(
+        url_id="future",
+        account="example_creator_f",
+        age_days=-0.5,
+    )
+    far_future = _aged_source(url_id="far-future", account="example_creator_f", age_days=-5)
+
+    filtered, logs = filter_source_quality(
+        [slightly_future, far_future],
+        settings=settings,
+    )
+
+    assert [video.source_id for video in filtered] == ["future"]
+    assert any("future-dated" in log for log in logs)
+    assert not any("Held" in log for log in logs)
+
+
+def test_primary_back_catalogue_is_exempt_from_the_ceiling_but_backups_are_not() -> None:
+    """The primary tier's back catalogue is fair game; the backup tier is not."""
+
+    settings = _settings().model_copy(
+        update={
+            "max_source_age_days": 90,
+            "primary_source_ignores_max_age": True,
+        }
+    )
+    old_primary = _aged_source(url_id="old-primary", account="example_creator_a", age_days=200)
+    old_backup = _aged_source(url_id="old-backup", account="example_creator_b", age_days=200)
+
+    filtered, logs = filter_source_quality(
+        [old_primary, old_backup],
+        settings=settings,
+        primary_accounts=["example_creator_a"],
+    )
+
+    assert [video.source_id for video in filtered] == ["old-primary"]
+    assert any("older than 90 days" in log for log in logs)
+
+
+def test_primary_exemption_matches_handles_case_insensitively_and_ignores_at() -> None:
+    settings = _settings().model_copy(
+        update={"max_source_age_days": 90, "primary_source_ignores_max_age": True}
+    )
+    old_primary = _aged_source(url_id="old-primary", account="@example_creator_a", age_days=200)
+
+    filtered, _logs = filter_source_quality(
+        [old_primary],
+        settings=settings,
+        primary_accounts=["example_creator_a"],
+    )
+
+    assert [video.source_id for video in filtered] == ["old-primary"]
+
+
+def test_primary_exemption_stays_off_until_the_setting_is_enabled() -> None:
+    """Default-off: naming an account primary must not by itself lift the ceiling."""
+
+    settings = _settings().model_copy(update={"max_source_age_days": 90})
+    old_primary = _aged_source(url_id="old-primary", account="example_creator_a", age_days=200)
+
+    filtered, _logs = filter_source_quality(
+        [old_primary],
+        settings=settings,
+        primary_accounts=["example_creator_a"],
+    )
+
+    assert filtered == []
+
+
+def test_stale_source_paths_bypass_the_minimum_age_hold() -> None:
+    """B4: same-moment replacement and official alternatives match a current post.
+
+    Those paths deliberately reach for official footage of the moment a branded
+    source just published, so applying the schedule's minimum would disable
+    clean-source substitution entirely.
+    """
+
+    settings = _settings().model_copy(update={"source_min_age_days": 7.0})
+    fresh_official = _aged_source(url_id="official", account="tennistv", age_days=0.25)
+
+    filtered, logs = filter_source_quality(
+        [fresh_official],
+        settings=settings,
+        allow_stale_sources=True,
+    )
+
+    assert [video.source_id for video in filtered] == ["official"]
+    assert not any("Held" in log for log in logs)
+
+
+def test_official_alternative_keeps_the_ceiling_but_skips_the_minimum_hold() -> None:
+    """B4: the two age exemptions are separate knobs.
+
+    The official-alternative path re-applies MAX_SOURCE_AGE_DAYS on purpose, so
+    it cannot simply set allow_stale_sources. It must still be able to use a
+    brand-new official highlight of the moment a branded source just posted.
+    """
+
+    settings = _settings().model_copy(
+        update={"source_min_age_days": 7.0, "max_source_age_days": 90}
+    )
+    fresh_official = _aged_source(url_id="fresh", account="tennistv", age_days=0.25)
+    ancient_official = _aged_source(url_id="ancient", account="tennistv", age_days=400)
+
+    filtered, logs = filter_source_quality(
+        [fresh_official, ancient_official],
+        settings=settings,
+        allow_recent_sources=True,
+    )
+
+    assert [video.source_id for video in filtered] == ["fresh"]
+    assert any("older than 90 days" in log for log in logs)
+    assert not any("Held" in log for log in logs)
+
+
+def test_undated_source_is_held_by_the_age_floor() -> None:
+    """A missing timestamp must not silently switch the schedule off.
+
+    Accepting an over-old clip is a quality matter, but the floor exists to stop
+    the pipeline reposting the instant a source lands, so an unknown date is
+    held rather than admitted.
+    """
+
+    settings = _settings().model_copy(update={"source_min_age_days": 3.0})
+    undated = _source(url_id="undated1", views=900_000).model_copy(
+        update={"published_at": None}
+    )
+
+    filtered, logs = filter_source_quality([undated], settings=settings)
+
+    assert filtered == []
+    assert any("younger than 3 days" in log for log in logs)
+
+
+def test_undated_source_is_still_accepted_without_a_floor() -> None:
+    settings = _settings()
+    undated = _source(url_id="undated2", views=900_000).model_copy(
+        update={"published_at": None}
+    )
+
+    filtered, _logs = filter_source_quality([undated], settings=settings)
+
+    assert len(filtered) == 1
+
+
+def test_account_normalisation_survives_leading_whitespace_and_at_sign() -> None:
+    """The strip must precede the '@' removal or the prefix is never dropped."""
+
+    assert normalize_account_name(" @example_creator_a") == "example_creator_a"
+    assert normalize_account_name("@example_creator_d") == "example_creator_d"
+    assert normalize_account_name("  example_creator_b_0  ") == "example_creator_b_0"

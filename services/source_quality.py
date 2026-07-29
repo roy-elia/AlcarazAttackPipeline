@@ -16,6 +16,13 @@ from models import (
 )
 
 
+FUTURE_DATING_TOLERANCE_SECONDS = 86_400.0
+
+_AGE_OK = "ok"
+_AGE_TOO_YOUNG = "too_young"
+_AGE_TOO_OLD = "too_old"
+
+
 PLAYER_TERMS = (
     "alcaraz",
     "sinner",
@@ -157,8 +164,29 @@ def filter_source_quality(
     settings: Any,
     allow_mineable_long_sources: bool = False,
     allow_stale_sources: bool = False,
+    allow_recent_sources: bool = False,
+    primary_accounts: Sequence[str] = (),
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[SourceVideoAsset], list[str]]:
-    """Drop source candidates that are known to be too weak for auto-posting."""
+    """Drop source candidates that are known to be too weak for auto-posting.
+
+    ``primary_accounts`` names the PRIMARY (first-tier) source accounts for this
+    route. It only matters when PRIMARY_SOURCE_IGNORES_MAX_AGE is set, which
+    exempts those accounts' back catalogue from the recency ceiling. The
+    exemption follows the uploading account rather than the discovery pool, so a
+    backup-tier or search-discovered candidate keeps the ceiling unless a
+    primary account uploaded it.
+
+    The two age exemptions are deliberately separate knobs.
+    ``allow_stale_sources`` lifts the MAX_SOURCE_AGE_DAYS ceiling, and
+    ``allow_recent_sources`` lifts the SOURCE_MIN_AGE_DAYS hold. The same-moment
+    replacement and official-alternative paths need the second one: they look
+    for official footage of a moment a branded source just posted, so the
+    material is frequently brand new, and holding it for a week would disable
+    clean-source substitution outright. Nothing is being reposted from the
+    creator in those paths, so the "do not look like an instant copycat"
+    schedule does not apply to them.
+    """
 
     filtered, duplicate_count = deduplicate_sources(videos)
     logs: list[str] = []
@@ -244,20 +272,56 @@ def filter_source_quality(
             f"{'mineable' if allow_mineable_long_sources else 'source'} duration."
         )
 
-    if not allow_stale_sources:
-        before_age_count = len(filtered)
-        filtered = [
-            video
-            for video in filtered
-            if _publication_age_is_allowed(
-                video.published_at,
-                max_age_days=int(settings.max_source_age_days),
+    enforce_ceiling = not allow_stale_sources
+    min_age_days = (
+        0.0
+        if (allow_stale_sources or allow_recent_sources)
+        else float(getattr(settings, "source_min_age_days", 0.0) or 0.0)
+    )
+    if enforce_ceiling or min_age_days > 0:
+        max_age_days = float(settings.max_source_age_days)
+        primary_exempt_from_ceiling = bool(
+            getattr(settings, "primary_source_ignores_max_age", False)
+        )
+        primary_account_set = (
+            normalize_account_name_set(primary_accounts)
+            if primary_exempt_from_ceiling
+            else frozenset()
+        )
+        aged: list[SourceVideoAsset] = []
+        too_young_count = 0
+        too_old_count = 0
+        for video in filtered:
+            is_exempt_primary = (
+                normalize_account_name(video.origin_account) in primary_account_set
             )
-        ]
-        if before_age_count != len(filtered):
+            verdict = _publication_age_verdict(
+                video.published_at,
+                min_age_days=min_age_days,
+                max_age_days=(
+                    None
+                    if (is_exempt_primary or not enforce_ceiling)
+                    else max_age_days
+                ),
+            )
+            if verdict == _AGE_OK:
+                aged.append(video)
+            elif verdict == _AGE_TOO_YOUNG:
+                too_young_count += 1
+            else:
+                too_old_count += 1
+        filtered = aged
+        if too_old_count:
             logs.append(
-                f"Filtered {before_age_count - len(filtered)} candidates older than "
+                f"Filtered {too_old_count} candidates older than "
                 f"{settings.max_source_age_days} days or future-dated."
+            )
+        if stats is not None:
+            stats["held_by_age"] = too_young_count
+        if too_young_count:
+            logs.append(
+                f"Held {too_young_count} source(s) younger than {min_age_days:g} "
+                "days by the source age schedule."
             )
 
     analyzed_count = len(filtered)
@@ -511,13 +575,26 @@ def _duration_is_allowed(
     )
 
 
-def _publication_age_is_allowed(
+def _publication_age_verdict(
     published_at: datetime | None,
     *,
-    max_age_days: int,
-) -> bool:
+    min_age_days: float,
+    max_age_days: float | None,
+) -> str:
+    """Classify a candidate against the configured publication-age window.
+
+    ``max_age_days`` of ``None`` drops the recency ceiling for this candidate,
+    which is how a PRIMARY account's back catalogue stays eligible.
+
+    An unknown publication date is accepted against the ceiling, exactly as it
+    always has been: accepting an over-old clip is a quality matter. The floor
+    is different. It exists to stop the pipeline reposting a source the moment
+    it appears, so a missing timestamp must not silently switch that schedule
+    off -- an undated candidate is held rather than admitted.
+    """
+
     if published_at is None:
-        return True
+        return _AGE_TOO_YOUNG if min_age_days > 0 else _AGE_OK
     normalized = (
         published_at
         if published_at.tzinfo is not None
@@ -525,7 +602,34 @@ def _publication_age_is_allowed(
     ).astimezone(timezone.utc)
     now = datetime.now(timezone.utc)
     age_seconds = (now - normalized).total_seconds()
-    return -86_400 <= age_seconds <= max_age_days * 86_400
+    # With no minimum configured, keep the historical one-day tolerance for
+    # providers that stamp a source slightly in the future.
+    floor_seconds = (
+        min_age_days * 86_400.0 if min_age_days > 0 else -FUTURE_DATING_TOLERANCE_SECONDS
+    )
+    if age_seconds < floor_seconds:
+        return _AGE_TOO_YOUNG if min_age_days > 0 else _AGE_TOO_OLD
+    if max_age_days is not None and age_seconds > max_age_days * 86_400.0:
+        return _AGE_TOO_OLD
+    return _AGE_OK
+
+
+def normalize_account_name(account: str) -> str:
+    """Normalise a handle the way the rest of the codebase compares them."""
+
+    # Strip before removing the '@': leading whitespace would otherwise block
+    # the prefix removal, and a trailing strip cannot recover it.
+    return account.strip().casefold().lstrip("@")
+
+
+def normalize_account_name_set(accounts: Sequence[str]) -> frozenset[str]:
+    """Return the comparable form of a tier's account handles."""
+
+    return frozenset(
+        normalized
+        for normalized in (normalize_account_name(account) for account in accounts)
+        if normalized
+    )
 
 
 def _duration_fit_rank(duration_seconds: float | None) -> int:

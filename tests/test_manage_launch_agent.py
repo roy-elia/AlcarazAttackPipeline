@@ -112,6 +112,61 @@ def test_secondary_route_can_disable_shared_sidecars() -> None:
     assert "--no-feedback-worker" not in arguments[separator:]
 
 
+def test_plist_bakes_the_backup_account_tier_after_the_primary_accounts(
+    tmp_path: Path,
+) -> None:
+    """Scheduled runs must carry both tiers, and the plist stays credential-free."""
+
+    spec = _spec(backup_accounts=("backup_one", "backup_two"))
+    payload = launch_agent.build_plist(spec, home_dir=tmp_path)
+    arguments = payload["ProgramArguments"]
+    serialized = plistlib.dumps(payload).decode("utf-8")
+
+    primary_index = arguments.index("--accounts")
+    backup_index = arguments.index("--backup-accounts")
+    assert primary_index < backup_index
+    assert arguments[primary_index + 1 : backup_index] == [
+        "account_one",
+        "account_two",
+    ]
+    assert arguments[backup_index + 1 :] == ["backup_one", "backup_two"]
+    assert "TOKEN" not in serialized
+    assert "SECRET" not in serialized
+    assert ".env" not in serialized
+
+    command = launch_agent.preflight_command(spec)
+    assert command[command.index("--backup-accounts") + 1 : -1] == [
+        "backup_one",
+        "backup_two",
+    ]
+
+
+def test_plist_omits_the_backup_flag_when_no_backup_tier_is_configured(
+    tmp_path: Path,
+) -> None:
+    arguments = launch_agent.build_plist(_spec(), home_dir=tmp_path)[
+        "ProgramArguments"
+    ]
+
+    assert "--backup-accounts" not in arguments
+
+
+def test_spec_rejects_unsafe_or_overactive_backup_accounts() -> None:
+    with pytest.raises(launch_agent.LaunchAgentError, match="backup source account"):
+        _spec(backup_accounts=("bad;backup",)).validate()
+    with pytest.raises(launch_agent.LaunchAgentError, match="cannot repeat"):
+        _spec(backup_accounts=("Account_One",)).validate()
+    with pytest.raises(launch_agent.LaunchAgentError, match="must be unique"):
+        _spec(backup_accounts=("dup", "DUP")).validate()
+    with pytest.raises(launch_agent.LaunchAgentError, match="cannot include"):
+        _spec(
+            route="tiktok_to_youtube",
+            discovery_mode="search",
+            accounts=(),
+            backup_accounts=("backup_one",),
+        ).validate()
+
+
 def test_spec_rejects_unsafe_or_overactive_values() -> None:
     with pytest.raises(launch_agent.LaunchAgentError, match="label"):
         _spec(label="../../unsafe").validate()

@@ -148,6 +148,9 @@ class _ScoutSelection:
     media_input_count: int
     exhausted_only_by_rights: bool
     watermarked_rejections: list[SourceCandidateRejection]
+    # True when this pool produced nothing and the age schedule is the only
+    # reason: the sources exist and are licensed, they are simply not due yet.
+    held_only_by_age: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,9 +195,16 @@ async def preflight_node(state: PipelineState) -> dict:
     try:
         async with PreflightService(settings=settings) as preflight:
             checks = await preflight.validate(state)
+            unusable_backups = preflight.unusable_backup_accounts
     except Exception as exc:  # noqa: BLE001 - converted into a safe graph failure
         update = {
             "current_stage": PipelineStage.FAILED.value,
+            # A failed preflight routes straight to END, so scout provably never
+            # ran and neither discovery pass could have started a paid request.
+            # Reporting both flags releases the reservation instead of silently
+            # committing the worst case for a cycle that spent nothing.
+            "paid_scrape_started": False,
+            "backup_scrape_started": False,
             "logs": [
                 *state.logs,
                 f"Preflight failed: {str(exc)[:500]}",
@@ -203,9 +213,20 @@ async def preflight_node(state: PipelineState) -> dict:
         _audit_transition("preflight_failed", state, update)
         return update
 
-    update = {
+    update: dict[str, Any] = {
         "logs": [*state.logs, f"Preflight passed: {', '.join(checks)}."],
     }
+    if unusable_backups:
+        # A backup is optional by construction, so an expired grant costs that
+        # account rather than the whole route. Removing it here also means it is
+        # never scraped, instead of being fetched and then dropped by the
+        # Scout's per-video rights filter.
+        dropped = {account.casefold().lstrip("@") for account in unusable_backups}
+        update["backup_accounts"] = [
+            account
+            for account in state.backup_accounts
+            if account.casefold().lstrip("@") not in dropped
+        ]
     _audit_transition("preflight_completed", state, update)
     return update
 
@@ -218,6 +239,7 @@ async def scout_node(state: PipelineState) -> dict:
     used_youtube_search_fallback = False
     primary_youtube_search_completed = False
     used_clean_source_substitution = False
+    used_backup_accounts = False
     source_pool_label = state.discovery_mode.value
     # Opened once here and reused by every qualification pool below.
     scout_ledgers = _ScoutLedgers.open(settings)
@@ -228,6 +250,10 @@ async def scout_node(state: PipelineState) -> dict:
         not settings.use_mock_scraper
         and settings.discovery_may_use_paid_provider(state.source_platform)
     )
+    # The run budget reserves a second discovery pass whenever backups are
+    # configured. Flipping this to True the moment the backup fetch is issued
+    # lets settlement refund that pass on every path that never reaches it.
+    backup_scrape_started = False
 
     async with AsyncExitStack() as stack:
         scraper = await stack.enter_async_context(ScraperService(settings=settings))
@@ -253,6 +279,7 @@ async def scout_node(state: PipelineState) -> dict:
             update = {
                 "current_stage": PipelineStage.FAILED.value,
                 "paid_scrape_started": paid_scrape_started,
+                "backup_scrape_started": backup_scrape_started,
                 "logs": [
                     *state.logs,
                     f"Scout discovery failed with {exc.__class__.__name__}.",
@@ -309,23 +336,50 @@ async def scout_node(state: PipelineState) -> dict:
         recovery_vision_limit = (
             fallback_vision_reserve if reserve_vision_for_fallback else None
         )
+        # The backup tier is another pool sharing the same analyzer, so it gets
+        # a reserved slot of its own rather than borrowing the recovery reserve.
+        backup_accounts_eligible = (
+            bool(state.backup_accounts)
+            and state.discovery_mode == DiscoveryMode.PROFILES
+        )
+        backup_vision_reserve = 1
+        reserve_vision_for_backup = (
+            backup_accounts_eligible
+            and settings.source_vision_enabled
+            and settings.source_vision_candidate_limit
+            > (fallback_vision_reserve if reserve_vision_for_fallback else 0)
+            + backup_vision_reserve
+        )
+        backup_vision_limit = (
+            backup_vision_reserve if reserve_vision_for_backup else None
+        )
+        reserved_vision_slots = (fallback_vision_reserve if reserve_vision_for_fallback else 0) + (
+            backup_vision_reserve if reserve_vision_for_backup else 0
+        )
         selection = await _qualify_scout_candidates(
             discovered_videos,
             state=state,
             settings=settings,
             analyzer=analyzer,
             uncached_vision_limit=(
-                settings.source_vision_candidate_limit - fallback_vision_reserve
-                if reserve_vision_for_fallback
+                settings.source_vision_candidate_limit - reserved_vision_slots
+                if reserved_vision_slots
                 else None
             ),
             ledgers=scout_ledgers,
         )
         quality_logs = [*search_logs, *selection.logs]
+        # Every rights-only exhaustion seen this cycle, starting with the
+        # PRIMARY tier's verdict. ``selection`` is reassigned as later pools are
+        # tried, and that must never drop an earlier tier's verdict: the
+        # anti-circumvention rule that suppresses the wider free search keys off
+        # this flag, so a rights-only exhaustion anywhere has to keep
+        # suppressing it.
+        rights_only_exhaustion = selection.exhausted_only_by_rights
 
         replacement_eligible = (
             not selection.videos
-            and not selection.exhausted_only_by_rights
+            and not rights_only_exhaustion
             and bool(selection.watermarked_rejections)
             and state.discovery_mode == DiscoveryMode.PROFILES
             and settings.uses_local_youtube_discovery(state.source_platform)
@@ -449,11 +503,21 @@ async def scout_node(state: PipelineState) -> dict:
                         allow_stale_sources=(
                             matcher is not None and not used_official_alternative
                         ),
+                        # Both recovery shapes answer a moment a branded source
+                        # just posted, so the official copy is routinely brand
+                        # new. Applying the copycat-avoidance hold here would
+                        # disable clean-source substitution outright. The
+                        # ceiling above is untouched.
+                        allow_recent_sources=True,
                         preferred_windows=replacement_preferred_windows,
                         ledgers=scout_ledgers,
                     )
                     quality_logs.extend(replacement_selection.logs)
                     selection = replacement_selection
+                    rights_only_exhaustion = (
+                        rights_only_exhaustion
+                        or replacement_selection.exhausted_only_by_rights
+                    )
                     if selection.videos:
                         used_clean_source_substitution = True
                         if used_official_alternative:
@@ -470,9 +534,112 @@ async def scout_node(state: PipelineState) -> dict:
                                 "creator-branded source was not edited, covered, or used."
                             )
 
+        # Second discovery tier: named backup accounts, tried in this same cycle
+        # so a failed primary pass does not waste the whole cycle. Backups never
+        # join the primary pool and only ever replace an empty primary result.
+        # ``target_accounts`` is required: with no primaries there is no failed
+        # primary pass to escalate from, and the backup tier would quietly
+        # become the route's only discovery pool.
+        if state.backup_accounts and state.target_accounts and not selection.videos:
+            if state.discovery_mode != DiscoveryMode.PROFILES:
+                quality_logs.append(
+                    "Backup source accounts apply to named-profile discovery "
+                    f"only; {state.discovery_mode.value} discovery was left "
+                    "unchanged."
+                )
+            elif rights_only_exhaustion:
+                # A rights rejection must never widen the search: escalating here
+                # would turn the reuse-rights gate into a routing hint.
+                quality_logs.append(
+                    "Backup source accounts were not tried because the primary "
+                    "sources were excluded only by reuse-rights controls."
+                )
+            elif selection.held_only_by_age:
+                # The primaries are not exhausted, they are waiting: every
+                # candidate is inside the SOURCE_MIN_AGE_DAYS hold. Escalating
+                # would spend the backup tier on a scheduling pause and post
+                # from the backups more often than the operator asked for.
+                quality_logs.append(
+                    "Backup source accounts were not tried because the primary "
+                    "sources are held by the source age schedule, not exhausted."
+                )
+            else:
+                quality_logs.append(
+                    f"{len(state.target_accounts)} primary source account(s) "
+                    "produced no quality-approved clip; escalating to "
+                    f"{len(state.backup_accounts)} backup account(s) in the same "
+                    "cycle."
+                )
+                backup_videos: list[SourceVideoAsset] = []
+                backup_discovery_failed = False
+                # Set before the await: a request that fails part-way may still
+                # have started a charged provider run, so it must not be
+                # refunded.
+                backup_scrape_started = True
+                try:
+                    backup_videos = await scraper.fetch_recent_profiles(
+                        accounts=state.backup_accounts,
+                        platform=state.source_platform,
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep the primary verdict
+                    backup_discovery_failed = True
+                    quality_logs.append(
+                        "Backup source discovery failed with "
+                        f"{exc.__class__.__name__}; the primary result stands."
+                    )
+                if not backup_discovery_failed:
+                    before_duplicate_count = len(backup_videos)
+                    backup_videos = [
+                        video
+                        for video in backup_videos
+                        if canonical_source_key(video) not in initial_source_keys
+                    ]
+                    duplicate_count = before_duplicate_count - len(backup_videos)
+                    if duplicate_count:
+                        quality_logs.append(
+                            f"Filtered {duplicate_count} backup results already "
+                            "seen in primary-profile discovery."
+                        )
+                    # The same qualification function, so metadata quality, the
+                    # reuse-rights ledger, publish history, the candidate queue
+                    # and the rejection cache all apply identically here.
+                    backup_selection = await _qualify_scout_candidates(
+                        backup_videos,
+                        state=state,
+                        settings=settings,
+                        analyzer=analyzer,
+                        uncached_vision_limit=backup_vision_limit,
+                        ledgers=scout_ledgers,
+                    )
+                    quality_logs.extend(backup_selection.logs)
+                    selection = backup_selection
+                    # The backup tier's verdict is added to, never substituted
+                    # for, the primary tier's: whichever tier was blocked purely
+                    # by reuse rights still suppresses the wider search below.
+                    rights_only_exhaustion = (
+                        rights_only_exhaustion
+                        or backup_selection.exhausted_only_by_rights
+                    )
+                    used_backup_accounts = True
+                    initial_source_keys |= {
+                        canonical_source_key(video) for video in backup_videos
+                    }
+                    source_pool_label = "primary profiles with backup profiles"
+                    _audit_transition(
+                        "scout_backup_accounts_escalated",
+                        state,
+                        {"logs": [*state.logs, *quality_logs]},
+                        {
+                            "primary_account_count": len(state.target_accounts),
+                            "backup_account_count": len(state.backup_accounts),
+                            "backup_candidate_count": len(backup_videos),
+                            "backup_selected_count": len(backup_selection.videos),
+                        },
+                    )
+
         fallback_eligible = (
             not selection.videos
-            and not selection.exhausted_only_by_rights
+            and not rights_only_exhaustion
             and state.discovery_mode == DiscoveryMode.PROFILES
             and settings.uses_local_youtube_discovery(state.source_platform)
             and settings.youtube_search_fallback_enabled
@@ -533,9 +700,13 @@ async def scout_node(state: PipelineState) -> dict:
                 )
                 quality_logs.extend(fallback_selection.logs)
                 selection = fallback_selection
+                rights_only_exhaustion = (
+                    rights_only_exhaustion
+                    or fallback_selection.exhausted_only_by_rights
+                )
                 used_youtube_search_fallback = True
                 source_pool_label = "profiles with local YouTube search fallback"
-        elif not selection.videos and selection.exhausted_only_by_rights:
+        elif not selection.videos and rights_only_exhaustion:
             quality_logs.append(
                 "Local YouTube fallback search was not run because the preferred "
                 "sources were excluded only by reuse-rights controls."
@@ -561,6 +732,7 @@ async def scout_node(state: PipelineState) -> dict:
         update = {
             "current_stage": PipelineStage.FAILED.value,
             "paid_scrape_started": paid_scrape_started,
+            "backup_scrape_started": backup_scrape_started,
             "logs": [
                 *state.logs,
                 *quality_logs,
@@ -581,6 +753,7 @@ async def scout_node(state: PipelineState) -> dict:
         ],
         "current_stage": PipelineStage.SCOUTED.value,
         "paid_scrape_started": paid_scrape_started,
+        "backup_scrape_started": backup_scrape_started,
         "logs": [
             *state.logs,
             f"Scout selected {len(scouted_videos)} {state.source_platform.value} "
@@ -605,6 +778,14 @@ async def scout_node(state: PipelineState) -> dict:
             *(
                 ["The selected source came from free local YouTube fallback search."]
                 if used_youtube_search_fallback
+                else []
+            ),
+            *(
+                [
+                    "The selected source came from the backup account tier after "
+                    "the primary accounts produced nothing this cycle."
+                ]
+                if used_backup_accounts
                 else []
             ),
             *(
@@ -637,6 +818,7 @@ async def _qualify_scout_candidates(
     analyzer: SourceMediaAnalysisService | None,
     uncached_vision_limit: int | None = None,
     allow_stale_sources: bool = False,
+    allow_recent_sources: bool = False,
     preferred_windows: dict[str, HighlightWindow] | None = None,
     ledgers: _ScoutLedgers | None = None,
 ) -> _ScoutSelection:
@@ -644,13 +826,20 @@ async def _qualify_scout_candidates(
 
     if ledgers is None:
         ledgers = _ScoutLedgers.open(settings)
+    quality_stats: dict[str, int] = {}
     qualified, logs = filter_source_quality(
         videos,
         settings=settings,
+        stats=quality_stats,
         allow_mineable_long_sources=(
             analyzer is not None and settings.source_segment_mining_enabled
         ),
         allow_stale_sources=allow_stale_sources,
+        allow_recent_sources=allow_recent_sources,
+        # Only the PRIMARY tier may be exempted from the recency ceiling. The
+        # backup pool and both recovery pools are qualified against this same
+        # primary list, so their sources keep the ceiling.
+        primary_accounts=state.target_accounts,
     )
     exhausted_only_by_rights = False
     # A live scrape downloads real third-party footage, so the reuse-rights
@@ -832,6 +1021,11 @@ async def _qualify_scout_candidates(
         media_input_count=media_input_count,
         exhausted_only_by_rights=exhausted_only_by_rights,
         watermarked_rejections=watermarked_rejections,
+        held_only_by_age=(
+            not qualified
+            and quality_stats.get("held_by_age", 0) > 0
+            and metadata_qualified_count == 0
+        ),
     )
 
 
