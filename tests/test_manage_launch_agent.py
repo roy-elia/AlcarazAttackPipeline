@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import plistlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -359,3 +360,54 @@ def test_launchctl_status_parser_extracts_health_fields() -> None:
         "pid": 4242,
         "last_exit_code": 21,
     }
+
+
+def test_install_refuses_to_guess_a_route_or_source_accounts() -> None:
+    """A default route once rebuilt a two-route deployment into one route twice.
+
+    Both agents ended up on youtube_to_tiktok, aimed at source handles that no
+    longer existed, because a bare ``install`` silently supplied its own. There
+    is no safe guess for either value, so the parser must demand them.
+    """
+
+    with pytest.raises(SystemExit):
+        launch_agent.parse_args(["install"])
+    with pytest.raises(SystemExit):
+        launch_agent.parse_args(["install", "--accounts", "someone"])
+
+    namespace = launch_agent.parse_args(
+        ["install", "--route", "tiktok_to_youtube", "--accounts", "someone"]
+    )
+    assert namespace.route == "tiktok_to_youtube"
+
+    with pytest.raises(TypeError):
+        launch_agent.LaunchAgentSpec()
+
+
+def test_preflight_failure_reports_the_reason_not_an_unrelated_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reading stderr first hid the real cause behind a benign settings warning.
+
+    The preflight prints a structured reason on stdout. A single unrelated line
+    on stderr was once enough to report "ignoring 2 unrecognized .env key(s)" as
+    the install failure while the actual cause - a missing rights grant - sat
+    unread in the stdout payload.
+    """
+
+    class _Result:
+        returncode = 21
+        stdout = json.dumps(
+            {"ready": False, "error": "ValueError: named source profile(s) lack a grant"}
+        )
+        stderr = "ignoring 2 unrecognized .env key(s) that match no setting: A, B"
+
+    monkeypatch.setattr(launch_agent.subprocess, "run", lambda *a, **k: _Result())
+
+    with pytest.raises(launch_agent.LaunchAgentError) as excinfo:
+        launch_agent._run_preflight(
+            _spec(route="youtube_to_tiktok", accounts=("someone",))
+        )
+
+    assert "lack a grant" in str(excinfo.value)
+    assert "unrecognized" not in str(excinfo.value)

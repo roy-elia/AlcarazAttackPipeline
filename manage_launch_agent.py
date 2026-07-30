@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -41,8 +41,13 @@ class LaunchAgentSpec:
     """Validated, non-secret LaunchAgent configuration."""
 
     label: str = DEFAULT_LABEL
-    route: str = "youtube_to_tiktok"
-    accounts: tuple[str, ...] = ("example_creator_a", "example_creator_b")
+    # No default route or accounts. Both were previously defaulted, and a bare
+    # "install" silently rebuilt a plist with the wrong route and long-dead
+    # source handles - which is exactly how a two-route deployment ended up
+    # running the same route twice against accounts that no longer exist.
+    # Guessing either of these is worse than refusing to.
+    route: str = field(kw_only=True)
+    accounts: tuple[str, ...] = field(kw_only=True)
     backup_accounts: tuple[str, ...] = ()
     discovery_mode: str = "profiles"
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
@@ -123,7 +128,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     install.add_argument(
         "--route",
         choices=("youtube_to_tiktok", "tiktok_to_youtube"),
-        default="youtube_to_tiktok",
+        required=True,
+        help=(
+            "Which direction this supervisor runs. Required: a default here once "
+            "rebuilt a two-route deployment into two copies of the same route."
+        ),
     )
     install.add_argument(
         "--accounts",
@@ -407,8 +416,25 @@ def _run_preflight(spec: LaunchAgentSpec) -> None:
         timeout=300,
     )
     if result.returncode != 0:
-        message = (result.stderr or result.stdout or "route preflight failed").strip()
-        raise LaunchAgentError(message[-2_000:])
+        # Prefer the structured reason the preflight prints on stdout. Reading
+        # stderr first hides it whenever anything benign writes there - a single
+        # settings warning was once enough to report "ignoring 2 unrecognized
+        # .env key(s)" as the install failure while the real cause, a missing
+        # rights grant, was sitting in the stdout JSON.
+        message = ""
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("error"):
+            message = str(payload["error"])
+        message = (
+            message
+            or (result.stdout or "").strip()
+            or (result.stderr or "").strip()
+            or "route preflight failed"
+        )
+        raise LaunchAgentError(message.strip()[-2_000:])
 
 
 def _prepare_private_runtime_files(spec: LaunchAgentSpec) -> None:

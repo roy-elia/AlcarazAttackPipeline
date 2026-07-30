@@ -652,7 +652,11 @@ def test_sidecar_shutdown_stays_inside_the_launch_agent_exit_timeout() -> None:
     assert grace == supervisor.SIDECAR_TERMINATE_GRACE_SECONDS
     assert supervisor._sidecar_grace_seconds(1.0) == 1.0
     assert worst_case_shutdown < manage_launch_agent.build_plist(
-        manage_launch_agent.LaunchAgentSpec()
+        # Route and accounts are deliberately required, so this spells them out.
+        manage_launch_agent.LaunchAgentSpec(
+            route="youtube_to_tiktok",
+            accounts=("example_account",),
+        )
     )["ExitTimeOut"]
 
 
