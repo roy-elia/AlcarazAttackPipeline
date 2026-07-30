@@ -886,12 +886,22 @@ class VideoRenderService:
     def _should_clean_source_watermark(self, brief: CreativeBrief) -> bool:
         """Require evidence before applying destructive source-mark cleanup.
 
-        The account allowlist enables a focused scan, but it is not proof that
-        every video from that account contains a removable mark. A bright
-        scoreboard, audience area, or editorial graphic can otherwise be
-        mistaken for a watermark and permanently damage clean footage. Vision
-        confirmation or explicit reviewer feedback is required when analysis is
-        available; older briefs without analysis retain the historical behavior.
+        An installed template is the strongest evidence available, so it is
+        accepted on its own. The scan then only ever fires on that one creator's
+        stored shape, and it returns nothing at all when no template is
+        installed - so "scan this account" cannot become "edit this footage".
+
+        A vision verdict cannot stand in for that. The distinction that matters
+        here is creator mark versus broadcaster mark: an ATP, WTA, Wimbledon or
+        Roland Garros logo, a sponsor board and a tournament scoreboard all
+        belong in the footage, and only a reposting creator's own wordmark has
+        to come out. The local vision model does not draw that line - measured,
+        it reports a foreign watermark for frames carrying nothing but sponsor
+        boards - so gating the scan on it skipped correct removals while adding
+        no protection the shape match does not already provide.
+
+        Without a template the historical rule still applies, because
+        reviewer-confirmed intervals can drive cleanup on their own.
         """
 
         source_account = brief.source.origin_account.casefold().lstrip("@")
@@ -899,6 +909,8 @@ class VideoRenderService:
             return False
         if feedback_requires_clean_source_substitution(self.settings):
             return False
+        if self._watermark_template_path(source_account) is not None:
+            return True
 
         analysis = brief.source.media_analysis
         assessment = analysis.visual_assessment if analysis is not None else None

@@ -135,13 +135,9 @@ def test_unconfigured_source_account_skips_watermark_cleanup(tmp_path) -> None:
     assert intervals == ()
 
 
-def test_clean_vision_assessment_blocks_destructive_watermark_cleanup(tmp_path) -> None:
-    settings = Settings(
-        mock_mode=True,
-        render_output_dir=tmp_path,
-        source_watermark_cleanup_accounts={"example_creator_a"},
-        _env_file=None,
-    )
+def _clean_vision_brief():
+    """A brief whose vision pass reports no foreign creator mark."""
+
     visual_assessment = SourceVisualAssessment(
         content_type="live_match",
         tennis_court_visible=True,
@@ -172,9 +168,98 @@ def test_clean_vision_assessment_blocks_destructive_watermark_cleanup(tmp_path) 
         visual_assessment=visual_assessment,
     )
     source = _brief().source.model_copy(update={"media_analysis": analysis})
-    brief = _brief().model_copy(update={"source": source})
+    return _brief().model_copy(update={"source": source})
 
-    assert VideoRenderService(settings=settings)._should_clean_source_watermark(brief) is False
+
+def test_clean_vision_assessment_blocks_cleanup_when_no_template_is_installed(
+    tmp_path,
+) -> None:
+    """The historical rule still governs accounts with no stored mark.
+
+    The allowlist alone is not evidence, and without a template there is no
+    shape to match, so a clean vision verdict is all there is to go on.
+    """
+
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        # Must match the brief's own account, or this never reaches the vision
+        # branch it is named for.
+        source_watermark_cleanup_accounts={"example_creator_e"},
+        source_watermark_template_dir=tmp_path / "templates",
+        _env_file=None,
+    )
+
+    assert VideoRenderService(settings=settings)._should_clean_source_watermark(
+        _clean_vision_brief()
+    ) is False
+
+
+def test_an_installed_template_is_evidence_on_its_own(tmp_path) -> None:
+    """A stored mark outranks the vision verdict.
+
+    Vision cannot tell a reposting creator's wordmark from a sponsor board or a
+    tournament scoreboard, so a clean verdict is not evidence that a creator mark
+    is absent. The stored shape is: it only matches that one creator's mark, and
+    it matches nothing at all when no template is installed.
+    """
+
+    template_dir = tmp_path / "templates"
+    template_dir.mkdir()
+    mask = bytearray(renderer_module._WATERMARK_FRAME_PIXELS)
+    for row in range(100, 141):
+        offset = row * renderer_module._WATERMARK_SCAN_WIDTH + 100
+        for column in range(0, 84, 6):
+            mask[offset + column : offset + column + 3] = b"\x01\x01\x01"
+    (
+        template_dir / f"example_creator_e{renderer_module._WATERMARK_TEMPLATE_SUFFIX}"
+    ).write_bytes(renderer_module.encode_watermark_template_pgm(bytes(mask)))
+
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_cleanup_accounts={"example_creator_e"},
+        source_watermark_template_dir=template_dir,
+        # Production shape: without these, clean-source substitution takes
+        # priority and the template check below is never reached.
+        source_rights_confirmed=True,
+        video_inpainting_backend="vsr_local",
+        vsr_noncommercial_use_confirmed=True,
+        _env_file=None,
+    )
+
+    assert VideoRenderService(settings=settings)._should_clean_source_watermark(
+        _clean_vision_brief()
+    ) is True
+
+
+def test_a_template_for_another_account_is_not_evidence(tmp_path) -> None:
+    template_dir = tmp_path / "templates"
+    template_dir.mkdir()
+    (
+        template_dir / f"someone_else{renderer_module._WATERMARK_TEMPLATE_SUFFIX}"
+    ).write_bytes(
+        renderer_module.encode_watermark_template_pgm(
+            bytes(renderer_module._WATERMARK_FRAME_PIXELS)
+        )
+    )
+
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_cleanup_accounts={"example_creator_e"},
+        source_watermark_template_dir=template_dir,
+        # Production shape: without these, clean-source substitution takes
+        # priority and the template check below is never reached.
+        source_rights_confirmed=True,
+        video_inpainting_backend="vsr_local",
+        vsr_noncommercial_use_confirmed=True,
+        _env_file=None,
+    )
+
+    assert VideoRenderService(settings=settings)._should_clean_source_watermark(
+        _clean_vision_brief()
+    ) is False
 
 
 def test_watermark_feedback_disables_inpainting_cleanup(tmp_path, monkeypatch) -> None:
