@@ -50,6 +50,7 @@ from services.renderer import (
     _WATERMARK_TEMPLATE_MIN_IOU,
     _WATERMARK_TEMPLATE_PREVIEW_SUFFIX,
     _WATERMARK_TEMPLATE_SUFFIX,
+    _WATERMARK_TEMPLATE_VARIANT_PATTERN,
     _WatermarkTemplate,
     _watermark_mask_filter,
     build_watermark_template,
@@ -288,6 +289,23 @@ def _template_dir(namespace: argparse.Namespace) -> Path:
     return get_settings().source_watermark_template_dir.expanduser()
 
 
+def _template_stem(handle: str, variant: str | None) -> str | None:
+    """Build the file stem for an account's primary mark or one of its variants.
+
+    One creator can stamp more than one mark - a two-line wordmark on one
+    platform and a single-line variant on another - and those are different
+    shapes, so each needs its own file. "@" separates handle from variant because
+    a normalised handle can never contain one.
+    """
+
+    if variant is None:
+        return handle
+    label = variant.strip().casefold()
+    if not _WATERMARK_TEMPLATE_VARIANT_PATTERN.fullmatch(label):
+        return None
+    return f"{handle}@{label}"
+
+
 def capture(namespace: argparse.Namespace) -> int:
     """Sample a clip, isolate the static mark, and install it as a template."""
 
@@ -339,11 +357,19 @@ def capture(namespace: argparse.Namespace) -> int:
         print("dry run: nothing written")
         return 0
 
+    stem = _template_stem(handle, getattr(namespace, "variant", None))
+    if stem is None:
+        print(
+            f"refusing variant '{namespace.variant}': use lowercase letters, "
+            "digits, dot, dash or underscore",
+            file=sys.stderr,
+        )
+        return 2
     root = _template_dir(namespace)
     root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o700)
-    template_path = root / f"{handle}{_WATERMARK_TEMPLATE_SUFFIX}"
-    preview_path = root / f"{handle}{_WATERMARK_TEMPLATE_PREVIEW_SUFFIX}"
+    template_path = root / f"{stem}{_WATERMARK_TEMPLATE_SUFFIX}"
+    preview_path = root / f"{stem}{_WATERMARK_TEMPLATE_PREVIEW_SUFFIX}"
     if template_path.exists() and not namespace.force:
         print(
             f"{template_path} already exists; pass --force to replace it",
@@ -371,7 +397,11 @@ def show(namespace: argparse.Namespace) -> int:
     if handle is None:
         print(f"invalid account handle: {namespace.account}", file=sys.stderr)
         return 2
-    path = _template_dir(namespace) / f"{handle}{_WATERMARK_TEMPLATE_SUFFIX}"
+    stem = _template_stem(handle, getattr(namespace, "variant", None))
+    if stem is None:
+        print(f"invalid variant: {namespace.variant}", file=sys.stderr)
+        return 2
+    path = _template_dir(namespace) / f"{stem}{_WATERMARK_TEMPLATE_SUFFIX}"
     if not path.is_file():
         print(f"no template installed for @{handle} at {path}", file=sys.stderr)
         return 1
@@ -397,17 +427,19 @@ def list_templates(namespace: argparse.Namespace) -> int:
         return 0
     print(f"{len(paths)} template(s) in {root}")
     for path in paths:
-        handle = path.name[: -len(_WATERMARK_TEMPLATE_SUFFIX)]
+        stem = path.name[: -len(_WATERMARK_TEMPLATE_SUFFIX)]
+        handle, _, variant = stem.partition("@")
+        label = f"@{handle}" + (f" [{variant}]" if variant else "")
         try:
             template = build_watermark_template(
                 handle,
                 decode_watermark_template_pgm(path.read_bytes()),
             )
         except RuntimeError as exc:
-            print(f"  @{handle}: UNUSABLE - {exc}")
+            print(f"  {label}: UNUSABLE - {exc}")
             continue
         print(
-            f"  @{handle}: {template.population} px, "
+            f"  {label}: {template.population} px, "
             f"{template.width}x{template.height} at "
             f"({template.x},{template.y}), density {template.fill_density:.3f}"
         )
@@ -434,6 +466,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Capture one account's mark from a clip and install it.",
     )
     capture_parser.add_argument("--account", required=True)
+    capture_parser.add_argument(
+        "--variant",
+        default=None,
+        help=(
+            "label for an additional mark this same account stamps, e.g. "
+            "--variant tiktok. Omit for the account's primary mark. Every "
+            "installed variant is matched against each scan."
+        ),
+    )
     capture_parser.add_argument("--video", type=Path, required=True)
     capture_parser.add_argument(
         "--timestamp",
@@ -477,6 +518,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Print an installed template's geometry and a terminal preview.",
     )
     show_parser.add_argument("--account", required=True)
+    show_parser.add_argument("--variant", default=None)
     show_parser.set_defaults(handler=show)
 
     list_parser = subparsers.add_parser("list", help="List installed templates.")

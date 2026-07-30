@@ -109,6 +109,9 @@ _WATERMARK_MASK_TABLE = bytes(1 if value > 127 else 0 for value in range(256))
 _WATERMARK_TEMPLATE_SUFFIX = ".wmtemplate.pgm"
 _WATERMARK_TEMPLATE_PREVIEW_SUFFIX = ".wmtemplate.preview.png"
 _WATERMARK_TEMPLATE_HANDLE_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+# Variant label for a second mark belonging to the same account, as in
+# ``<handle>@<variant>.wmtemplate.pgm``.
+_WATERMARK_TEMPLATE_VARIANT_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 # Matching metric is intersection over union between the stored mark mask and
 # the live frame mask inside the mark's own bounding box.  Bare overlap would
 # let a large bright scoreboard "contain" a small wordmark and score 1.0; IoU
@@ -909,7 +912,7 @@ class VideoRenderService:
             return False
         if feedback_requires_clean_source_substitution(self.settings):
             return False
-        if self._watermark_template_path(source_account) is not None:
+        if self._watermark_template_paths(source_account):
             return True
 
         analysis = brief.source.media_analysis
@@ -940,48 +943,71 @@ class VideoRenderService:
                 bounded.append((safe_start, safe_end))
         return tuple(bounded[:4])
 
-    def _watermark_template_path(self, source_account: str) -> Path | None:
-        """Return the operator-installed template file for a source account.
+    def _watermark_template_paths(self, source_account: str) -> tuple[Path, ...]:
+        """Return every installed template file for a source account.
 
-        Returns ``None`` when no template is installed, which is the fail-closed
-        default: without a stored mark there is nothing to match, so nothing is
-        ever detected and no footage is ever edited.
+        One creator can stamp more than one mark. Measured on the reference
+        creator: their YouTube uploads carry a two-line "MADE BY" wordmark with a
+        coloured bar, while the same account's TikTok uploads carry a
+        single-line variant with a cursor and no bar. Those are different shapes,
+        so one stored mask cannot match both and each variant needs its own file.
+
+        The primary file is ``<handle>.wmtemplate.pgm``; additional variants are
+        ``<handle>@<variant>.wmtemplate.pgm``. ``@`` is the separator precisely
+        because a normalised handle can never contain one, so a variant file can
+        never be confused with a different account's primary.
+
+        An empty result is the fail-closed default: with no stored mark there is
+        nothing to match, so nothing is detected and no footage is edited.
         """
 
         handle = normalize_watermark_template_handle(source_account)
         if handle is None:
-            return None
+            return ()
         root = self.settings.source_watermark_template_dir.expanduser()
         if not root.is_dir() or root.is_symlink():
-            return None
-        candidate = root / f"{handle}{_WATERMARK_TEMPLATE_SUFFIX}"
-        if candidate.is_symlink() or not candidate.is_file():
-            return None
-        # A resolved path that escapes the configured root is treated as absent
-        # rather than as an error, so a stray link can never widen the scan.
-        if not candidate.resolve().is_relative_to(root.resolve()):
-            return None
-        return candidate
+            return ()
+        resolved_root = root.resolve()
+        found: list[Path] = []
+        for candidate in sorted(root.glob(f"*{_WATERMARK_TEMPLATE_SUFFIX}")):
+            stem = candidate.name[: -len(_WATERMARK_TEMPLATE_SUFFIX)]
+            file_handle, _, variant = stem.partition("@")
+            if file_handle != handle:
+                continue
+            if variant and not _WATERMARK_TEMPLATE_VARIANT_PATTERN.fullmatch(variant):
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            # A resolved path that escapes the configured root is treated as
+            # absent rather than as an error, so a stray link cannot widen the
+            # scan.
+            if not candidate.resolve().is_relative_to(resolved_root):
+                continue
+            found.append(candidate)
+        return tuple(found)
 
-    def _load_watermark_template(
+    def _load_watermark_templates(
         self,
         source_account: str,
-    ) -> _WatermarkTemplate | None:
-        """Load the stored mark for a source account, or ``None`` if absent.
+    ) -> tuple[_WatermarkTemplate, ...]:
+        """Load every stored mark for a source account.
 
         A missing template is silent and safe. A present but unusable template
         raises: that is an installation defect the operator has to see, not a
         licence to fall back on shape-agnostic guessing.
         """
 
-        path = self._watermark_template_path(source_account)
-        if path is None:
-            return None
         handle = normalize_watermark_template_handle(source_account)
-        assert handle is not None  # guaranteed by _watermark_template_path
-        return build_watermark_template(
-            handle,
-            decode_watermark_template_pgm(path.read_bytes()),
+        paths = self._watermark_template_paths(source_account)
+        if not paths:
+            return ()
+        assert handle is not None  # guaranteed by a non-empty path list
+        return tuple(
+            build_watermark_template(
+                handle,
+                decode_watermark_template_pgm(path.read_bytes()),
+            )
+            for path in paths
         )
 
     async def _detect_watermark_cleanup_regions(
@@ -993,8 +1019,8 @@ class VideoRenderService:
     ) -> tuple[_WatermarkCleanupRegion, ...]:
         """Locate the account's stored mark in an already-rendered vertical MP4."""
 
-        template = self._load_watermark_template(source_account)
-        if template is None:
+        templates = self._load_watermark_templates(source_account)
+        if not templates:
             return ()
         command = [
             self.settings.ffmpeg_bin,
@@ -1020,9 +1046,41 @@ class VideoRenderService:
         )
         if process.returncode != 0:
             raise RuntimeError("source-watermark detection failed")
-        return self._watermark_regions_from_mask_bytes(
+        return self._watermark_regions_for_templates(
             stdout,
-            template=template,
+            templates=templates,
+            duration_seconds=duration_seconds,
+        )
+
+    @classmethod
+    def _watermark_regions_for_templates(
+        cls,
+        payload: bytes,
+        *,
+        templates: tuple[_WatermarkTemplate, ...],
+        duration_seconds: float,
+    ) -> tuple[_WatermarkCleanupRegion, ...]:
+        """Match every stored variant against one decoded scan, then merge.
+
+        The scan is decoded once and each variant is matched over it separately,
+        so adding a variant costs matching time only - no extra ffmpeg pass. Each
+        variant is judged on its own merits at the same threshold, which keeps a
+        single variant's behaviour byte-identical to the single-template case.
+        """
+
+        regions: list[_WatermarkCleanupRegion] = []
+        for template in templates:
+            regions.extend(
+                cls._watermark_regions_from_mask_bytes(
+                    payload,
+                    template=template,
+                    duration_seconds=duration_seconds,
+                )
+            )
+        if len(templates) == 1:
+            return tuple(regions)
+        return cls._merge_watermark_cleanup_regions(
+            regions,
             duration_seconds=duration_seconds,
         )
 
@@ -1078,8 +1136,8 @@ class VideoRenderService:
         # No installed template means no detection at all: the scan is skipped
         # before ffmpeg is even launched, so an unconfigured account costs
         # nothing and can never produce a destructive edit.
-        template = self._load_watermark_template(source_account)
-        if template is None:
+        templates = self._load_watermark_templates(source_account)
+        if not templates:
             return ()
 
         window_start = max(0.0, min(scan_start, max(0.0, duration_seconds)))
@@ -1122,9 +1180,9 @@ class VideoRenderService:
         if len(stdout) > max_frames * _WATERMARK_FRAME_PIXELS:
             raise RuntimeError("source watermark timing analysis exceeded its frame bound")
         regions = await asyncio.to_thread(
-            self._watermark_regions_from_mask_bytes,
+            self._watermark_regions_for_templates,
             stdout,
-            template=template,
+            templates=templates,
             duration_seconds=window_duration,
         )
         if not window_start:

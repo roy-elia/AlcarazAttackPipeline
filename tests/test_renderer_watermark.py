@@ -578,18 +578,116 @@ def test_an_escaping_template_symlink_is_treated_as_absent(tmp_path) -> None:
 
     service = _service(tmp_path, template_dir=root)
 
-    assert service._watermark_template_path("example_creator_b_0") is None
-    assert service._load_watermark_template("example_creator_b_0") is None
+    assert service._watermark_template_paths("example_creator_b_0") == ()
+    assert service._load_watermark_templates("example_creator_b_0") == ()
 
 
 def test_an_installed_template_loads_with_its_captured_geometry(tmp_path) -> None:
     root = tmp_path / "templates"
     _install(root, "example_creator_b_0", bytes(_wordmark(x=140, y=80)))
 
-    template = _service(tmp_path, template_dir=root)._load_watermark_template("@example_creator_b_0")
+    templates = _service(tmp_path, template_dir=root)._load_watermark_templates(
+        "@example_creator_b_0"
+    )
 
-    assert template is not None
+    assert len(templates) == 1
+    template = templates[0]
     assert (template.account, template.x, template.y) == ("example_creator_b_0", 140, 80)
+
+
+def _install_variant(root: Path, handle: str, variant: str, mask: bytes) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{handle}@{variant}{renderer_module._WATERMARK_TEMPLATE_SUFFIX}"
+    path.write_bytes(encode_watermark_template_pgm(mask))
+    return path
+
+
+def test_every_variant_of_an_account_is_loaded(tmp_path) -> None:
+    """One creator can stamp more than one mark.
+
+    Measured on the reference creator: their YouTube uploads carry a two-line
+    wordmark with a coloured bar while the same account's TikTok uploads carry a
+    single-line variant. Different shapes, so one mask cannot match both.
+    """
+
+    root = tmp_path / "templates"
+    _install(root, "example_creator_b_0", bytes(_wordmark(x=100, y=100)))
+    _install_variant(root, "example_creator_b_0", "tiktok", bytes(_wordmark(x=150, y=60)))
+
+    templates = _service(tmp_path, template_dir=root)._load_watermark_templates(
+        "example_creator_b_0"
+    )
+
+    assert len(templates) == 2
+    assert {(t.x, t.y) for t in templates} == {(100, 100), (150, 60)}
+
+
+def test_a_variant_belonging_to_another_account_is_not_loaded(tmp_path) -> None:
+    """The handle must match exactly, prefix or not.
+
+    "@" cannot occur in a normalised handle, which is why it is the separator: it
+    keeps 'example_creator_b@tiktok' from ever being read as a template for 'example_creator_b_0'.
+    """
+
+    root = tmp_path / "templates"
+    _install_variant(root, "example_creator_b", "tiktok", bytes(_wordmark()))
+    _install(root, "someone_else", bytes(_wordmark()))
+
+    service = _service(tmp_path, template_dir=root)
+
+    assert service._load_watermark_templates("example_creator_b_0") == ()
+    assert len(service._load_watermark_templates("example_creator_b")) == 1
+
+
+def test_a_second_variant_finds_a_mark_the_first_one_misses(tmp_path) -> None:
+    """The point of variants: each is matched on its own merits.
+
+    The scan is decoded once and every installed variant is matched over it, so a
+    clip carrying only the second variant is still detected.
+    """
+
+    root = tmp_path / "templates"
+    primary = _wordmark(x=100, y=100)
+    other = _rotated_wordmark(x=160, y=60)
+    _install(root, "example_creator_b_0", bytes(primary))
+
+    frames = [_blank() for _ in range(30)]
+    for index in range(10, 15):
+        frames[index] = other
+
+    service = _service(tmp_path, template_dir=root)
+    payload = _payload(frames)
+
+    only_primary = VideoRenderService._watermark_regions_for_templates(
+        payload,
+        templates=service._load_watermark_templates("example_creator_b_0"),
+        duration_seconds=30.0,
+    )
+    assert only_primary == ()
+
+    _install_variant(root, "example_creator_b_0", "tiktok", bytes(other))
+    with_variant = VideoRenderService._watermark_regions_for_templates(
+        payload,
+        templates=service._load_watermark_templates("example_creator_b_0"),
+        duration_seconds=30.0,
+    )
+    assert len(with_variant) == 1
+
+
+def test_one_variant_behaves_exactly_like_a_single_template(tmp_path) -> None:
+    """Adding the multi-variant path must not shift single-template behaviour."""
+
+    frames = [_blank() for _ in range(30)]
+    for index in range(10, 14):
+        frames[index] = _wordmark()
+    payload = _payload(frames)
+    template = _template()
+
+    assert VideoRenderService._watermark_regions_for_templates(
+        payload, templates=(template,), duration_seconds=30.0
+    ) == VideoRenderService._watermark_regions_from_mask_bytes(
+        payload, template=template, duration_seconds=30.0
+    )
 
 
 def test_a_corrupt_installed_template_fails_loudly(tmp_path) -> None:
@@ -600,7 +698,7 @@ def test_a_corrupt_installed_template_fails_loudly(tmp_path) -> None:
     )
 
     with pytest.raises(RuntimeError, match="truncated"):
-        _service(tmp_path, template_dir=root)._load_watermark_template("example_creator_b_0")
+        _service(tmp_path, template_dir=root)._load_watermark_templates("example_creator_b_0")
 
 
 # --- end to end over real ffmpeg-synthesised video -------------------------
