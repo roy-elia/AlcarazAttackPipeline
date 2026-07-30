@@ -1201,6 +1201,18 @@ class Settings(BaseSettings):
             "cleaned during its learned rendered-timeline interval."
         ),
     )
+    source_watermark_template_dir: Path = Field(
+        default=Path("runs/watermark-templates"),
+        description=(
+            "Operator-supplied directory holding one captured watermark template per "
+            "source account, named '<handle>.wmtemplate.pgm' and produced by "
+            "manage_watermark_templates.py. The captured marks belong to the source "
+            "creators, so this directory is never committed; it is gitignored the same "
+            "way operator-supplied ProPainter mask directories are. When an account has "
+            "no template installed, source-watermark detection returns nothing and no "
+            "footage is edited."
+        ),
+    )
     video_inpainting_backend: Literal[
         "disabled", "propainter_local", "propainter_remote", "vsr_local"
     ] = Field(

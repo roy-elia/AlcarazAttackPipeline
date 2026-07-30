@@ -1,0 +1,447 @@
+"""Operator CLI for capturing per-account source-watermark templates.
+
+The marks used here are synthesised by the test with ffmpeg. No real creator mark
+is ever committed.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import manage_watermark_templates as cli
+import services.renderer as renderer_module
+from services.renderer import (
+    build_watermark_template,
+    decode_watermark_template_pgm,
+)
+
+SCAN_X = renderer_module._WATERMARK_SCAN_X
+SCAN_Y = renderer_module._WATERMARK_SCAN_Y
+SUFFIX = renderer_module._WATERMARK_TEMPLATE_SUFFIX
+PREVIEW_SUFFIX = renderer_module._WATERMARK_TEMPLATE_PREVIEW_SUFFIX
+
+#: Strokes matching tests/test_renderer_watermark.py's synthetic wordmark.
+STROKES = ((0, 0, 31), (9, 7, 24), (21, 0, 31), (30, 13, 18), (44, 0, 31))
+MARK_WIDTH = 48
+MARK_POPULATION = sum(4 * height for _dx, _dy, height in STROKES) + MARK_WIDTH * 3
+
+
+def _require_ffmpeg() -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is not installed")
+
+
+def _synth_clip(path: Path, *, court_text: bool) -> None:
+    """A dark panning clip with a static synthetic mark near the top of the crop.
+
+    ``court_text`` adds a second bright band lower in the scan crop, standing in
+    for painted court lettering. Capture has to be told to exclude it, which is
+    what ``--box`` is for.
+    """
+
+    left = SCAN_X + 90
+    top = SCAN_Y + 60
+    boxes = [
+        f"drawbox=x={left + delta_x}:y={top + delta_y}:w=4:h={height}"
+        ":color=white:t=fill"
+        for delta_x, delta_y, height in STROKES
+    ]
+    boxes.append(
+        f"drawbox=x={left}:y={top + 38}:w={MARK_WIDTH}:h=3:color=white:t=fill"
+    )
+    if court_text:
+        boxes.insert(
+            0,
+            f"drawbox=x={SCAN_X + 30}:y={SCAN_Y + 200}:w=260:h=40"
+            ":color=white:t=fill",
+        )
+    filters = ",".join(
+        [
+            "eq=brightness=-0.45:saturation=0.25",
+            "crop=1080:1920:'min(300,18*t)':'min(260,16*t)'",
+            *boxes,
+        ]
+    )
+    completed = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1400x2200:rate=30:duration=8",
+            "-vf",
+            filters,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            str(path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if completed.returncode != 0:  # pragma: no cover - surfaces a broken fixture
+        raise AssertionError(completed.stderr.decode("utf-8", "replace"))
+
+
+def test_capture_installs_a_loadable_template_and_a_preview(tmp_path, capsys) -> None:
+    _require_ffmpeg()
+    clip = tmp_path / "clip.mp4"
+    _synth_clip(clip, court_text=False)
+    root = tmp_path / "templates"
+
+    exit_code = cli.main(
+        [
+            "--template-dir",
+            str(root),
+            "capture",
+            "--account",
+            "@Synth_Account",
+            "--video",
+            str(clip),
+            "--timestamp",
+            "4.0",
+        ]
+    )
+
+    assert exit_code == 0
+    template_path = root / f"synth_account{SUFFIX}"
+    preview_path = root / f"synth_account{PREVIEW_SUFFIX}"
+    assert template_path.is_file()
+    # A PNG the operator can actually open, so the capture can be eyeballed.
+    assert preview_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    template = build_watermark_template(
+        "synth_account",
+        decode_watermark_template_pgm(template_path.read_bytes()),
+    )
+    assert template.population == MARK_POPULATION
+    assert (template.x, template.y) == (90, 60)
+    assert f"population   : {MARK_POPULATION} px" in capsys.readouterr().out
+
+
+def test_capture_is_pixel_consistent_with_what_the_detector_will_match(
+    tmp_path,
+) -> None:
+    """Capture and matching share the prefilter, so a template matches its clip."""
+
+    _require_ffmpeg()
+    clip = tmp_path / "clip.mp4"
+    _synth_clip(clip, court_text=False)
+    root = tmp_path / "templates"
+    assert (
+        cli.main(
+            [
+                "--template-dir",
+                str(root),
+                "capture",
+                "--account",
+                "synth_account",
+                "--video",
+                str(clip),
+                "--timestamp",
+                "4.0",
+            ]
+        )
+        == 0
+    )
+
+    mask = decode_watermark_template_pgm(
+        (root / f"synth_account{SUFFIX}").read_bytes()
+    )
+    template = build_watermark_template("synth_account", mask)
+    plan = renderer_module._watermark_match_plan(template)
+    frame = int.from_bytes(mask, "big")
+    exact = plan.offsets.index((0, 0))
+    intersection = (frame & plan.templates[exact]).bit_count()
+    lit = (frame & plan.windows[exact]).bit_count()
+    iou = intersection / (template.population + lit - intersection)
+    assert iou == 1.0
+
+
+def test_box_excludes_background_that_survived_the_static_intersection(
+    tmp_path,
+) -> None:
+    """Without --box the drifting court band lands in the template; with it, not."""
+
+    _require_ffmpeg()
+    clip = tmp_path / "clip.mp4"
+    _synth_clip(clip, court_text=True)
+    root = tmp_path / "templates"
+
+    unrestricted = cli.main(
+        [
+            "--template-dir",
+            str(root),
+            "capture",
+            "--account",
+            "wide",
+            "--video",
+            str(clip),
+            "--timestamp",
+            "4.0",
+        ]
+    )
+    assert unrestricted == 0
+    wide = build_watermark_template(
+        "wide",
+        decode_watermark_template_pgm((root / f"wide{SUFFIX}").read_bytes()),
+    )
+    assert wide.population > MARK_POPULATION
+
+    assert (
+        cli.main(
+            [
+                "--template-dir",
+                str(root),
+                "capture",
+                "--account",
+                "narrow",
+                "--video",
+                str(clip),
+                "--timestamp",
+                "4.0",
+                "--box",
+                "0:40:330:80",
+            ]
+        )
+        == 0
+    )
+    narrow = build_watermark_template(
+        "narrow",
+        decode_watermark_template_pgm((root / f"narrow{SUFFIX}").read_bytes()),
+    )
+    assert narrow.population == MARK_POPULATION
+    assert (narrow.x, narrow.y) == (90, 60)
+
+
+def test_capture_refuses_a_handle_that_is_not_a_plain_account_name(
+    tmp_path,
+    capsys,
+) -> None:
+    root = tmp_path / "templates"
+
+    exit_code = cli.main(
+        [
+            "--template-dir",
+            str(root),
+            "capture",
+            "--account",
+            "../../etc/passwd",
+            "--video",
+            str(tmp_path / "missing.mp4"),
+            "--timestamp",
+            "1.0",
+        ]
+    )
+
+    assert exit_code == 2
+    assert "plain account name" in capsys.readouterr().err
+    assert not root.exists()
+
+
+def test_dry_run_reports_the_capture_without_installing_it(tmp_path, capsys) -> None:
+    _require_ffmpeg()
+    clip = tmp_path / "clip.mp4"
+    _synth_clip(clip, court_text=False)
+    root = tmp_path / "templates"
+
+    assert (
+        cli.main(
+            [
+                "--template-dir",
+                str(root),
+                "capture",
+                "--account",
+                "synth_account",
+                "--video",
+                str(clip),
+                "--timestamp",
+                "4.0",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+
+    assert not (root / f"synth_account{SUFFIX}").exists()
+    output = capsys.readouterr().out
+    assert "dry run: nothing written" in output
+    # The row profile is what lets a headless operator choose --box.
+    assert "rows " in output
+
+
+def test_capture_will_not_silently_replace_an_installed_template(
+    tmp_path,
+    capsys,
+) -> None:
+    _require_ffmpeg()
+    clip = tmp_path / "clip.mp4"
+    _synth_clip(clip, court_text=False)
+    root = tmp_path / "templates"
+    arguments = [
+        "--template-dir",
+        str(root),
+        "capture",
+        "--account",
+        "synth_account",
+        "--video",
+        str(clip),
+        "--timestamp",
+        "4.0",
+    ]
+
+    assert cli.main(arguments) == 0
+    assert cli.main(arguments) == 1
+    assert "--force" in capsys.readouterr().err
+    assert cli.main([*arguments, "--force"]) == 0
+
+
+def test_capture_refuses_a_frame_with_no_isolatable_mark(tmp_path, capsys) -> None:
+    _require_ffmpeg()
+    empty = tmp_path / "empty.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=1080x1920:rate=30:duration=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            str(empty),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    root = tmp_path / "templates"
+
+    exit_code = cli.main(
+        [
+            "--template-dir",
+            str(root),
+            "capture",
+            "--account",
+            "synth_account",
+            "--video",
+            str(empty),
+            "--timestamp",
+            "2.0",
+        ]
+    )
+
+    assert exit_code == 1
+    assert "unusable capture" in capsys.readouterr().err
+    assert not (root / f"synth_account{SUFFIX}").exists()
+
+
+def test_list_and_show_report_installed_templates(tmp_path, capsys) -> None:
+    _require_ffmpeg()
+    clip = tmp_path / "clip.mp4"
+    _synth_clip(clip, court_text=False)
+    root = tmp_path / "templates"
+    assert (
+        cli.main(
+            [
+                "--template-dir",
+                str(root),
+                "capture",
+                "--account",
+                "synth_account",
+                "--video",
+                str(clip),
+                "--timestamp",
+                "4.0",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert cli.main(["--template-dir", str(root), "list"]) == 0
+    listed = capsys.readouterr().out
+    assert "@synth_account" in listed
+    assert f"{MARK_POPULATION} px" in listed
+
+    assert cli.main(["--template-dir", str(root), "show", "--account", "synth_account"]) == 0
+    shown = capsys.readouterr().out
+    assert "bounding box : x=90 y=60" in shown
+
+    assert cli.main(["--template-dir", str(root), "show", "--account", "absent"]) == 1
+
+
+def test_list_flags_an_unusable_installed_template(tmp_path, capsys) -> None:
+    root = tmp_path / "templates"
+    root.mkdir()
+    solid = bytearray(renderer_module._WATERMARK_FRAME_PIXELS)
+    for row in range(100, 160):
+        offset = row * renderer_module._WATERMARK_SCAN_WIDTH
+        solid[offset + 100 : offset + 200] = b"\x01" * 100
+    (root / f"dense{SUFFIX}").write_bytes(
+        renderer_module.encode_watermark_template_pgm(bytes(solid))
+    )
+
+    assert cli.main(["--template-dir", str(root), "list"]) == 0
+    assert "UNUSABLE" in capsys.readouterr().out
+
+
+def test_static_intersection_keeps_only_content_that_held_still() -> None:
+    """The isolation step that separates a nailed-down mark from moving footage."""
+
+    width = renderer_module._WATERMARK_SCAN_WIDTH
+
+    def rectangle(x: int) -> bytes:
+        mask = bytearray(renderer_module._WATERMARK_FRAME_PIXELS)
+        for row in range(100, 140):
+            offset = row * width + x
+            mask[offset : offset + 40] = b"\xff" * 40
+        return bytes(mask)
+
+    held_still = cli._static_mask([rectangle(100)] * 3)
+    drifted = cli._static_mask([rectangle(100), rectangle(150), rectangle(200)])
+
+    assert held_still.count(1) == 40 * 40
+    assert drifted.count(1) == 0
+
+
+def test_box_argument_must_stay_inside_the_scan_crop() -> None:
+    with pytest.raises(SystemExit):
+        cli.parse_args(
+            [
+                "capture",
+                "--account",
+                "a",
+                "--video",
+                "x.mp4",
+                "--timestamp",
+                "1",
+                "--box",
+                "0:0:400:400",
+            ]
+        )

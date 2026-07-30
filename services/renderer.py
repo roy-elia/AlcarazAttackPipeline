@@ -12,6 +12,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import shutil
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -57,21 +58,117 @@ from services.video_inpainting import (
 )
 
 
+# --- Scan geometry --------------------------------------------------------
+# Every scan crops the same rectangle out of the normalised 1080x1920 vertical
+# fit, so a template captured from one source resolution matches a clip of any
+# other resolution without rescaling the template itself.
 _WATERMARK_SCAN_X = 380
 _WATERMARK_SCAN_Y = 1400
 _WATERMARK_SCAN_WIDTH = 330
 _WATERMARK_SCAN_HEIGHT = 260
 _WATERMARK_SCAN_FPS = 4
-_WATERMARK_MIN_SEED_FRAMES = 3
-_WATERMARK_MAX_SEED_SECONDS = 2.0
+_WATERMARK_FRAME_PIXELS = _WATERMARK_SCAN_WIDTH * _WATERMARK_SCAN_HEIGHT
 _WATERMARK_LEAD_SECONDS = 2.0
 _WATERMARK_TAIL_SECONDS = 3.25
 _WATERMARK_SOURCE_END_GUARD_SECONDS = 2.5
 _WATERMARK_CLEANUP_WIDTH = 330
 _WATERMARK_CLEANUP_HEIGHT = 160
-_WATERMARK_MIN_BRIGHT_PIXELS = 2_500
-_WATERMARK_MAX_BRIGHT_PIXELS = 13_000
-_WATERMARK_BRIGHT_TABLE = bytes(1 if value > 127 else 0 for value in range(256))
+# Headroom kept above the matched template so the cleanup box also covers the
+# mark's soft edges and any drop shadow the mask threshold discarded.
+_WATERMARK_CLEANUP_TOP_PADDING = 35
+
+# --- Mask prefilter -------------------------------------------------------
+# ffmpeg reduces each scan frame to one byte per pixel before Python ever sees
+# it, so the detector never decodes real video.  Two channels are kept:
+#   * neutral   - bright, low-chroma pixels (white/grey wordmarks and text);
+#   * saturated - mid-bright, strongly coloured pixels, so a magenta/red/green
+#     bar survives instead of being erased by a neutral-only threshold.
+# Capture and matching share this filter, which is what makes a stored template
+# pixel-consistent with a live scan.
+_WATERMARK_MASK_LUMA_MIN = 170
+_WATERMARK_MASK_NEUTRAL_CHROMA_MAX = 40
+_WATERMARK_MASK_SATURATED_LUMA_MIN = 60
+# Chroma distance a pixel needs before the saturated channel keeps it.  This
+# has to clear painted court surfaces by a real margin: a typical hard-court
+# blue sits near |cr-128| = 52 as stored in a limited-range yuv420p source,
+# while the reference magenta bar peaks above 100.
+_WATERMARK_MASK_SATURATED_CHROMA_MIN = 75
+_WATERMARK_MASK_TABLE = bytes(1 if value > 127 else 0 for value in range(256))
+
+# --- Per-account template matching ----------------------------------------
+# Detection asks "is this THAT creator's wordmark?", never "is this an
+# overlay?".  Broadcast furniture - scoreboards, sponsor boards, painted court
+# text - cannot answer yes by construction, because it does not have the shape
+# of the stored mark, and camera motion is irrelevant because the comparison is
+# positional and per-frame.
+#
+# Templates are operator-supplied and live outside the repository, under
+# ``Settings.source_watermark_template_dir``, one file per source account.  No
+# template means no detection: the scan is skipped entirely and nothing is ever
+# edited.
+_WATERMARK_TEMPLATE_SUFFIX = ".wmtemplate.pgm"
+_WATERMARK_TEMPLATE_PREVIEW_SUFFIX = ".wmtemplate.preview.png"
+_WATERMARK_TEMPLATE_HANDLE_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+# Matching metric is intersection over union between the stored mark mask and
+# the live frame mask inside the mark's own bounding box.  Bare overlap would
+# let a large bright scoreboard "contain" a small wordmark and score 1.0; IoU
+# charges for every lit pixel the mark does not explain, so a region several
+# times the mark's size can never clear the bar.
+#
+# Measured on the reference clip: the fully-formed mark scores 0.82-0.94, the
+# half-drawn animation frames on either side of it score 0.32-0.38, a frame
+# flashed to full white scores 0.28, and every watermark-free frame scores
+# below 0.06.  0.60 sits above all of those and below the mark's core.
+_WATERMARK_TEMPLATE_MIN_IOU = 0.60
+# A solid template would defeat IoU: for a window that is lit everywhere, IoU
+# equals the template's own fill density, so a template denser than the
+# threshold would match any saturated rectangle.  Templates are rejected above
+# this density, which is strictly below _WATERMARK_TEMPLATE_MIN_IOU, so a
+# flooded window can never satisfy the metric.
+_WATERMARK_TEMPLATE_MAX_FILL_DENSITY = 0.45
+# Population bounds. Too few pixels is not a distinctive shape; too many means
+# the capture swallowed background instead of isolating the mark.
+_WATERMARK_TEMPLATE_MIN_PIXELS = 300
+_WATERMARK_TEMPLATE_MAX_PIXELS = 30_000
+# Positional search window, in normalised 1080x1920 pixels, applied in both x
+# and y.  It absorbs encoder wobble and a creator nudging the mark slightly
+# between uploads without letting the match wander onto unrelated geometry.
+_WATERMARK_TEMPLATE_SEARCH_RADIUS = 5
+# Temporal rule. The mark animates - it fades and pulses in and out - so its
+# first and last frames match weakly. Only the strong core has to clear the
+# IoU bar, and it has to do so for this many consecutive scan frames
+# (0.75s at _WATERMARK_SCAN_FPS) before the existing LEAD/TAIL padding is
+# applied around it.
+_WATERMARK_TEMPLATE_MIN_RUN_FRAMES = 3
+# Upper bound on an accepted run. A mark that matches for longer than this is
+# treated as permanently composited and left alone: excising it would consume
+# the whole clip, and the shape match - not the duration - is what makes the
+# detection safe in the first place.
+_WATERMARK_TEMPLATE_MAX_RUN_SECONDS = 8.0
+# Boundary growth. The core run only contains frames where the mark is fully
+# drawn; its fade-in and fade-out frames match too weakly to clear
+# _WATERMARK_TEMPLATE_MIN_IOU, so the repaired window has to reach past the
+# core or the mark's ghost survives at both ends.
+#
+# Growth walks outward from a confirmed core one scan frame at a time and stops
+# at the first frame below this score, which tracks the mark's actual fade
+# instead of assuming a fixed duration.  A fixed pad cannot do that job: the
+# measured mark on the reference clip is visible for 2.25s while the previous
+# 2.0s/3.25s pad repaired 6.0s, so 3.75s of clean footage was rewritten for
+# nothing - visibly, because inpainting a region with no mark in it still
+# alters the footage.
+#
+# This threshold sits below the highest score clean footage reaches (0.36
+# measured), which is safe *only* because growth can never create a region.  It
+# widens a window that a 3-frame core at 0.60 already justified; a clip with no
+# core is never grown, so the weaker bar is never load-bearing on its own.
+_WATERMARK_TEMPLATE_FADE_IOU = 0.25
+# Hard cap on growth per side, so a faint long-lived partial match cannot drag
+# the repaired window across the clip.
+_WATERMARK_TEMPLATE_MAX_FADE_SECONDS = 2.0
+# Slack added outside the grown window for the mark's soft edges and for the
+# sub-frame boundary the 4fps scan cannot resolve.  Two scan periods.
+_WATERMARK_TEMPLATE_BOUNDARY_PAD_SECONDS = 2 / _WATERMARK_SCAN_FPS
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +178,321 @@ class _WatermarkCleanupRegion:
     start: float
     end: float
     y_position: int
+
+
+@dataclass(frozen=True, slots=True)
+class _WatermarkTemplate:
+    """One creator's mark, stored as a binary mask in the normalised scan crop.
+
+    ``rows`` holds exactly ``height`` rows of ``width`` bytes, each byte 0 or 1,
+    covering the mark's tight bounding box at ``(x, y)`` inside the scan crop.
+    """
+
+    account: str
+    x: int
+    y: int
+    width: int
+    height: int
+    population: int
+    rows: tuple[bytes, ...]
+
+    @property
+    def fill_density(self) -> float:
+        """Return the fraction of the bounding box the mark actually occupies."""
+
+        return self.population / (self.width * self.height)
+
+
+@dataclass(frozen=True, slots=True)
+class _WatermarkMatchPlan:
+    """Precomputed shifted-template and window bitmaps for one template.
+
+    Each candidate offset contributes two full-crop bitmaps: the template
+    itself, and the solid rectangle it occupies.  Both are built once per scan
+    so the per-frame cost is a pair of big-integer AND/popcount pairs per
+    offset, with no Python-level pixel loop anywhere.
+    """
+
+    offsets: tuple[tuple[int, int], ...]
+    templates: tuple[int, ...]
+    windows: tuple[int, ...]
+    probe: int
+    population: int
+    minimum_intersection: int
+    fade_minimum_intersection: int
+
+
+def _watermark_mask_filter(*, fit_vertical: bool) -> str:
+    """Build the ffmpeg prefilter that reduces a scan crop to a 1-bit mask.
+
+    ``fit_vertical`` mirrors the render-time 1080x1920 contain fit so that
+    source-time scans, rendered-time scans and template capture all agree on
+    where the scan crop lands.
+    """
+
+    neutral = (
+        f"gt(lum(X,Y),{_WATERMARK_MASK_LUMA_MIN})"
+        f"*lt(abs(cb(X,Y)-128),{_WATERMARK_MASK_NEUTRAL_CHROMA_MAX})"
+        f"*lt(abs(cr(X,Y)-128),{_WATERMARK_MASK_NEUTRAL_CHROMA_MAX})"
+    )
+    saturated = (
+        f"gt(lum(X,Y),{_WATERMARK_MASK_SATURATED_LUMA_MIN})"
+        "*gt(max(abs(cb(X,Y)-128),abs(cr(X,Y)-128)),"
+        f"{_WATERMARK_MASK_SATURATED_CHROMA_MIN})"
+    )
+    # Decimate before scaling: a full-length source would otherwise be rescaled
+    # at its native frame rate only to have most frames discarded, which alone
+    # can exhaust the analysis timeout.
+    fit = (
+        (
+            f"scale={VERTICAL_WIDTH}:{VERTICAL_HEIGHT}:"
+            "force_original_aspect_ratio=decrease,"
+            f"pad={VERTICAL_WIDTH}:{VERTICAL_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,"
+        )
+        if fit_vertical
+        else ""
+    )
+    return (
+        f"fps={_WATERMARK_SCAN_FPS},"
+        f"{fit}"
+        f"crop={_WATERMARK_SCAN_WIDTH}:{_WATERMARK_SCAN_HEIGHT}:"
+        f"{_WATERMARK_SCAN_X}:{_WATERMARK_SCAN_Y},"
+        "format=yuv444p,"
+        f"geq=lum='if({neutral}+{saturated},255,0)':cb=128:cr=128,format=gray"
+    )
+
+
+def normalize_watermark_template_handle(account: str) -> str | None:
+    """Return the filesystem-safe template handle for a source account.
+
+    Normalisation matches ``Settings.source_watermark_cleanup_accounts`` so the
+    allowlist and the template directory are keyed identically.  Anything that
+    is not a plain handle - a path separator, a traversal segment, an empty
+    string - returns ``None`` rather than a sanitised guess.
+    """
+
+    handle = account.strip().casefold().lstrip("@")
+    if not _WATERMARK_TEMPLATE_HANDLE_PATTERN.fullmatch(handle):
+        return None
+    return handle
+
+
+def encode_watermark_template_pgm(mask: bytes) -> bytes:
+    """Serialise a scan-crop mask as a binary PGM (P5) template file."""
+
+    if len(mask) != _WATERMARK_FRAME_PIXELS:
+        raise ValueError("watermark template mask has the wrong pixel count")
+    header = (
+        f"P5\n{_WATERMARK_SCAN_WIDTH} {_WATERMARK_SCAN_HEIGHT}\n255\n"
+    ).encode("ascii")
+    return header + bytes(255 if value else 0 for value in mask)
+
+
+def decode_watermark_template_pgm(payload: bytes) -> bytes:
+    """Return the scan-crop mask bytes (0 or 1) held in a binary PGM template."""
+
+    if not payload.startswith(b"P5"):
+        raise RuntimeError("watermark template is not a binary PGM file")
+    fields: list[int] = []
+    cursor = 2
+    while len(fields) < 3:
+        while cursor < len(payload) and payload[cursor : cursor + 1].isspace():
+            cursor += 1
+        if cursor < len(payload) and payload[cursor : cursor + 1] == b"#":
+            while cursor < len(payload) and payload[cursor : cursor + 1] != b"\n":
+                cursor += 1
+            continue
+        start = cursor
+        while cursor < len(payload) and not payload[cursor : cursor + 1].isspace():
+            cursor += 1
+        token = payload[start:cursor]
+        if not token.isdigit():
+            raise RuntimeError("watermark template has a malformed PGM header")
+        fields.append(int(token))
+    width, height, maximum = fields
+    if (
+        width != _WATERMARK_SCAN_WIDTH
+        or height != _WATERMARK_SCAN_HEIGHT
+        or maximum != 255
+    ):
+        raise RuntimeError(
+            "watermark template was not captured in the normalised scan crop"
+        )
+    pixels = payload[cursor + 1 :]
+    if len(pixels) != _WATERMARK_FRAME_PIXELS:
+        raise RuntimeError("watermark template has a truncated pixel payload")
+    return pixels.translate(_WATERMARK_MASK_TABLE)
+
+
+def build_watermark_template(account: str, mask: bytes) -> _WatermarkTemplate:
+    """Validate a scan-crop mask and reduce it to a matchable template.
+
+    The population and density bounds are what stop a useless or dangerous
+    template from ever reaching the matcher: a nearly empty mask has no shape
+    to match, and a mask denser than ``_WATERMARK_TEMPLATE_MAX_FILL_DENSITY``
+    would let a flooded window clear the IoU threshold on brightness alone.
+    """
+
+    if len(mask) != _WATERMARK_FRAME_PIXELS:
+        raise RuntimeError("watermark template mask has the wrong pixel count")
+    rows = [
+        mask[offset : offset + _WATERMARK_SCAN_WIDTH]
+        for offset in range(0, _WATERMARK_FRAME_PIXELS, _WATERMARK_SCAN_WIDTH)
+    ]
+    lit_rows = [index for index, row in enumerate(rows) if any(row)]
+    if not lit_rows:
+        raise RuntimeError("watermark template mask is empty")
+    top = lit_rows[0]
+    bottom = lit_rows[-1]
+    left = min(row.index(1) for row in rows[top : bottom + 1] if any(row))
+    right = max(
+        len(row) - 1 - row[::-1].index(1)
+        for row in rows[top : bottom + 1]
+        if any(row)
+    )
+    width = right - left + 1
+    height = bottom - top + 1
+    cropped = tuple(row[left : right + 1] for row in rows[top : bottom + 1])
+    population = sum(sum(row) for row in cropped)
+    if not (
+        _WATERMARK_TEMPLATE_MIN_PIXELS
+        <= population
+        <= _WATERMARK_TEMPLATE_MAX_PIXELS
+    ):
+        raise RuntimeError(
+            "watermark template population is outside the supported range"
+        )
+    template = _WatermarkTemplate(
+        account=account,
+        x=left,
+        y=top,
+        width=width,
+        height=height,
+        population=population,
+        rows=cropped,
+    )
+    if template.fill_density > _WATERMARK_TEMPLATE_MAX_FILL_DENSITY:
+        raise RuntimeError(
+            "watermark template is too solid to distinguish from a lit rectangle"
+        )
+    return template
+
+
+def _watermark_rectangle_bits(
+    *,
+    x: int,
+    y: int,
+    rows: tuple[bytes, ...],
+) -> int:
+    """Place ``rows`` at ``(x, y)`` inside an otherwise empty scan-crop bitmap."""
+
+    buffer = bytearray(_WATERMARK_FRAME_PIXELS)
+    for index, row in enumerate(rows):
+        offset = (y + index) * _WATERMARK_SCAN_WIDTH + x
+        buffer[offset : offset + len(row)] = row
+    return int.from_bytes(bytes(buffer), "big")
+
+
+def _watermark_match_plan(template: _WatermarkTemplate) -> _WatermarkMatchPlan:
+    """Precompute every candidate offset's template and window bitmap."""
+
+    radius = _WATERMARK_TEMPLATE_SEARCH_RADIUS
+    solid = tuple(b"\x01" * template.width for _ in range(template.height))
+    offsets: list[tuple[int, int]] = []
+    templates: list[int] = []
+    windows: list[int] = []
+    for delta_y in range(-radius, radius + 1):
+        for delta_x in range(-radius, radius + 1):
+            x = template.x + delta_x
+            y = template.y + delta_y
+            if x < 0 or y < 0:
+                continue
+            if x + template.width > _WATERMARK_SCAN_WIDTH:
+                continue
+            if y + template.height > _WATERMARK_SCAN_HEIGHT:
+                continue
+            offsets.append((delta_x, delta_y))
+            templates.append(
+                _watermark_rectangle_bits(x=x, y=y, rows=template.rows)
+            )
+            windows.append(_watermark_rectangle_bits(x=x, y=y, rows=solid))
+    if not offsets:
+        raise RuntimeError("watermark template does not fit the scan crop")
+    probe_x = max(0, template.x - radius)
+    probe_y = max(0, template.y - radius)
+    probe_width = min(
+        _WATERMARK_SCAN_WIDTH - probe_x,
+        template.width + 2 * radius,
+    )
+    probe_height = min(
+        _WATERMARK_SCAN_HEIGHT - probe_y,
+        template.height + 2 * radius,
+    )
+    probe = _watermark_rectangle_bits(
+        x=probe_x,
+        y=probe_y,
+        rows=tuple(b"\x01" * probe_width for _ in range(probe_height)),
+    )
+    # A frame cannot reach the IoU threshold unless the intersection alone does,
+    # because the union is never smaller than the template's population.  That
+    # makes a single popcount over the dilated search window a sound reject for
+    # the overwhelming majority of frames.
+    minimum_intersection = math.ceil(
+        _WATERMARK_TEMPLATE_MIN_IOU * template.population
+    )
+    return _WatermarkMatchPlan(
+        offsets=tuple(offsets),
+        templates=tuple(templates),
+        windows=tuple(windows),
+        probe=probe,
+        population=template.population,
+        minimum_intersection=minimum_intersection,
+        # Boundary growth scores a handful of frames next to an accepted core,
+        # so it needs the same sound reject at its own lower threshold.
+        fade_minimum_intersection=math.ceil(
+            _WATERMARK_TEMPLATE_FADE_IOU * template.population
+        ),
+    )
+
+
+def _watermark_frame_bits(payload: bytes, frame_index: int) -> int:
+    """Read one scan frame out of the mask payload as a bitmap integer."""
+
+    offset = frame_index * _WATERMARK_FRAME_PIXELS
+    return int.from_bytes(
+        payload[offset : offset + _WATERMARK_FRAME_PIXELS].translate(
+            _WATERMARK_MASK_TABLE
+        ),
+        "big",
+    )
+
+
+def _watermark_best_offset(
+    frame: int,
+    plan: _WatermarkMatchPlan,
+    *,
+    minimum_intersection: int,
+) -> tuple[float, int]:
+    """Score one frame against every candidate offset, best IoU wins.
+
+    ``minimum_intersection`` is a sound reject rather than a heuristic: IoU can
+    never exceed ``intersection / population`` because the union is never
+    smaller than the template's own population.
+    """
+
+    best_score = 0.0
+    best_delta_y = 0
+    for index, (_delta_x, delta_y) in enumerate(plan.offsets):
+        intersection = (frame & plan.templates[index]).bit_count()
+        if intersection < minimum_intersection:
+            continue
+        lit = (frame & plan.windows[index]).bit_count()
+        union = plan.population + lit - intersection
+        score = intersection / union if union else 0.0
+        if score > best_score:
+            best_score = score
+            best_delta_y = delta_y
+    return best_score, best_delta_y
 
 
 class VideoRenderService:
@@ -208,6 +620,7 @@ class VideoRenderService:
                 )
                 source_regions = await self._detect_source_watermark_regions(
                     source_path,
+                    source_account=brief.source.origin_account,
                     duration_seconds=source_media.duration_seconds,
                     scan_start=scan_start,
                     scan_end=scan_end,
@@ -398,6 +811,7 @@ class VideoRenderService:
         learned = self._watermark_cleanup_intervals(brief)
         detected = await self._detect_watermark_cleanup_regions(
             output_path,
+            source_account=source_account,
             duration_seconds=resolved_duration,
         )
         regions = self._extend_detected_regions_with_learned_intervals(
@@ -514,22 +928,62 @@ class VideoRenderService:
                 bounded.append((safe_start, safe_end))
         return tuple(bounded[:4])
 
+    def _watermark_template_path(self, source_account: str) -> Path | None:
+        """Return the operator-installed template file for a source account.
+
+        Returns ``None`` when no template is installed, which is the fail-closed
+        default: without a stored mark there is nothing to match, so nothing is
+        ever detected and no footage is ever edited.
+        """
+
+        handle = normalize_watermark_template_handle(source_account)
+        if handle is None:
+            return None
+        root = self.settings.source_watermark_template_dir.expanduser()
+        if not root.is_dir() or root.is_symlink():
+            return None
+        candidate = root / f"{handle}{_WATERMARK_TEMPLATE_SUFFIX}"
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        # A resolved path that escapes the configured root is treated as absent
+        # rather than as an error, so a stray link can never widen the scan.
+        if not candidate.resolve().is_relative_to(root.resolve()):
+            return None
+        return candidate
+
+    def _load_watermark_template(
+        self,
+        source_account: str,
+    ) -> _WatermarkTemplate | None:
+        """Load the stored mark for a source account, or ``None`` if absent.
+
+        A missing template is silent and safe. A present but unusable template
+        raises: that is an installation defect the operator has to see, not a
+        licence to fall back on shape-agnostic guessing.
+        """
+
+        path = self._watermark_template_path(source_account)
+        if path is None:
+            return None
+        handle = normalize_watermark_template_handle(source_account)
+        assert handle is not None  # guaranteed by _watermark_template_path
+        return build_watermark_template(
+            handle,
+            decode_watermark_template_pgm(path.read_bytes()),
+        )
+
     async def _detect_watermark_cleanup_regions(
         self,
         output_path: Path,
         *,
+        source_account: str,
         duration_seconds: float,
     ) -> tuple[_WatermarkCleanupRegion, ...]:
-        """Locate short example_creator_b mark animations and their vertical positions."""
+        """Locate the account's stored mark in an already-rendered vertical MP4."""
 
-        mask_filter = (
-            f"fps={_WATERMARK_SCAN_FPS},"
-            f"crop={_WATERMARK_SCAN_WIDTH}:{_WATERMARK_SCAN_HEIGHT}:"
-            f"{_WATERMARK_SCAN_X}:{_WATERMARK_SCAN_Y},"
-            "format=yuv444p,"
-            "geq=lum='if(gt(lum(X,Y),170)*lt(abs(cb(X,Y)-128),40)*"
-            "lt(abs(cr(X,Y)-128),40),255,0)':cb=128:cr=128,format=gray"
-        )
+        template = self._load_watermark_template(source_account)
+        if template is None:
+            return ()
         command = [
             self.settings.ffmpeg_bin,
             "-hide_banner",
@@ -538,7 +992,7 @@ class VideoRenderService:
             "-i",
             str(output_path),
             "-vf",
-            mask_filter,
+            _watermark_mask_filter(fit_vertical=False),
             "-an",
             "-f",
             "rawvideo",
@@ -556,6 +1010,7 @@ class VideoRenderService:
             raise RuntimeError("source-watermark detection failed")
         return self._watermark_regions_from_mask_bytes(
             stdout,
+            template=template,
             duration_seconds=duration_seconds,
         )
 
@@ -601,11 +1056,19 @@ class VideoRenderService:
         self,
         source_path: Path,
         *,
+        source_account: str,
         duration_seconds: float,
         scan_start: float = 0.0,
         scan_end: float | None = None,
     ) -> tuple[_WatermarkCleanupRegion, ...]:
         """Detect source-time mark windows after mirroring the vertical render fit."""
+
+        # No installed template means no detection at all: the scan is skipped
+        # before ffmpeg is even launched, so an unconfigured account costs
+        # nothing and can never produce a destructive edit.
+        template = self._load_watermark_template(source_account)
+        if template is None:
+            return ()
 
         window_start = max(0.0, min(scan_start, max(0.0, duration_seconds)))
         window_end = (
@@ -615,19 +1078,6 @@ class VideoRenderService:
         )
         window_duration = window_end - window_start
 
-        # Decimate before scaling: a full-length source would otherwise be
-        # rescaled to 1080x1920 at its native frame rate only to have most of
-        # those frames discarded, which alone can exhaust the analysis timeout.
-        mask_filter = (
-            f"fps={_WATERMARK_SCAN_FPS},"
-            "scale=1080:1920:force_original_aspect_ratio=decrease,"
-            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
-            f"crop={_WATERMARK_SCAN_WIDTH}:{_WATERMARK_SCAN_HEIGHT}:"
-            f"{_WATERMARK_SCAN_X}:{_WATERMARK_SCAN_Y},"
-            "format=yuv444p,"
-            "geq=lum='if(gt(lum(X,Y),170)*lt(abs(cb(X,Y)-128),40)*"
-            "lt(abs(cr(X,Y)-128),40),255,0)':cb=128:cr=128,format=gray"
-        )
         max_frames = math.ceil(window_duration * _WATERMARK_SCAN_FPS) + 1
         command = [
             self.settings.ffmpeg_bin,
@@ -639,7 +1089,7 @@ class VideoRenderService:
             "-i",
             str(source_path),
             "-vf",
-            mask_filter,
+            _watermark_mask_filter(fit_vertical=True),
             "-an",
             "-frames:v",
             str(max_frames),
@@ -657,11 +1107,12 @@ class VideoRenderService:
         )
         if process.returncode != 0:
             raise RuntimeError("source watermark timing analysis failed")
-        if len(stdout) > max_frames * _WATERMARK_SCAN_WIDTH * _WATERMARK_SCAN_HEIGHT:
+        if len(stdout) > max_frames * _WATERMARK_FRAME_PIXELS:
             raise RuntimeError("source watermark timing analysis exceeded its frame bound")
         regions = await asyncio.to_thread(
             self._watermark_regions_from_mask_bytes,
             stdout,
+            template=template,
             duration_seconds=window_duration,
         )
         if not window_start:
@@ -879,147 +1330,159 @@ class VideoRenderService:
     def _watermark_regions_from_mask_bytes(
         payload: bytes,
         *,
+        template: _WatermarkTemplate,
         duration_seconds: float,
     ) -> tuple[_WatermarkCleanupRegion, ...]:
-        """Classify mask frames using the animated bar-and-wordmark signature."""
+        """Match one account's stored mark against every scan frame.
 
-        width = _WATERMARK_SCAN_WIDTH
-        height = _WATERMARK_SCAN_HEIGHT
-        frame_size = width * height
-        if not payload or len(payload) % frame_size != 0:
+        A frame counts as a hit when the best offset in the positional search
+        window reaches ``_WATERMARK_TEMPLATE_MIN_IOU``.  Hits then have to form a
+        contiguous run of at least ``_WATERMARK_TEMPLATE_MIN_RUN_FRAMES``, which
+        is what separates the mark's strong core from a single lucky frame, and
+        the run has to stay under ``_WATERMARK_TEMPLATE_MAX_RUN_SECONDS``.
+        """
+
+        if len(payload) % _WATERMARK_FRAME_PIXELS != 0:
             raise RuntimeError("source-watermark detector returned malformed frames")
+        # An empty payload means the scan window held no frames - a source
+        # shorter than one scan period, or a window starting at the last frame.
+        # That is "nothing to look at", not a corrupt payload, so it must not
+        # fail the render the way a truncated frame legitimately does.
+        if not payload:
+            return ()
 
-        seed_frames: list[tuple[int, int]] = []
-        for frame_index in range(len(payload) // frame_size):
-            frame = memoryview(payload)[
-                frame_index * frame_size : (frame_index + 1) * frame_size
-            ]
-            seed_y = VideoRenderService._find_watermark_seed_y(frame)
-            if seed_y is not None:
-                seed_frames.append((frame_index, seed_y))
+        plan = _watermark_match_plan(template)
+        frame_count = len(payload) // _WATERMARK_FRAME_PIXELS
+        hits: dict[int, int] = {}
+        for frame_index in range(frame_count):
+            frame = _watermark_frame_bits(payload, frame_index)
+            # One popcount over the dilated search window bounds the best
+            # achievable intersection, and therefore the best achievable IoU.
+            if (frame & plan.probe).bit_count() < plan.minimum_intersection:
+                continue
+            best_score, best_delta_y = _watermark_best_offset(
+                frame,
+                plan,
+                minimum_intersection=plan.minimum_intersection,
+            )
+            if best_score >= _WATERMARK_TEMPLATE_MIN_IOU:
+                hits[frame_index] = best_delta_y
 
-        groups: list[list[tuple[int, int]]] = []
-        maximum_gap_frames = _WATERMARK_SCAN_FPS
-        for frame_index, seed_y in seed_frames:
-            if (
-                not groups
-                or frame_index - groups[-1][-1][0] > maximum_gap_frames
-            ):
-                groups.append([])
-            groups[-1].append((frame_index, seed_y))
+        runs: list[list[int]] = []
+        for frame_index in sorted(hits):
+            if runs and frame_index == runs[-1][-1] + 1:
+                runs[-1].append(frame_index)
+            else:
+                runs.append([frame_index])
 
         regions: list[_WatermarkCleanupRegion] = []
-        for group in groups:
-            first_frame = group[0][0]
-            last_frame = group[-1][0]
-            group_duration = (last_frame - first_frame) / _WATERMARK_SCAN_FPS
-            if (
-                len(group) < _WATERMARK_MIN_SEED_FRAMES
-                or group_duration > _WATERMARK_MAX_SEED_SECONDS
-            ):
+        for run in runs:
+            if len(run) < _WATERMARK_TEMPLATE_MIN_RUN_FRAMES:
                 continue
+            first_frame = run[0]
+            last_frame = run[-1]
+            run_seconds = (last_frame - first_frame) / _WATERMARK_SCAN_FPS
+            if run_seconds > _WATERMARK_TEMPLATE_MAX_RUN_SECONDS:
+                continue
+            # Grow the window outward over the mark's fade, then pad for the
+            # sub-frame boundary. Growth needs a confirmed core to attach to, so
+            # it can only widen this region - never conjure one.
+            grown_first = VideoRenderService._watermark_grown_boundary(
+                payload,
+                plan,
+                core_frame=first_frame,
+                step=-1,
+                frame_count=frame_count,
+            )
+            grown_last = VideoRenderService._watermark_grown_boundary(
+                payload,
+                plan,
+                core_frame=last_frame,
+                step=1,
+                frame_count=frame_count,
+            )
             start = max(
                 0.0,
-                first_frame / _WATERMARK_SCAN_FPS - _WATERMARK_LEAD_SECONDS,
+                grown_first / _WATERMARK_SCAN_FPS
+                - _WATERMARK_TEMPLATE_BOUNDARY_PAD_SECONDS,
             )
             end = min(
                 duration_seconds,
-                last_frame / _WATERMARK_SCAN_FPS + _WATERMARK_TAIL_SECONDS,
+                grown_last / _WATERMARK_SCAN_FPS
+                + _WATERMARK_TEMPLATE_BOUNDARY_PAD_SECONDS,
             )
-            if end - start >= 0.25:
-                seed_positions = sorted(seed_y for _frame, seed_y in group)
-                median_seed_y = seed_positions[len(seed_positions) // 2]
-                cleanup_y = max(
-                    0,
-                    min(
-                        _WATERMARK_SCAN_Y + median_seed_y - 35,
-                        1920 - _WATERMARK_CLEANUP_HEIGHT,
+            if end - start < 0.25:
+                continue
+            matched_offsets = sorted(hits[frame_index] for frame_index in run)
+            median_delta_y = matched_offsets[len(matched_offsets) // 2]
+            regions.append(
+                _WatermarkCleanupRegion(
+                    start=start,
+                    end=end,
+                    y_position=VideoRenderService._watermark_cleanup_y_position(
+                        template,
+                        delta_y=median_delta_y,
                     ),
                 )
-                regions.append(
-                    _WatermarkCleanupRegion(
-                        start=start,
-                        end=end,
-                        y_position=cleanup_y,
-                    )
-                )
+            )
         return VideoRenderService._merge_watermark_cleanup_regions(
             regions,
             duration_seconds=duration_seconds,
         )
 
     @staticmethod
-    def _find_watermark_seed_y(
-        frame: memoryview,
-    ) -> int | None:
-        """Return the top of a dense animated bar when adjacent text is present."""
+    def _watermark_grown_boundary(
+        payload: bytes,
+        plan: _WatermarkMatchPlan,
+        *,
+        core_frame: int,
+        step: int,
+        frame_count: int,
+    ) -> int:
+        """Walk out from a confirmed core frame while the mark is still fading.
 
-        width = _WATERMARK_SCAN_WIDTH
-        height = _WATERMARK_SCAN_HEIGHT
-        # A frame is only ever accepted when its bright-pixel total falls in
-        # this band, so counting it in C first skips the interpreted integral
-        # image for the overwhelming majority of frames.
-        bright_total = bytes(frame).translate(_WATERMARK_BRIGHT_TABLE).count(1)
-        if not (
-            _WATERMARK_MIN_BRIGHT_PIXELS
-            <= bright_total
-            <= _WATERMARK_MAX_BRIGHT_PIXELS
-        ):
-            return None
-        stride = width + 1
-        integral = [0] * (stride * (height + 1))
-        for y_position in range(height):
-            row_total = 0
-            source_offset = y_position * width
-            target_offset = (y_position + 1) * stride
-            previous_offset = y_position * stride
-            for x_position in range(width):
-                row_total += frame[source_offset + x_position] > 127
-                integral[target_offset + x_position + 1] = (
-                    integral[previous_offset + x_position + 1] + row_total
-                )
+        Stops at the first frame scoring below ``_WATERMARK_TEMPLATE_FADE_IOU``,
+        at the clip edge, or at ``_WATERMARK_TEMPLATE_MAX_FADE_SECONDS`` of
+        growth, whichever comes first. Only a handful of frames are ever scored,
+        so the strict per-frame pre-gate on the main pass stays intact.
+        """
 
-        def rectangle_count(
-            x_start: int,
-            y_start: int,
-            x_end: int,
-            y_end: int,
-        ) -> int:
-            return (
-                integral[y_end * stride + x_end]
-                - integral[y_start * stride + x_end]
-                - integral[y_end * stride + x_start]
-                + integral[y_start * stride + x_start]
-            )
-
-        best_count = 0
-        best_y = 0
-        for y_position in range(0, 171, 2):
-            for x_position in range(220, 311, 2):
-                count = rectangle_count(
-                    x_position,
-                    y_position,
-                    x_position + 12,
-                    y_position + 90,
-                )
-                if count > best_count:
-                    best_count = count
-                    best_y = y_position
-
-        aligned_text_count = rectangle_count(
-            20,
-            max(0, best_y - 20),
-            250,
-            min(height, best_y + 110),
+        limit = int(
+            _WATERMARK_TEMPLATE_MAX_FADE_SECONDS * _WATERMARK_SCAN_FPS
         )
-        total_count = integral[-1]
-        if (
-            600 <= best_count <= 1_000
-            and 2_500 <= aligned_text_count <= 6_500
-            and total_count <= 13_000
-        ):
-            return best_y
-        return None
+        boundary = core_frame
+        for distance in range(1, limit + 1):
+            candidate = core_frame + step * distance
+            if candidate < 0 or candidate >= frame_count:
+                break
+            score, _delta_y = _watermark_best_offset(
+                _watermark_frame_bits(payload, candidate),
+                plan,
+                minimum_intersection=plan.fade_minimum_intersection,
+            )
+            if score < _WATERMARK_TEMPLATE_FADE_IOU:
+                break
+            boundary = candidate
+        return boundary
+
+    @staticmethod
+    def _watermark_cleanup_y_position(
+        template: _WatermarkTemplate,
+        *,
+        delta_y: int,
+    ) -> int:
+        """Anchor the cleanup box on where the template actually matched."""
+
+        return max(
+            0,
+            min(
+                _WATERMARK_SCAN_Y
+                + template.y
+                + delta_y
+                - _WATERMARK_CLEANUP_TOP_PADDING,
+                VERTICAL_HEIGHT - _WATERMARK_CLEANUP_HEIGHT,
+            ),
+        )
 
     @staticmethod
     def _merge_watermark_cleanup_regions(

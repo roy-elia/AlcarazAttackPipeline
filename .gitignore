@@ -16,6 +16,12 @@ runs/
 *.aapbackup
 *.backup-key
 watermark/.cache/
+# Operator-supplied source-watermark templates. These are captured from the source
+# creators' own marks, so they stay out of the repository wherever the operator
+# points SOURCE_WATERMARK_TEMPLATE_DIR.
+watermark-templates/
+*.wmtemplate.pgm
+*.wmtemplate.preview.png
 third_party/VideoSubtitleRemover/
 .langgraph_checkpoints.sqlite*
 .alcaraz-attack-pipeline-checkpoints/.app-storage

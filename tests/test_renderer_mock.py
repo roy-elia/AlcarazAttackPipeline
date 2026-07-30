@@ -23,6 +23,25 @@ from services.renderer import VideoRenderService
 from services.rights_ledger import RightsGrant, RightsLedger
 
 
+def _install_watermark_template(root: Path, handle: str = "example_creator_e") -> Path:
+    """Install a synthesised mark so the detector has something to scan for.
+
+    Shape-specific detection is exercised in tests/test_renderer_watermark.py; the
+    tests here only need a template to exist, because without one the detector
+    short-circuits before it ever builds an ffmpeg command.
+    """
+
+    mask = bytearray(renderer_module._WATERMARK_FRAME_PIXELS)
+    for index in range(8):
+        for row in range(100, 131):
+            offset = row * renderer_module._WATERMARK_SCAN_WIDTH + 100 + index * 11
+            mask[offset : offset + 4] = b"\x01\x01\x01\x01"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{handle}{renderer_module._WATERMARK_TEMPLATE_SUFFIX}"
+    path.write_bytes(renderer_module.encode_watermark_template_pgm(bytes(mask)))
+    return path
+
+
 def _brief() -> CreativeBrief:
     source = SourceVideoAsset(
         platform=Platform.YOUTUBE_SHORTS,
@@ -243,8 +262,10 @@ async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
         _self: VideoRenderService,
         _output_path: Path,
         *,
+        source_account: str,
         duration_seconds: float,
     ) -> tuple[renderer_module._WatermarkCleanupRegion, ...]:
+        assert source_account == "example_creator_b"
         assert duration_seconds == 36
         return (
             renderer_module._WatermarkCleanupRegion(
@@ -359,46 +380,18 @@ async def test_watermark_excision_fails_closed_without_a_rights_grant(
     )
 
 
-def test_mask_detector_finds_short_mark_animation_and_ignores_single_frame() -> None:
-    frame_size = 330 * 260
-    frames = [bytearray(frame_size) for _ in range(40)]
-    for frame_index in range(8, 11):
-        frame = frames[frame_index]
-        for y_position in range(80, 150):
-            for x_position in range(60, 100):
-                frame[y_position * 330 + x_position] = 255
-        for y_position in range(70, 160):
-            for x_position in range(270, 277):
-                frame[y_position * 330 + x_position] = 255
-
-    # A single lookalike frame must not create a destructive cleanup interval.
-    for y_position in range(80, 150):
-        for x_position in range(60, 100):
-            frames[30][y_position * 330 + x_position] = 255
-    for y_position in range(70, 160):
-        for x_position in range(270, 277):
-            frames[30][y_position * 330 + x_position] = 255
-
-    regions = VideoRenderService._watermark_regions_from_mask_bytes(
-        b"".join(frames),
-        duration_seconds=10,
-    )
-
-    assert regions == (
-        renderer_module._WatermarkCleanupRegion(
-            start=0.0,
-            end=5.75,
-            y_position=1435,
-        ),
-    )
-
-
 @pytest.mark.asyncio
 async def test_source_watermark_scan_decimates_first_and_bounds_its_output(
     tmp_path,
     monkeypatch,
 ) -> None:
-    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    _install_watermark_template(tmp_path / "templates")
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_template_dir=tmp_path / "templates",
+        _env_file=None,
+    )
     observed: dict[str, list[str]] = {}
 
     class _Process:
@@ -418,6 +411,7 @@ async def test_source_watermark_scan_decimates_first_and_bounds_its_output(
         settings=settings
     )._detect_source_watermark_regions(
         tmp_path / "source.mp4",
+        source_account="example_creator_e",
         duration_seconds=900.0,
     )
 
@@ -435,7 +429,13 @@ async def test_source_watermark_scan_is_bounded_to_the_usable_window(
     tmp_path,
     monkeypatch,
 ) -> None:
-    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    _install_watermark_template(tmp_path / "templates")
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_template_dir=tmp_path / "templates",
+        _env_file=None,
+    )
     analysis = SourceMediaAnalysis(
         duration_seconds=900,
         width=1920,
@@ -483,6 +483,7 @@ async def test_source_watermark_scan_is_bounded_to_the_usable_window(
 
     regions = await renderer._detect_source_watermark_regions(
         tmp_path / "source.mp4",
+        source_account="example_creator_e",
         duration_seconds=900.0,
         scan_start=scan_start,
         scan_end=scan_end,
@@ -500,7 +501,13 @@ async def test_bounded_source_scan_reports_absolute_source_times(
     tmp_path,
     monkeypatch,
 ) -> None:
-    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    _install_watermark_template(tmp_path / "templates")
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_template_dir=tmp_path / "templates",
+        _env_file=None,
+    )
 
     class _Process:
         returncode = 0
@@ -511,7 +518,8 @@ async def test_bounded_source_scan_reports_absolute_source_times(
     async def fake_communicate(_process, *, timeout_seconds, timeout_message):
         return b"", b""
 
-    def fake_regions(_payload, *, duration_seconds):
+    def fake_regions(_payload, *, template, duration_seconds):
+        assert template.account == "example_creator_e"
         return (
             renderer_module._WatermarkCleanupRegion(
                 start=3.0,
@@ -532,23 +540,13 @@ async def test_bounded_source_scan_reports_absolute_source_times(
         settings=settings
     )._detect_source_watermark_regions(
         tmp_path / "source.mp4",
+        source_account="example_creator_e",
         duration_seconds=900.0,
         scan_start=600.0,
         scan_end=660.0,
     )
 
     assert [(region.start, region.end) for region in regions] == [(603.0, 608.75)]
-
-
-def test_mask_detector_ignores_frames_outside_the_bright_pixel_band() -> None:
-    frame_size = 330 * 260
-    sparse = bytearray(frame_size)
-    for offset in range(0, 1_000):
-        sparse[offset] = 255
-    flooded = bytearray(b"\xff" * frame_size)
-
-    assert VideoRenderService._find_watermark_seed_y(memoryview(bytes(sparse))) is None
-    assert VideoRenderService._find_watermark_seed_y(memoryview(bytes(flooded))) is None
 
 
 def test_watermark_free_clip_plan_fills_duration_from_clean_source_windows() -> None:
@@ -710,26 +708,6 @@ def test_watermark_excision_fails_closed_when_clean_result_is_too_short() -> Non
             ),
             duration_seconds=35.0,
         )
-
-
-def test_mask_detector_rejects_long_bottom_overlay() -> None:
-    frame_size = 330 * 260
-    frames = [bytearray(frame_size) for _ in range(40)]
-    for frame_index in range(4, 33):
-        frame = frames[frame_index]
-        for y_position in range(80, 150):
-            for x_position in range(60, 100):
-                frame[y_position * 330 + x_position] = 255
-        for y_position in range(70, 160):
-            for x_position in range(270, 277):
-                frame[y_position * 330 + x_position] = 255
-
-    regions = VideoRenderService._watermark_regions_from_mask_bytes(
-        b"".join(frames),
-        duration_seconds=10,
-    )
-
-    assert regions == ()
 
 
 def test_learned_text_complaints_suppress_all_overlays(

@@ -1,0 +1,497 @@
+"""Capture and inspect per-account source-watermark templates.
+
+The renderer's source-watermark detector does not ask "is this an overlay?" - two
+generations of that question found the real mark and also fired on clean
+broadcast footage. It asks "is this THAT creator's wordmark?", by matching a
+stored binary mask of the mark against every scan frame. This script is how the
+operator produces that stored mask.
+
+Templates are the source creators' own graphics, so they live outside the
+repository, in ``SOURCE_WATERMARK_TEMPLATE_DIR``, and are never committed.
+
+Capture uses the exact ffmpeg prefilter and the exact normalised 1080x1920 scan
+crop the detector uses, so a template captured from one clip matches another clip
+of a different native resolution, and capture and matching are pixel-consistent
+by construction.
+
+Typical session::
+
+    # 1. look at what the scan crop contains at a timestamp where the mark is up
+    python manage_watermark_templates.py capture --account example_creator_b_0 \\
+        --video clip.mp4 --timestamp 11.5 --dry-run
+
+    # 2. read the row profile, pick the rows the mark occupies, and install it
+    python manage_watermark_templates.py capture --account example_creator_b_0 \\
+        --video clip.mp4 --timestamp 11.5 --box 0:60:330:70
+
+    # 3. eyeball the preview PNG the command printed, then list what is installed
+    python manage_watermark_templates.py list
+"""
+
+from __future__ import annotations
+
+import argparse
+import struct
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+from typing import Sequence
+
+from config import get_settings
+from services.renderer import (
+    _WATERMARK_FRAME_PIXELS,
+    _WATERMARK_SCAN_FPS,
+    _WATERMARK_SCAN_HEIGHT,
+    _WATERMARK_SCAN_WIDTH,
+    _WATERMARK_SCAN_X,
+    _WATERMARK_SCAN_Y,
+    _WATERMARK_TEMPLATE_MAX_FILL_DENSITY,
+    _WATERMARK_TEMPLATE_MIN_IOU,
+    _WATERMARK_TEMPLATE_PREVIEW_SUFFIX,
+    _WATERMARK_TEMPLATE_SUFFIX,
+    _WatermarkTemplate,
+    _watermark_mask_filter,
+    build_watermark_template,
+    decode_watermark_template_pgm,
+    encode_watermark_template_pgm,
+    normalize_watermark_template_handle,
+)
+from services.subprocess_security import (
+    minimal_subprocess_environment,
+    resolve_executable,
+)
+
+# Preview scale factor. The scan crop is only 330x260, which is uncomfortably
+# small to judge a wordmark by eye at 1:1.
+PREVIEW_SCALE = 2
+# Character grid used for the terminal map, so a headless operator can pick a
+# --box without opening the PNG.
+ASCII_COLUMNS = 66
+ASCII_ROWS = 26
+
+
+def _grab_masks(
+    video_path: Path,
+    *,
+    timestamp: float,
+    frames: int,
+    ffmpeg_bin: str,
+) -> list[bytes]:
+    """Return ``frames`` consecutive scan-crop masks starting at ``timestamp``.
+
+    The masks come out of the same prefilter the detector runs, at the same scan
+    frame rate, so consecutive samples are one scan period (1/_WATERMARK_SCAN_FPS
+    seconds) apart.
+    """
+
+    start = max(0.0, timestamp - (frames // 2) / _WATERMARK_SCAN_FPS)
+    command = [
+        resolve_executable(ffmpeg_bin),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{start:.3f}",
+        "-i",
+        str(video_path),
+        "-vf",
+        _watermark_mask_filter(fit_vertical=True),
+        "-an",
+        "-frames:v",
+        str(frames),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "pipe:1",
+    ]
+    completed = subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=minimal_subprocess_environment("media"),
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise SystemExit(
+            f"ffmpeg failed while sampling {video_path}: "
+            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    payload = completed.stdout
+    if len(payload) < _WATERMARK_FRAME_PIXELS:
+        raise SystemExit(
+            f"no frames decoded at t={timestamp:.3f}s; is the timestamp inside the clip?"
+        )
+    return [
+        payload[offset : offset + _WATERMARK_FRAME_PIXELS]
+        for offset in range(0, len(payload), _WATERMARK_FRAME_PIXELS)
+        if len(payload) - offset >= _WATERMARK_FRAME_PIXELS
+    ]
+
+
+def _static_mask(masks: Sequence[bytes]) -> bytes:
+    """Intersect sampled masks so only content that held still survives.
+
+    A burned-in mark is nailed to the frame; the footage behind it pans, zooms
+    and cuts. Intersecting a few consecutive scan frames therefore isolates the
+    mark from bright background - painted court text, line markings, the crowd -
+    without any assumption about what the background looks like.
+    """
+
+    static = bytearray(masks[0])
+    for mask in masks[1:]:
+        for index, value in enumerate(mask):
+            if not value:
+                static[index] = 0
+    return bytes(1 if value > 127 else 0 for value in static)
+
+
+def _apply_box(mask: bytes, box: tuple[int, int, int, int] | None) -> bytes:
+    """Zero every pixel outside an operator-chosen rectangle of the scan crop."""
+
+    if box is None:
+        return mask
+    left, top, width, height = box
+    kept = bytearray(_WATERMARK_FRAME_PIXELS)
+    for row in range(top, min(top + height, _WATERMARK_SCAN_HEIGHT)):
+        offset = row * _WATERMARK_SCAN_WIDTH
+        start = offset + left
+        end = offset + min(left + width, _WATERMARK_SCAN_WIDTH)
+        kept[start:end] = mask[start:end]
+    return bytes(kept)
+
+
+def _parse_box(value: str) -> tuple[int, int, int, int]:
+    """Parse ``X:Y:W:H`` in scan-crop coordinates."""
+
+    parts = value.split(":")
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError("--box must look like X:Y:W:H")
+    try:
+        left, top, width, height = (int(part) for part in parts)
+    except ValueError as exc:  # pragma: no cover - argparse surfaces the message
+        raise argparse.ArgumentTypeError("--box values must be integers") from exc
+    if width <= 0 or height <= 0:
+        raise argparse.ArgumentTypeError("--box width and height must be positive")
+    if (
+        left < 0
+        or top < 0
+        or left + width > _WATERMARK_SCAN_WIDTH
+        or top + height > _WATERMARK_SCAN_HEIGHT
+    ):
+        raise argparse.ArgumentTypeError(
+            f"--box must stay inside the {_WATERMARK_SCAN_WIDTH}x"
+            f"{_WATERMARK_SCAN_HEIGHT} scan crop"
+        )
+    return (left, top, width, height)
+
+
+def _encode_png(mask: bytes, *, scale: int = PREVIEW_SCALE) -> bytes:
+    """Render a scan-crop mask as an 8-bit greyscale PNG for eyeballing."""
+
+    width = _WATERMARK_SCAN_WIDTH * scale
+    height = _WATERMARK_SCAN_HEIGHT * scale
+    raw = bytearray()
+    for row in range(_WATERMARK_SCAN_HEIGHT):
+        offset = row * _WATERMARK_SCAN_WIDTH
+        line = bytes(
+            255 if value else 0
+            for value in mask[offset : offset + _WATERMARK_SCAN_WIDTH]
+        )
+        scaled = b"".join(bytes([value]) * scale for value in line)
+        for _repeat in range(scale):
+            raw.append(0)  # filter type 0 (None)
+            raw.extend(scaled)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        payload = kind + data
+        return (
+            struct.pack(">I", len(data))
+            + payload
+            + struct.pack(">I", zlib.crc32(payload) & 0xFFFF_FFFF)
+        )
+
+    return b"".join(
+        (
+            b"\x89PNG\r\n\x1a\n",
+            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)),
+            chunk(b"IDAT", zlib.compress(bytes(raw), 9)),
+            chunk(b"IEND", b""),
+        )
+    )
+
+
+def _ascii_map(mask: bytes) -> str:
+    """Render a coarse terminal view of the mask with scan-crop axis labels."""
+
+    cell_width = _WATERMARK_SCAN_WIDTH / ASCII_COLUMNS
+    cell_height = _WATERMARK_SCAN_HEIGHT / ASCII_ROWS
+    lines = []
+    for row in range(ASCII_ROWS):
+        top = int(row * cell_height)
+        bottom = max(top + 1, int((row + 1) * cell_height))
+        cells = []
+        for column in range(ASCII_COLUMNS):
+            left = int(column * cell_width)
+            right = max(left + 1, int((column + 1) * cell_width))
+            count = 0
+            for scan_row in range(top, bottom):
+                offset = scan_row * _WATERMARK_SCAN_WIDTH
+                count += sum(mask[offset + left : offset + right])
+            area = (bottom - top) * (right - left)
+            ratio = count / area if area else 0.0
+            cells.append(" " if ratio < 0.05 else "." if ratio < 0.35 else "#")
+        lines.append(f"  y{top:>3} |{''.join(cells)}|")
+    return "\n".join(lines)
+
+
+def _row_profile(mask: bytes) -> str:
+    """Summarise lit pixels per scan row, collapsing empty stretches."""
+
+    counts = [
+        sum(mask[row * _WATERMARK_SCAN_WIDTH : (row + 1) * _WATERMARK_SCAN_WIDTH])
+        for row in range(_WATERMARK_SCAN_HEIGHT)
+    ]
+    bands: list[str] = []
+    row = 0
+    while row < len(counts):
+        if not counts[row]:
+            row += 1
+            continue
+        start = row
+        total = 0
+        while row < len(counts) and counts[row]:
+            total += counts[row]
+            row += 1
+        bands.append(f"rows {start}-{row - 1}: {total} px")
+    return "; ".join(bands) or "no lit rows"
+
+
+def _describe(template: _WatermarkTemplate) -> str:
+    return (
+        f"  population   : {template.population} px\n"
+        f"  bounding box : x={template.x} y={template.y} "
+        f"w={template.width} h={template.height}"
+        f"  (absolute y={_WATERMARK_SCAN_Y + template.y}, "
+        f"x={_WATERMARK_SCAN_X + template.x} in the 1080x1920 fit)\n"
+        f"  fill density : {template.fill_density:.3f} "
+        f"(limit {_WATERMARK_TEMPLATE_MAX_FILL_DENSITY}, "
+        f"match threshold IoU {_WATERMARK_TEMPLATE_MIN_IOU})"
+    )
+
+
+def _template_dir(namespace: argparse.Namespace) -> Path:
+    if namespace.template_dir is not None:
+        return namespace.template_dir.expanduser()
+    return get_settings().source_watermark_template_dir.expanduser()
+
+
+def capture(namespace: argparse.Namespace) -> int:
+    """Sample a clip, isolate the static mark, and install it as a template."""
+
+    handle = normalize_watermark_template_handle(namespace.account)
+    if handle is None:
+        print(
+            f"refusing '{namespace.account}': a template handle must be a plain "
+            "account name (lowercase letters, digits, dot, dash, underscore)",
+            file=sys.stderr,
+        )
+        return 2
+    video_path = namespace.video.expanduser()
+    if not video_path.is_file():
+        print(f"no such video: {video_path}", file=sys.stderr)
+        return 2
+
+    settings = get_settings()
+    masks = _grab_masks(
+        video_path,
+        timestamp=namespace.timestamp,
+        frames=namespace.frames,
+        ffmpeg_bin=settings.ffmpeg_bin,
+    )
+    print(
+        f"sampled {len(masks)} scan frame(s) around t={namespace.timestamp:.3f}s "
+        f"at {_WATERMARK_SCAN_FPS} fps"
+    )
+    for index, mask in enumerate(masks):
+        lit = sum(1 for value in mask if value > 127)
+        print(f"  sample {index}: {lit} lit px")
+    mask = _apply_box(_static_mask(masks), namespace.box)
+    print(f"static mask after --box: {_row_profile(mask)}")
+    print(_ascii_map(mask))
+
+    try:
+        template = build_watermark_template(handle, mask)
+    except RuntimeError as exc:
+        print(f"unusable capture: {exc}", file=sys.stderr)
+        print(
+            "Pick a timestamp where the mark is fully drawn, and use --box to keep "
+            "only the rows the mark occupies (see the row profile above).",
+            file=sys.stderr,
+        )
+        return 1
+    print("captured template:")
+    print(_describe(template))
+
+    if namespace.dry_run:
+        print("dry run: nothing written")
+        return 0
+
+    root = _template_dir(namespace)
+    root.mkdir(parents=True, exist_ok=True)
+    root.chmod(0o700)
+    template_path = root / f"{handle}{_WATERMARK_TEMPLATE_SUFFIX}"
+    preview_path = root / f"{handle}{_WATERMARK_TEMPLATE_PREVIEW_SUFFIX}"
+    if template_path.exists() and not namespace.force:
+        print(
+            f"{template_path} already exists; pass --force to replace it",
+            file=sys.stderr,
+        )
+        return 1
+    template_path.write_bytes(encode_watermark_template_pgm(mask))
+    template_path.chmod(0o600)
+    preview_path.write_bytes(_encode_png(mask))
+    preview_path.chmod(0o600)
+    print(f"template : {template_path}")
+    print(f"preview  : {preview_path}")
+    print(
+        "Open the preview and confirm it shows only the creator's mark. Anything "
+        "else in there - court paint, a scoreboard - would be matched as if it "
+        "were part of the mark."
+    )
+    return 0
+
+
+def show(namespace: argparse.Namespace) -> int:
+    """Print what an installed template actually contains."""
+
+    handle = normalize_watermark_template_handle(namespace.account)
+    if handle is None:
+        print(f"invalid account handle: {namespace.account}", file=sys.stderr)
+        return 2
+    path = _template_dir(namespace) / f"{handle}{_WATERMARK_TEMPLATE_SUFFIX}"
+    if not path.is_file():
+        print(f"no template installed for @{handle} at {path}", file=sys.stderr)
+        return 1
+    mask = decode_watermark_template_pgm(path.read_bytes())
+    template = build_watermark_template(handle, mask)
+    print(f"@{handle} -> {path}")
+    print(_describe(template))
+    print(f"  row profile  : {_row_profile(mask)}")
+    print(_ascii_map(mask))
+    return 0
+
+
+def list_templates(namespace: argparse.Namespace) -> int:
+    """List installed templates and flag any that would fail to load."""
+
+    root = _template_dir(namespace)
+    if not root.is_dir():
+        print(f"no template directory at {root}")
+        return 0
+    paths = sorted(root.glob(f"*{_WATERMARK_TEMPLATE_SUFFIX}"))
+    if not paths:
+        print(f"no templates installed in {root}")
+        return 0
+    print(f"{len(paths)} template(s) in {root}")
+    for path in paths:
+        handle = path.name[: -len(_WATERMARK_TEMPLATE_SUFFIX)]
+        try:
+            template = build_watermark_template(
+                handle,
+                decode_watermark_template_pgm(path.read_bytes()),
+            )
+        except RuntimeError as exc:
+            print(f"  @{handle}: UNUSABLE - {exc}")
+            continue
+        print(
+            f"  @{handle}: {template.population} px, "
+            f"{template.width}x{template.height} at "
+            f"({template.x},{template.y}), density {template.fill_density:.3f}"
+        )
+    return 0
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Capture and inspect per-account source-watermark templates used by the "
+            "renderer's shape-specific mark detector."
+        )
+    )
+    parser.add_argument(
+        "--template-dir",
+        type=Path,
+        default=None,
+        help="Override SOURCE_WATERMARK_TEMPLATE_DIR for this invocation.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    capture_parser = subparsers.add_parser(
+        "capture",
+        help="Capture one account's mark from a clip and install it.",
+    )
+    capture_parser.add_argument("--account", required=True)
+    capture_parser.add_argument("--video", type=Path, required=True)
+    capture_parser.add_argument(
+        "--timestamp",
+        type=float,
+        required=True,
+        help="Seconds into the clip where the mark is fully drawn.",
+    )
+    capture_parser.add_argument(
+        "--box",
+        type=_parse_box,
+        default=None,
+        help=(
+            "X:Y:W:H in scan-crop coordinates (0,0 is the top-left of the "
+            f"{_WATERMARK_SCAN_WIDTH}x{_WATERMARK_SCAN_HEIGHT} crop). Keeps only this "
+            "rectangle, so background that survived the static intersection is dropped."
+        ),
+    )
+    capture_parser.add_argument(
+        "--frames",
+        type=int,
+        default=3,
+        help=(
+            "Consecutive scan frames to intersect so only static content survives "
+            "(default 3, one scan period apart). 1 disables the intersection."
+        ),
+    )
+    capture_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report the capture and write nothing, to help choose --box.",
+    )
+    capture_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace an existing template for this account.",
+    )
+    capture_parser.set_defaults(handler=capture)
+
+    show_parser = subparsers.add_parser(
+        "show",
+        help="Print an installed template's geometry and a terminal preview.",
+    )
+    show_parser.add_argument("--account", required=True)
+    show_parser.set_defaults(handler=show)
+
+    list_parser = subparsers.add_parser("list", help="List installed templates.")
+    list_parser.set_defaults(handler=list_templates)
+
+    namespace = parser.parse_args(argv)
+    if getattr(namespace, "frames", 1) < 1:
+        parser.error("--frames must be at least 1")
+    return namespace
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    namespace = parse_args(argv)
+    return int(namespace.handler(namespace))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

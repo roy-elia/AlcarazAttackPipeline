@@ -1,0 +1,910 @@
+"""Per-account source-watermark template matching.
+
+Two generations of shape-agnostic "is this an overlay?" detection found the real
+creator mark and also fired on clean broadcast footage, which is strictly worse:
+inpainting is destructive, so a false positive permanently smears footage that was
+fine. The detector now matches a stored binary mask of one specific creator's
+wordmark, so broadcast furniture cannot match by construction.
+
+Every template in this module is synthesised in the test. No real creator mark is
+ever committed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import services.renderer as renderer_module
+from config import Settings
+from services.renderer import (
+    VideoRenderService,
+    build_watermark_template,
+    decode_watermark_template_pgm,
+    encode_watermark_template_pgm,
+    normalize_watermark_template_handle,
+)
+
+SCAN_WIDTH = renderer_module._WATERMARK_SCAN_WIDTH
+SCAN_HEIGHT = renderer_module._WATERMARK_SCAN_HEIGHT
+SCAN_FPS = renderer_module._WATERMARK_SCAN_FPS
+FRAME_PIXELS = renderer_module._WATERMARK_FRAME_PIXELS
+
+
+# --- mask synthesis --------------------------------------------------------
+
+
+def _blank() -> bytearray:
+    return bytearray(FRAME_PIXELS)
+
+
+def _fill(
+    mask: bytearray,
+    *,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    value: int = 1,
+) -> None:
+    """Paint a solid rectangle into a scan-crop mask."""
+
+    for row in range(y, min(y + height, SCAN_HEIGHT)):
+        offset = row * SCAN_WIDTH
+        start = offset + max(0, x)
+        end = offset + min(x + width, SCAN_WIDTH)
+        if end > start:
+            mask[start:end] = bytes([value]) * (end - start)
+
+
+#: Irregular stroke geometry standing in for a creator wordmark: ``(dx, dy, height)``
+#: per 4px-wide stroke. The spacing and heights are deliberately aperiodic, so a
+#: shifted copy of the shape does not align with itself - a periodic comb would.
+_WORDMARK_STROKES = (
+    (0, 0, 31),
+    (9, 7, 24),
+    (21, 0, 31),
+    (30, 13, 18),
+    (44, 0, 31),
+    (53, 7, 24),
+    (67, 0, 31),
+    (80, 3, 28),
+)
+_WORDMARK_WIDTH = 84
+_WORDMARK_HEIGHT = 41
+_WORDMARK_POPULATION = sum(4 * height for _dx, _dy, height in _WORDMARK_STROKES) + (
+    _WORDMARK_WIDTH * 3
+)
+
+
+def _wordmark(*, x: int = 100, y: int = 100) -> bytearray:
+    """A sparse, aperiodic stroke-and-underline shape: the synthetic mark."""
+
+    mask = _blank()
+    for delta_x, delta_y, height in _WORDMARK_STROKES:
+        _fill(mask, x=x + delta_x, y=y + delta_y, width=4, height=height)
+    _fill(mask, x=x, y=y + 38, width=_WORDMARK_WIDTH, height=3)
+    return mask
+
+
+def _partial_wordmark(strokes: int, *, x: int = 100, y: int = 100) -> bytearray:
+    """The mark part-drawn, standing in for a frame of its fade animation.
+
+    Only the leading ``strokes`` are painted and the underline is omitted, so the
+    shape is a genuine subset of the template. IoU then reduces to
+    ``drawn / population``, which is what puts these frames between the fade and
+    core thresholds without any tuning.
+    """
+
+    mask = _blank()
+    for delta_x, delta_y, height in _WORDMARK_STROKES[:strokes]:
+        _fill(mask, x=x + delta_x, y=y + delta_y, width=4, height=height)
+    return mask
+
+
+def _rotated_wordmark(*, x: int = 100, y: int = 100) -> bytearray:
+    """The same strokes turned on their side, filling the same bounding box.
+
+    Same footprint, comparable pixel count, different shape. Bare overlap stays
+    high here; IoU does not.
+    """
+
+    mask = _blank()
+    for delta_x, delta_y, length in _WORDMARK_STROKES:
+        _fill(
+            mask,
+            x=x + delta_y,
+            y=y + delta_x // 2,
+            width=length,
+            height=4,
+        )
+    _fill(mask, x=x + _WORDMARK_WIDTH - 3, y=y, width=3, height=_WORDMARK_HEIGHT)
+    return mask
+
+
+def _payload(frames: list[bytearray]) -> bytes:
+    """Pack synthesised masks the way the ffmpeg prefilter delivers them."""
+
+    return b"".join(bytes(255 if value else 0 for value in frame) for frame in frames)
+
+
+def _template(handle: str = "synth_account", **kwargs: int):
+    return build_watermark_template(handle, bytes(_wordmark(**kwargs)))
+
+
+def _regions(frames: list[bytearray], *, template=None, duration: float = 30.0):
+    return VideoRenderService._watermark_regions_from_mask_bytes(
+        _payload(frames),
+        template=template if template is not None else _template(),
+        duration_seconds=duration,
+    )
+
+
+def _install(root: Path, handle: str, mask: bytes) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{handle}{renderer_module._WATERMARK_TEMPLATE_SUFFIX}"
+    path.write_bytes(encode_watermark_template_pgm(mask))
+    return path
+
+
+def _service(tmp_path: Path, *, template_dir: Path | None = None) -> VideoRenderService:
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_template_dir=(
+            template_dir if template_dir is not None else tmp_path / "templates"
+        ),
+        _env_file=None,
+    )
+    return VideoRenderService(settings=settings)
+
+
+# --- the documented tunables -----------------------------------------------
+
+
+def test_the_documented_tunables_are_what_the_tests_below_assume() -> None:
+    """Pin the tunables the literal numbers in this module are chosen against.
+
+    The tests deliberately use literal pixel shifts and frame counts rather than
+    deriving them from these constants: a test that reads the constant it is
+    meant to police silently follows the constant wherever it goes.
+    """
+
+    assert renderer_module._WATERMARK_TEMPLATE_MIN_IOU == 0.60
+    assert renderer_module._WATERMARK_TEMPLATE_MAX_FILL_DENSITY == 0.45
+    assert renderer_module._WATERMARK_TEMPLATE_SEARCH_RADIUS == 5
+    assert renderer_module._WATERMARK_TEMPLATE_MIN_RUN_FRAMES == 3
+    assert renderer_module._WATERMARK_TEMPLATE_MAX_RUN_SECONDS == 8.0
+    assert renderer_module._WATERMARK_TEMPLATE_MIN_PIXELS == 300
+    assert renderer_module._WATERMARK_TEMPLATE_MAX_PIXELS == 30_000
+    assert renderer_module._WATERMARK_TEMPLATE_FADE_IOU == 0.25
+    assert renderer_module._WATERMARK_TEMPLATE_MAX_FADE_SECONDS == 2.0
+    assert renderer_module._WATERMARK_TEMPLATE_BOUNDARY_PAD_SECONDS == 0.5
+    assert SCAN_FPS == 4
+
+
+def test_the_partial_mark_fixtures_land_in_the_bands_they_are_named_for() -> None:
+    """Anchor the fade fixtures, so the growth tests cannot pass vacuously.
+
+    A four-stroke mark has to score between the fade and core thresholds (it is a
+    frame the window should grow over) and a two-stroke mark has to fall below
+    the fade threshold (it is a frame growth must stop at). If either drifts out
+    of its band the growth tests stop testing growth, so pin them here.
+    """
+
+    template = _template()
+    plan = renderer_module._watermark_match_plan(template)
+    scores = {}
+    for strokes in (2, 4):
+        frame = renderer_module._watermark_frame_bits(
+            _payload([_partial_wordmark(strokes)]), 0
+        )
+        scores[strokes], _delta = renderer_module._watermark_best_offset(
+            frame, plan, minimum_intersection=0
+        )
+
+    assert scores[2] < renderer_module._WATERMARK_TEMPLATE_FADE_IOU
+    assert (
+        renderer_module._WATERMARK_TEMPLATE_FADE_IOU
+        <= scores[4]
+        < renderer_module._WATERMARK_TEMPLATE_MIN_IOU
+    )
+
+
+# --- template file handling ------------------------------------------------
+
+
+def test_template_pgm_round_trips_through_the_stored_format() -> None:
+    mask = bytes(_wordmark())
+    assert decode_watermark_template_pgm(encode_watermark_template_pgm(mask)) == mask
+
+
+def test_template_captured_at_another_resolution_is_rejected() -> None:
+    payload = b"P5\n640 480\n255\n" + bytes(640 * 480)
+    with pytest.raises(RuntimeError, match="normalised scan crop"):
+        decode_watermark_template_pgm(payload)
+
+
+def test_template_handle_normalisation_refuses_path_traversal() -> None:
+    assert normalize_watermark_template_handle("@example_creator_b_0") == "example_creator_b_0"
+    for hostile in ("../etc/passwd", "a/b", "", "..", "@", "a b", "\\x00"):
+        assert normalize_watermark_template_handle(hostile) is None
+
+
+def test_a_solid_template_is_refused_because_iou_could_not_reject_a_lit_box() -> None:
+    """A dense template would match any saturated rectangle on brightness alone.
+
+    For a window that is lit everywhere, IoU collapses to the template's own fill
+    density, so a template denser than the IoU threshold would accept a blank
+    white box. Capture refuses those rather than installing a footgun.
+    """
+
+    solid = _blank()
+    _fill(solid, x=100, y=100, width=100, height=60)
+    with pytest.raises(RuntimeError, match="too solid"):
+        build_watermark_template("synth_account", bytes(solid))
+    assert (
+        renderer_module._WATERMARK_TEMPLATE_MAX_FILL_DENSITY
+        < renderer_module._WATERMARK_TEMPLATE_MIN_IOU
+    )
+
+
+def test_an_almost_empty_template_is_refused() -> None:
+    sparse = _blank()
+    _fill(sparse, x=10, y=10, width=5, height=5)
+    with pytest.raises(RuntimeError, match="population"):
+        build_watermark_template("synth_account", bytes(sparse))
+
+
+def test_template_geometry_is_the_marks_own_bounding_box() -> None:
+    template = _template(x=120, y=90)
+    assert (template.x, template.y) == (120, 90)
+    assert (template.width, template.height) == (_WORDMARK_WIDTH, _WORDMARK_HEIGHT)
+    assert template.population == _WORDMARK_POPULATION
+    assert template.fill_density < renderer_module._WATERMARK_TEMPLATE_MAX_FILL_DENSITY
+
+
+# --- the matching metric ---------------------------------------------------
+
+
+def test_an_exact_match_is_accepted() -> None:
+    frames = [_blank() for _ in range(40)]
+    for index in range(20, 24):
+        frames[index] = _wordmark()
+
+    regions = _regions(frames)
+
+    assert len(regions) == 1
+    # Frames 19 and 24 are blank, so there is no fade to grow over and the window
+    # is the core plus the 0.5s boundary pad on each side.
+    assert (regions[0].start, regions[0].end) == (
+        pytest.approx(4.5),
+        pytest.approx(6.25),
+    )
+    assert regions[0].y_position == (
+        renderer_module._WATERMARK_SCAN_Y
+        + 100
+        - renderer_module._WATERMARK_CLEANUP_TOP_PADDING
+    )
+
+
+def test_the_window_grows_over_the_marks_fade_instead_of_a_fixed_pad() -> None:
+    """The repaired window has to reach the fade frames the core excludes.
+
+    Only the fully-drawn frames clear the core threshold, so a window bounded by
+    the core alone leaves the mark's ghost visible at both ends.
+    """
+
+    frames = [_blank() for _ in range(40)]
+    for index in (18, 19):
+        frames[index] = _partial_wordmark(4)
+    for index in range(20, 24):
+        frames[index] = _wordmark()
+    for index in (24, 25, 26):
+        frames[index] = _partial_wordmark(4)
+
+    regions = _regions(frames)
+
+    assert len(regions) == 1
+    # Grown to frames 18..26, then padded by 0.5s: 18/4 - 0.5, 26/4 + 0.5.
+    assert (regions[0].start, regions[0].end) == (
+        pytest.approx(4.0),
+        pytest.approx(7.0),
+    )
+
+
+def test_growth_stops_at_the_first_frame_below_the_fade_threshold() -> None:
+    frames = [_blank() for _ in range(40)]
+    frames[17] = _partial_wordmark(4)
+    frames[18] = _partial_wordmark(2)  # too faint - growth stops before this
+    frames[19] = _partial_wordmark(4)
+    for index in range(20, 24):
+        frames[index] = _wordmark()
+
+    regions = _regions(frames)
+
+    assert len(regions) == 1
+    # Growth reaches frame 19 and stops at 18, so frame 17 is never included.
+    assert regions[0].start == pytest.approx(19 / SCAN_FPS - 0.5)
+
+
+def test_growth_is_capped_so_a_faint_match_cannot_swallow_the_clip() -> None:
+    """A long faint partial match must not drag the window across the footage."""
+
+    frames = [_blank() for _ in range(40)]
+    for index in range(4, 20):  # 16 fade frames, well past the 2.0s cap
+        frames[index] = _partial_wordmark(4)
+    for index in range(20, 24):
+        frames[index] = _wordmark()
+
+    regions = _regions(frames)
+
+    assert len(regions) == 1
+    # 2.0s at 4fps caps growth at 8 frames, so the window starts at frame 12.
+    assert regions[0].start == pytest.approx(12 / SCAN_FPS - 0.5)
+
+
+def test_growth_can_never_create_a_region_without_a_core() -> None:
+    """The load-bearing property of the lower fade threshold.
+
+    Fade scoring sits below what clean footage can reach, so it is only safe
+    because it cannot start a region - it only widens one a full-strength core
+    already justified. A clip of nothing but fade-level frames must yield
+    nothing, however many of them there are.
+    """
+
+    frames = [_partial_wordmark(4) for _ in range(40)]
+
+    assert _regions(frames) == ()
+
+
+def test_an_empty_scan_payload_is_not_a_malformed_one() -> None:
+    """A source too short to yield a scan frame is a miss, not a render failure."""
+
+    assert _regions([]) == ()
+    with pytest.raises(RuntimeError, match="malformed frames"):
+        VideoRenderService._watermark_regions_from_mask_bytes(
+            b"\x00" * (FRAME_PIXELS + 7),
+            template=_template(),
+            duration_seconds=30.0,
+        )
+
+
+def test_a_same_size_different_shape_mask_is_rejected() -> None:
+    """The shape has to agree, not just the footprint.
+
+    ``_rotated_wordmark`` occupies the same bounding box with a comparable pixel
+    count, which is exactly the case a size-or-position rule cannot tell apart.
+    """
+
+    frames = [_rotated_wordmark() for _ in range(20)]
+
+    assert _regions(frames) == ()
+
+
+def test_a_larger_bright_region_containing_the_template_is_rejected() -> None:
+    """The scoreboard case, and the test that proves IoU beats bare overlap.
+
+    A bright rectangle several times the mark's size fully contains it, so bare
+    overlap - intersection over the template's own population - scores a perfect
+    1.0 and would accept every frame. IoU charges for the lit pixels the mark
+    does not explain and collapses to the mark's fill density instead.
+    """
+
+    template = _template()
+    scoreboard = _blank()
+    _fill(scoreboard, x=60, y=60, width=200, height=140)
+    frames = [bytearray(scoreboard) for _ in range(20)]
+
+    # Bare overlap would have accepted this frame outright.
+    plan = renderer_module._watermark_match_plan(template)
+    frame_bits = int.from_bytes(bytes(scoreboard), "big")
+    exact = plan.offsets.index((0, 0))
+    intersection = (frame_bits & plan.templates[exact]).bit_count()
+    lit = (frame_bits & plan.windows[exact]).bit_count()
+    assert intersection / template.population == 1.0
+    iou = intersection / (template.population + lit - intersection)
+    assert iou < renderer_module._WATERMARK_TEMPLATE_MIN_IOU
+
+    assert _regions(frames, template=template) == ()
+
+
+def test_a_fully_lit_scan_crop_is_rejected() -> None:
+    frames = [bytearray(b"\x01" * FRAME_PIXELS) for _ in range(20)]
+
+    assert _regions(frames) == ()
+
+
+def test_positional_tolerance_absorbs_a_nudged_mark() -> None:
+    """A mark nudged to the edge of the 5px search window still matches."""
+
+    frames = [_blank() for _ in range(20)]
+    for index in range(6, 10):
+        frames[index] = _wordmark(x=105, y=105)
+
+    regions = _regions(frames)
+
+    assert len(regions) == 1
+    # The cleanup box follows the match, not the stored position.
+    assert regions[0].y_position == (
+        renderer_module._WATERMARK_SCAN_Y
+        + 105
+        - renderer_module._WATERMARK_CLEANUP_TOP_PADDING
+    )
+
+
+def test_a_mark_beyond_the_search_window_is_not_chased() -> None:
+    """11px is outside the 5px window, so the matcher does not go looking."""
+
+    frames = [_wordmark(x=111, y=100) for _ in range(20)]
+
+    assert _regions(frames) == ()
+
+
+# --- the temporal rule -----------------------------------------------------
+
+
+def test_a_single_matching_frame_never_becomes_a_region() -> None:
+    """One frame is a coincidence, not a mark: it must not license an edit."""
+
+    frames = [_blank() for _ in range(20)]
+    frames[9] = _wordmark()
+
+    assert _regions(frames) == ()
+
+
+def test_matches_scattered_across_the_scan_never_become_a_region() -> None:
+    frames = [_blank() for _ in range(20)]
+    for index in (4, 6, 8, 10, 12):
+        frames[index] = _wordmark()
+
+    assert _regions(frames) == ()
+
+
+def test_a_run_at_exactly_the_minimum_length_is_accepted() -> None:
+    """Three consecutive frames - 0.75s at the scan rate - is the shortest mark."""
+
+    frames = [_blank() for _ in range(20)]
+    for index in (6, 7, 8):
+        frames[index] = _wordmark()
+
+    assert len(_regions(frames)) == 1
+
+
+def test_a_run_one_frame_short_of_the_minimum_is_rejected() -> None:
+    frames = [_blank() for _ in range(20)]
+    for index in (6, 7):
+        frames[index] = _wordmark()
+
+    assert _regions(frames) == ()
+
+
+def test_a_permanently_composited_mark_is_left_alone() -> None:
+    """Beyond the run bound the mark is part of the clip, not something to excise.
+
+    40 consecutive scan frames is 9.75s, past the 8.0s bound.
+    """
+
+    frames = [_wordmark() for _ in range(40)]
+
+    assert _regions(frames, duration=10.0) == ()
+
+
+def test_two_separate_appearances_produce_two_windows() -> None:
+    frames = [_blank() for _ in range(60)]
+    for index in list(range(4, 8)) + list(range(40, 44)):
+        frames[index] = _wordmark()
+
+    regions = _regions(frames, duration=15.0)
+
+    assert len(regions) == 2
+    assert regions[0].end < regions[1].start
+
+
+def test_malformed_detector_output_is_an_error_not_a_silent_pass() -> None:
+    with pytest.raises(RuntimeError, match="malformed frames"):
+        VideoRenderService._watermark_regions_from_mask_bytes(
+            b"\x00" * (FRAME_PIXELS + 3),
+            template=_template(),
+            duration_seconds=10.0,
+        )
+
+
+# --- installation and fail-closed behaviour --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_no_template_for_the_account_yields_no_regions_without_scanning(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unconfigured account is never scanned, so it can never be edited."""
+
+    spawned: list[list[str]] = []
+
+    async def fake_spawn(command, **_kwargs):  # pragma: no cover - must not run
+        spawned.append(list(command))
+        raise AssertionError("detector scanned a source with no installed template")
+
+    monkeypatch.setattr(renderer_module, "spawn_process", fake_spawn)
+    service = _service(tmp_path)
+
+    regions = await service._detect_source_watermark_regions(
+        tmp_path / "source.mp4",
+        source_account="nobody_here",
+        duration_seconds=40.0,
+    )
+
+    assert regions == ()
+    assert spawned == []
+    await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_template_for_a_different_account_is_not_borrowed(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "templates"
+    _install(root, "someone_else", bytes(_wordmark()))
+
+    async def fake_spawn(command, **_kwargs):  # pragma: no cover - must not run
+        raise AssertionError("a template was borrowed across accounts")
+
+    monkeypatch.setattr(renderer_module, "spawn_process", fake_spawn)
+    service = _service(tmp_path, template_dir=root)
+
+    assert (
+        await service._detect_source_watermark_regions(
+            tmp_path / "source.mp4",
+            source_account="example_creator_b_0",
+            duration_seconds=40.0,
+        )
+        == ()
+    )
+    await service.aclose()
+
+
+def test_an_escaping_template_symlink_is_treated_as_absent(tmp_path) -> None:
+    root = tmp_path / "templates"
+    root.mkdir()
+    outside = tmp_path / "outside.pgm"
+    outside.write_bytes(encode_watermark_template_pgm(bytes(_wordmark())))
+    (root / f"example_creator_b_0{renderer_module._WATERMARK_TEMPLATE_SUFFIX}").symlink_to(outside)
+
+    service = _service(tmp_path, template_dir=root)
+
+    assert service._watermark_template_path("example_creator_b_0") is None
+    assert service._load_watermark_template("example_creator_b_0") is None
+
+
+def test_an_installed_template_loads_with_its_captured_geometry(tmp_path) -> None:
+    root = tmp_path / "templates"
+    _install(root, "example_creator_b_0", bytes(_wordmark(x=140, y=80)))
+
+    template = _service(tmp_path, template_dir=root)._load_watermark_template("@example_creator_b_0")
+
+    assert template is not None
+    assert (template.account, template.x, template.y) == ("example_creator_b_0", 140, 80)
+
+
+def test_a_corrupt_installed_template_fails_loudly(tmp_path) -> None:
+    root = tmp_path / "templates"
+    root.mkdir()
+    (root / f"example_creator_b_0{renderer_module._WATERMARK_TEMPLATE_SUFFIX}").write_bytes(
+        b"P5\n330 260\n255\n" + bytes(10)
+    )
+
+    with pytest.raises(RuntimeError, match="truncated"):
+        _service(tmp_path, template_dir=root)._load_watermark_template("example_creator_b_0")
+
+
+# --- end to end over real ffmpeg-synthesised video -------------------------
+
+
+def _require_ffmpeg() -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is not installed")
+
+
+def _encode(command: list[str]) -> None:
+    completed = subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if completed.returncode != 0:  # pragma: no cover - surfaces a broken fixture
+        raise AssertionError(completed.stderr.decode("utf-8", "replace"))
+
+
+_SCAN_X = renderer_module._WATERMARK_SCAN_X
+_SCAN_Y = renderer_module._WATERMARK_SCAN_Y
+#: A slow diagonal pan over a large textured source.
+_PAN = "crop=1080:1920:'min(320,20*t)':'min(280,18*t)'"
+#: The same pan, graded down until nothing in it clears either mask channel, so
+#: whatever a fixture draws afterwards is the only lit content. Fixtures that
+#: need to be captured from use this, which keeps their assertions exact.
+_DARK_PAN = f"eq=brightness=-0.45:saturation=0.25,{_PAN}"
+
+
+def _mark_boxes(*, enable: str | None = None) -> str:
+    """drawbox filters painting ``_wordmark`` at (100, 100) of the scan crop."""
+
+    left = _SCAN_X + 100
+    top = _SCAN_Y + 100
+    gate = f":enable='{enable}'" if enable else ""
+    boxes = [
+        f"drawbox=x={left + delta_x}:y={top + delta_y}:w=4:h={height}"
+        f":color=white:t=fill{gate}"
+        for delta_x, delta_y, height in _WORDMARK_STROKES
+    ]
+    boxes.append(
+        f"drawbox=x={left}:y={top + 38}:w={_WORDMARK_WIDTH}:h=3"
+        f":color=white:t=fill{gate}"
+    )
+    return ",".join(boxes)
+
+
+def _encode_lavfi(path: Path, *, duration: float, filters: str) -> None:
+    _encode(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size=1400x2200:rate=30:duration={duration:g}",
+            "-vf",
+            filters,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            str(path),
+        ]
+    )
+
+
+def _synth_marked_clip(
+    path: Path,
+    *,
+    duration: float,
+    mark_from: float,
+    mark_to: float,
+) -> None:
+    """A panning clip with the synthetic mark burned in for a bounded window.
+
+    The background is graded below both mask channels, so a template captured
+    from this clip is exactly ``_wordmark`` and the timing assertions are exact.
+    """
+
+    _encode_lavfi(
+        path,
+        duration=duration,
+        filters=(
+            f"{_DARK_PAN},"
+            f"{_mark_boxes(enable=f'between(t,{mark_from:g},{mark_to:g})')}"
+        ),
+    )
+
+
+def _synth_furniture_clip(path: Path, *, duration: float) -> None:
+    """A panning clip full of bright moving detail plus permanent furniture.
+
+    Nothing is graded away here: the pan drags a full-contrast textured source
+    through the scan crop, and two bright blocks sit in it for the whole clip.
+    Moving bright detail plus a persistent bright rectangle is the exact
+    combination that made both previous shape-agnostic detectors fire on footage
+    that needed no repair.
+    """
+
+    _encode_lavfi(
+        path,
+        duration=duration,
+        filters=(
+            f"{_PAN},"
+            f"drawbox=x={_SCAN_X + 20}:y={_SCAN_Y + 60}:w=280:h=90"
+            ":color=white:t=fill,"
+            f"drawbox=x={_SCAN_X + 40}:y={_SCAN_Y + 180}:w=240:h=40"
+            ":color=white:t=fill"
+        ),
+    )
+
+
+def _synth_transient_graphic_clip(
+    path: Path,
+    *,
+    duration: float,
+    graphic_from: float,
+    graphic_to: float,
+) -> None:
+    """A clip where a large bright graphic appears only briefly.
+
+    This is the case the run bound cannot rescue: a stats card or replay wipe that
+    behaves exactly like a mark in time, and differs only in shape. It fully
+    contains where the mark would sit, so bare overlap would score it perfectly.
+    """
+
+    enable = f":enable='between(t,{graphic_from:g},{graphic_to:g})'"
+    _encode_lavfi(
+        path,
+        duration=duration,
+        filters=(
+            f"{_DARK_PAN},"
+            f"drawbox=x={_SCAN_X + 60}:y={_SCAN_Y + 60}:w=200:h=140"
+            f":color=white:t=fill{enable}"
+        ),
+    )
+
+
+def _synth_foreign_clip(path: Path, *, duration: float) -> None:
+    """Another creator's permanent graphic: same crop, different shape."""
+
+    _encode_lavfi(
+        path,
+        duration=duration,
+        filters=(
+            f"{_DARK_PAN},"
+            f"drawbox=x={_SCAN_X + 96}:y={_SCAN_Y + 96}:w=8:h=44"
+            ":color=white:t=fill,"
+            f"drawbox=x={_SCAN_X + 128}:y={_SCAN_Y + 96}:w=8:h=44"
+            ":color=white:t=fill,"
+            f"drawbox=x={_SCAN_X + 96}:y={_SCAN_Y + 132}:w=90:h=8"
+            ":color=white:t=fill"
+        ),
+    )
+
+
+def _capture_template_from(clip: Path, *, timestamp: float) -> bytes:
+    """Capture a scan-crop mask through the production prefilter.
+
+    This is the same filter, crop and normalised fit the detector runs, which is
+    what makes capture and matching pixel-consistent by construction.
+    """
+
+    completed = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{timestamp:.3f}",
+            "-i",
+            str(clip),
+            "-vf",
+            renderer_module._watermark_mask_filter(fit_vertical=True),
+            "-an",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", "replace")
+    payload = completed.stdout[:FRAME_PIXELS]
+    assert len(payload) == FRAME_PIXELS
+    return payload.translate(renderer_module._WATERMARK_MASK_TABLE)
+
+
+def test_synthesised_mark_is_detected_end_to_end(tmp_path) -> None:
+    _require_ffmpeg()
+    clip = tmp_path / "marked.mp4"
+    _synth_marked_clip(clip, duration=16.0, mark_from=5.0, mark_to=9.0)
+    root = tmp_path / "templates"
+    _install(root, "synth_account", _capture_template_from(clip, timestamp=7.0))
+    service = _service(tmp_path, template_dir=root)
+
+    regions = asyncio.run(
+        service._detect_source_watermark_regions(
+            clip,
+            source_account="synth_account",
+            duration_seconds=16.0,
+        )
+    )
+    asyncio.run(service.aclose())
+
+    assert len(regions) == 1
+    # The window brackets the synthesised appearance and does not swallow the clip.
+    assert regions[0].start <= 5.0
+    assert regions[0].end >= 9.0
+    assert regions[0].start > 0.0
+    assert regions[0].end < 16.0
+
+
+def test_panning_furniture_without_a_matching_template_yields_no_regions(
+    tmp_path,
+) -> None:
+    """The regression the previous two detectors failed: clean footage stays clean."""
+
+    _require_ffmpeg()
+    marked = tmp_path / "marked.mp4"
+    _synth_marked_clip(marked, duration=10.0, mark_from=3.0, mark_to=6.0)
+    root = tmp_path / "templates"
+    _install(root, "synth_account", _capture_template_from(marked, timestamp=4.5))
+
+    furniture = tmp_path / "furniture.mp4"
+    _synth_furniture_clip(furniture, duration=18.0)
+    service = _service(tmp_path, template_dir=root)
+
+    regions = asyncio.run(
+        service._detect_source_watermark_regions(
+            furniture,
+            source_account="synth_account",
+            duration_seconds=18.0,
+        )
+    )
+    asyncio.run(service.aclose())
+
+    assert regions == ()
+
+
+def test_a_transient_bright_graphic_is_not_mistaken_for_the_mark(tmp_path) -> None:
+    """A brief bright card behaves like a mark in time and differs only in shape."""
+
+    _require_ffmpeg()
+    marked = tmp_path / "marked.mp4"
+    _synth_marked_clip(marked, duration=10.0, mark_from=3.0, mark_to=6.0)
+    root = tmp_path / "templates"
+    _install(root, "synth_account", _capture_template_from(marked, timestamp=4.5))
+
+    card = tmp_path / "card.mp4"
+    _synth_transient_graphic_clip(card, duration=14.0, graphic_from=4.0, graphic_to=8.0)
+    service = _service(tmp_path, template_dir=root)
+
+    regions = asyncio.run(
+        service._detect_source_watermark_regions(
+            card,
+            source_account="synth_account",
+            duration_seconds=14.0,
+        )
+    )
+    asyncio.run(service.aclose())
+
+    assert regions == ()
+
+
+def test_a_foreign_clip_never_matches_another_creators_template(tmp_path) -> None:
+    """A template only matches its own mark, so a foreign upload is untouched."""
+
+    _require_ffmpeg()
+    marked = tmp_path / "marked.mp4"
+    _synth_marked_clip(marked, duration=10.0, mark_from=3.0, mark_to=6.0)
+    root = tmp_path / "templates"
+    _install(root, "synth_account", _capture_template_from(marked, timestamp=4.5))
+
+    foreign = tmp_path / "foreign.mp4"
+    _synth_foreign_clip(foreign, duration=12.0)
+    service = _service(tmp_path, template_dir=root)
+
+    regions = asyncio.run(
+        service._detect_source_watermark_regions(
+            foreign,
+            source_account="synth_account",
+            duration_seconds=12.0,
+        )
+    )
+    asyncio.run(service.aclose())
+
+    assert regions == ()
