@@ -23,7 +23,13 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from models import Platform, RenderProvider, TikTokPrivacyLevel
+from models import (
+    MAX_TARGET_RENDER_SECONDS,
+    MIN_TARGET_RENDER_SECONDS,
+    Platform,
+    RenderProvider,
+    TikTokPrivacyLevel,
+)
 from services.tennis_calendar import normalize_tournament_name
 
 logger = logging.getLogger(__name__)
@@ -2643,6 +2649,23 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SOURCE_SEGMENT_SCAN_STRIDE_SECONDS cannot exceed "
                 "SOURCE_SEGMENT_TARGET_DURATION_SECONDS"
+            )
+        # The field's own bounds are wider than the highlight miner accepts, and
+        # the miner only complains once it is handed a real candidate - as a
+        # ValueError swallowed into "local analysis failed". A value of 22 was
+        # therefore accepted at startup and then rejected every single candidate
+        # of every run, reported to the operator as "no suitable video". Refuse
+        # it here, where the message can name the setting.
+        if self.source_segment_mining_enabled and not (
+            MIN_TARGET_RENDER_SECONDS
+            <= self.source_segment_target_duration_seconds
+            <= MAX_TARGET_RENDER_SECONDS
+        ):
+            raise ValueError(
+                "SOURCE_SEGMENT_TARGET_DURATION_SECONDS must be between "
+                f"{MIN_TARGET_RENDER_SECONDS} and {MAX_TARGET_RENDER_SECONDS} "
+                "when SOURCE_SEGMENT_MINING_ENABLED=true, because the highlight "
+                "miner rejects anything outside that range on every candidate"
             )
         if self.source_segment_mining_enabled and not self.source_analysis_enabled:
             raise ValueError(

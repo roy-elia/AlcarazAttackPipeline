@@ -3838,3 +3838,59 @@ async def test_publish_revalidation_blocks_a_newly_attributed_grant(
 
     with pytest.raises(PermissionError, match="requires source attribution"):
         await pipeline_graph.publish_node(_approved_tiktok_state(creative_brief))
+
+
+def test_analysis_budget_is_shared_across_source_accounts() -> None:
+    """One account must not consume every analysis slot.
+
+    Ordering ahead of the budget is engagement-first, so the account with the
+    largest following takes all of it. When that account's uploads then fail a
+    hard media gate the run finds nothing - and fails identically on every
+    later cycle, because the ordering is stable.
+
+    Measured in production: one primary supplied 50 of 85 candidates at
+    297k-996k views against a second at 31k-56k, and every one of its uploads
+    is 720x900 - below the 1280px long-edge floor. All four slots went to
+    videos that could not pass while the viable account was never examined.
+    """
+
+    from graph import _interleave_by_source_account
+
+    class _Video:
+        def __init__(self, account: str, index: int) -> None:
+            self.origin_account = account
+            self.source_id = f"{account}-{index}"
+
+    ranked = [_Video("big_account", i) for i in range(5)]
+    ranked += [_Video("small_account", i) for i in range(3)]
+
+    interleaved = _interleave_by_source_account(ranked)
+
+    # The budget is 4; both accounts have to be represented inside it.
+    assert {video.origin_account for video in interleaved[:4]} == {
+        "big_account",
+        "small_account",
+    }
+    # Nothing is dropped, and each account keeps its own quality ordering.
+    assert len(interleaved) == len(ranked)
+    assert [v.source_id for v in interleaved if v.origin_account == "big_account"] == [
+        f"big_account-{i}" for i in range(5)
+    ]
+
+
+def test_interleaving_is_a_no_op_for_a_single_account() -> None:
+    from graph import _interleave_by_source_account
+
+    class _Video:
+        def __init__(self, index: int) -> None:
+            self.origin_account = "only_account"
+            self.source_id = str(index)
+
+    ranked = [_Video(i) for i in range(4)]
+
+    assert [v.source_id for v in _interleave_by_source_account(ranked)] == [
+        "0",
+        "1",
+        "2",
+        "3",
+    ]

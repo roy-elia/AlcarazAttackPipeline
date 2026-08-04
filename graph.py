@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+from collections import deque
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -136,6 +137,43 @@ class _ExistingPublicationClaim(RuntimeError):
     def __init__(self, claim: dict[str, Any]) -> None:
         super().__init__("publication already claimed")
         self.claim = claim
+
+
+def _interleave_by_source_account(
+    videos: list[SourceVideoAsset],
+) -> list[SourceVideoAsset]:
+    """Round-robin candidates across accounts, keeping each account's own order.
+
+    The analysis budget is small and the ordering ahead of it is
+    engagement-first, so the account with the largest following takes every
+    slot. If that account's uploads then fail a hard media gate, the run finds
+    nothing at all - and it fails the same way on every later cycle, because
+    the ordering is stable.
+
+    That is not hypothetical. One primary account supplied 50 of 85 candidates
+    with 297k-996k views each, ahead of a second account at 31k-56k. Every one
+    of the first account's uploads is 720x900, which can never clear the
+    1280px long-edge floor, so all four analysis slots were spent on videos
+    that could not pass while the viable account was never examined once.
+
+    Giving each account a turn costs nothing when a pool is healthy and is the
+    difference between "no suitable video" and a publishable one when it is not.
+    """
+
+    buckets: dict[str, deque[SourceVideoAsset]] = {}
+    order: list[str] = []
+    for video in videos:
+        account = (video.origin_account or "").casefold().lstrip("@")
+        if account not in buckets:
+            buckets[account] = deque()
+            order.append(account)
+        buckets[account].append(video)
+    interleaved: list[SourceVideoAsset] = []
+    while len(interleaved) < len(videos):
+        for account in order:
+            if buckets[account]:
+                interleaved.append(buckets[account].popleft())
+    return interleaved
 
 
 @dataclass(frozen=True)
@@ -952,6 +990,7 @@ async def _qualify_scout_candidates(
         key=lambda video: source_quality_sort_key(video, settings=settings),
         reverse=True,
     )
+    qualified = _interleave_by_source_account(qualified)
     metadata_qualified_count = len(qualified)
     if settings.source_segment_mining_enabled:
         bounded: list[SourceVideoAsset] = []
