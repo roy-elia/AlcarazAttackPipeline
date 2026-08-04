@@ -19,6 +19,11 @@ from services.checkpoint_security import (
 )
 from services.oauth_tokens import OAuthTokenStore
 
+#: How often an unresolved OAuth failure re-alerts. A revoked credential only
+#: clears when the operator re-authorises, so a single alert is not enough:
+#: one was missed and the route sat idle for five days.
+UNHEALTHY_REALERT_INTERVAL = timedelta(hours=24)
+
 
 @dataclass(frozen=True, slots=True)
 class YouTubeOAuthHealth:
@@ -135,10 +140,29 @@ class YouTubeOAuthHealthStore:
             token_revision=token_revision,
         )
 
-    def consume_notification_transition(self, health: YouTubeOAuthHealth) -> bool:
-        """Return true once per ready/reason transition for alert de-duplication."""
+    def consume_notification_transition(
+        self,
+        health: YouTubeOAuthHealth,
+        *,
+        repeat_after: timedelta = UNHEALTHY_REALERT_INTERVAL,
+    ) -> bool:
+        """Return true once per ready/reason transition, and again while broken.
+
+        De-duplicating purely on the transition means a credential that stays
+        rejected alerts exactly once and then goes quiet. That happened: a
+        refresh token was revoked, the single alert was missed, and the route
+        published nothing for five days while every later check reported the
+        same reason and stayed silent.
+
+        A healthy state still notifies once. An unhealthy one re-notifies every
+        ``repeat_after``, because the operator has to act and the condition does
+        not clear itself.
+        """
 
         marker = f"{int(health.ready)}:{health.reason_code}"
+        if not health.ready:
+            window = max(1.0, repeat_after.total_seconds())
+            marker = f"{marker}@{int(health.checked_at.timestamp() // window)}"
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(

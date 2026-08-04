@@ -83,3 +83,60 @@ def test_health_cache_contains_no_token_material(tmp_path: Path) -> None:
     payload = store.path.read_bytes()
     assert b"super-secret-refresh-value" not in payload
     assert b"Bearer " not in payload
+
+
+def test_an_unresolved_failure_realerts_instead_of_going_quiet(tmp_path: Path) -> None:
+    """A revoked credential has to keep nagging until someone re-authorises.
+
+    De-duplicating purely on the reason transition meant one alert and then
+    silence. That is exactly what happened: a refresh token was revoked, the
+    single alert went unnoticed, and the route published nothing for five days
+    while every subsequent check reported the same reason and stayed quiet.
+    """
+
+    store = _store(tmp_path)
+
+    def check(offset: timedelta) -> bool:
+        health = store.save(
+            ready=False,
+            reason_code="oauth_refresh_rejected",
+            expected_channel_id="channel-1",
+            observed_channel_id=None,
+            token_revision="a" * 64,
+            now=NOW + offset,
+        )
+        return store.consume_notification_transition(health)
+
+    assert check(timedelta()) is True
+    # Same day: still one alert, so a 15-minute supervisor cycle cannot spam.
+    assert check(timedelta(minutes=15)) is False
+    assert check(timedelta(hours=6)) is False
+    # A day later the operator still has not acted, so say so again.
+    assert check(timedelta(hours=25)) is True
+    assert check(timedelta(hours=26)) is False
+    assert check(timedelta(hours=50)) is True
+
+
+def test_a_healthy_state_still_alerts_only_once(tmp_path: Path) -> None:
+    """Re-alerting is for unresolved failures only; recovery is not an incident."""
+
+    store = _store(tmp_path)
+    healthy = store.save(
+        ready=True,
+        reason_code="ready",
+        expected_channel_id="channel-1",
+        observed_channel_id="channel-1",
+        token_revision="a" * 64,
+        now=NOW,
+    )
+    assert store.consume_notification_transition(healthy) is True
+
+    later = store.save(
+        ready=True,
+        reason_code="ready",
+        expected_channel_id="channel-1",
+        observed_channel_id="channel-1",
+        token_revision="a" * 64,
+        now=NOW + timedelta(days=3),
+    )
+    assert store.consume_notification_transition(later) is False
