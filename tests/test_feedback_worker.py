@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 
 import httpx
 import pytest
@@ -250,3 +251,36 @@ async def test_once_worker_reports_non_retryable_telegram_status() -> None:
     )
 
     assert result == EXIT_TELEGRAM_REQUEST_FAILED
+
+
+@pytest.mark.asyncio
+async def test_retry_log_identifies_the_failure_not_just_its_class(capsys) -> None:
+    """Approvals arrive through this poll, so a silent failure stops publishing.
+
+    A run once recorded 229 consecutive retries as nothing but
+    "RetryableTelegramError", which cannot distinguish a network blip from a
+    409 telling us a second poller is stealing the updates. The status code and
+    the redacted reason both have to reach the log.
+    """
+
+    async def conflicted_poller(**_kwargs) -> int:
+        raise RetryableTelegramError(409, "retryable Telegram HTTP status 409")
+
+    result = await run_feedback_loop(
+        args=argparse.Namespace(once=True, interval=0.01),
+        settings=object(),
+        service=object(),
+        registry=object(),
+        poller=conflicted_poller,
+    )
+
+    assert result == EXIT_RETRYABLE_TELEGRAM
+    record = json.loads(
+        [
+            line
+            for line in capsys.readouterr().out.splitlines()
+            if "telegram_transport_retry" in line
+        ][-1]
+    )
+    assert record["status_code"] == 409
+    assert "409" in record["reason"]

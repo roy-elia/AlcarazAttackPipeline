@@ -203,11 +203,19 @@ async def run_feedback_loop(
             continue
         except RetryableTelegramError as exc:
             consecutive_failures += 1
+            # Log the status code and the (already redacted) reason, not just
+            # the class name. Approvals arrive through this poll, so when it
+            # fails the whole pipeline silently stops publishing - and 229
+            # consecutive retries once recorded nothing but "RetryableTelegram
+            # Error", which is indistinguishable between a network blip and a
+            # 409 telling us a second poller is stealing the updates.
             print(
                 json.dumps(
                     {
                         "feedback_worker": "telegram_transport_retry",
                         "error": exc.__class__.__name__,
+                        "status_code": exc.status_code,
+                        "reason": str(exc),
                         "attempt": consecutive_failures,
                     }
                 ),
