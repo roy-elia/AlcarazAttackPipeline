@@ -1381,6 +1381,7 @@ async def optimize_node(state: PipelineState) -> dict:
     allowed_entities = _grounded_entities(
         " ".join(
             (
+                state.active_brief.hook_text,
                 state.active_brief.source.origin_account,
                 state.active_brief.source.audio_id,
                 state.active_brief.source.raw_transcript,
@@ -1715,8 +1716,15 @@ def _optimizer_metadata_is_grounded(
         " ".join(analysis.visible_player_names) if analysis is not None else ""
     )
     visible_event = analysis.visible_event_text if analysis is not None else ""
+    # The hook is part of the approved brief and the prompt explicitly hands it
+    # to the model and tells it to lead with it - so a name that appears there is
+    # grounded. Leaving it out meant the model was invited to use the hook and
+    # then discarded for doing so, which is why its output was rejected on nearly
+    # every run while the fallback (which does read the hook) named the same
+    # players happily.
     source_text = " ".join(
         (
+            state.active_brief.hook_text,
             source.origin_account,
             source.audio_id,
             source.raw_transcript,

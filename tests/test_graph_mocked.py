@@ -3980,3 +3980,39 @@ async def test_optimizer_prompt_states_which_names_are_allowed(
     assert "Tournaments you may use" in human_turn
     # The brief's own source text names Alcaraz, so it must be offered.
     assert "alcaraz" in human_turn.casefold()
+
+
+def test_the_hook_counts_as_grounding(creative_brief: CreativeBrief) -> None:
+    """The prompt hands the model the hook and tells it to lead with that name.
+
+    The checker did not read the hook, so the model was invited to use it and
+    then discarded for doing so - its output was rejected on nearly every run
+    while the fallback, which does read the hook, named the same players
+    happily. Prompt and checker have to agree on what is grounded.
+    """
+
+    brief = creative_brief.model_copy(
+        update={"hook_text": "Federer serves, Nadal returns"}
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[brief.source],
+        active_brief=brief,
+    )
+    named_from_hook = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Federer serves, Nadal returns",
+        caption="Nadal vs Federer rally.",
+        tags=["nadal", "federer", "tennis"],
+        hashtags=["#nadal", "#federer", "#tennis"],
+    )
+
+    assert pipeline_graph._optimizer_metadata_is_grounded(named_from_hook, state)
+
+    # A name in neither the hook nor the source is still rejected.
+    invented = named_from_hook.model_copy(
+        update={"title": "Kyrgios serves, Nadal returns"}
+    )
+    assert not pipeline_graph._optimizer_metadata_is_grounded(invented, state)
