@@ -2523,7 +2523,8 @@ async def test_optimizer_repairs_over_limit_local_model_output(
     metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
     assert metadata.platform == Platform.TIKTOK
     assert len(metadata.title) == 100
-    assert len(metadata.hashtags) <= 8
+    # TikTok carries ten across niche, mid and broad tiers; YouTube seven.
+    assert len(metadata.hashtags) <= 10
     assert metadata.hashtags[0] == "#tennis"
     assert metadata.hashtags.count("#alcaraz") == 1
     assert all(len(hashtag) <= 50 for hashtag in metadata.hashtags)
@@ -4016,3 +4017,76 @@ def test_the_hook_counts_as_grounding(creative_brief: CreativeBrief) -> None:
         update={"title": "Kyrgios serves, Nadal returns"}
     )
     assert not pipeline_graph._optimizer_metadata_is_grounded(invented, state)
+
+
+def test_reach_expansion_spends_the_real_tag_budget(
+    creative_brief: CreativeBrief,
+) -> None:
+    """Tags are the passive search floor and the only field that catches typos.
+
+    A live run used 92 characters of the 500 YouTube allows, on terms like
+    "shot", "game" and "action" that match nothing anyone types - while the
+    misspellings people actually search for were absent entirely.
+    """
+
+    brief = creative_brief.model_copy(
+        update={"hook_text": "Alcaraz vs Sinner rally"}
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[brief.source],
+        active_brief=brief,
+    )
+    thin = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz vs Sinner rally",
+        caption="A rally.",
+        tags=["tennis", "shot", "game", "action"],
+        hashtags=["#tennis"],
+    )
+
+    expanded = pipeline_graph._expand_metadata_for_reach(thin, state)
+    joined = ", ".join(expanded.tags)
+
+    assert len(joined) > 250
+    assert len(joined) <= pipeline_graph.YOUTUBE_TAG_FIELD_LIMIT
+    lowered = [tag.casefold() for tag in expanded.tags]
+    # Misspellings are the whole point of this field.
+    assert "alcarez" in lowered
+    assert "janick sinner" in lowered
+    # Full names and the pairing, which carry the search intent.
+    assert "carlos alcaraz" in lowered
+    assert any("alcaraz" in tag and "sinner" in tag for tag in lowered)
+    # Single generic words are dropped rather than diluting the field.
+    assert "shot" not in lowered
+    assert "game" not in lowered
+    # The rivalry portmanteau is a real niche tag in this corner of the app.
+    assert "#sincaraz" in expanded.hashtags
+    assert "#shorts" in expanded.hashtags
+
+
+def test_reach_expansion_invents_no_player(creative_brief: CreativeBrief) -> None:
+    """Expansion obeys the same grounding rule as the model."""
+
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+    )
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title=creative_brief.hook_text,
+        caption="A rally.",
+        tags=["tennis"],
+        hashtags=["#tennis"],
+    )
+
+    expanded = pipeline_graph._expand_metadata_for_reach(metadata, state)
+    joined = " ".join([*expanded.tags, *expanded.hashtags]).casefold()
+
+    for absent in ("medvedev", "tsitsipas", "kyrgios", "wimbledon"):
+        assert absent not in joined

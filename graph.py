@@ -1466,6 +1466,10 @@ async def optimize_node(state: PipelineState) -> dict:
     if not metadata_grounded:
         metadata = _fallback_optimized_metadata(state)
         metadata_repaired = True
+    # Applies to BOTH paths: the model's own output and the fallback. Whichever
+    # shipped, it spends the platform's real metadata budget rather than a
+    # fraction of it.
+    metadata = _expand_metadata_for_reach(metadata, state)
     metadata = _with_required_attribution(metadata, state, settings)
 
     if not metadata_grounded:
@@ -1525,6 +1529,162 @@ def _required_attribution_text(state: PipelineState, settings: Any) -> str | Non
     if grant is None or not grant.attribution_required:
         return None
     return grant.attribution_text
+
+
+#: YouTube caps the tags FIELD at 500 characters. Aim just under it: this is
+#: the passive search floor that keeps paying out between viral hits, and it is
+#: the only field where a misspelling can be caught.
+YOUTUBE_TAG_FIELD_LIMIT = 500
+YOUTUBE_TAG_FIELD_TARGET = 480
+
+#: Name variants and common misspellings, keyed by the roster name. These are
+#: what people actually type. Every entry is a spelling of a player the source
+#: itself named, so nothing here invents a subject.
+PLAYER_NAME_VARIANTS = {
+    "alcaraz": ("carlos alcaraz", "alcarez", "alcaraz garfia", "charly alcaraz"),
+    "sinner": ("jannik sinner", "janick sinner", "yannick sinner"),
+    "djokovic": ("novak djokovic", "djokovich", "djoker", "nole"),
+    "nadal": ("rafael nadal", "rafa nadal", "nadel"),
+    "federer": ("roger federer", "fed", "federrer"),
+    "medvedev": ("daniil medvedev", "medvedev tennis"),
+    "tsitsipas": ("stefanos tsitsipas", "tsitipas"),
+    "zverev": ("alexander zverev", "sascha zverev"),
+    "rune": ("holger rune",),
+    "ruud": ("casper ruud",),
+    "fritz": ("taylor fritz",),
+    "shelton": ("ben shelton",),
+    "rublev": ("andrey rublev",),
+    "draper": ("jack draper",),
+    "fonseca": ("joao fonseca",),
+    "kyrgios": ("nick kyrgios",),
+    "murray": ("andy murray",),
+    "deminaur": ("alex de minaur", "de minaur"),
+}
+
+#: Niche and broad terms, most specific first. Generic, so always safe to use.
+TENNIS_NICHE_TAGS = (
+    "tennis edit",
+    "tennis highlights",
+    "best tennis points",
+    "tennis rally",
+    "tennis shorts",
+    "atp tennis",
+    "tennis point of the year",
+    "tennis",
+    "atp",
+    "sports highlights",
+)
+
+
+def _expand_metadata_for_reach(
+    metadata: OptimizedMetadata,
+    state: PipelineState,
+) -> OptimizedMetadata:
+    """Spend the platform's real metadata budget instead of a fraction of it.
+
+    Measured on a live run before this existed: 92 characters of the 500 YouTube
+    allows, and tags like "shot", "game", "action" that match nothing anyone
+    searches. Tags are the passive search floor - they keep earning between
+    viral hits - and the field is the only place a misspelling can be caught,
+    which is exactly what people type.
+
+    Everything added is either a spelling of a player the source itself named,
+    a tournament the source named, or a generic niche term. The grounding rule
+    the model is held to still holds here.
+    """
+
+    if state.active_brief is None:
+        return metadata
+    brief = state.active_brief
+    analysis = brief.source.media_analysis
+    compact = _compact_text(
+        " ".join(
+            (
+                brief.hook_text or "",
+                brief.source.raw_transcript or "",
+                brief.source.audio_id or "",
+                " ".join(analysis.visible_player_names) if analysis is not None else "",
+                (analysis.visible_event_text or "") if analysis is not None else "",
+                metadata.title,
+                metadata.caption,
+            )
+        )
+    )
+    players = [name for name in sorted(GROUNDED_PLAYER_NAMES) if name in compact]
+    events = [name for name in sorted(GROUNDED_EVENT_NAMES) if name in compact]
+    youtube = state.destination_platform == Platform.YOUTUBE_SHORTS
+
+    def _dedupe(values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for value in values:
+            key = value.casefold().strip()
+            if key and key not in seen:
+                seen.add(key)
+                ordered.append(value.strip())
+        return ordered
+
+    # Most specific first: what the model already chose, then the pairing, then
+    # each player and their variants, then the event, then niche, then the broad
+    # floor. Order matters because the budget is spent top-down.
+    # Single generic words match no real query and only dilute the field. The
+    # skill's rule is relevance density, not raw stuffing.
+    weak = {
+        "action", "court", "edit", "game", "match", "player", "point",
+        "return", "serve", "shot", "video", "clip", "sport", "sports",
+    }
+    tags: list[str] = [
+        tag for tag in metadata.tags if tag.casefold().strip() not in weak
+    ]
+    if len(players) >= 2:
+        tags.insert(0, f"{players[0]} {players[1]}")
+        tags.insert(1, f"{players[0]} vs {players[1]}")
+    for player in players:
+        tags.append(player)
+        tags.extend(PLAYER_NAME_VARIANTS.get(player, ()))
+        # Query shapes people actually type, grounded on a named player.
+        tags.extend(
+            (f"{player} highlights", f"{player} edit", f"{player} best points")
+        )
+    for event in events:
+        tags.append(event)
+        for player in players[:1]:
+            tags.append(f"{player} {event}")
+    tags.extend(TENNIS_NICHE_TAGS)
+
+    budget = YOUTUBE_TAG_FIELD_TARGET if youtube else 200
+    chosen: list[str] = []
+    used = 0
+    for tag in _dedupe(tags):
+        # YouTube joins tags with ", " when it counts the field.
+        cost = len(tag) + (2 if chosen else 0)
+        if used + cost > budget:
+            continue
+        chosen.append(tag)
+        used += cost
+        if len(chosen) >= 40:
+            break
+
+    # Hashtags: niche, then mid, then broad. TikTok rewards the broad/trend tier
+    # far more than YouTube, where #shorts is the one that matters.
+    # #shorts is the one hashtag YouTube genuinely needs, so it leads and cannot
+    # be truncated away by the tier below it.
+    hashtags: list[str] = ["#shorts"] if youtube else []
+    hashtags.extend(metadata.hashtags)
+    for player in players[:2]:
+        compact_name = re.sub(r"[^A-Za-z0-9]+", "", player)
+        hashtags.append(f"#{compact_name}")
+        hashtags.append(f"#{compact_name}edit")
+    if len(players) >= 2 and {"alcaraz", "sinner"} <= set(players):
+        hashtags.append("#sincaraz")
+    hashtags.extend(["#tennisedit", "#tennis"])
+    if not youtube:
+        # TikTok's broad/trend tier earns far more there than on YouTube.
+        hashtags.extend(["#tennistok", "#fyp", "#foryou"])
+    hashtag_limit = 7 if youtube else 10
+    hashtags = _dedupe([tag for tag in hashtags if len(tag) > 1])[:hashtag_limit]
+
+    return metadata.model_copy(update={"tags": chosen, "hashtags": hashtags})
 
 
 def _with_required_attribution(

@@ -756,13 +756,21 @@ class OptimizedMetadata(StrictSchema):
     )
     tags: list[str] = Field(
         default_factory=list,
-        max_length=15,
-        description="Platform keyword tags, without the # prefix where applicable.",
+        max_length=40,
+        description=(
+            "Platform keyword tags, without the # prefix where applicable. "
+            "YouTube caps the FIELD at 500 characters rather than by count, and "
+            "that field is the one place misspellings can be caught, so the "
+            "budget is spent in characters not entries."
+        ),
     )
     hashtags: list[str] = Field(
         default_factory=list,
-        max_length=8,
-        description="Platform-specific hashtag payload.",
+        max_length=12,
+        description=(
+            "Platform-specific hashtag payload. TikTok wants roughly ten across "
+            "niche, mid and broad tiers; YouTube wants five to seven plus #shorts."
+        ),
     )
     attribution: str | None = Field(
         default=None,
