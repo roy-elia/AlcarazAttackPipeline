@@ -2947,7 +2947,17 @@ class SourceMediaAnalysisService:
         audio_samples: Sequence[TimedSample],
         scene_change_times: Sequence[float] = (),
     ) -> list[HighlightWindow]:
-        if not self.settings.source_segment_mining_enabled:
+        # Mining exists to pick the strongest window out of a LONG source, and
+        # the miner only emits windows of exactly the target length. A source
+        # shorter than that target therefore has no window to mine and the miner
+        # returns nothing, which surfaced as "highlight miner found no scorable
+        # source window" - a hard failure on perfectly good 22-31s clips that
+        # are already the right length to publish whole. Fall back to the plain
+        # recommended window whenever there is nothing to mine.
+        mine_segments = self.settings.source_segment_mining_enabled and (
+            duration >= self.settings.source_segment_target_duration_seconds
+        )
+        if not mine_segments:
             start, end = self._recommended_window(duration, motion_samples)
             motion_values = self._motion_values_for_window(
                 motion_samples,

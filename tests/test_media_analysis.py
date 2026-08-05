@@ -3335,3 +3335,42 @@ def test_vision_gate_and_calibration_agree_with_human_labels() -> None:
     recommendation = recommend_min_quality_score(cases, min_samples=10)
     assert recommendation.meets_target is True
     assert recommendation.recommended_threshold is not None
+
+
+def test_a_source_shorter_than_the_mining_target_is_not_mined(monkeypatch) -> None:
+    """Mining picks a window out of a LONG source; a short clip has none to pick.
+
+    The miner only emits windows of exactly the target length, so a source
+    shorter than that target yields nothing and analysis died with "highlight
+    miner found no scorable source window". That rejected perfectly good 22-31s
+    clips which are already the right length to publish whole - and those are
+    most of what the configured creators post.
+    """
+
+    from config import Settings
+    from services.media_analysis import SourceMediaAnalysisService
+
+    settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        source_segment_target_duration_seconds=30.0,
+        _env_file=None,
+    )
+    service = SourceMediaAnalysisService(settings=settings)
+    samples = [(t / 2, 0.5) for t in range(50)]
+
+    short = service._select_highlight_windows(
+        duration=24.0, motion_samples=samples, audio_samples=[]
+    )
+
+    assert len(short) == 1
+    assert short[0].start_time == 0.0
+    assert short[0].end_time <= 24.0
+
+    # A source long enough to mine still goes through the miner.
+    long_samples = [(t / 2, 0.5) for t in range(240)]
+    mined = service._select_highlight_windows(
+        duration=120.0, motion_samples=long_samples, audio_samples=[]
+    )
+    assert mined
+    assert mined[0].end_time - mined[0].start_time == pytest.approx(30.0, abs=1.0)
