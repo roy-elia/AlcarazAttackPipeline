@@ -1148,21 +1148,16 @@ async def render_node(state: PipelineState) -> dict:
         if rendered_asset.error_message
         else PipelineStage.RENDERING
     )
-    # The deterministic mark excision reports itself here rather than through
-    # the renderer, so keep it with the renderer's own notes: the approval
-    # summary discloses every alteration from this one list.
-    processing_notes = [
-        *rendered_asset.processing_notes,
-        *(
-            [
-                "Renderer cleaned the configured center-bottom source mark for "
-                f"@{state.active_brief.source.origin_account.lstrip('@')}."
-            ]
-            if state.active_brief.source.origin_account.casefold().lstrip("@")
-            in settings.source_watermark_cleanup_accounts
-            else []
-        ),
-    ]
+    # Only the renderer knows what it actually altered, so only the renderer
+    # reports it. This used to append "cleaned the configured center-bottom
+    # source mark" whenever the account merely appeared in the cleanup
+    # allowlist, which claimed an edit on every render of an allowlisted
+    # account - including ones with no template installed, where the detector
+    # returns before ffmpeg starts and nothing is touched at all. The approval
+    # summary is the operator's record of what was done to their footage; a
+    # disclosure that fires on configuration rather than on work makes it
+    # worthless, and it is worse than silence because it reads as a cut.
+    processing_notes = list(rendered_asset.processing_notes)
     render_output = rendered_asset.model_dump(
         mode="json",
         exclude_computed_fields=True,

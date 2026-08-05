@@ -2973,7 +2973,13 @@ async def test_render_records_source_mark_cleanup_for_the_approval_gate(
 
     processing_notes = update["render_output"]["processing_notes"]
     assert "ProPainter inpainting" in processing_notes[0]
-    assert "cleaned the configured center-bottom source mark" in processing_notes[1]
+    # Disclosure reports what the renderer actually did, nothing more. Appending
+    # a cleanup note because the account is merely allowlisted claimed an edit
+    # on renders where the detector never ran, which reads to a reviewer as a cut.
+    assert not any(
+        "cleaned the configured center-bottom source mark" in note
+        for note in processing_notes
+    )
 
     summary = pipeline_graph._brief_summary(
         PipelineState.model_validate(
@@ -2985,7 +2991,7 @@ async def test_render_records_source_mark_cleanup_for_the_approval_gate(
     )
     assert "Processing applied:" in summary
     assert "ProPainter inpainting" in summary
-    assert "cleaned the configured center-bottom source mark" in summary
+    assert "cleaned the configured center-bottom source mark" not in summary
 
 
 @pytest.mark.asyncio
