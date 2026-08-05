@@ -1372,6 +1372,33 @@ async def optimize_node(state: PipelineState) -> dict:
         if source_assessment is not None and source_assessment.visible_event_text
         else "None readable"
     )
+    # The grounding check discards any output naming a player or tournament the
+    # source never mentions, and the prompt only said "mention only what is
+    # present" without saying WHAT is present. The model had to infer the
+    # allow-list from free text and was routinely discarded for guessing, which
+    # is why the thin fallback shipped so often. State the list explicitly, in
+    # exactly the terms the checker uses.
+    allowed_entities = _grounded_entities(
+        " ".join(
+            (
+                state.active_brief.source.origin_account,
+                state.active_brief.source.audio_id,
+                state.active_brief.source.raw_transcript,
+                visible_players if visible_players != "None readable" else "",
+                visible_event if visible_event != "None readable" else "",
+            )
+        )
+    )
+    allowed_players = sorted(allowed_entities & GROUNDED_PLAYER_NAMES)
+    allowed_events = sorted(allowed_entities & GROUNDED_EVENT_NAMES)
+    grounding_block = (
+        "\n\nHARD NAMING LIMITS - output naming anything else is discarded:\n"
+        f"  Player names you may use: {', '.join(allowed_players) or 'NONE - name no player'}\n"
+        f"  Tournaments you may use: {', '.join(allowed_events) or 'NONE - name no tournament'}\n"
+        "  Do not state who won, who leads, or that a point was a winner, match "
+        "point, break point or set point unless the source text says so.\n"
+        "  You may always use generic tennis terms (rally, point, shot, edit)."
+    )
     trend_context = "No external trend profile was available."
     if state.trend_profile is not None:
         trend_context = (
@@ -1412,7 +1439,8 @@ async def optimize_node(state: PipelineState) -> dict:
             f"Source account: {state.active_brief.source.origin_account[:200]}\n"
             f"Source description: {state.active_brief.source.raw_transcript[:1000]}\n\n"
             f"Exact visible player labels: {visible_players[:300]}\n"
-            f"Exact visible event/location text: {visible_event[:120]}\n\n"
+            f"Exact visible event/location text: {visible_event[:120]}"
+            f"{grounding_block}\n\n"
             f"Niche trend profile:\n{trend_context}\n\n"
             "YouTube Shorts rules: use a concise 4-9 word title that leads with "
             "the visible player or exact action and opens a grounded curiosity "

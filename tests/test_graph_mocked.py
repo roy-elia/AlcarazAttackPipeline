@@ -3911,3 +3911,72 @@ def test_interleaving_is_a_no_op_for_a_single_account() -> None:
         "2",
         "3",
     ]
+
+
+@pytest.mark.asyncio
+async def test_optimizer_prompt_states_which_names_are_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    """The model has to be told the allow-list, not asked to infer it.
+
+    Grounding discards any output naming a player or tournament the source never
+    mentions, but the prompt only said "mention only what is present" without
+    saying what that was. The model guessed, was discarded, and the thin fallback
+    shipped instead - which is how a rivalry edit published with one tag.
+    """
+
+    captured: list[object] = []
+
+    class _RecordingLlm:
+        async def ainvoke(self, prompt: object) -> OptimizedMetadata:
+            captured.append(prompt)
+            return OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title=creative_brief.hook_text,
+                caption="Grounded caption.",
+                tags=["tennis"],
+                hashtags=["#tennis"],
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: _RecordingLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-optimizer-allowlist",
+            output_path="runs/render-optimizer-allowlist/video.mp4",
+            content_sha256="e" * 64,
+        ),
+    )
+
+    await pipeline_graph.optimize_node(state)
+
+    assert captured, "the optimizer never invoked the model"
+    human_turn = "".join(str(part) for part in captured[0])
+    assert "HARD NAMING LIMITS" in human_turn
+    assert "Player names you may use" in human_turn
+    assert "Tournaments you may use" in human_turn
+    # The brief's own source text names Alcaraz, so it must be offered.
+    assert "alcaraz" in human_turn.casefold()
