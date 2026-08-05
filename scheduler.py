@@ -33,8 +33,14 @@ from services.subprocess_security import sanitized_path
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
+#: Where a failed discovery leaves its reasons for the notifier to read.
+#: Defined here because run_pipeline already imports from this module.
+DISCOVERY_REASONS_FILENAME = "last_discovery_reasons.json"
 PIPELINE_SCRIPT = PROJECT_DIR / "run_pipeline.py"
-DEFAULT_PIPELINE_ARGS = ("--accounts", "example_creator_a", "example_creator_b")
+# No default accounts. These were long-dead handles, and a default here is
+# the same trap the LaunchAgent installer had: it silently aims discovery at
+# profiles that return nothing, which reads as "no videos found" forever.
+DEFAULT_PIPELINE_ARGS: tuple[str, ...] = ()
 EXIT_BUDGET_EXHAUSTED = 75
 EXIT_TIMEOUT = 124
 # Child (run_pipeline.py) terminal-outcome exit codes, mapped to notifications here.
@@ -546,6 +552,29 @@ def run_scheduled_cycle(
     return return_code
 
 
+def _discovery_reason_detail(runs_dir: Path | None = None) -> str:
+    """Append the child's own rejection reasons to an empty-discovery alert.
+
+    The child is a separate process, so this side only sees an exit code. Every
+    empty run therefore produced the identical sentence, which is how a config
+    value that rejected every single candidate stayed invisible for eleven days.
+    The child now leaves its reasons behind; read them if they are there.
+    """
+
+    root = runs_dir if runs_dir is not None else PROJECT_DIR / "runs"
+    try:
+        payload = json.loads(
+            (root / DISCOVERY_REASONS_FILENAME).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return ""
+    reasons = payload.get("reasons") if isinstance(payload, dict) else None
+    if not isinstance(reasons, list) or not reasons:
+        return ""
+    lines = "\n".join(f"- {str(reason)[:200]}" for reason in reasons[-5:])
+    return f"\n\nWhat the run actually reported:\n{lines}"
+
+
 def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
     if return_code == 0:
         return
@@ -562,7 +591,8 @@ def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
             "no_suitable_video",
             "Discovery finished but found no source video that passed the quality "
             "and rights gates. Free queue-starvation recovery will rotate one "
-            "cooled-down rights-cleared profile on the next health cycle.",
+            "cooled-down rights-cleared profile on the next health cycle."
+            + _discovery_reason_detail(),
         )
         return
     if return_code == EXIT_TIMEOUT:

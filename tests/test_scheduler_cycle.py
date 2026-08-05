@@ -7,6 +7,7 @@ paid calls are exercised.
 
 from __future__ import annotations
 
+import json
 import signal
 from datetime import datetime, time, timezone
 from decimal import Decimal
@@ -1118,3 +1119,50 @@ def test_quarantined_primaries_promote_the_healthy_backups(tmp_path) -> None:
 
     assert resolved.discovery_targets == ("example_creator_c",)
     assert resolved.backup_targets == ()
+
+
+def test_empty_discovery_alert_carries_the_runs_own_reasons(tmp_path) -> None:
+    """The alert has to say WHY, or an empty search hides a real fault.
+
+    The child is a separate process, so this side sees only an exit code and
+    every empty run produced one identical sentence. A config value that
+    rejected every candidate therefore stayed invisible for eleven days while
+    the run's own log said "local analysis failed (ValueError)".
+    """
+
+    assert scheduler._discovery_reason_detail(tmp_path) == ""
+
+    (tmp_path / scheduler.DISCOVERY_REASONS_FILENAME).write_text(
+        json.dumps(
+            {
+                "exit_code": scheduler.EXIT_PIPELINE_NO_SUITABLE_VIDEO,
+                "reasons": ["Rejected source 748353: local analysis failed."],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    detail = scheduler._discovery_reason_detail(tmp_path)
+
+    assert "local analysis failed" in detail
+    assert "What the run actually reported" in detail
+
+
+def test_discovery_reason_detail_survives_a_corrupt_file(tmp_path) -> None:
+    """Diagnostics must never break the alert they are decorating."""
+
+    (tmp_path / scheduler.DISCOVERY_REASONS_FILENAME).write_text(
+        "not json", encoding="utf-8"
+    )
+
+    assert scheduler._discovery_reason_detail(tmp_path) == ""
+
+
+def test_the_scheduler_no_longer_defaults_to_dead_source_handles() -> None:
+    """A default account list silently aims discovery at nothing.
+
+    The previous default named two handles that had stopped existing, which
+    reads as "no videos found" on every cycle rather than as a misconfiguration.
+    """
+
+    assert scheduler.DEFAULT_PIPELINE_ARGS == ()

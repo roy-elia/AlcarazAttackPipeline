@@ -19,6 +19,7 @@ from graph import build_graph, SCOUT_NO_CANDIDATES_LOG
 from scheduler import (
     EXIT_BUDGET_EXHAUSTED,
     EXIT_PIPELINE_ERROR,
+    DISCOVERY_REASONS_FILENAME,
     EXIT_PIPELINE_NO_SUITABLE_VIDEO,
 )
 from config import get_settings
@@ -495,7 +496,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
             f"python approval_worker.py --thread-id {thread_id} "
             f"--checkpoint-db {checkpoint_db} --runs-dir {runs_dir}"
         )
-    return _terminal_exit_code(bool(run_metadata["interrupted"]), result)
+    exit_code = _terminal_exit_code(bool(run_metadata["interrupted"]), result)
+    _record_discovery_reasons(runs_dir, exit_code, result)
+    return exit_code
 
 
 async def _run_preflight_only(
@@ -732,6 +735,47 @@ def _interrupt_payload(result: dict[str, Any]) -> Any:
 
 def _state_payload_from_graph_result(result: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in result.items() if key != "__interrupt__"}
+
+
+#: Reason lines kept. The scout appends one per rejected candidate, and the
+#: alert only needs enough to point at the cause.
+MAX_RECORDED_DISCOVERY_REASONS = 8
+
+
+def _record_discovery_reasons(
+    runs_dir: Path,
+    exit_code: int,
+    result: dict[str, Any],
+) -> None:
+    """Persist why a run found nothing, so the alert can say more than "none".
+
+    The scheduler runs this as a child process and sees only an exit code, so
+    every empty discovery was reported as the same sentence while the actual
+    reason sat in the graph's own logs. That is how a config value which
+    rejected every candidate went unnoticed for eleven days: the alert said "no
+    source video passed the quality gates" and the log said "local analysis
+    failed (ValueError)".
+    """
+
+    if exit_code != EXIT_PIPELINE_NO_SUITABLE_VIDEO:
+        return
+    reasons = [
+        str(entry)
+        for entry in (result.get("logs") or [])
+        if "ejected" in str(entry) or "no " in str(entry).lower()
+    ]
+    payload = {
+        "exit_code": exit_code,
+        "reasons": reasons[-MAX_RECORDED_DISCOVERY_REASONS:],
+    }
+    try:
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        target = runs_dir / DISCOVERY_REASONS_FILENAME
+        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        target.chmod(0o600)
+    except OSError:
+        # Diagnostics must never turn a survivable run into a failed one.
+        pass
 
 
 def _terminal_exit_code(interrupted: bool, result: dict[str, Any]) -> int:
