@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -896,3 +897,56 @@ async def test_delivery_transcode_runs_only_above_telegram_limit(
     assert output_path.read_bytes() == b"small"
     assert "libx264" in observed_command
     assert output_path.stat().st_size <= settings.telegram_max_video_bytes
+
+
+@pytest.mark.asyncio
+async def test_a_non_h264_source_is_re_encoded_before_rendering(tmp_path) -> None:
+    """Chromium fails at HEVC by freezing, not by erroring.
+
+    Remotion draws frames through Chromium, whose HEVC support depends on the
+    host's decoders. When it cannot keep up it repeats the last decoded frame,
+    so the render is a valid file that silently stops moving. A real 32s HEVC
+    source produced a published-quality render frozen for 12 seconds in the
+    middle, while ffmpeg read the same file cleanly end to end - nothing
+    downstream could have caught it.
+    """
+
+    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    renderer = VideoRenderService(settings=settings)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"\x00" * 32)
+    destination = tmp_path / "source.h264.mp4"
+
+    commands: list[list[str]] = []
+
+    class _Process:
+        returncode = 0
+
+    async def _spawn(command):
+        commands.append(list(command))
+        destination.write_bytes(b"\x00" * 64)
+        return _Process()
+
+    async def _communicate(_process, **_kwargs):
+        return b"", b""
+
+    with (
+        mock.patch.object(renderer_module, "spawn_process", _spawn),
+        mock.patch.object(renderer_module, "communicate_with_cleanup", _communicate),
+    ):
+        await renderer._transcode_source_for_renderer(
+            source, destination, source_codec="hevc"
+        )
+
+    assert commands, "no ffmpeg command was issued"
+    command = commands[0]
+    assert "libx264" in command
+    # The clip plan was built against the source's own timestamps, so the
+    # transcode must not re-time the video or every cut moves.
+    assert "cfr" in command
+    assert str(destination) == command[-1]
+    assert destination.stat().st_mode & 0o777 == 0o600
+
+
+def test_only_h264_is_treated_as_directly_renderable() -> None:
+    assert renderer_module._RENDERABLE_SOURCE_CODEC == "h264"

@@ -58,6 +58,15 @@ from services.video_inpainting import (
 )
 
 
+# The only source codec the renderer is trusted to decode frame-for-frame.
+# Remotion draws frames through Chromium, whose HEVC support depends on the
+# host's decoders and degrades by holding the last decoded frame rather than by
+# failing: a 32s HEVC source rendered to a video that froze for 12 seconds in
+# the middle while ffmpeg read the same file cleanly end to end. A silently
+# frozen render is worse than a slow one, so anything that is not H.264 is
+# re-encoded before it reaches the renderer.
+_RENDERABLE_SOURCE_CODEC = "h264"
+
 # --- Scan geometry --------------------------------------------------------
 # Every scan crops the same rectangle out of the normalised 1080x1920 vertical
 # fit, so a template captured from one source resolution matches a clip of any
@@ -602,6 +611,7 @@ class VideoRenderService:
         output_path = work_dir / f"{render_id}.mp4"
         source_path = work_dir / "source.mp4"
         inpainted_source_path = work_dir / "source.inpainted.mp4"
+        transcoded_source_path = work_dir / "source.h264.mp4"
         job_path = work_dir / "job.json"
         render_clips = tuple(brief.clips)
         render_duration_seconds = sum(clip.duration_seconds for clip in render_clips)
@@ -615,6 +625,22 @@ class VideoRenderService:
             await downloader.download_source_video(brief.source, source_path)
             source_media = await probe_media_file(source_path, self.settings)
             render_source_path = source_path
+            if source_media.video_codec != _RENDERABLE_SOURCE_CODEC:
+                original_codec = source_media.video_codec
+                await self._transcode_source_for_renderer(
+                    source_path,
+                    transcoded_source_path,
+                    source_codec=original_codec,
+                )
+                render_source_path = transcoded_source_path
+                source_media = await probe_media_file(
+                    render_source_path,
+                    self.settings,
+                )
+                processing_notes.append(
+                    f"Re-encoded the {original_codec.upper()} source to H.264 so "
+                    "the renderer could decode every frame."
+                )
 
             if self._should_clean_source_watermark(brief):
                 scan_start, scan_end = self._source_scan_window(
@@ -730,7 +756,12 @@ class VideoRenderService:
                 processing_notes=processing_notes,
             )
         finally:
-            self._cleanup(source_path, inpainted_source_path, job_path)
+            self._cleanup(
+                source_path,
+                inpainted_source_path,
+                transcoded_source_path,
+                job_path,
+            )
 
         if result.get("status") != "success" or not output_path.exists():
             return RenderedAsset(
@@ -1671,6 +1702,63 @@ class VideoRenderService:
             + f"concat=n={segment_count}:v=1:a=1[outv][outa]"
         )
         return ";".join(filters)
+
+    async def _transcode_source_for_renderer(
+        self,
+        source_path: Path,
+        destination: Path,
+        *,
+        source_codec: str,
+    ) -> None:
+        """Re-encode a source the renderer cannot decode reliably into H.264.
+
+        Chromium decodes HEVC and AV1 only when the host provides a decoder, and
+        it fails by repeating the last decoded frame instead of erroring. That
+        produced a published-quality render with a 12-second frozen stretch in
+        the middle of otherwise clean footage, which no amount of downstream
+        validation would have caught: the file is valid, it just stopped moving.
+        """
+
+        destination.unlink(missing_ok=True)
+        command = [
+            self.settings.ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(source_path),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            # Keep the timeline identical: the clip plan was built against the
+            # source's own timestamps, so re-timing here would move every cut.
+            "-vsync",
+            "cfr",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(destination),
+        ]
+        process = await spawn_process(command)
+        await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.remotion_render_timeout_seconds,
+            timeout_message=f"{source_codec} source transcode timed out",
+        )
+        if process.returncode != 0 or not destination.is_file():
+            raise RuntimeError(
+                f"could not re-encode the {source_codec} source for the renderer"
+            )
+        destination.chmod(0o600)
 
     async def _normalize_audio(self, output_path: Path) -> None:
         """Normalize the rendered audio track without re-encoding video frames."""
