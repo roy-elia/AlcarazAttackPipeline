@@ -1562,52 +1562,114 @@ def _repair_optimizer_output(
 
 
 def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
-    """Build conservative metadata from the already-approved creative brief."""
+    """Build metadata from facts the source itself states.
+
+    This runs whenever the local model's output fails the grounding check, which
+    is often, so it is the metadata that actually ships. It used to recognise
+    exactly two players by name - "alcaraz" and "sinner" - and emit a single
+    "tennis" tag for everything else. A source captioned
+    "This Rivalry | #tennis #edit #medvedev #tsitsipas" therefore published with
+    one tag and no player named anywhere, discarding the two names and the
+    rivalry angle sitting in its own caption.
+
+    Every term here comes from the source text or is a generic niche keyword, so
+    nothing is invented: the same grounding rule the model is held to.
+    """
 
     if state.active_brief is None:  # Defensive guard for direct helper calls.
         raise ValueError("optimizer metadata fallback requires state.active_brief")
+    brief = state.active_brief
+    analysis = brief.source.media_analysis
+    searchable_text = " ".join(
+        (
+            brief.hook_text or "",
+            brief.source.raw_transcript or "",
+            brief.source.audio_id or "",
+            " ".join(analysis.visible_player_names) if analysis is not None else "",
+            (analysis.visible_event_text or "") if analysis is not None else "",
+        )
+    ).casefold()
+    compact = _compact_text(searchable_text)
+
+    # Names vision actually read off the screen are grounded by definition and
+    # are kept verbatim, including players outside the known roster. The roster
+    # then catches names that only appear in the source's caption or transcript.
+    visible_players = list(analysis.visible_player_names) if analysis is not None else []
+    players: list[str] = []
+    for name in (*visible_players, *sorted(GROUNDED_PLAYER_NAMES)):
+        if not name:
+            continue
+        if name.casefold() in {existing.casefold() for existing in players}:
+            continue
+        if name in visible_players or name in compact:
+            players.append(name)
+    events = [name for name in sorted(GROUNDED_EVENT_NAMES) if name in compact]
+
     title = _bounded_text(
-        state.active_brief.hook_text,
+        brief.hook_text,
         fallback="Tennis highlight",
         max_length=OPTIMIZED_TITLE_MAX_LENGTH,
     )
-    caption_subject = title.rstrip(" .!?") or title
+    # Two named players in the source is a rivalry, and a side-pick question is
+    # the cheapest comment driver there is.
+    if len(players) >= 2:
+        first, second = players[0].title(), players[1].title()
+        caption_body = f"{first} vs {second}. Who takes this one?"
+    elif players:
+        caption_body = f"{players[0].title()} at his best. What made this point?"
+    else:
+        caption_body = f"{title.rstrip(' .!?') or title}. What changed the point?"
     caption = _bounded_text(
-        f"{caption_subject}. What changed the point?",
+        caption_body,
         fallback=title,
         max_length=OPTIMIZED_CAPTION_MAX_LENGTH,
     )
-    searchable_text = (
-        f"{state.active_brief.hook_text} "
-        f"{state.active_brief.source.raw_transcript}"
-    ).casefold()
-    hashtags = ["#tennis"]
-    tags = ["tennis"]
-    analysis = state.active_brief.source.media_analysis
-    visible_players = analysis.visible_player_names if analysis is not None else []
-    for player in visible_players:
-        hashtag = "#" + re.sub(r"[^A-Za-z0-9]+", "", player)
-        if len(hashtag) > 1 and hashtag.casefold() not in {
-            existing.casefold() for existing in hashtags
-        }:
-            hashtags.append(hashtag)
-            tags.append(hashtag.lstrip("#"))
-    for player in ("alcaraz", "sinner"):
-        hashtag = f"#{player}"
-        if (
-            re.search(rf"\b{player}\b", searchable_text)
-            and hashtag.casefold() not in {
-                existing.casefold() for existing in hashtags
-            }
-        ):
-            hashtags.append(hashtag)
-            tags.append(hashtag.lstrip("#"))
+
+    youtube = state.destination_platform == Platform.YOUTUBE_SHORTS
+    # Most specific first: the pairing and the players carry the search intent,
+    # the niche terms catch browse, and the broad ones are the floor.
+    tags: list[str] = []
+    if len(players) >= 2:
+        tags.append(f"{players[0]} {players[1]}")
+    tags.extend(players)
+    tags.extend(events)
+    tags.extend(
+        [
+            "tennis edit",
+            "tennis highlights",
+            "tennis shorts" if youtube else "tennistok",
+            "best tennis points",
+            "tennis rally",
+            "atp tennis",
+            "tennis",
+        ]
+    )
+
+    # Keep the player's own casing: the pattern must not be lowercase-only or it
+    # silently eats capitals ("Kyrgios" -> "yrgios").
+    hashtags: list[str] = [
+        "#" + re.sub(r"[^A-Za-z0-9]+", "", player) for player in players[:3]
+    ]
+    hashtags = [tag for tag in hashtags if len(tag) > 1]
+    hashtags.extend(["#tennis", "#tennisedit"])
+    hashtags.append("#shorts" if youtube else "#fyp")
+
+    def _dedupe(values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for value in values:
+            key = value.casefold()
+            if value and key not in seen:
+                seen.add(key)
+                ordered.append(value)
+        return ordered
+
     return OptimizedMetadata(
         platform=state.destination_platform,
         title=title,
         caption=caption,
-        tags=list(dict.fromkeys(tags))[:15],
-        hashtags=hashtags,
+        tags=_dedupe(tags)[:15],
+        hashtags=_dedupe(hashtags)[:8],
     )
 
 

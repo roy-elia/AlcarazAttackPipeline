@@ -2580,7 +2580,15 @@ async def test_optimizer_rejects_unsupported_player_and_event_names(
 
     metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
     assert metadata.title == creative_brief.hook_text
-    assert metadata.hashtags == ["#tennis", "#alcaraz"]
+    # The fallback is what actually ships whenever grounding fails, so it has to
+    # carry real reach metadata - not the single "#tennis" it used to emit while
+    # discarding the players named in the source's own caption.
+    assert "#alcaraz" in metadata.hashtags
+    assert "#tennis" in metadata.hashtags
+    assert len(metadata.tags) >= 5
+    # Grounding still governs: nothing may name a player the source never did.
+    joined = " ".join([metadata.title, metadata.caption, *metadata.tags, *metadata.hashtags]).casefold()
+    assert "medvedev" not in joined
     assert "source-derived metadata" in update["logs"][-1]
 
 
@@ -2671,11 +2679,12 @@ def test_optimizer_grounds_arbitrary_player_names_in_visible_labels(
         action_hallucinated,
         state,
     )
-    assert pipeline_graph._fallback_optimized_metadata(state).hashtags == [
-        "#tennis",
-        "#Kyrgios",
-        "#Djokovic",
-    ]
+    # Vision-read names are grounded by definition, keep their own casing, and
+    # must survive alongside the broader reach tags.
+    fallback_hashtags = pipeline_graph._fallback_optimized_metadata(state).hashtags
+    assert "#Kyrgios" in fallback_hashtags
+    assert "#Djokovic" in fallback_hashtags
+    assert "#tennis" in fallback_hashtags
     punctuated_brief = brief.model_copy(
         update={"hook_text": "Djokovic vs Kyrgios rally."}
     )
@@ -2730,7 +2739,9 @@ async def test_optimizer_falls_back_when_local_model_json_is_malformed(
 
     metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
     assert metadata.title == creative_brief.hook_text
-    assert metadata.hashtags == ["#tennis", "#alcaraz"]
+    assert "#alcaraz" in metadata.hashtags
+    assert "#tennis" in metadata.hashtags
+    assert len(metadata.tags) >= 5
     assert "normalized local model metadata" in update["logs"][-1]
 
 
