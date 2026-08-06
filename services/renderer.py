@@ -143,18 +143,35 @@ _WATERMARK_TEMPLATE_MIN_IOU = 0.60
 _WATERMARK_TEMPLATE_MAX_FILL_DENSITY = 0.45
 # Population bounds. Too few pixels is not a distinctive shape; too many means
 # the capture swallowed background instead of isolating the mark.
+#
+# The upper bound is a compute ceiling, not a safety property - the density
+# guard above is what stops a template matching arbitrary bright regions, and
+# it holds at any size. The old value was sized for the 330x260 bottom crop
+# capture used to read; against the whole 1080x1920 fit it rejected legitimate
+# centre-frame wordmarks, which are simply larger. 5% of the frame stays far
+# below anything that could swallow a scene while admitting those marks.
 _WATERMARK_TEMPLATE_MIN_PIXELS = 300
-_WATERMARK_TEMPLATE_MAX_PIXELS = 30_000
+_WATERMARK_TEMPLATE_MAX_PIXELS = (VERTICAL_WIDTH * VERTICAL_HEIGHT) // 20
 # Positional search window, in normalised 1080x1920 pixels, applied in both x
 # and y.  It absorbs encoder wobble and a creator nudging the mark slightly
 # between uploads without letting the match wander onto unrelated geometry.
 _WATERMARK_TEMPLATE_SEARCH_RADIUS = 5
 # Temporal rule. The mark animates - it fades and pulses in and out - so its
 # first and last frames match weakly. Only the strong core has to clear the
-# IoU bar, and it has to do so for this many consecutive scan frames
-# (0.75s at _WATERMARK_SCAN_FPS) before the existing LEAD/TAIL padding is
-# applied around it.
-_WATERMARK_TEMPLATE_MIN_RUN_FRAMES = 3
+# IoU bar, and it has to do so for this long before the existing LEAD/TAIL
+# padding is applied around it.
+#
+# Expressed as a duration rather than a frame count because it is a statement
+# about the mark, not about the scan rate. Half a second is what a fast mark
+# actually holds still for: example_creator_h types its handle out and starts erasing
+# it inside 0.6s, so it is fully drawn for two scan frames and the previous
+# three-frame rule could never see it. Two frames of exact shape agreement at
+# a residue-seeded placement, on top of the density guard, is still a far
+# stronger claim than any single lucky frame.
+_WATERMARK_TEMPLATE_MIN_RUN_SECONDS = 0.5
+_WATERMARK_TEMPLATE_MIN_RUN_FRAMES = max(
+    2, round(_WATERMARK_TEMPLATE_MIN_RUN_SECONDS * _WATERMARK_SCAN_FPS)
+)
 # Upper bound on an accepted run. A mark that matches for longer than this is
 # treated as permanently composited and left alone: excising it would consume
 # the whole clip, and the shape match - not the duration - is what makes the
@@ -471,7 +488,14 @@ def build_watermark_template(account: str, mask: bytes) -> _WatermarkTemplate:
 _WATERMARK_FRAME_ROW_BYTES = VERTICAL_WIDTH // 8
 _WATERMARK_MASK_FRAME_BYTES = _WATERMARK_FRAME_ROW_BYTES * VERTICAL_HEIGHT
 #: Frames ANDed together to keep only screen-static content. 3 frames = 0.75s.
-#: 3.0s is a known false-negative trap: the mark is only fully drawn for ~1.5s.
+#: Longer windows are a false-negative trap, and how much longer is not a free
+#: choice: the residue has to keep at least _WATERMARK_ANCHOR_MIN_BLOB_SHARE of
+#: the mark for it to seed a placement at all. A mark that types itself out and
+#: starts erasing inside 0.6s only overlaps itself across two frames, so at 3
+#: frames its residue fell under that share and it was never seeded - detection
+#: failed on the clip the template had been captured from. Pairs with
+#: _WATERMARK_TEMPLATE_MIN_RUN_SECONDS, which makes the same 0.5s statement
+#: about the match itself.
 _WATERMARK_STATIC_FRAMES = 3
 #: Lag used to cancel content that is lit at a distant moment too. Painted court
 #: lettering, scoreboards, locked-off shots and freeze frames are all lit at
@@ -1482,15 +1506,46 @@ class VideoRenderService:
             _WATERMARK_ANCHOR_MIN_BLOB_PIXELS,
             int(_WATERMARK_ANCHOR_MIN_BLOB_SHARE * template.population),
         )
+        # Where this mark sat when it was captured. A creator stamps the same
+        # graphic in the same place upload after upload, so this is the single
+        # most likely origin and it costs one small window per frame to try.
+        #
+        # It is also the only seed some marks ever get. Residue seeding assumes
+        # the mark holds still long enough to survive the static AND and still
+        # leave a blob no larger than the mark itself; a wordmark that types
+        # itself across the frame in half a second fails that from both sides -
+        # too little residue at a longer window, and a blob merged far wider
+        # than the template at a shorter one, whose origin range then blows the
+        # placement budget. Nothing is relaxed here: the home window is scored
+        # by the same IoU bar as any other candidate.
+        home = (
+            max(0, min(template.x, VERTICAL_WIDTH - template.width)),
+            max(0, min(template.y, VERTICAL_HEIGHT - template.height)),
+        )
+        home_window = (
+            max(0, home[0] - _WATERMARK_TEMPLATE_SEARCH_RADIUS),
+            min(
+                VERTICAL_WIDTH - template.width,
+                home[0] + _WATERMARK_TEMPLATE_SEARCH_RADIUS,
+            ),
+            max(0, home[1] - _WATERMARK_TEMPLATE_SEARCH_RADIUS),
+            min(
+                VERTICAL_HEIGHT - template.height,
+                home[1] + _WATERMARK_TEMPLATE_SEARCH_RADIUS,
+            ),
+        )
+        home_cost = (home_window[1] - home_window[0] + 1) * (
+            home_window[3] - home_window[2] + 1
+        )
         seeds: list[tuple[int, int]] = []
         for index in range(frame_count):
             if len(seeds) >= _WATERMARK_MAX_SEEDS:
                 break
             residue = _watermark_anchor_residue(frames, index)
-            if not residue:
-                continue
             candidates: list[tuple[int, tuple[int, int, int, int]]] = []
-            for blob in _watermark_residue_blobs(residue):
+            if home_window[0] <= home_window[1] and home_window[2] <= home_window[3]:
+                candidates.append((home_cost, home_window))
+            for blob in _watermark_residue_blobs(residue) if residue else ():
                 if blob[0] < minimum_blob:
                     continue
                 window = _watermark_placement_windows(blob, template)

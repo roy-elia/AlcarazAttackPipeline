@@ -42,6 +42,8 @@ from config import get_settings
 from services.renderer import (
     VERTICAL_HEIGHT,
     VERTICAL_WIDTH,
+    _WATERMARK_FRAME_ROW_BYTES,
+    _WATERMARK_MASK_FRAME_BYTES,
     _WATERMARK_SCAN_FPS,
     _WATERMARK_TEMPLATE_MAX_FILL_DENSITY,
     _WATERMARK_TEMPLATE_MIN_IOU,
@@ -83,57 +85,95 @@ def _grab_masks(
     frames: int,
     ffmpeg_bin: str,
 ) -> list[bytes]:
-    """Return ``frames`` consecutive scan-crop masks starting at ``timestamp``.
+    """Return ``frames`` consecutive scan masks centred on ``timestamp``.
 
     The masks come out of the same prefilter the detector runs, at the same scan
     frame rate, so consecutive samples are one scan period (1/_WATERMARK_SCAN_FPS
     seconds) apart.
+
+    The frames are taken by index off the grid the detector itself scans, which
+    is decimated from the start of the clip. Seeking with ``-ss`` restarts that
+    grid at the seek point, so capture would sample moments between the
+    detector's frames; for a mark that animates quickly that stores a shape the
+    detector never sees, and the template then fails to match the very clip it
+    was captured from. ``select`` cannot stand in for the seek either - with a
+    raw output it re-emits the first matching frame for the whole span.
+
+    So the whole prefiltered stream is read, bit-packed exactly as detection
+    reads it, and only the wanted window is unpacked. Reading stops at that
+    window, so a long source costs no more than a short one.
     """
 
-    start = max(0.0, timestamp - (frames // 2) / _WATERMARK_SCAN_FPS)
+    center = int(round(timestamp * _WATERMARK_SCAN_FPS))
+    first = max(0, center - frames // 2)
     command = [
         resolve_executable(ffmpeg_bin),
         "-hide_banner",
         "-loglevel",
         "error",
-        "-ss",
-        f"{start:.3f}",
         "-i",
         str(video_path),
         "-vf",
-        _watermark_mask_filter(fit_vertical=True, whole_frame=True, packed=False),
+        _watermark_mask_filter(fit_vertical=True, whole_frame=True),
         "-an",
         "-frames:v",
-        str(frames),
+        str(first + frames),
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "gray",
+        "monob",
         "pipe:1",
     ]
-    completed = subprocess.run(
+    process = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=minimal_subprocess_environment("media"),
-        check=False,
     )
-    if completed.returncode != 0:
-        raise SystemExit(
-            f"ffmpeg failed while sampling {video_path}: "
-            f"{completed.stderr.decode('utf-8', 'replace').strip()}"
-        )
-    payload = completed.stdout
-    if len(payload) < CAPTURE_PIXELS:
+    assert process.stdout is not None
+    wanted: list[bytes] = []
+    index = 0
+    while len(wanted) < frames:
+        packed = process.stdout.read(_WATERMARK_MASK_FRAME_BYTES)
+        if len(packed) < _WATERMARK_MASK_FRAME_BYTES:
+            break
+        if index >= first:
+            wanted.append(packed)
+        index += 1
+    process.stdout.close()
+    process.wait()
+    stderr = process.stderr.read() if process.stderr else b""
+    if process.stderr:
+        process.stderr.close()
+    if not wanted:
+        if process.returncode not in (0, None) and stderr:
+            raise SystemExit(
+                f"ffmpeg failed while sampling {video_path}: "
+                f"{stderr.decode('utf-8', 'replace').strip()}"
+            )
         raise SystemExit(
             f"no frames decoded at t={timestamp:.3f}s; is the timestamp inside the clip?"
         )
-    return [
-        payload[offset : offset + CAPTURE_PIXELS]
-        for offset in range(0, len(payload), CAPTURE_PIXELS)
-        if len(payload) - offset >= CAPTURE_PIXELS
-    ]
+    return [_unpack_scan_frame(packed) for packed in wanted]
+
+
+def _unpack_scan_frame(packed: bytes) -> bytes:
+    """Expand one bit-packed scan frame into one byte per pixel."""
+
+    mask = bytearray(CAPTURE_PIXELS)
+    for row in range(CAPTURE_HEIGHT):
+        base = row * _WATERMARK_FRAME_ROW_BYTES
+        out = row * CAPTURE_WIDTH
+        for byte_index in range(_WATERMARK_FRAME_ROW_BYTES):
+            value = packed[base + byte_index]
+            if not value:
+                continue
+            column = byte_index * 8
+            for bit in range(8):
+                if value & (0x80 >> bit):
+                    mask[out + column + bit] = 255
+    return bytes(mask)
 
 
 def _static_mask(masks: Sequence[bytes]) -> bytes:

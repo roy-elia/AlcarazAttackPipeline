@@ -218,10 +218,11 @@ def test_the_documented_tunables_are_what_the_tests_below_assume() -> None:
     assert renderer_module._WATERMARK_TEMPLATE_MIN_IOU == 0.60
     assert renderer_module._WATERMARK_TEMPLATE_MAX_FILL_DENSITY == 0.45
     assert renderer_module._WATERMARK_TEMPLATE_SEARCH_RADIUS == 5
-    assert renderer_module._WATERMARK_TEMPLATE_MIN_RUN_FRAMES == 3
+    assert renderer_module._WATERMARK_TEMPLATE_MIN_RUN_SECONDS == 0.5
+    assert renderer_module._WATERMARK_TEMPLATE_MIN_RUN_FRAMES == 2
     assert renderer_module._WATERMARK_TEMPLATE_MAX_RUN_SECONDS == 8.0
     assert renderer_module._WATERMARK_TEMPLATE_MIN_PIXELS == 300
-    assert renderer_module._WATERMARK_TEMPLATE_MAX_PIXELS == 30_000
+    assert renderer_module._WATERMARK_TEMPLATE_MAX_PIXELS == 103_680
     assert renderer_module._WATERMARK_TEMPLATE_FADE_IOU == 0.25
     assert renderer_module._WATERMARK_TEMPLATE_MAX_FADE_SECONDS == 2.0
     assert renderer_module._WATERMARK_TEMPLATE_BOUNDARY_PAD_SECONDS == 0.5
@@ -1068,3 +1069,49 @@ def test_a_foreign_clip_never_matches_another_creators_template(tmp_path) -> Non
     asyncio.run(service.aclose())
 
     assert regions == ()
+
+
+def test_a_flooded_window_scores_exactly_the_template_density() -> None:
+    """The density guard is the anti-flood property, and this is why.
+
+    For a window lit in every pixel, intersection is the whole template and the
+    union is the whole bounding box, so IoU reduces to the template's own fill
+    density. Rejecting templates above _WATERMARK_TEMPLATE_MAX_FILL_DENSITY is
+    therefore exactly what keeps a saturated rectangle - a white wall, a bright
+    court, a blown-out replay - from clearing _WATERMARK_TEMPLATE_MIN_IOU on
+    brightness alone. The pixel ceiling is a compute bound and carries none of
+    this weight, so it can move without weakening the guarantee.
+    """
+
+    template = _template()
+    density = template.fill_density
+    assert density < renderer_module._WATERMARK_TEMPLATE_MAX_FILL_DENSITY
+
+    # Light every pixel of the frame, the worst case a scan can present.
+    flooded = [(1 << renderer_module.VERTICAL_WIDTH) - 1] * renderer_module.VERTICAL_HEIGHT
+    score = renderer_module._watermark_iou_at(
+        flooded, template, template.x, template.y, minimum=0.0
+    )
+
+    assert score == pytest.approx(density, abs=1e-9)
+    assert score < renderer_module._WATERMARK_TEMPLATE_MIN_IOU
+
+    # The guard leaves real margin rather than only just holding.
+    assert (
+        renderer_module._WATERMARK_TEMPLATE_MAX_FILL_DENSITY
+        < renderer_module._WATERMARK_TEMPLATE_MIN_IOU
+    )
+
+
+def test_the_template_pixel_ceiling_admits_a_centre_frame_wordmark() -> None:
+    """A large centre wordmark is a normal mark, not a failed capture.
+
+    example_creator_h types its handle across the middle of frame at roughly 40,000
+    lit pixels. The previous ceiling was sized for the 330x260 bottom crop and
+    rejected it outright, which left that account's mark shipping visible.
+    """
+
+    assert renderer_module._WATERMARK_TEMPLATE_MAX_PIXELS >= 40_000
+    # Still a small fraction of the frame: a template cannot swallow a scene.
+    frame = renderer_module.VERTICAL_WIDTH * renderer_module.VERTICAL_HEIGHT
+    assert renderer_module._WATERMARK_TEMPLATE_MAX_PIXELS <= frame // 10
