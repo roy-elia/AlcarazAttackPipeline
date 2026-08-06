@@ -1604,6 +1604,16 @@ class Settings(BaseSettings):
             "YouTube-destination supervisors."
         ),
     )
+    discovery_funnel_path: Path = Field(
+        default=Path("runs/discovery_funnel.sqlite"),
+        description=(
+            "Private SQLite ledger counting discovery outcomes per classified "
+            "reason code. The per-run diagnostic is overwritten by the next "
+            "cycle, so only a counted history can answer which gate is "
+            "rejecting everything. Holds codes and route names, never source "
+            "identifiers or log text."
+        ),
+    )
     youtube_oauth_health_path: Path = Field(
         default=Path("runs/youtube_oauth_health.sqlite"),
         description="Private SQLite cache containing no OAuth token material.",

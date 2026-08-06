@@ -34,6 +34,7 @@ from services.audit import AuditService
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.cache_maintenance import CacheMaintenanceService
 from services.discovery_diagnostics import classify_discovery_failure_logs
+from services.discovery_funnel import DiscoveryFunnelLedger
 from services.run_budget import (
     BudgetAmounts,
     BudgetExceeded,
@@ -498,6 +499,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
         )
     exit_code = _terminal_exit_code(bool(run_metadata["interrupted"]), result)
     _record_discovery_reasons(runs_dir, exit_code, result)
+    _record_discovery_funnel(settings, runs_dir, str(args.route), exit_code, result)
     return exit_code
 
 
@@ -775,6 +777,36 @@ def _record_discovery_reasons(
         target.chmod(0o600)
     except OSError:
         # Diagnostics must never turn a survivable run into a failed one.
+        pass
+
+
+def _record_discovery_funnel(
+    settings: Any,
+    runs_dir: Path,
+    route: str,
+    exit_code: int,
+    result: dict[str, Any],
+) -> None:
+    """Count this run against the reasons it stopped, so a day can be read.
+
+    The sibling snapshot answers "why did this run find nothing" and is
+    overwritten by the next cycle. At roughly a hundred cycles a day that
+    cannot show which gate is rejecting everything, which is the question that
+    matters when nothing has published for a week. Successful runs are recorded
+    too: without that denominator a reason count says nothing about share.
+    """
+
+    try:
+        found = exit_code != EXIT_PIPELINE_NO_SUITABLE_VIDEO
+        DiscoveryFunnelLedger(settings, runs_dir=runs_dir).record(
+            route=route,
+            exit_code=exit_code,
+            found_candidate=found,
+            reason_codes=(
+                () if found else classify_discovery_failure_logs(result.get("logs") or [])
+            ),
+        )
+    except Exception:  # noqa: BLE001 - diagnostics never fail a survivable run
         pass
 
 

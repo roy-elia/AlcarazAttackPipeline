@@ -14,6 +14,7 @@ from models import Platform
 from services.audit import AuditService
 from services.candidate_queue import CandidateQueue
 from services.discovery_diagnostics import classify_discovery_failure_logs
+from services.discovery_funnel import DiscoveryFunnelLedger
 from services.source_registry import SourceRegistry
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
 
@@ -185,9 +186,34 @@ class OperationsStatusService:
             },
             "discovery": {
                 "latest_failure_reason_codes": discovery_failure_reasons,
+                # The latest codes describe one cycle out of roughly a hundred a
+                # day. The rollup is what shows which gate is actually binding.
+                "funnel_1d": self._funnel(days=1),
+                "funnel_7d": self._funnel(days=7),
             },
             "recent_runs": self._recent_runs(limit=12),
             "alerts": alerts,
+        }
+
+    def _funnel(self, *, days: int) -> dict[str, object]:
+        """Roll discovery outcomes up over a window, worst gate first."""
+
+        try:
+            summary = DiscoveryFunnelLedger(
+                self.settings, runs_dir=self.runs_dir
+            ).summary(days=days)
+        except Exception:  # noqa: BLE001 - the dashboard must still render
+            return {"available": False}
+        return {
+            "available": True,
+            "runs": summary.total_runs,
+            "barren_runs": summary.barren_runs,
+            "barren_share": round(summary.barren_share, 3),
+            "binding_reason": summary.binding_reason,
+            "reasons": [
+                {"code": reason.reason_code, "runs": reason.runs}
+                for reason in summary.reasons[:8]
+            ],
         }
 
     def _latest_discovery_failure_reasons(self) -> list[str]:
