@@ -127,9 +127,35 @@ def _rotated_wordmark(*, x: int = 100, y: int = 100) -> bytearray:
 
 
 def _payload(frames: list[bytearray]) -> bytes:
-    """Pack synthesised masks the way the ffmpeg prefilter delivers them."""
+    """Pack synthesised crop masks the way the ffmpeg prefilter now delivers them.
 
-    return b"".join(bytes(255 if value else 0 for value in frame) for frame in frames)
+    The cases below describe masks in the old scan-crop coordinates. The
+    detector reads whole bit-packed frames now, so each crop is placed back
+    exactly where that crop used to sit - the scenarios keep their meaning and
+    only the transport changes.
+    """
+
+    frame_width = renderer_module.VERTICAL_WIDTH
+    frame_height = renderer_module.VERTICAL_HEIGHT
+    row_bytes = frame_width // 8
+    scan_x = renderer_module._WATERMARK_SCAN_X
+    scan_y = renderer_module._WATERMARK_SCAN_Y
+    out = bytearray()
+    for frame in frames:
+        rows = [0] * frame_height
+        for row in range(SCAN_HEIGHT):
+            offset = row * SCAN_WIDTH
+            value = 0
+            any_set = False
+            for column in range(SCAN_WIDTH):
+                if frame[offset + column]:
+                    value |= 1 << (frame_width - 1 - (scan_x + column))
+                    any_set = True
+            if any_set:
+                rows[scan_y + row] = value
+        for value in rows:
+            out += value.to_bytes(row_bytes, "big")
+    return bytes(out)
 
 
 def _template(handle: str = "synth_account", **kwargs: int):
@@ -141,6 +167,21 @@ def _regions(frames: list[bytearray], *, template=None, duration: float = 30.0):
         _payload(frames),
         template=template if template is not None else _template(),
         duration_seconds=duration,
+    )
+
+
+def _score(mask: bytearray, template=None, *, dx: int = 0, dy: int = 0) -> float:
+    """IoU of a synthesised crop mask against the template at its true place."""
+
+    rows = renderer_module._watermark_frame_rows(_payload([mask]), 0)
+    return renderer_module._watermark_iou_at(
+        rows,
+        template if template is not None else _template(),
+        renderer_module._WATERMARK_SCAN_X + 100 + dx,
+        renderer_module._WATERMARK_SCAN_Y + 100 + dy,
+        # Report the true score: the default early exit is relative to the core
+        # threshold and would return 0.0 for anything below it.
+        minimum=0.0,
     )
 
 
@@ -196,16 +237,7 @@ def test_the_partial_mark_fixtures_land_in_the_bands_they_are_named_for() -> Non
     of its band the growth tests stop testing growth, so pin them here.
     """
 
-    template = _template()
-    plan = renderer_module._watermark_match_plan(template)
-    scores = {}
-    for strokes in (2, 4):
-        frame = renderer_module._watermark_frame_bits(
-            _payload([_partial_wordmark(strokes)]), 0
-        )
-        scores[strokes], _delta = renderer_module._watermark_best_offset(
-            frame, plan, minimum_intersection=0
-        )
+    scores = {strokes: _score(_partial_wordmark(strokes)) for strokes in (2, 4)}
 
     assert scores[2] < renderer_module._WATERMARK_TEMPLATE_FADE_IOU
     assert (
@@ -225,7 +257,7 @@ def test_template_pgm_round_trips_through_the_stored_format() -> None:
 
 def test_template_captured_at_another_resolution_is_rejected() -> None:
     payload = b"P5\n640 480\n255\n" + bytes(640 * 480)
-    with pytest.raises(RuntimeError, match="normalised scan crop"):
+    with pytest.raises(RuntimeError, match="normalised scan geometry"):
         decode_watermark_template_pgm(payload)
 
 
@@ -401,15 +433,21 @@ def test_a_larger_bright_region_containing_the_template_is_rejected() -> None:
     frames = [bytearray(scoreboard) for _ in range(20)]
 
     # Bare overlap would have accepted this frame outright.
-    plan = renderer_module._watermark_match_plan(template)
-    frame_bits = int.from_bytes(bytes(scoreboard), "big")
-    exact = plan.offsets.index((0, 0))
-    intersection = (frame_bits & plan.templates[exact]).bit_count()
-    lit = (frame_bits & plan.windows[exact]).bit_count()
+    # Bare overlap is intersection / template population: the block contains the
+    # whole mark, so that ratio is a perfect 1.0 and would accept every frame.
+    rows = renderer_module._watermark_frame_rows(_payload([scoreboard]), 0)
+    x = renderer_module._WATERMARK_SCAN_X + 100
+    y = renderer_module._WATERMARK_SCAN_Y + 100
+    shift = renderer_module.VERTICAL_WIDTH - x - template.width
+    mask = (1 << template.width) - 1
+    intersection = sum(
+        (((rows[y + index] >> shift) & mask) & row_bits).bit_count()
+        for index, row_bits in enumerate(template.row_bits)
+    )
     assert intersection / template.population == 1.0
-    iou = intersection / (template.population + lit - intersection)
-    assert iou < renderer_module._WATERMARK_TEMPLATE_MIN_IOU
 
+    # IoU charges for every lit pixel the mark does not explain.
+    assert _score(scoreboard, template) < renderer_module._WATERMARK_TEMPLATE_MIN_IOU
     assert _regions(frames, template=template) == ()
 
 
@@ -437,10 +475,34 @@ def test_positional_tolerance_absorbs_a_nudged_mark() -> None:
     )
 
 
-def test_a_mark_beyond_the_search_window_is_not_chased() -> None:
-    """11px is outside the 5px window, so the matcher does not go looking."""
+def test_a_mark_far_from_where_it_was_captured_is_still_found() -> None:
+    """The whole point of the whole-frame scan.
 
-    frames = [_wordmark(x=111, y=100) for _ in range(20)]
+    Detection used to search 5px around the template's captured position. The
+    same creator places the same wordmark 160px apart between uploads, so real
+    marks went undetected - the miss this replaced. The mark is now found
+    wherever it is, and the repaired box follows it rather than staying where
+    the template happened to be captured.
+    """
+
+    frames = [_blank() for _ in range(20)]
+    for index in range(6, 12):
+        frames[index] = _wordmark(x=40, y=200)
+
+    regions = _regions(frames)
+
+    assert len(regions) == 1
+    # The box tracks the mark's real position, not the template's stored one.
+    expected_x = renderer_module._WATERMARK_SCAN_X + 40
+    expected_y = renderer_module._WATERMARK_SCAN_Y + 200
+    assert abs(regions[0].x_position - expected_x) <= 25
+    assert abs(regions[0].y_position - (expected_y - 35)) <= 5
+
+
+def test_a_shape_that_is_not_the_mark_is_still_rejected_anywhere() -> None:
+    """Position independence must not become shape independence."""
+
+    frames = [_rotated_wordmark(x=40, y=200) for _ in range(20)]
 
     assert _regions(frames) == ()
 

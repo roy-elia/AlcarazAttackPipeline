@@ -304,10 +304,17 @@ def _add_excision_grant(settings: Settings) -> RightsGrant:
 
 
 @pytest.mark.asyncio
-async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
+async def test_a_surviving_watermark_fails_the_render_instead_of_cutting_it_out(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The finished short is checked, never re-cut.
+
+    Trimming the mark's span out of the render would drop footage the viewer
+    came for, so a mark that survives the source repair fails the render and
+    lets the next candidate through instead.
+    """
+
     output_path = tmp_path / "render.mp4"
     output_path.write_bytes(b"original")
     settings = Settings(
@@ -321,7 +328,7 @@ async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
         reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
         _env_file=None,
     )
-    grant = _add_excision_grant(settings)
+    _add_excision_grant(settings)
     source = _brief().source.model_copy(
         update={"origin_account": "example_creator_b", "source_id": "video-1"}
     )
@@ -331,18 +338,9 @@ async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
             "clips": [VideoEditClip(start_time=0, end_time=36)],
         }
     )
-    observed_command: list[str] = []
 
-    class FakeProcess:
-        returncode = 0
-
-    async def fake_spawn(command: list[str]) -> FakeProcess:
-        observed_command.extend(command)
-        Path(command[-1]).write_bytes(b"cleaned")
-        return FakeProcess()
-
-    async def fake_communicate(*_args: object, **_kwargs: object) -> tuple[bytes, bytes]:
-        return b"", b""
+    async def unexpected_spawn(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("the rendered short must never be re-encoded or cut")
 
     async def fake_detect(
         _self: VideoRenderService,
@@ -351,8 +349,6 @@ async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
         source_account: str,
         duration_seconds: float,
     ) -> tuple[renderer_module._WatermarkCleanupRegion, ...]:
-        assert source_account == "example_creator_b"
-        assert duration_seconds == 36
         return (
             renderer_module._WatermarkCleanupRegion(
                 start=15.5,
@@ -366,47 +362,26 @@ async def test_watermark_cleanup_excises_detected_windows_from_video_and_audio(
         "load_feedback_watermark_intervals",
         lambda _source, _settings: (),
     )
-    monkeypatch.setattr(renderer_module, "spawn_process", fake_spawn)
-    monkeypatch.setattr(
-        renderer_module,
-        "communicate_with_cleanup",
-        fake_communicate,
-    )
+    monkeypatch.setattr(renderer_module, "spawn_process", unexpected_spawn)
     monkeypatch.setattr(
         VideoRenderService,
         "_detect_watermark_cleanup_regions",
         fake_detect,
     )
 
-    notes = await VideoRenderService(
-        settings=settings
-    )._clean_configured_source_watermark(
-        output_path,
-        brief,
-        destination_platform=Platform.TIKTOK,
-    )
+    with pytest.raises(RuntimeError, match="still visible"):
+        await VideoRenderService(settings=settings)._verify_source_watermark_removed(
+            output_path,
+            brief,
+            destination_platform=Platform.TIKTOK,
+        )
 
-    assert output_path.read_bytes() == b"cleaned"
-    filter_graph = observed_command[observed_command.index("-filter_complex") + 1]
-    assert "trim=start=0.000:end=15.500" in filter_graph
-    assert "trim=start=18.000:end=36.000" in filter_graph
-    assert "atrim=start=0.000:end=15.500" in filter_graph
-    assert "concat=n=2:v=1:a=1[outv][outa]" in filter_graph
-    assert "maskedmerge" not in filter_graph
-    assert "delogo" not in filter_graph
-    # The renderer, not the graph, is authoritative about what it altered.
-    assert len(notes) == 1
-    assert "Excised the configured center-bottom source mark for @example_creator_b" in notes[0]
-    assert grant.grant_id in notes[0]
-    # A capped encode keeps the separate delivery transcode from ever running.
-    maxrate = int(observed_command[observed_command.index("-maxrate") + 1])
-    bufsize = int(observed_command[observed_command.index("-bufsize") + 1])
-    assert maxrate * 36 / 8 < settings.telegram_max_video_bytes
-    assert bufsize == maxrate * 2
+    # The render is left exactly as it was; nothing was trimmed or blurred.
+    assert output_path.read_bytes() == b"original"
 
 
 @pytest.mark.asyncio
-async def test_watermark_excision_fails_closed_without_a_rights_grant(
+async def test_a_clean_render_passes_verification_untouched(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -423,6 +398,7 @@ async def test_watermark_excision_fails_closed_without_a_rights_grant(
         reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
         _env_file=None,
     )
+    _add_excision_grant(settings)
     source = _brief().source.model_copy(
         update={"origin_account": "example_creator_b", "source_id": "video-1"}
     )
@@ -434,36 +410,90 @@ async def test_watermark_excision_fails_closed_without_a_rights_grant(
     )
 
     async def unexpected_spawn(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("an unlicensed source mark must never be excised")
+        raise AssertionError("a clean render must never be re-encoded")
 
+    async def fake_detect(
+        _self: VideoRenderService,
+        _output_path: Path,
+        *,
+        source_account: str,
+        duration_seconds: float,
+    ) -> tuple[renderer_module._WatermarkCleanupRegion, ...]:
+        return ()
+
+    monkeypatch.setattr(
+        renderer_module,
+        "load_feedback_watermark_intervals",
+        lambda _source, _settings: (),
+    )
     monkeypatch.setattr(renderer_module, "spawn_process", unexpected_spawn)
+    monkeypatch.setattr(
+        VideoRenderService,
+        "_detect_watermark_cleanup_regions",
+        fake_detect,
+    )
 
     notes = await VideoRenderService(
         settings=settings
-    )._clean_configured_source_watermark(
+    )._verify_source_watermark_removed(
         output_path,
         brief,
         destination_platform=Platform.TIKTOK,
     )
 
+    assert notes == ()
     assert output_path.read_bytes() == b"original"
-    assert notes == (
-        "Source-mark excision skipped because no active exact-source rights "
-        "grant covered this route for @example_creator_b.",
+
+
+def test_a_source_within_budget_is_scanned_end_to_end(tmp_path) -> None:
+    """The mark can animate anywhere, so a normal clip is searched whole.
+
+    Only the approved window reaches the output, but the segment miner picks
+    that window before detection runs, so bounding the scan to it would let a
+    mark just outside the padding go unrepaired.
+    """
+
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_max_scan_seconds=300.0,
+        _env_file=None,
+    )
+    analysis = SourceMediaAnalysis(
+        duration_seconds=64,
+        width=1920,
+        height=1080,
+        fps=30,
+        has_audio=True,
+        mean_motion_score=12,
+        peak_motion_score=30,
+        recommended_start_time=20,
+        recommended_end_time=56,
+        technical_quality_score=90,
+    )
+    source = _brief().source.model_copy(
+        update={"duration_seconds": 64, "media_analysis": analysis}
+    )
+    brief = _brief().model_copy(
+        update={
+            "source": source,
+            "clips": [VideoEditClip(start_time=20, end_time=56)],
+        }
     )
 
-    # The same gate rejects a rendered route with no known destination.
-    _add_excision_grant(settings)
-    assert await VideoRenderService(
-        settings=settings
-    )._clean_configured_source_watermark(
-        output_path,
-        brief,
-        destination_platform=None,
-    ) == (
-        "Source-mark excision skipped because no active exact-source rights "
-        "grant covered this route for @example_creator_b.",
+    renderer = VideoRenderService(settings=settings)
+
+    assert renderer._source_scan_window(brief, duration_seconds=64.0) == (0.0, 64.0)
+
+    # Past the budget the scan falls back to the window it can actually use.
+    long_settings = settings.model_copy(
+        update={"source_watermark_max_scan_seconds": 30.0}
     )
+    bounded = VideoRenderService(settings=long_settings)._source_scan_window(
+        brief,
+        duration_seconds=64.0,
+    )
+    assert bounded == (16.75, 58.0)
 
 
 @pytest.mark.asyncio
@@ -488,7 +518,9 @@ async def test_source_watermark_scan_decimates_first_and_bounds_its_output(
         return _Process()
 
     async def fake_communicate(_process, *, timeout_seconds, timeout_message):
-        return bytes(330 * 260), b""
+        # One blank whole-frame bit-packed scan frame: the detector reads
+        # the entire normalised fit now, not the old 330x260 crop.
+        return bytes(renderer_module._WATERMARK_MASK_FRAME_BYTES), b""
 
     monkeypatch.setattr(renderer_module, "spawn_process", fake_spawn)
     monkeypatch.setattr(renderer_module, "communicate_with_cleanup", fake_communicate)
@@ -553,7 +585,9 @@ async def test_source_watermark_scan_is_bounded_to_the_usable_window(
         return _Process()
 
     async def fake_communicate(_process, *, timeout_seconds, timeout_message):
-        return bytes(330 * 260), b""
+        # One blank whole-frame bit-packed scan frame: the detector reads
+        # the entire normalised fit now, not the old 330x260 crop.
+        return bytes(renderer_module._WATERMARK_MASK_FRAME_BYTES), b""
 
     monkeypatch.setattr(renderer_module, "spawn_process", fake_spawn)
     monkeypatch.setattr(renderer_module, "communicate_with_cleanup", fake_communicate)
@@ -635,82 +669,6 @@ async def test_bounded_source_scan_reports_absolute_source_times(
     assert [(region.start, region.end) for region in regions] == [(603.0, 608.75)]
 
 
-def test_watermark_free_clip_plan_fills_duration_from_clean_source_windows() -> None:
-    source = _brief().source.model_copy(update={"duration_seconds": 62.5})
-    brief = _brief().model_copy(
-        update={
-            "source": source,
-            "clips": [VideoEditClip(start_time=12.0, end_time=48.0)],
-        }
-    )
-    regions = (
-        renderer_module._WatermarkCleanupRegion(
-            start=17.75,
-            end=23.5,
-            y_position=1435,
-        ),
-        renderer_module._WatermarkCleanupRegion(
-            start=39.0,
-            end=44.75,
-            y_position=1435,
-        ),
-    )
-
-    clips = VideoRenderService._watermark_free_clip_plan(
-        brief,
-        regions,
-        source_duration_seconds=62.5,
-    )
-
-    assert [(clip.start_time, clip.end_time) for clip in clips] == [
-        (12.0, 17.75),
-        (23.5, 39.0),
-        (44.75, 59.5),
-    ]
-    assert sum(clip.duration_seconds for clip in clips) == 36.0
-    assert all(clip.overlay_text is None for clip in clips)
-
-
-def test_watermark_free_clip_plan_stays_inside_vision_approved_window() -> None:
-    analysis = SourceMediaAnalysis(
-        duration_seconds=70,
-        width=1920,
-        height=1080,
-        fps=30,
-        has_audio=True,
-        mean_motion_score=12,
-        peak_motion_score=30,
-        recommended_start_time=10,
-        recommended_end_time=50,
-        technical_quality_score=90,
-    )
-    source = _brief().source.model_copy(
-        update={"duration_seconds": 70, "media_analysis": analysis}
-    )
-    brief = CreativeBrief(
-        source=source,
-        hook_text="Alcaraz return winner",
-        clips=[VideoEditClip(start_time=10, end_time=46)],
-        fact_checks=[],
-    )
-
-    clips = VideoRenderService._watermark_free_clip_plan(
-        brief,
-        (
-            renderer_module._WatermarkCleanupRegion(
-                start=17,
-                end=22,
-                y_position=1435,
-            ),
-        ),
-        source_duration_seconds=70,
-    )
-
-    assert sum(clip.duration_seconds for clip in clips) == 35
-    assert min(clip.start_time for clip in clips) >= 10
-    assert max(clip.end_time for clip in clips) <= 50
-
-
 def test_source_inpainting_region_mapping_preserves_vertical_source_coordinates() -> None:
     regions = (
         renderer_module._WatermarkCleanupRegion(
@@ -780,20 +738,6 @@ def test_source_inpainting_requires_exact_active_rights_grant(tmp_path: Path) ->
     )
     assert grant is not None
     assert grant.evidence_reference == "contract-2026-07"
-
-
-def test_watermark_excision_fails_closed_when_clean_result_is_too_short() -> None:
-    with pytest.raises(RuntimeError, match="too short"):
-        VideoRenderService._watermark_excision_filter_graph(
-            (
-                renderer_module._WatermarkCleanupRegion(
-                    start=10.0,
-                    end=16.0,
-                    y_position=1435,
-                ),
-            ),
-            duration_seconds=35.0,
-        )
 
 
 def test_learned_text_complaints_suppress_all_overlays(

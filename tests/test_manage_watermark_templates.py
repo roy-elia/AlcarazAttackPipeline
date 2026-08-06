@@ -131,7 +131,7 @@ def test_capture_installs_a_loadable_template_and_a_preview(tmp_path, capsys) ->
         decode_watermark_template_pgm(template_path.read_bytes()),
     )
     assert template.population == MARK_POPULATION
-    assert (template.x, template.y) == (90, 60)
+    assert (template.x, template.y) == (SCAN_X + 90, SCAN_Y + 60)
     assert f"population   : {MARK_POPULATION} px" in capsys.readouterr().out
 
 
@@ -165,12 +165,25 @@ def test_capture_is_pixel_consistent_with_what_the_detector_will_match(
         (root / f"synth_account{SUFFIX}").read_bytes()
     )
     template = build_watermark_template("synth_account", mask)
-    plan = renderer_module._watermark_match_plan(template)
-    frame = int.from_bytes(mask, "big")
-    exact = plan.offsets.index((0, 0))
-    intersection = (frame & plan.templates[exact]).bit_count()
-    lit = (frame & plan.windows[exact]).bit_count()
-    iou = intersection / (template.population + lit - intersection)
+    # Score the captured mask against itself through the detector's own metric.
+    # Capture and detection now read the same whole-frame geometry, so the mask
+    # packs straight into scan rows with no crop-offset translation.
+    width = renderer_module.VERTICAL_WIDTH
+    rows = []
+    for row in range(renderer_module.VERTICAL_HEIGHT):
+        offset = row * width
+        value = 0
+        for column in range(width):
+            if mask[offset + column]:
+                value |= 1 << (width - 1 - column)
+        rows.append(value)
+    iou = renderer_module._watermark_iou_at(
+        rows,
+        template,
+        template.x,
+        template.y,
+        minimum=0.0,
+    )
     assert iou == 1.0
 
 
@@ -217,7 +230,7 @@ def test_box_excludes_background_that_survived_the_static_intersection(
                 "--timestamp",
                 "4.0",
                 "--box",
-                "0:40:330:80",
+                f"0:{SCAN_Y + 40}:1080:80",
             ]
         )
         == 0
@@ -227,7 +240,7 @@ def test_box_excludes_background_that_survived_the_static_intersection(
         decode_watermark_template_pgm((root / f"narrow{SUFFIX}").read_bytes()),
     )
     assert narrow.population == MARK_POPULATION
-    assert (narrow.x, narrow.y) == (90, 60)
+    assert (narrow.x, narrow.y) == (SCAN_X + 90, SCAN_Y + 60)
 
 
 def test_capture_refuses_a_handle_that_is_not_a_plain_account_name(
@@ -391,7 +404,7 @@ def test_list_and_show_report_installed_templates(tmp_path, capsys) -> None:
 
     assert cli.main(["--template-dir", str(root), "show", "--account", "synth_account"]) == 0
     shown = capsys.readouterr().out
-    assert "bounding box : x=90 y=60" in shown
+    assert f"bounding box : x={SCAN_X + 90} y={SCAN_Y + 60}" in shown
 
     assert cli.main(["--template-dir", str(root), "show", "--account", "absent"]) == 1
 
@@ -430,7 +443,7 @@ def test_static_intersection_keeps_only_content_that_held_still() -> None:
     assert drifted.count(1) == 0
 
 
-def test_box_argument_must_stay_inside_the_scan_crop() -> None:
+def test_box_argument_must_stay_inside_the_capture_frame() -> None:
     with pytest.raises(SystemExit):
         cli.parse_args(
             [
@@ -442,6 +455,6 @@ def test_box_argument_must_stay_inside_the_scan_crop() -> None:
                 "--timestamp",
                 "1",
                 "--box",
-                "0:0:400:400",
+                "0:0:1200:2000",
             ]
         )
