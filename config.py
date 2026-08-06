@@ -1207,6 +1207,18 @@ class Settings(BaseSettings):
             "cleaned during its learned rendered-timeline interval."
         ),
     )
+    source_watermark_max_scan_seconds: float = Field(
+        default=300.0,
+        ge=0.0,
+        le=3600.0,
+        description=(
+            "Scan the whole source for the creator's watermark animation when the "
+            "source is no longer than this. The animation can appear anywhere in a "
+            "clip, so anything within budget is scanned end to end. Longer sources "
+            "fall back to scanning the approved window plus the detector's own "
+            "lead/tail margin, which is the only footage that can reach the output."
+        ),
+    )
     source_watermark_template_dir: Path = Field(
         default=Path("runs/watermark-templates"),
         description=(

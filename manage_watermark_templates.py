@@ -40,12 +40,9 @@ from typing import Sequence
 
 from config import get_settings
 from services.renderer import (
-    _WATERMARK_FRAME_PIXELS,
+    VERTICAL_HEIGHT,
+    VERTICAL_WIDTH,
     _WATERMARK_SCAN_FPS,
-    _WATERMARK_SCAN_HEIGHT,
-    _WATERMARK_SCAN_WIDTH,
-    _WATERMARK_SCAN_X,
-    _WATERMARK_SCAN_Y,
     _WATERMARK_TEMPLATE_MAX_FILL_DENSITY,
     _WATERMARK_TEMPLATE_MIN_IOU,
     _WATERMARK_TEMPLATE_PREVIEW_SUFFIX,
@@ -63,9 +60,16 @@ from services.subprocess_security import (
     resolve_executable,
 )
 
-# Preview scale factor. The scan crop is only 330x260, which is uncomfortably
-# small to judge a wordmark by eye at 1:1.
-PREVIEW_SCALE = 2
+# Capture geometry. The detector searches the whole normalised fit, so capture
+# has to cover it too: example_creator_h types its mark across the centre of frame and
+# example_creator_i tucks its handle against the right edge, neither of which the old
+# bottom-centre crop could ever see.
+CAPTURE_WIDTH = VERTICAL_WIDTH
+CAPTURE_HEIGHT = VERTICAL_HEIGHT
+CAPTURE_PIXELS = CAPTURE_WIDTH * CAPTURE_HEIGHT
+# Preview scale factor. A whole 1080x1920 mask is already large, so the PNG is
+# written at 1:1.
+PREVIEW_SCALE = 1
 # Character grid used for the terminal map, so a headless operator can pick a
 # --box without opening the PNG.
 ASCII_COLUMNS = 66
@@ -97,7 +101,7 @@ def _grab_masks(
         "-i",
         str(video_path),
         "-vf",
-        _watermark_mask_filter(fit_vertical=True),
+        _watermark_mask_filter(fit_vertical=True, whole_frame=True, packed=False),
         "-an",
         "-frames:v",
         str(frames),
@@ -121,14 +125,14 @@ def _grab_masks(
             f"{completed.stderr.decode('utf-8', 'replace').strip()}"
         )
     payload = completed.stdout
-    if len(payload) < _WATERMARK_FRAME_PIXELS:
+    if len(payload) < CAPTURE_PIXELS:
         raise SystemExit(
             f"no frames decoded at t={timestamp:.3f}s; is the timestamp inside the clip?"
         )
     return [
-        payload[offset : offset + _WATERMARK_FRAME_PIXELS]
-        for offset in range(0, len(payload), _WATERMARK_FRAME_PIXELS)
-        if len(payload) - offset >= _WATERMARK_FRAME_PIXELS
+        payload[offset : offset + CAPTURE_PIXELS]
+        for offset in range(0, len(payload), CAPTURE_PIXELS)
+        if len(payload) - offset >= CAPTURE_PIXELS
     ]
 
 
@@ -150,22 +154,22 @@ def _static_mask(masks: Sequence[bytes]) -> bytes:
 
 
 def _apply_box(mask: bytes, box: tuple[int, int, int, int] | None) -> bytes:
-    """Zero every pixel outside an operator-chosen rectangle of the scan crop."""
+    """Zero every pixel outside an operator-chosen rectangle of the frame."""
 
     if box is None:
         return mask
     left, top, width, height = box
-    kept = bytearray(_WATERMARK_FRAME_PIXELS)
-    for row in range(top, min(top + height, _WATERMARK_SCAN_HEIGHT)):
-        offset = row * _WATERMARK_SCAN_WIDTH
+    kept = bytearray(CAPTURE_PIXELS)
+    for row in range(top, min(top + height, CAPTURE_HEIGHT)):
+        offset = row * CAPTURE_WIDTH
         start = offset + left
-        end = offset + min(left + width, _WATERMARK_SCAN_WIDTH)
+        end = offset + min(left + width, CAPTURE_WIDTH)
         kept[start:end] = mask[start:end]
     return bytes(kept)
 
 
 def _parse_box(value: str) -> tuple[int, int, int, int]:
-    """Parse ``X:Y:W:H`` in scan-crop coordinates."""
+    """Parse ``X:Y:W:H`` in normalised-fit coordinates."""
 
     parts = value.split(":")
     if len(parts) != 4:
@@ -179,27 +183,27 @@ def _parse_box(value: str) -> tuple[int, int, int, int]:
     if (
         left < 0
         or top < 0
-        or left + width > _WATERMARK_SCAN_WIDTH
-        or top + height > _WATERMARK_SCAN_HEIGHT
+        or left + width > CAPTURE_WIDTH
+        or top + height > CAPTURE_HEIGHT
     ):
         raise argparse.ArgumentTypeError(
-            f"--box must stay inside the {_WATERMARK_SCAN_WIDTH}x"
-            f"{_WATERMARK_SCAN_HEIGHT} scan crop"
+            f"--box must stay inside the {CAPTURE_WIDTH}x"
+            f"{CAPTURE_HEIGHT} capture frame"
         )
     return (left, top, width, height)
 
 
 def _encode_png(mask: bytes, *, scale: int = PREVIEW_SCALE) -> bytes:
-    """Render a scan-crop mask as an 8-bit greyscale PNG for eyeballing."""
+    """Render a capture mask as an 8-bit greyscale PNG for eyeballing."""
 
-    width = _WATERMARK_SCAN_WIDTH * scale
-    height = _WATERMARK_SCAN_HEIGHT * scale
+    width = CAPTURE_WIDTH * scale
+    height = CAPTURE_HEIGHT * scale
     raw = bytearray()
-    for row in range(_WATERMARK_SCAN_HEIGHT):
-        offset = row * _WATERMARK_SCAN_WIDTH
+    for row in range(CAPTURE_HEIGHT):
+        offset = row * CAPTURE_WIDTH
         line = bytes(
             255 if value else 0
-            for value in mask[offset : offset + _WATERMARK_SCAN_WIDTH]
+            for value in mask[offset : offset + CAPTURE_WIDTH]
         )
         scaled = b"".join(bytes([value]) * scale for value in line)
         for _repeat in range(scale):
@@ -227,8 +231,8 @@ def _encode_png(mask: bytes, *, scale: int = PREVIEW_SCALE) -> bytes:
 def _ascii_map(mask: bytes) -> str:
     """Render a coarse terminal view of the mask with scan-crop axis labels."""
 
-    cell_width = _WATERMARK_SCAN_WIDTH / ASCII_COLUMNS
-    cell_height = _WATERMARK_SCAN_HEIGHT / ASCII_ROWS
+    cell_width = CAPTURE_WIDTH / ASCII_COLUMNS
+    cell_height = CAPTURE_HEIGHT / ASCII_ROWS
     lines = []
     for row in range(ASCII_ROWS):
         top = int(row * cell_height)
@@ -239,7 +243,7 @@ def _ascii_map(mask: bytes) -> str:
             right = max(left + 1, int((column + 1) * cell_width))
             count = 0
             for scan_row in range(top, bottom):
-                offset = scan_row * _WATERMARK_SCAN_WIDTH
+                offset = scan_row * CAPTURE_WIDTH
                 count += sum(mask[offset + left : offset + right])
             area = (bottom - top) * (right - left)
             ratio = count / area if area else 0.0
@@ -252,8 +256,8 @@ def _row_profile(mask: bytes) -> str:
     """Summarise lit pixels per scan row, collapsing empty stretches."""
 
     counts = [
-        sum(mask[row * _WATERMARK_SCAN_WIDTH : (row + 1) * _WATERMARK_SCAN_WIDTH])
-        for row in range(_WATERMARK_SCAN_HEIGHT)
+        sum(mask[row * CAPTURE_WIDTH : (row + 1) * CAPTURE_WIDTH])
+        for row in range(CAPTURE_HEIGHT)
     ]
     bands: list[str] = []
     row = 0
@@ -274,9 +278,9 @@ def _describe(template: _WatermarkTemplate) -> str:
     return (
         f"  population   : {template.population} px\n"
         f"  bounding box : x={template.x} y={template.y} "
-        f"w={template.width} h={template.height}"
-        f"  (absolute y={_WATERMARK_SCAN_Y + template.y}, "
-        f"x={_WATERMARK_SCAN_X + template.x} in the 1080x1920 fit)\n"
+        f"w={template.width} h={template.height} in the "
+        f"{VERTICAL_WIDTH}x{VERTICAL_HEIGHT} fit\n"
+        "  (position is informational: the matcher searches the whole frame)\n"
         f"  fill density : {template.fill_density:.3f} "
         f"(limit {_WATERMARK_TEMPLATE_MAX_FILL_DENSITY}, "
         f"match threshold IoU {_WATERMARK_TEMPLATE_MIN_IOU})"
@@ -488,7 +492,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "X:Y:W:H in scan-crop coordinates (0,0 is the top-left of the "
-            f"{_WATERMARK_SCAN_WIDTH}x{_WATERMARK_SCAN_HEIGHT} crop). Keeps only this "
+            f"{CAPTURE_WIDTH}x{CAPTURE_HEIGHT} crop). Keeps only this "
             "rectangle, so background that survived the static intersection is dropped."
         ),
     )
