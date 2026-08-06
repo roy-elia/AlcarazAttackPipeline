@@ -307,3 +307,53 @@ def test_dashboard_script_escapes_every_interpolated_value() -> None:
         "${esc(x)}",
     ):
         assert interpolation in script
+
+
+def test_status_warns_while_tiktok_posts_can_only_be_private(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """An unaudited TikTok client publishes successfully but invisibly.
+
+    TikTok forces posts from an unaudited client into private mode, so the route
+    reports success while nothing it uploads is ever seen. The dashboard has to
+    say that plainly or the silence reads as "TikTok is not posting at all".
+    """
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    unaudited = _settings(tmp_path).model_copy(
+        update={
+            "tiktok_publish_enabled": True,
+            "tiktok_client_audited": False,
+            "allow_public_posts": True,
+        }
+    )
+    snapshot = OperationsStatusService(unaudited, runs_dir=runs_dir).snapshot()
+
+    assert snapshot["safety"]["tiktok_public_ready"] is False
+    assert "tiktok_posts_are_private" in snapshot["alerts"]
+
+    # Once TikTok audits the client and public visibility is selected, the
+    # warning has to clear or it becomes noise the operator learns to ignore.
+    audited = unaudited.model_copy(
+        update={
+            "tiktok_client_audited": True,
+            "tiktok_privacy_level": "PUBLIC_TO_EVERYONE",
+        }
+    )
+    ready = OperationsStatusService(audited, runs_dir=runs_dir).snapshot()
+
+    assert ready["safety"]["tiktok_public_ready"] is True
+    assert "tiktok_posts_are_private" not in ready["alerts"]

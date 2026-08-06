@@ -20,7 +20,7 @@ os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
 
 from langgraph.types import Command
 
-from graph import build_graph
+from graph import _describe_publish_failure, build_graph
 from config import get_settings
 from models import Platform
 from services.reviewer_feedback import (
@@ -518,7 +518,8 @@ async def _resume_queued_candidate(
                 stage="publishing",
                 exc=exc,
             )
-        queue.mark_failed(candidate.candidate_id, type(exc).__name__)
+        detail = _describe_publish_failure(exc)
+        queue.mark_failed(candidate.candidate_id, detail)
         audit.record_event(
             thread_id=thread_id,
             event_type="queued_publication_failed",
@@ -526,6 +527,9 @@ async def _resume_queued_candidate(
             payload={
                 "candidate_id": candidate.candidate_id,
                 "error_type": type(exc).__name__,
+                # The provider's status and error code are what distinguish an
+                # expired token from a rejected upload after the fact.
+                "error_detail": detail,
             },
         )
         await _edit_review_status(

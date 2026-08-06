@@ -16,7 +16,7 @@ YouTube profiles to TikTok:
 
 ```bash
 python run_pipeline.py --route youtube_to_tiktok \
-  --accounts example_creator_a example_creator_b --thread-id canary-youtube
+  --accounts example_creator_d example_creator_b_0 --thread-id canary-youtube
 python approval_worker.py --thread-id canary-youtube
 ```
 
@@ -41,7 +41,7 @@ child process or spending scraper credit:
 
 ```bash
 .venv/bin/python supervisor.py --dry-run -- \
-  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
+  --route youtube_to_tiktok --accounts example_creator_d example_creator_b_0
 ```
 
 Run one complete supervised cycle. Discovery, rendering, and Telegram delivery
@@ -49,14 +49,14 @@ start automatically; publication still requires an authorized button press:
 
 ```bash
 .venv/bin/python supervisor.py --once -- \
-  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
+  --route youtube_to_tiktok --accounts example_creator_d example_creator_b_0
 ```
 
 After repeated private canaries, keep it running on the configured cadence:
 
 ```bash
 .venv/bin/python supervisor.py --interval 3600 --jitter 300 -- \
-  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
+  --route youtube_to_tiktok --accounts example_creator_d example_creator_b_0
 ```
 
 Keep that terminal process running. Every cycle gets a fresh thread ID; a
@@ -104,7 +104,9 @@ After the continuous supervisor command passes locally, install it as a
 credential-free user LaunchAgent:
 
 ```bash
-.venv/bin/python manage_launch_agent.py install
+.venv/bin/python manage_launch_agent.py install \
+  --route youtube_to_tiktok --discovery-mode profiles \
+  --accounts example_creator_d example_creator_b_0
 .venv/bin/python manage_launch_agent.py status
 ```
 
@@ -273,15 +275,17 @@ uses additional disk, memory, and compute.
 
 ### Optional licensed-asset inpainting
 
-The default renderer preserves the timeline by selecting clean source windows.
-For an exact source account with an active rights-ledger grant covering derivative
-edits and graphics, a separately installed ProPainter environment can instead
-repair a bounded animated overlay region before Remotion renders the short:
+A detected creator mark is repaired or the render fails; it is never cut around
+or blurred over, so a short with footage missing can never reach a destination.
+Repair needs an exact source account with an active rights-ledger grant covering
+derivative edits and graphics, plus a separately installed ProPainter or VSR
+environment to paint the bounded overlay region out before Remotion renders:
 
 ```dotenv
 SOURCE_RIGHTS_CONFIRMED=true
 APPROVED_SOURCE_ACCOUNTS=rights_cleared_account
 SOURCE_WATERMARK_CLEANUP_ACCOUNTS=rights_cleared_account
+SOURCE_WATERMARK_TEMPLATE_DIR=runs/watermark-templates
 VIDEO_INPAINTING_BACKEND=propainter_local
 PROPAINTER_REPO_DIR=/absolute/path/to/ProPainter
 PROPAINTER_PYTHON_BIN=/absolute/path/to/propainter/python
@@ -295,6 +299,25 @@ non-commercial use; live publishing additionally requires
 `PROPAINTER_COMMERCIAL_LICENSE_REFERENCE` to identify separately obtained written
 permission. No CUDA GPU, missing files, timeout, incomplete output, or CUDA OOM all
 fall back to the existing clean timeline cut plan.
+
+Listing an account in `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` only permits cleanup;
+it does not define what gets cleaned. Detection matches a stored mask of that one
+creator's wordmark, so for every listed account the operator must first capture a
+template, from a clip where the mark is fully drawn:
+
+```bash
+python manage_watermark_templates.py capture --account <handle> \
+  --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
+```
+
+Run it once with `--dry-run` to read the printed row profile and pick `--box`.
+The command installs `<handle>.wmtemplate.pgm` in `SOURCE_WATERMARK_TEMPLATE_DIR`
+and writes a `.preview.png` beside it. Open that preview and confirm it shows
+only the creator's mark; anything else left in it, court paint or a scoreboard,
+is matched as if it were part of the mark. The captured marks are the source
+creators' own graphics, so the directory is gitignored, and neither a template
+nor a preview is ever committed. An account with no installed template is never
+scanned and never edited, whichever inpainting backend is configured.
 
 #### Local VSR/STTN alternative
 

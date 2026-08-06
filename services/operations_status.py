@@ -88,6 +88,11 @@ class OperationsStatusService:
             and self.settings.tiktok_client_audited
             and self.settings.tiktok_privacy_level == "PUBLIC_TO_EVERYONE"
         )
+        if self.settings.tiktok_publish_enabled and not tiktok_public_ready:
+            # TikTok forces posts from an unaudited client into private mode, so
+            # the route can look entirely healthy while nothing it publishes is
+            # ever visible. Say so rather than reporting a silent success.
+            alerts.append("tiktok_posts_are_private")
         overall = (
             "healthy"
             if not alerts

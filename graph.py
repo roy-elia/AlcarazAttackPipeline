@@ -2310,7 +2310,7 @@ async def _publish_node(
                 thread_id=thread_id,
                 platform=state.destination_platform,
                 render_id=state.render_output.render_id,
-                error_message=exc.__class__.__name__,
+                error_message=_describe_publish_failure(exc),
             )
         raise
     else:
@@ -2643,6 +2643,39 @@ def _destination_options_summary(state: PipelineState) -> str:
         "Approval confirms TikTok's Music Usage Confirmation and the exact "
         "digest-bound post settings shown above."
     )
+
+
+def _describe_publish_failure(exc: BaseException) -> str:
+    """Name a publish failure precisely enough to act on, without leaking secrets.
+
+    The exception class alone cannot distinguish an expired token from a
+    rejected upload, which leaves an operator with nothing to go on after the
+    fact. The provider's status code and reason are safe to keep: neither
+    carries token material, and the request URL and body are left out.
+    """
+
+    label = exc.__class__.__name__
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        return label
+    detail = f"{label} HTTP {status}"
+    reason = getattr(response, "reason_phrase", "") or ""
+    if reason:
+        detail = f"{detail} {reason}"
+    # TikTok and YouTube both return a short machine-readable error code in the
+    # body; it names the actual cause (expired grant, unaudited client, quota).
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - a non-JSON body is simply not usable here
+        return detail
+    for path in (("error", "code"), ("error", "status"), ("error",)):
+        node: Any = payload
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, str) and node:
+            return f"{detail} ({node})"
+    return detail
 
 
 def _coerce_publication_result(

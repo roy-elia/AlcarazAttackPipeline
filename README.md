@@ -106,7 +106,7 @@ media, Telegram approval, publication-history, and live reuse-rights gates.
 .venv/bin/python -m pytest -q
 npm run --prefix watermark lint
 .venv/bin/python simulate_pipeline.py --local-llm
-.venv/bin/python supervisor.py --dry-run -- --accounts example_creator_a
+.venv/bin/python supervisor.py --dry-run -- --accounts example_creator_d
 ```
 
 Before a live canary, validate the exact route without starting discovery,
@@ -114,7 +114,7 @@ rendering, Telegram approval, or publication:
 
 ```bash
 .venv/bin/python run_pipeline.py \
-  --accounts example_creator_a \
+  --accounts example_creator_d \
   --route youtube_to_tiktok \
   --preflight-only
 ```
@@ -173,8 +173,8 @@ dedicated GPU host. The pipeline sends only bounded crop and mask PNG sequences
 through a private SSH tunnel after the renderer verifies the active rights grant.
 The worker requires that grant reference, rejects replayed or oversized archives,
 and returns signed repaired frames. Any tunnel, worker, GPU, timeout, or
-output-validation failure falls back to clean source windows without publishing a
-partially repaired asset.
+output-validation failure fails the render rather than publishing a partially
+repaired asset or one with the mark's span cut out of it.
 
 For a zero-cloud-cost local option, install the separately reviewed MIT
 [VideoSubtitleRemover](https://github.com/SysAdminDoc/VideoSubtitleRemover) checkout
@@ -185,6 +185,7 @@ require ProPainter weights or a CUDA GPU:
 SOURCE_RIGHTS_CONFIRMED=true
 APPROVED_SOURCE_ACCOUNTS=rights_cleared_account
 SOURCE_WATERMARK_CLEANUP_ACCOUNTS=rights_cleared_account
+SOURCE_WATERMARK_TEMPLATE_DIR=runs/watermark-templates
 VIDEO_INPAINTING_BACKEND=vsr_local
 VSR_REPO_DIR=/absolute/path/to/VideoSubtitleRemover
 VSR_PYTHON_BIN=/absolute/path/to/vsr/python
@@ -192,6 +193,25 @@ VSR_GPU_INDEX=-1
 VSR_MODE=sttn
 VSR_LICENSE_REFERENCE=reviewed-vsr-and-backend-license-record
 ```
+
+`SOURCE_WATERMARK_CLEANUP_ACCOUNTS` only names the accounts that are allowed to
+be cleaned. Detection itself asks "is this THAT creator's wordmark?" and matches
+a stored mask of the mark, so nothing happens until the operator captures one
+template per source account, from a clip where the mark is fully drawn:
+
+```bash
+python manage_watermark_templates.py capture --account <handle> \
+  --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
+```
+
+Run it once with `--dry-run` to read the printed row profile and pick `--box`.
+The command installs `<handle>.wmtemplate.pgm` in `SOURCE_WATERMARK_TEMPLATE_DIR`
+and writes a `.preview.png` beside it. Open that preview and confirm it shows
+only the creator's mark; anything else left in it, court paint or a scoreboard,
+is matched as if it were part of the mark. The captured marks are the source
+creators' own graphics, so the directory is gitignored, and neither a template
+nor a preview is ever committed. An account with no installed template is never
+scanned and never edited.
 
 The VSR adapter extracts only the configured watermark crop and temporal
 context, writes a timed manual mask, invokes `python -m backend.processor`, and
@@ -269,7 +289,7 @@ its private output to `runs/telegram_feedback_worker.log`:
 
 ```bash
 .venv/bin/python supervisor.py --interval 3600 --jitter 300 -- \
-  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
+  --route youtube_to_tiktok --accounts example_creator_d example_creator_b_0
 ```
 
 For a one-off run, or when using another process manager, run the listener
@@ -291,7 +311,9 @@ in the private reviewer-feedback database; it cannot approve or publish a post.
 Install the tested YouTube-to-private-TikTok supervisor as a user LaunchAgent:
 
 ```bash
-.venv/bin/python manage_launch_agent.py install
+.venv/bin/python manage_launch_agent.py install \
+  --route youtube_to_tiktok --discovery-mode profiles \
+  --accounts example_creator_d example_creator_b_0
 ```
 
 For scheduled, zero-cost TikTok profile discovery to public YouTube Shorts, use
@@ -320,7 +342,7 @@ For the opposite route, install a second, independently locked supervisor and se
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.youtube-to-tiktok \
   install --route youtube_to_tiktok --discovery-mode profiles \
-  --accounts example_creator_a example_creator_b \
+  --accounts example_creator_d example_creator_b_0 \
   --interval 900 --jitter 60 --no-sidecars
 ```
 
@@ -335,7 +357,7 @@ so a failed primary pass does not waste the run:
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.youtube-to-tiktok \
   install --route youtube_to_tiktok --discovery-mode profiles \
-  --accounts example_creator_a example_creator_b \
+  --accounts example_creator_d example_creator_b_0 \
   --backup-accounts example_creator_c example_creator_h example_creator_i \
   --interval 900 --jitter 60 --no-sidecars
 ```
