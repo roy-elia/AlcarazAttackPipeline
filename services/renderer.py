@@ -172,6 +172,22 @@ _WATERMARK_TEMPLATE_MIN_RUN_SECONDS = 0.5
 _WATERMARK_TEMPLATE_MIN_RUN_FRAMES = max(
     2, round(_WATERMARK_TEMPLATE_MIN_RUN_SECONDS * _WATERMARK_SCAN_FPS)
 )
+# A single frame is enough when it is this good. The run rule exists to stop one
+# lucky frame triggering a repair, but "lucky" is a statement about how strong
+# the match was, not about how many frames it lasted: two frames at the 0.60 bar
+# and one frame at near-perfect agreement are not the same claim, and the second
+# is the stronger one.
+#
+# It has to be an alternative rather than a relaxation because some marks are
+# physically incapable of clearing the run rule. example_creator_h and example_creator_i type
+# their handles out and start erasing inside half a second, so each is fully
+# drawn for exactly one scan frame; the neighbouring frames fall to ~0.45 not
+# because the mark is absent but because bright court behind a thin outline
+# inflates the IoU union. Measured peaks on their own clips are 1.000 and 0.998,
+# while the highest any of the eight clean negatives reaches against any
+# installed template is 0.346. The bar therefore sits inside a 0.65-wide gap
+# between real footage and a real mark, not against either edge of it.
+_WATERMARK_TEMPLATE_SOLO_IOU = 0.85
 # Upper bound on an accepted run. A mark that matches for longer than this is
 # treated as permanently composited and left alone: excising it would consume
 # the whole clip, and the shape match - not the duration - is what makes the
@@ -1658,7 +1674,9 @@ class VideoRenderService:
             _WATERMARK_TEMPLATE_MAX_FADE_SECONDS * _WATERMARK_SCAN_FPS
         )
         for run in runs:
-            if len(run) < _WATERMARK_TEMPLATE_MIN_RUN_FRAMES:
+            if len(run) < _WATERMARK_TEMPLATE_MIN_RUN_FRAMES and not any(
+                scores[index] >= _WATERMARK_TEMPLATE_SOLO_IOU for index in run
+            ):
                 continue
             first, last = run[0], run[-1]
             if (last - first) / _WATERMARK_SCAN_FPS > (

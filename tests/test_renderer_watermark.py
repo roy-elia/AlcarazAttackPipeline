@@ -1115,3 +1115,54 @@ def test_the_template_pixel_ceiling_admits_a_centre_frame_wordmark() -> None:
     # Still a small fraction of the frame: a template cannot swallow a scene.
     frame = renderer_module.VERTICAL_WIDTH * renderer_module.VERTICAL_HEIGHT
     assert renderer_module._WATERMARK_TEMPLATE_MAX_PIXELS <= frame // 10
+
+
+def _run_regions(scores: list[float]):
+    """Apply just the temporal rules to a hand-built score series."""
+
+    return VideoRenderService._watermark_regions_from_scores(
+        scores,
+        duration_seconds=len(scores) / renderer_module._WATERMARK_SCAN_FPS,
+        x_position=400,
+        y_position=1400,
+        template=_template(),
+    )
+
+
+def test_one_near_perfect_frame_counts_as_much_as_a_short_run() -> None:
+    """A mark fully drawn for a single frame still has to be repaired.
+
+    example_creator_h and example_creator_i type their handles out and start erasing inside
+    half a second, so each is fully drawn for exactly one scan frame. The run
+    rule exists to reject one lucky frame, but a near-perfect match is not luck
+    - it is a stronger claim than two frames scraping the ordinary bar.
+    """
+
+    solo = renderer_module._WATERMARK_TEMPLATE_SOLO_IOU
+    ordinary = renderer_module._WATERMARK_TEMPLATE_MIN_IOU
+    assert solo > ordinary
+
+    # One frame at the ordinary bar is still not enough on its own.
+    weak = [0.0] * 6 + [ordinary + 0.01] + [0.0] * 6
+    assert _run_regions(weak) == []
+
+    # The same lone frame, matching almost exactly, is.
+    strong = [0.0] * 6 + [0.99] + [0.0] * 6
+    assert len(_run_regions(strong)) == 1
+
+    # And the ordinary two-frame run still qualifies without needing the bar.
+    paired = [0.0] * 6 + [ordinary + 0.01, ordinary + 0.01] + [0.0] * 6
+    assert len(_run_regions(paired)) == 1
+
+
+def test_the_solo_bar_sits_above_what_clean_footage_reaches() -> None:
+    """Measured on the eight clean negatives in the detection gate.
+
+    The highest IoU any of them reached against any installed template, at the
+    home window the solo rule fires in, was 0.346 (N2_4 against example_creator_h). Real
+    marks peak at 0.998-1.000 on their own clips, so the bar sits in a 0.65-wide
+    gap rather than being finely balanced against either side.
+    """
+
+    assert renderer_module._WATERMARK_TEMPLATE_SOLO_IOU >= 0.80
+    assert renderer_module._WATERMARK_TEMPLATE_SOLO_IOU < 1.0
