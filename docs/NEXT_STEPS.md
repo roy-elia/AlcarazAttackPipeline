@@ -44,19 +44,99 @@ from `Asia/Nicosia` to `America/Toronto`. Measured effect:
 Correct if the relocation is real; a silent 7-hour miss against the audience's
 peak if not.
 
+### 4. Fill in the two playlist IDs and re-authorize YouTube
+
+The optimizer now picks a playlist per video and the publisher files it, but
+both halves need the operator once:
+
+- Paste the IDs into `YOUTUBE_PLAYLIST_ID_NEXT_GEN` and
+  `YOUTUBE_PLAYLIST_ID_GOAT_MOMENTS`. Each is the `<ID>` in
+  `studio.youtube.com/playlist/<ID>/videos`.
+- Re-run `authorize_youtube.py`. `playlistItems.insert` needs the
+  `youtube` scope, which tokens minted before this change do not carry.
+
+Until both are done, uploads still succeed and the run log says the video went
+unfiled. It is reported, never silent.
+
+### 5. The video settings YouTube's API will not accept
+
+These are set from the API and covered by tests: category (Sports), made for
+kids, the altered-content disclosure, licence, embedding, and video language.
+
+These have **no `videos.insert` field at all** and stay at whatever the channel
+default is, so change them once in Studio's upload defaults rather than
+per-video: age restriction, paid promotion, automatic chapters, featured places,
+automatic concepts, Shorts remixing, and comment settings. No amount of pipeline
+work reaches them; the Data API simply does not expose them.
+
 ## Code work
 
-### 4. Turn on the YouTube performance feedback loop
+### 6. ~~Turn on the YouTube performance feedback loop~~ — done, and it was not what this said
 
-`youtube_performance_snapshots` holds **2 rows**, and status output reports
-`{"collected": 0, "due": 0}`. Every title, tag and hook decision is currently
-unmeasured, which means the metadata work has no closing loop.
+This item claimed the collector was dead: 2 rows, `{"collected": 0, "due": 0}`.
+Both readings were misdiagnoses, and acting on them would have rewritten a
+working component.
 
-Start at `performance_worker.py` and `services/youtube_performance.py` and find
-why nothing is ever due. **Impact: compounding — it is what makes every later
-metadata change measurable rather than a guess.**
+`{"collected": 0, "due": 0}` is what a *healthy* poll returns. A window opened
+24h after publish and stayed open 24h, so at ~0.3 posts/day a video was due
+during roughly 2 of every 168 polls. Nearly every poll correctly reported zero.
 
-### 5. Add `example_creator_h` to the agents' scraped accounts
+What was actually broken was invisible in that number: the **Analytics API was
+never enabled for the Cloud project**, so every analytics column in every
+snapshot was null. 403 sat in `_ANALYTICS_OPTIONAL_STATUS_CODES`, which is right
+for one video the channel cannot report on and wrong for a project-wide outage,
+so it degraded silently from the first run. `_snapshot_quality_score` weights
+retention and subscribers gained; both terms had always evaluated to zero, which
+means the "learned instructions" were ranking on view count alone.
+
+Fixed together:
+
+- Windowed metrics now come from the Analytics **day series**, which is
+  historical. A window opens once its days settle and never closes, so downtime
+  delays a measurement instead of destroying it. This removes the dependency on
+  item 11 entirely.
+- The eight windows on the five published videos were backfilled, including the
+  two that item 11's outages had "permanently" lost.
+- A project-wide 403 now raises `AnalyticsNotEnabledError` and alerts, rather
+  than counting as a per-video degrade.
+
+Retention is measured for the first time. Early and far too small to act on
+(n=4), the plainest title — "Medvedev point" — leads on both retention and
+views over the emoji-and-adjective ones.
+
+### 7. Curate the competitor roster
+
+`competitor_worker.py` captures competing channels' public metadata — titles,
+descriptions, the real keyword tags, views, likes, subscriber counts — into a
+private ledger, and ranks patterns by **within-channel outperformance**: a
+video's views over the median of its own channel. That normalization is the
+point. Ranking on raw views just re-discovers which channels are large, which is
+true and useless.
+
+Two things need a human:
+
+- **Pick peers, not broadcasters.** The smoke test captured Tennis TV (2.1M
+  subs). Their titles work because they are Tennis TV. Channels near your own
+  size are where a title is the variable rather than the brand. Set
+  `COMPETITOR_INTELLIGENCE_CHANNELS` and `COMPETITOR_INTELLIGENCE_ENABLED=true`.
+- **Decide the yt-dlp posture.** Competitor tags are not available from the
+  official Data API at all — it returns `tags` only for videos you own. yt-dlp
+  reads them, and scraping is against YouTube's ToS. The pipeline already
+  depends on yt-dlp for discovery, so this is not a new posture, but it is a
+  choice rather than a free lunch. Capture is off by default for that reason.
+
+Not wired into the supervisor: at a weekly cadence it is a command, not a
+daemon, and adding an automatic scraper to a LaunchAgent is a decision worth
+taking deliberately.
+
+Thresholds worth knowing, because silence usually means one of them: a channel
+needs 5+ captured videos before its median is worth normalizing against, a
+pattern needs 3+ videos, and a pattern on more than 80% of a channel's videos is
+dropped as boilerplate. That last one matters — on the Tennis TV capture, 25 of
+25 videos carried the same eighteen tags, each scoring exactly 1.00x, and they
+filled the entire report until they were excluded.
+
+### 8. Add `example_creator_h` to the agents' scraped accounts
 
 It is in `APPROVED_SOURCE_ACCOUNTS` and `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, has
 an active rights grant and now has a watermark template — but appears in neither
@@ -68,21 +148,21 @@ plists from defaults and previously pointed both agents at dead handles. Use
 `--accounts`, then confirm with `plutil -extract ProgramArguments json -o - <plist>`.
 
 **Impact: ~25% more source supply for a config change** — the other half of the
-funnel problem instrumented in item 8 below.
+funnel problem instrumented in item 11 below.
 
-### 6. Extract the tournament / event name
+### 9. Extract the tournament / event name
 
 `visible_event_text` was `None` on every sampled run, so searches and metadata
 both lose "wimbledon 2026"-style specificity. Costs discovery hit-rate and the
 passive search floor (~6% of lifetime views).
 
-### 7. Put a time budget on watermark detection
+### 10. Put a time budget on watermark detection
 
 Measured 61-65s for one clip against one template. With four templates a single
 candidate can cost ~2 minutes before rendering starts. Bound it so more
 candidates can be evaluated per posting window.
 
-### 8. Read the discovery funnel and relax the binding gate
+### 11. Read the discovery funnel and relax the binding gate
 
 The ledger added in `060a85a` (`services/discovery_funnel.py`) counts why runs
 find nothing, with successful runs as the denominator. It starts empty; after a
@@ -97,13 +177,18 @@ Also exposed in the operations snapshot as `discovery.funnel_1d` / `funnel_7d`.
 Likely candidate is `view_floor` (`MIN_SOURCE_VIEW_COUNT=15000`), but the point
 is not to guess. **Impact: the gap between ~0.3 and 1 post/day is roughly 3x.**
 
-### 9. Guard against the Mac sleeping
+### 12. Guard against the Mac sleeping
 
 Everything runs on one machine via LaunchAgents; a sleep or reboot means silent
 zero output. This already cost eleven days (25 July - 5 August). Add a power
 assertion plus a daily heartbeat to Telegram.
 
-### 10. Replace the contaminated negative fixture
+Downgraded from the performance side: measurement no longer depends on being
+awake at a particular hour (item 6), and the two windows this outage cost have
+been recovered. What sleep still costs is *publishing* — a run that never starts
+is a post that never happens, and that is the constraint on everything.
+
+### 13. Replace the contaminated negative fixture
 
 `scratchpad/wf/neg/N3_1.mp4` is byte-identical to a example_creator_i TikTok post — same
 sha256, same size, same 25.541950s duration — and has been serving as clean
@@ -114,7 +199,7 @@ from `N2_4`, and the 26-pair gate only scored `N3_1` against `example_creator_b_
 `example_creator_c`, whose marks it genuinely does not carry. Replace it before
 trusting the negative set again.
 
-### 11. Decide the publishing cadence
+### 14. Decide the publishing cadence
 
 Configured for 1/day/platform, achieving ~0.3. The optimizer skill's guidance is
 that 3-5 posts/week signals an active channel and earns more distribution than
