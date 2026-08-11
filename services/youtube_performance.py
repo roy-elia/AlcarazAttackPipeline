@@ -42,14 +42,26 @@ REQUIRED_YOUTUBE_PERFORMANCE_SCOPES = frozenset(
 )
 OBSERVATION_WINDOWS_HOURS = (24, 72)
 OBSERVATION_GRACE_HOURS = 24
+#: A window is read only once the Analytics API has finalized the days it spans.
+#: Reading the instant a window closes locks an under-reported number into an
+#: immutable row; the data is retroactive, so waiting costs nothing and reading
+#: early costs the measurement.
+ANALYTICS_SETTLE_HOURS = 48
 YOUTUBE_DATA_API_HOST = "www.googleapis.com"
 YOUTUBE_ANALYTICS_API_HOST = "youtubeanalytics.googleapis.com"
 YOUTUBE_VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
-# Channel-level analytics can be unavailable while public statistics still are:
-# the Analytics API may be disabled for the Cloud project, or the grant may not
-# carry the analytics scope. Neither is worth discarding a closing window over.
+# A grant that does not carry the analytics scope, or a single video the channel
+# cannot report on, is worth degrading over rather than failing the whole pass.
+# A project-wide outage is NOT in this set - see _analytics_is_disabled.
 _ANALYTICS_OPTIONAL_STATUS_CODES = frozenset({401, 403, 404})
+#: Google's reason codes for "the Analytics API is switched off for this Cloud
+#: project". This is a configuration error affecting every video and every future
+#: run, so it is raised rather than folded into the per-video degraded count -
+#: which is exactly how it went unnoticed long enough to null out six snapshots.
+_ANALYTICS_DISABLED_REASONS = frozenset(
+    {"accessnotconfigured", "service_disabled", "servicedisabled"}
+)
 ANALYTICS_METRICS = (
     "views",
     "estimatedMinutesWatched",
@@ -84,6 +96,16 @@ class YouTubePerformanceSnapshot(StrictSchema):
     average_view_duration_seconds: float | None = Field(default=None, ge=0)
     average_view_percentage: float | None = Field(default=None, ge=0)
     subscribers_gained: int | None = Field(default=None, ge=0)
+    metrics_source: Literal["public_cumulative", "analytics_window"] = Field(
+        default="public_cumulative",
+        description=(
+            "Where views/likes/comments came from. 'public_cumulative' is the "
+            "channel total at fetch time, which only approximates the window when "
+            "the row was captured on schedule. 'analytics_window' is the sum over "
+            "the window's own days and is comparable between videos regardless of "
+            "when it was collected."
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +126,19 @@ class DueObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class WindowMetrics:
+    """Analytics for one observation window, summed over whole calendar days."""
+
+    views: int
+    likes: int
+    comments: int
+    estimated_minutes_watched: float
+    average_view_duration_seconds: float | None
+    average_view_percentage: float | None
+    subscribers_gained: int
+
+
+@dataclass(frozen=True, slots=True)
 class CollectionSummary:
     """Safe operational summary without access tokens or raw provider payloads."""
 
@@ -111,6 +146,15 @@ class CollectionSummary:
     collected: int
     missing: int
     degraded: int = 0
+    repaired: int = 0
+
+
+class AnalyticsNotEnabledError(RuntimeError):
+    """The Analytics API is switched off for the Cloud project.
+
+    Distinct from a per-video analytics gap: nothing will report until an
+    operator enables the API, so this must surface rather than degrade.
+    """
 
 
 class YouTubePerformanceStore:
@@ -154,9 +198,9 @@ class YouTubePerformanceStore:
                     duration_seconds, window_hours, published_at, fetched_at,
                     views, likes, comments, analytics_views,
                     estimated_minutes_watched, average_view_duration_seconds,
-                    average_view_percentage, subscribers_gained
+                    average_view_percentage, subscribers_gained, metrics_source
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -180,6 +224,85 @@ class YouTubePerformanceStore:
                     values["average_view_duration_seconds"],
                     values["average_view_percentage"],
                     values["subscribers_gained"],
+                    values["metrics_source"],
+                ),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def rows_needing_repair(self, limit: int | None = None) -> list[tuple[str, int, str]]:
+        """Return (video_id, window_hours, published_at) for non-windowed rows.
+
+        Two kinds qualify: rows captured while the Analytics API was returning
+        403, whose analytics columns are all null, and rows whose counts are the
+        channel total at fetch time rather than the window's own. The day series
+        behind both is still retrievable, so they are repairable, not lost.
+        """
+
+        query = """
+            SELECT video_id, window_hours, published_at
+            FROM youtube_performance_snapshots
+            WHERE metrics_source != 'analytics_window'
+            ORDER BY published_at
+        """
+        parameters: tuple[Any, ...] = ()
+        if limit is not None:
+            query += " LIMIT ?"
+            parameters = (limit,)
+        with self._connection() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [
+            (str(row["video_id"]), int(row["window_hours"]), str(row["published_at"]))
+            for row in rows
+        ]
+
+    def fill_analytics(
+        self,
+        video_id: str,
+        window_hours: int,
+        analytics: "WindowMetrics",
+    ) -> bool:
+        """Restate one row's metrics in the window's own currency.
+
+        The counts are rewritten, not just the analytics columns. A cumulative
+        figure recorded under a column named for a window is not a measurement
+        worth protecting - left in place beside repaired rows it produces a 72h
+        view count lower than the same video's 24h count, which is nonsense that
+        would poison any ranking built on the table.
+
+        Rows already sourced from the day series are skipped, so the pass is
+        idempotent and never recomputes settled data.
+        """
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE youtube_performance_snapshots
+                SET views = ?,
+                    likes = ?,
+                    comments = ?,
+                    analytics_views = ?,
+                    estimated_minutes_watched = ?,
+                    average_view_duration_seconds = ?,
+                    average_view_percentage = ?,
+                    subscribers_gained = ?,
+                    metrics_source = 'analytics_window'
+                WHERE video_id = ?
+                  AND window_hours = ?
+                  AND metrics_source != 'analytics_window'
+                """,
+                (
+                    analytics.views,
+                    analytics.likes,
+                    analytics.comments,
+                    analytics.views,
+                    analytics.estimated_minutes_watched,
+                    analytics.average_view_duration_seconds,
+                    analytics.average_view_percentage,
+                    analytics.subscribers_gained,
+                    video_id,
+                    window_hours,
                 ),
             )
             connection.commit()
@@ -312,10 +435,25 @@ class YouTubePerformanceStore:
                     average_view_duration_seconds REAL,
                     average_view_percentage REAL,
                     subscribers_gained INTEGER,
+                    metrics_source TEXT NOT NULL DEFAULT 'public_cumulative',
                     UNIQUE (video_id, window_hours)
                 )
                 """
             )
+            # Rows written before the collector read the analytics day series
+            # predate this column and are public_cumulative by definition.
+            columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(youtube_performance_snapshots)"
+                ).fetchall()
+            }
+            if "metrics_source" not in columns:
+                connection.execute(
+                    "ALTER TABLE youtube_performance_snapshots "
+                    "ADD COLUMN metrics_source TEXT NOT NULL "
+                    "DEFAULT 'public_cumulative'"
+                )
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS youtube_performance_window_idx
@@ -405,9 +543,10 @@ class YouTubePerformanceService:
             return CollectionSummary(due=0, collected=0, missing=0)
         instant = _aware_utc(now or datetime.now(timezone.utc))
         self._require_performance_scopes()
+        repaired = await self._repair_missing_analytics()
         due = self._due_observations(instant)
         if not due:
-            return CollectionSummary(due=0, collected=0, missing=0)
+            return CollectionSummary(due=0, collected=0, missing=0, repaired=repaired)
 
         statistics = await self._fetch_video_statistics(
             list(dict.fromkeys(item.video_id for item in due))
@@ -421,14 +560,19 @@ class YouTubePerformanceService:
                 missing += 1
                 continue
             try:
-                analytics = await self._fetch_video_analytics(observation, instant)
+                analytics = await self._fetch_window_analytics(
+                    observation.video_id,
+                    observation.published_at,
+                    observation.window_hours,
+                )
             except httpx.HTTPStatusError as exc:
-                # An observation window closes permanently, so a channel-level
-                # analytics problem must not also cost us the public metrics.
-                # Record what is available and leave the analytics fields null.
+                # A per-video analytics gap must not also cost us the public
+                # metrics. A project-wide outage is not caught here: it raises
+                # AnalyticsNotEnabledError so an operator hears about it.
                 if exc.response.status_code not in _ANALYTICS_OPTIONAL_STATUS_CODES:
                     raise
-                analytics = {}
+                analytics = None
+            if analytics is None:
                 degraded += 1
             snapshot = YouTubePerformanceSnapshot(
                 video_id=observation.video_id,
@@ -443,21 +587,38 @@ class YouTubePerformanceService:
                 window_hours=observation.window_hours,
                 published_at=observation.published_at,
                 fetched_at=instant,
-                views=public_metrics["views"],
-                likes=public_metrics["likes"],
-                comments=public_metrics["comments"],
-                analytics_views=_optional_nonnegative_int(analytics.get("views")),
-                estimated_minutes_watched=_optional_nonnegative_float(
-                    analytics.get("estimatedMinutesWatched")
+                # Analytics counts belong to the window itself. The public
+                # statistics are a channel total at fetch time, so they only
+                # describe the window when the row happened to be captured on
+                # schedule - which is exactly the fragility being removed here.
+                views=(
+                    analytics.views if analytics is not None else public_metrics["views"]
                 ),
-                average_view_duration_seconds=_optional_nonnegative_float(
-                    analytics.get("averageViewDuration")
+                likes=(
+                    analytics.likes if analytics is not None else public_metrics["likes"]
                 ),
-                average_view_percentage=_optional_nonnegative_float(
-                    analytics.get("averageViewPercentage")
+                comments=(
+                    analytics.comments
+                    if analytics is not None
+                    else public_metrics["comments"]
                 ),
-                subscribers_gained=_optional_nonnegative_int(
-                    analytics.get("subscribersGained")
+                analytics_views=analytics.views if analytics is not None else None,
+                estimated_minutes_watched=(
+                    analytics.estimated_minutes_watched if analytics is not None else None
+                ),
+                average_view_duration_seconds=(
+                    analytics.average_view_duration_seconds
+                    if analytics is not None
+                    else None
+                ),
+                average_view_percentage=(
+                    analytics.average_view_percentage if analytics is not None else None
+                ),
+                subscribers_gained=(
+                    analytics.subscribers_gained if analytics is not None else None
+                ),
+                metrics_source=(
+                    "analytics_window" if analytics is not None else "public_cumulative"
                 ),
             )
             if self.store.record(snapshot):
@@ -467,7 +628,44 @@ class YouTubePerformanceService:
             collected=collected,
             missing=missing,
             degraded=degraded,
+            repaired=repaired,
         )
+
+    async def _repair_missing_analytics(self) -> int:
+        """Restate pre-day-series rows in the window's own currency.
+
+        The history behind them was never deleted, only never requested. Rows
+        already sourced from the day series are skipped, so this settles to zero
+        work once every row has been repaired.
+
+        Bounded by the same per-poll ceiling as collection: repair costs one API
+        call per row, and a backlog is no reason to fire hundreds of them in one
+        pass. The work is idempotent and resumable, so a large backlog simply
+        drains over successive polls.
+        """
+
+        repaired = 0
+        rows = self.store.rows_needing_repair(
+            limit=self.settings.youtube_performance_max_items_per_poll
+        )
+        for video_id, window_hours, published_at in rows:
+            try:
+                published = _aware_utc(datetime.fromisoformat(published_at))
+            except (TypeError, ValueError):
+                continue
+            try:
+                analytics = await self._fetch_window_analytics(
+                    video_id, published, window_hours
+                )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in _ANALYTICS_OPTIONAL_STATUS_CODES:
+                    raise
+                continue
+            if analytics is None:
+                continue
+            if self.store.fill_analytics(video_id, window_hours, analytics):
+                repaired += 1
+        return repaired
 
     def _due_observations(self, now: datetime) -> list[DueObservation]:
         records = self.publish_ledger.successful_publications(
@@ -486,11 +684,13 @@ class YouTubePerformanceService:
                 continue
             age = now - published_at
             for window_hours in OBSERVATION_WINDOWS_HOURS:
-                opens_at = timedelta(hours=window_hours)
-                closes_at = timedelta(
-                    hours=window_hours + OBSERVATION_GRACE_HOURS
-                )
-                if not opens_at <= age < closes_at:
+                # A window opens once its days are finalized and never closes.
+                # It used to close after a fixed grace period, which meant a
+                # laptop asleep across those hours lost the measurement forever -
+                # the cause of both gaps in the existing ledger. The analytics
+                # series is historical, so a window collected late is collected
+                # accurately, and there is nothing left to be late for.
+                if age < timedelta(hours=window_hours + ANALYTICS_SETTLE_HOURS):
                     continue
                 if self.store.has_snapshot(video_id, window_hours):
                     continue
@@ -572,11 +772,37 @@ class YouTubePerformanceService:
         stop=stop_after_attempt(3),
         reraise=True,
     )
-    async def _fetch_video_analytics(
+    async def _fetch_window_analytics(
         self,
-        observation: DueObservation,
-        now: datetime,
-    ) -> dict[str, int | float]:
+        video_id: str,
+        published_at: datetime,
+        window_hours: int,
+    ) -> WindowMetrics | None:
+        """Sum the window's calendar days from the analytics day series.
+
+        The publication day is included and counts as day one, so a 24-hour
+        window is the publication day and a 72-hour window is that day plus two.
+        Excluding it would be tidier - YouTube reports by calendar day in the
+        channel's timezone, so a video posted at 23:50 has a ten-minute first day
+        - but a Short earns most of its traffic in the first hours, and dropping
+        that day cost one measured video 127 of its 179 views. A launch spike is
+        the thing being optimised; a metric that cannot see it is worse than an
+        uneven one.
+
+        The unevenness is bounded in practice because the scheduler posts inside
+        a fixed three-hour window that sits well clear of a date boundary in the
+        channel's Pacific reporting timezone - 07:00-10:00 PT from Nicosia, and
+        14:00-17:00 PT from Toronto after the 25 August transition, so that move
+        does not disturb it. What would: a posting window late enough to straddle
+        PT midnight, which would split one video's launch across two report days.
+
+        Because the series is historical, this returns the same answer whether it
+        runs an hour after the window closes or a month later. That is what frees
+        collection from having to be awake at the right moment.
+        """
+
+        first_day = published_at.date()
+        last_day = published_at.date() + timedelta(days=window_hours // 24 - 1)
         token = await self._access_token()
         response = await self._client.get(
             self._api_url(
@@ -586,43 +812,42 @@ class YouTubePerformanceService:
             ),
             params={
                 "ids": "channel==MINE",
-                "startDate": observation.published_at.date().isoformat(),
-                "endDate": now.date().isoformat(),
+                "startDate": first_day.isoformat(),
+                "endDate": last_day.isoformat(),
                 "metrics": ",".join(ANALYTICS_METRICS),
-                "filters": f"video=={observation.video_id}",
+                "filters": f"video=={video_id}",
+                "dimensions": "day",
             },
             headers={"Authorization": f"Bearer {token}"},
         )
         _raise_for_retryable_status(response)
+        if response.status_code >= 400 and _analytics_is_disabled(response):
+            raise AnalyticsNotEnabledError(
+                "the YouTube Analytics API is disabled for this Cloud project; "
+                "no video can report until it is enabled"
+            )
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
             raise ValueError("YouTube analytics response was not an object")
         rows = payload.get("rows")
-        if rows is None:
-            return {}
-        headers = payload.get("columnHeaders")
-        if (
-            not isinstance(headers, list)
-            or not isinstance(rows, list)
-            or len(rows) > 1
-        ):
-            raise ValueError("YouTube analytics response shape was invalid")
         if not rows:
-            return {}
-        row = rows[0]
-        if not isinstance(row, list) or len(row) != len(headers):
-            raise ValueError("YouTube analytics row did not match its headers")
+            return None
+        headers = payload.get("columnHeaders")
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            raise ValueError("YouTube analytics response shape was invalid")
         names: list[str] = []
         for header in headers:
             if not isinstance(header, dict) or not isinstance(header.get("name"), str):
                 raise ValueError("YouTube analytics headers were invalid")
             names.append(header["name"])
-        return {
-            name: value
-            for name, value in zip(names, row, strict=True)
-            if name in ANALYTICS_METRICS
-        }
+
+        daily: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, list) or len(row) != len(names):
+                raise ValueError("YouTube analytics row did not match its headers")
+            daily.append(dict(zip(names, row, strict=True)))
+        return _aggregate_days(daily)
 
     def _require_performance_scopes(self) -> None:
         if not self.settings.oauth_refresh_enabled:
@@ -706,6 +931,63 @@ def _snapshot_quality_score(snapshot: YouTubePerformanceSnapshot) -> float:
         + retention
         + subscribers
     )
+
+
+def _aggregate_days(daily: list[dict[str, Any]]) -> WindowMetrics:
+    """Total the counts and view-weight the averages across the window's days.
+
+    Averaging the daily averages unweighted would let a day with two views count
+    as much as a day with two hundred, which on a Short's decay curve is exactly
+    backwards - the quiet tail days are the ones with the wild percentages.
+    """
+
+    views = sum(_nonnegative_int(day.get("views", 0), "views") for day in daily)
+    weighted_duration = 0.0
+    weighted_percentage = 0.0
+    for day in daily:
+        day_views = _nonnegative_int(day.get("views", 0), "views")
+        weighted_duration += float(day.get("averageViewDuration") or 0.0) * day_views
+        weighted_percentage += float(day.get("averageViewPercentage") or 0.0) * day_views
+
+    return WindowMetrics(
+        views=views,
+        likes=sum(_nonnegative_int(day.get("likes", 0), "likes") for day in daily),
+        comments=sum(
+            _nonnegative_int(day.get("comments", 0), "comments") for day in daily
+        ),
+        estimated_minutes_watched=sum(
+            float(day.get("estimatedMinutesWatched") or 0.0) for day in daily
+        ),
+        # With no views there is no viewing to average, so report nothing rather
+        # than a zero that would read as "everybody bounced instantly".
+        average_view_duration_seconds=(weighted_duration / views) if views else None,
+        average_view_percentage=(weighted_percentage / views) if views else None,
+        subscribers_gained=sum(
+            _nonnegative_int(day.get("subscribersGained", 0), "subscribersGained")
+            for day in daily
+        ),
+    )
+
+
+def _analytics_is_disabled(response: httpx.Response) -> bool:
+    """Detect Google's "API not enabled for this project" shape of 403."""
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return False
+    reasons = {str(error.get("status", "")).casefold()}
+    details = error.get("errors")
+    if isinstance(details, list):
+        for detail in details:
+            if isinstance(detail, dict):
+                reasons.add(str(detail.get("reason", "")).casefold())
+    return bool(reasons & _ANALYTICS_DISABLED_REASONS)
 
 
 def _publication_video_id(record: Mapping[str, Any]) -> str | None:
@@ -807,8 +1089,11 @@ def _is_retryable_exception(exc: BaseException) -> bool:
 
 
 __all__ = [
+    "ANALYTICS_SETTLE_HOURS",
+    "AnalyticsNotEnabledError",
     "CollectionSummary",
     "OBSERVATION_WINDOWS_HOURS",
+    "WindowMetrics",
     "REQUIRED_YOUTUBE_PERFORMANCE_SCOPES",
     "YouTubePerformanceService",
     "YouTubePerformanceSnapshot",
