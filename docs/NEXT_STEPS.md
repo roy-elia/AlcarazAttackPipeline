@@ -55,9 +55,13 @@ would have done nothing. The source registry has it as `unavailable`,
 consecutive failures and zero candidates ever**, last checked 2026-08-11.
 
 Putting a handle that always fails into the plists is exactly the dead-handle
-mistake the gotcha below warns about. `example_creator_a` became `example_creator_d` and
-`example_creator_b` became `example_creator_b_0`; this one has had no such correction. Either find the
-live handle or remove it from the approved list, and only then add it.
+mistake the gotcha below warns about. On TikTok the creator moved from
+`example_creator_a` to `example_creator_d` and from `example_creator_b` to `example_creator_b_0`; this account has
+had no such correction. Either find the live handle or remove it from the
+approved list, and only then add it.
+
+Note that the drift is per platform — `example_creator_a` is dead on TikTok and is the
+live *YouTube* channel, which is what item 5 is about.
 
 **Gotcha, still true:** do not edit the agents with `uninstall` + `install`.
 That regenerates the plists from defaults and previously pointed both agents at
@@ -65,7 +69,30 @@ dead handles. Use `manage_launch_agent.py install` with explicit `--route`,
 `--discovery-mode`, `--accounts`, and `--no-sidecars` for the second route, then
 confirm with `plutil -extract ProgramArguments json -o - <plist>`.
 
-### 5. Rebuild the negative fixture set
+### 5. Approve `example_creator_a`, the YouTube half of the Alcaraz account
+
+The `youtube_to_tiktok` LaunchAgent scrapes `example_creator_d` and `example_creator_b_0`.
+Those are the **TikTok** handles. On YouTube, `example_creator_b_0` happens to exist, and
+`example_creator_d` returns HTTP 404 — the channel is `example_creator_a`. So half the
+primary tier of the TikTok-publishing route has been fetching nothing.
+
+Fixing it needs both halves, which is why it is here rather than done:
+
+1. `example_creator_a` holds an active `youtube_shorts` rights grant but is **not** in
+   `APPROVED_SOURCE_ACCOUNTS`, and the rights filter requires both. Add it:
+   `APPROVED_SOURCE_ACCOUNTS=example_creator_h,example_creator_i,example_creator_c,example_creator_d,example_creator_b_0,example_creator_a`
+2. Map the handle for YouTube discovery, so the plists keep working in TikTok
+   terms — `YOUTUBE_PROFILE_ALIASES` in `run_pipeline.py` already does exactly
+   this for `example_creator_e`, and simply has no entry for `example_creator_d`.
+
+Doing (2) without (1) just fetches candidates the rights filter then discards.
+
+Measured now: the primary tier returns 12 videos, all from `example_creator_b_0`, and all
+12 are below `MIN_SOURCE_VIEW_COUNT=15000`. That channel's YouTube presence is
+far smaller than its TikTok one, so the view floor is genuinely binding there —
+the first real evidence for the funnel question in item 8.
+
+### 6. Rebuild the negative fixture set
 
 `scratchpad/wf/neg/N3_1.mp4` was byte-identical to a example_creator_i TikTok post and
 served as clean footage in the detection gate. The clips are now gone from disk
@@ -79,7 +106,7 @@ What was overstated — and is now corrected in `services/renderer.py` and
 `tests/test_renderer_watermark.py` — was the claim that 0.346 held "against any
 installed template" across eight clean negatives. It rests on seven.
 
-### 6. Decide the publishing cadence
+### 7. Decide the publishing cadence
 
 Configured for 1/day/platform. Measured: W28 one post, W29 nine (all TikTok, all
 forced private), W30 zero — the sleep outage — W31 three YouTube, W32 zero so
@@ -89,11 +116,11 @@ The recommendation is to change nothing. The one healthy week already landed
 three YouTube posts, which is inside the optimizer skill's 3-5/week guidance, on
 the current setting. Cadence is not the binding constraint; supply and uptime
 are. Lowering the target would make the configuration describe the shortfall
-rather than fix it. Worth revisiting once item 7 has real data.
+rather than fix it. Worth revisiting once item 8 has real data.
 
 ## Code work
 
-### 7. Read the funnel and relax the binding gate
+### 8. Read the funnel and relax the binding gate
 
 **The instrument was lying and has been fixed; it now needs a day of data.**
 
@@ -133,6 +160,28 @@ point. **Impact: the gap between ~0.3 and 1 post/day is roughly 3x.**
 
 Working the list turned up three premises that were wrong, so the fixes are not
 what the entries described.
+
+- **No TikTok post has been proposed since 5 August** — the `youtube_to_tiktok`
+  route discovered, rejected everything and exited without ever reaching
+  approval. Two guards decide the primary tier was blocked for a reason that
+  forbids widening the search, and both were computed from the candidates left
+  at the *end* of the chain rather than from what did the rejecting. "Excluded
+  only by reuse-rights" counted the candidates that reached the rights filter —
+  already past every quality gate — so whenever the last survivor happened to
+  be unlicensed, the whole pool read as rights-only. "Held only by age" had the
+  same shape. The live log: 12 below the view floor, 3 below the engagement
+  floor, 6 past the age ceiling, 2 inside the min-age hold, and one Wimbledon
+  clip without a grant. One rights rejection in 24, and the backup tier — which
+  holds rights and yields 7 usable candidates when queried directly — was never
+  tried, nor was the fallback search.
+
+  The intent of both guards is unchanged and right: a rights rejection must
+  never widen the search, and a scheduling hold is not exhaustion. Each now
+  requires that the reason it names accounts for everything that went.
+
+  This unblocks the tier. Whether a candidate then survives local analysis,
+  vision, watermark repair and render has not been observed end to end yet —
+  the next run inside a posting window is the test.
 
 - **YouTube performance feedback loop** — was never broken. The store holds 6
   snapshots, not 2, and `{"collected": 0, "due": 0}` was the correct reading at
