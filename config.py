@@ -1700,6 +1700,53 @@ class Settings(BaseSettings):
         default="private",
         description="Visibility for a YouTube upload; private is the safe canary default.",
     )
+    youtube_playlist_id_next_gen: str | None = Field(
+        default=None,
+        description=(
+            "Playlist ID for 'Next Gen: Alcaraz, Sinner, Rune'. Unset means the "
+            "pipeline uploads without filing the video."
+        ),
+    )
+    youtube_playlist_id_goat_moments: str | None = Field(
+        default=None,
+        description=(
+            "Playlist ID for 'GOAT Moments: Federer, Nadal, Djokovic'. Unset "
+            "means the pipeline uploads without filing the video."
+        ),
+    )
+    youtube_credit_line: str = Field(
+        default="📸: @TennisTV @ATPTour",
+        max_length=200,
+        description=(
+            "Fixed credit line closing every YouTube description. A rights grant "
+            "that requires its own attribution still adds that line separately, "
+            "because the grant is a licence condition and this is a courtesy."
+        ),
+    )
+    youtube_default_language: str = Field(
+        default="en-US",
+        max_length=10,
+        description=(
+            "BCP-47 tag published as the video's language and its title and "
+            "description language."
+        ),
+    )
+    youtube_license: Literal["youtube", "creativeCommon"] = Field(
+        default="youtube",
+        description="License applied to uploads; 'youtube' is the Standard YouTube License.",
+    )
+    youtube_embeddable: bool = Field(
+        default=True,
+        description="Whether uploads permit embedding on other sites.",
+    )
+    youtube_contains_synthetic_media: bool = Field(
+        default=False,
+        description=(
+            "YouTube's altered-or-synthetic-content disclosure. The pipeline cuts "
+            "and captions real footage rather than generating it, so this is False; "
+            "set it True if a run ever introduces generated video or audio."
+        ),
+    )
     youtube_chunk_size_bytes: int = Field(
         default=8 * 1024 * 1024,
         ge=256 * 1024,

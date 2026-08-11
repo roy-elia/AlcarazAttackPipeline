@@ -83,6 +83,19 @@ class Platform(str, Enum):
     TIKTOK = "tiktok"
 
 
+class YouTubePlaylist(str, Enum):
+    """Destination playlists the optimizer is allowed to file a video under.
+
+    Only the two roster playlists are auto-assigned. "Most Viewed Tennis Edits"
+    and "Top 10 Most Insane Tennis Shots" are curated by hand - membership there
+    is a judgement about performance or ranking that nothing in the metadata
+    can decide, so the pipeline leaves them alone.
+    """
+
+    NEXT_GEN = "next_gen"
+    GOAT_MOMENTS = "goat_moments"
+
+
 class PipelineRoute(str, Enum):
     """Supported cross-platform repurposing directions."""
 
@@ -780,6 +793,14 @@ class OptimizedMetadata(StrictSchema):
             "the permission requires attribution."
         ),
     )
+    playlist: YouTubePlaylist | None = Field(
+        default=None,
+        description=(
+            "YouTube playlist this video is filed under. None means no playlist "
+            "matched and the video is left for manual curation. Always None for "
+            "TikTok, which has no playlist equivalent."
+        ),
+    )
 
     @field_validator("title", "caption")
     @classmethod
@@ -832,6 +853,14 @@ class OptimizedMetadata(StrictSchema):
         if any(len(hashtag) > 50 for hashtag in value):
             raise ValueError("hashtags cannot exceed 50 characters")
         return value
+
+    @model_validator(mode="after")
+    def playlist_belongs_to_youtube(self) -> "OptimizedMetadata":
+        """Reject a playlist on a platform that has no playlists."""
+
+        if self.playlist is not None and self.platform != Platform.YOUTUBE_SHORTS:
+            raise ValueError("playlist is only meaningful for youtube_shorts metadata")
+        return self
 
 
 class TrendMetadataProfile(StrictSchema):
@@ -992,6 +1021,19 @@ class PublicationResult(StrictSchema):
     publication_id: str | None = Field(default=None, min_length=1, max_length=300)
     post_id: str | None = Field(default=None, min_length=1, max_length=300)
     share_url: HttpUrl | None = None
+    playlist: YouTubePlaylist | None = Field(
+        default=None,
+        description="Playlist the video was actually filed under, once confirmed.",
+    )
+    playlist_error: str | None = Field(
+        default=None,
+        max_length=300,
+        description=(
+            "Why playlist filing did not happen. A video that uploaded but could "
+            "not be filed is still published, so this is reported rather than "
+            "raised - but it is never reported as a success."
+        ),
+    )
 
     @model_validator(mode="after")
     def require_public_tiktok_share_url(self) -> "PublicationResult":

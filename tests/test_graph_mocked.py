@@ -29,6 +29,7 @@ from models import (
     TikTokPostConsent,
     TikTokPrivacyLevel,
     VideoEditClip,
+    YouTubePlaylist,
 )
 from services.publish_ledger import PublishLedger
 from services.source_quality import canonical_source_key
@@ -2523,12 +2524,101 @@ async def test_optimizer_repairs_over_limit_local_model_output(
     metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
     assert metadata.platform == Platform.TIKTOK
     assert len(metadata.title) == 100
-    # TikTok carries ten across niche, mid and broad tiers; YouTube seven.
-    assert len(metadata.hashtags) <= 10
-    assert metadata.hashtags[0] == "#tennis"
-    assert metadata.hashtags.count("#alcaraz") == 1
+    # Five hashtags on either platform, most specific first: a named player
+    # outranks the broad floor, which is what the tag is competing on.
+    assert len(metadata.hashtags) == 5
+    assert metadata.hashtags[0] == "#Alcaraz"
+    assert "#tennis" in metadata.hashtags
+    assert metadata.hashtags.count("#Alcaraz") == 1
     assert all(len(hashtag) <= 50 for hashtag in metadata.hashtags)
     assert "normalized local model metadata" in update["logs"][-1]
+
+
+@pytest.mark.parametrize(
+    ("players", "expected"),
+    [
+        # A mixed draw is what Next Gen promises, so Nadal on the far side of the
+        # net does not move it to GOAT Moments.
+        (["alcaraz", "nadal"], YouTubePlaylist.NEXT_GEN),
+        (["djokovic", "sinner"], YouTubePlaylist.NEXT_GEN),
+        (["rune"], YouTubePlaylist.NEXT_GEN),
+        (["federer", "nadal"], YouTubePlaylist.GOAT_MOMENTS),
+        (["djokovic"], YouTubePlaylist.GOAT_MOMENTS),
+        # Neither roster: left unfiled rather than forced somewhere it not belong.
+        (["medvedev", "zverev"], None),
+        ([], None),
+    ],
+)
+def test_playlist_files_by_the_newest_generation_on_court(
+    players: list[str],
+    expected: YouTubePlaylist | None,
+) -> None:
+    assert pipeline_graph._playlist_for_players(players) is expected
+
+
+def test_youtube_caption_is_cut_to_two_lines() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz ends the Nadal era",
+        caption=(
+            "Alcaraz beats Nadal in Madrid. One year after losing to him. "
+            "A third sentence that would push the credit below the fold."
+        ),
+    )
+
+    shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=True)
+
+    assert shaped.caption == (
+        "Alcaraz beats Nadal in Madrid.\n"
+        "One year after losing to him. A third sentence that would push the "
+        "credit below the fold."
+    )
+
+
+def test_tiktok_caption_collapses_to_a_single_line() -> None:
+    """A caption that already fits keeps its words; only the line breaks go."""
+
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz ends the Nadal era",
+        caption="Timing or movement?\nWhich one won this point for Alcaraz?",
+    )
+
+    shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=False)
+
+    assert shaped.caption == (
+        "Timing or movement? Which one won this point for Alcaraz?"
+    )
+
+
+def test_tiktok_caption_over_the_line_falls_back_to_its_first_sentence() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz ends the Nadal era",
+        caption=(
+            "Timing or movement?\n"
+            "Which one won this point, and does it change how you rank the "
+            "best returners on clay this season, or is that a separate debate "
+            "that deserves its own video and its own comment section entirely?"
+        ),
+    )
+
+    shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=False)
+
+    assert shaped.caption == "Timing or movement?"
+
+
+def test_tiktok_caption_without_a_sentence_break_is_clipped_on_a_word() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz ends the Nadal era",
+        caption="alcaraz " * 40,
+    )
+
+    shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=False)
+
+    assert len(shaped.caption) <= pipeline_graph.TIKTOK_CAPTION_LINE_MAX_LENGTH
+    assert shaped.caption.endswith("alcaraz")
 
 
 @pytest.mark.asyncio
@@ -2584,7 +2674,7 @@ async def test_optimizer_rejects_unsupported_player_and_event_names(
     # The fallback is what actually ships whenever grounding fails, so it has to
     # carry real reach metadata - not the single "#tennis" it used to emit while
     # discarding the players named in the source's own caption.
-    assert "#alcaraz" in metadata.hashtags
+    assert "#Alcaraz" in metadata.hashtags
     assert "#tennis" in metadata.hashtags
     assert len(metadata.tags) >= 5
     # Grounding still governs: nothing may name a player the source never did.
@@ -2740,7 +2830,7 @@ async def test_optimizer_falls_back_when_local_model_json_is_malformed(
 
     metadata = OptimizedMetadata.model_validate(update["optimized_metadata"]["tiktok"])
     assert metadata.title == creative_brief.hook_text
-    assert "#alcaraz" in metadata.hashtags
+    assert "#Alcaraz" in metadata.hashtags
     assert "#tennis" in metadata.hashtags
     assert len(metadata.tags) >= 5
     assert "normalized local model metadata" in update["logs"][-1]

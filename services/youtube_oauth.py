@@ -29,6 +29,10 @@ DEFAULT_YOUTUBE_OAUTH_SCOPES = (
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
     "https://www.googleapis.com/auth/yt-analytics.readonly",
+    # playlistItems.insert is not covered by youtube.upload. A token minted
+    # before this scope existed keeps uploading fine and fails only the playlist
+    # call, so adding a playlist means re-running authorize_youtube.py.
+    "https://www.googleapis.com/auth/youtube",
 )
 _MAX_CALLBACK_HEADER_BYTES = 8 * 1024
 _MAX_AUTHORIZATION_CODE_LENGTH = 4096

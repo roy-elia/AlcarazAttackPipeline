@@ -26,6 +26,7 @@ from models import (
     TikTokPostConsent,
     TikTokPrivacyLevel,
     YouTubeChannelIdentity,
+    YouTubePlaylist,
 )
 from services.media_integrity import require_matching_sha256
 from services.oauth_tokens import AccessTokenSource, build_access_token_source
@@ -190,6 +191,7 @@ class YouTubeShortsPublisher:
                 publication_id=video_id,
                 post_id=video_id,
                 share_url=f"https://youtube.com/shorts/{video_id}",
+                playlist=metadata.playlist,
             )
 
         enforce_visibility_policy(
@@ -230,12 +232,15 @@ class YouTubeShortsPublisher:
             upload_url=upload_url,
         )
         await self._wait_for_youtube_processing(video_id)
+        playlist, playlist_error = await self._file_in_playlist(video_id, metadata)
         return PublicationResult(
             platform=Platform.YOUTUBE_SHORTS,
             visibility=self.settings.youtube_privacy_status,
             publication_id=video_id,
             post_id=video_id,
             share_url=f"https://youtube.com/shorts/{video_id}",
+            playlist=playlist,
+            playlist_error=playlist_error,
         )
 
     async def fetch_channel_identity(self) -> YouTubeChannelIdentity:
@@ -290,16 +295,96 @@ class YouTubeShortsPublisher:
                 "YOUTUBE_EXPECTED_CHANNEL_ID"
             )
 
+    def _playlist_id_for(self, playlist: YouTubePlaylist) -> str | None:
+        """Resolve the configured playlist ID, or None when it was never set."""
+
+        configured = {
+            YouTubePlaylist.NEXT_GEN: self.settings.youtube_playlist_id_next_gen,
+            YouTubePlaylist.GOAT_MOMENTS: (
+                self.settings.youtube_playlist_id_goat_moments
+            ),
+        }
+        return configured.get(playlist)
+
+    async def _file_in_playlist(
+        self,
+        video_id: str,
+        metadata: OptimizedMetadata,
+    ) -> tuple[YouTubePlaylist | None, str | None]:
+        """Add the uploaded video to its playlist, reporting instead of raising.
+
+        The upload has already succeeded and the publish has already been claimed
+        in the ledger by the time this runs. Raising here would abandon a video
+        that is live on the channel and leave the ledger disagreeing with what
+        YouTube actually holds, so every failure is returned as text for the
+        caller to log. It is reported, never swallowed: an unfiled video is not
+        reported as filed.
+        """
+
+        playlist = metadata.playlist
+        if playlist is None:
+            return None, None
+        playlist_id = self._playlist_id_for(playlist)
+        if not playlist_id:
+            return None, f"no playlist ID configured for {playlist.value}"
+
+        try:
+            token = await self._access_token()
+            response = await self._client.post(
+                self._youtube_api_url("/playlistItems"),
+                params={"part": "snippet"},
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "snippet": {
+                        "playlistId": playlist_id,
+                        "resourceId": {
+                            "kind": "youtube#video",
+                            "videoId": video_id,
+                        },
+                    }
+                },
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            # 403 here almost always means the token predates the playlist scope.
+            return None, (
+                f"playlist filing rejected with HTTP {exc.response.status_code}; "
+                "re-run authorize_youtube.py if the token predates the "
+                "youtube scope"
+            )
+        except Exception as exc:  # noqa: BLE001 - see docstring
+            return None, f"playlist filing failed: {type(exc).__name__}"
+        return playlist, None
+
     def _ensure_shorts_marker(self, metadata: OptimizedMetadata) -> tuple[str, str]:
-        """Ensure #Shorts appears in either title or description.
+        """Render the title and the description block, and guarantee the marker.
+
+        The description has a fixed shape: the caption's own lines, a blank line,
+        then one line carrying every hashtag, then the credit lines. The blank
+        line is what separates the hook from the tag block when YouTube renders
+        it; joining every part with a single newline runs the hook straight into
+        the tags and buries it.
 
         The description is uncapped here, so any grant-required attribution can
         simply be carried as its own line.
         """
 
         title = metadata.title
-        description_parts = [metadata.caption, *metadata.hashtags, metadata.attribution]
-        description = "\n".join(part for part in description_parts if part)
+        caption = "\n".join(
+            line.strip() for line in metadata.caption.splitlines() if line.strip()
+        )
+        hashtag_line = " ".join(dict.fromkeys(metadata.hashtags))
+
+        credit_lines = [self.settings.youtube_credit_line.strip()]
+        # A grant-required credit is a licence condition rather than a courtesy,
+        # so it is carried in addition to the channel's fixed line, not instead
+        # of it. Identical text is not repeated.
+        attribution = (metadata.attribution or "").strip()
+        if attribution and attribution not in credit_lines:
+            credit_lines.append(attribution)
+
+        tail = "\n".join(line for line in (hashtag_line, *credit_lines) if line)
+        description = "\n\n".join(block for block in (caption, tail) if block)
 
         if "#shorts" not in title.lower() and "#shorts" not in description.lower():
             if len(title) + len(" #Shorts") <= 100:
@@ -345,10 +430,17 @@ class YouTubeShortsPublisher:
                     "tags": metadata.tags
                     or [tag.lstrip("#") for tag in metadata.hashtags],
                     "categoryId": "17",
+                    "defaultLanguage": self.settings.youtube_default_language,
+                    "defaultAudioLanguage": self.settings.youtube_default_language,
                 },
                 "status": {
                     "privacyStatus": self.settings.youtube_privacy_status,
                     "selfDeclaredMadeForKids": False,
+                    "containsSyntheticMedia": (
+                        self.settings.youtube_contains_synthetic_media
+                    ),
+                    "license": self.settings.youtube_license,
+                    "embeddable": self.settings.youtube_embeddable,
                 },
             },
         )
@@ -710,11 +802,19 @@ class TikTokPublisher:
         return TikTokCreatorOptions.model_validate(creator_options)
 
     def _build_caption(self, metadata: OptimizedMetadata) -> str:
-        caption_parts = [metadata.caption, *metadata.hashtags]
-        caption = " ".join(part for part in caption_parts if part).strip()
+        """One line of copy, a blank line, then the hashtags on their own line.
+
+        Running the hashtags inline behind the copy pushes the hook out of the
+        one line TikTok shows before the "more" tap. Kept apart, the hook owns
+        that line and the tags sit under it.
+        """
+
+        caption = " ".join(metadata.caption.split())
+        hashtag_line = " ".join(dict.fromkeys(metadata.hashtags))
+        caption = "\n\n".join(block for block in (caption, hashtag_line) if block)
         if not metadata.attribution:
             return caption
-        caption = f"{caption} {metadata.attribution}".strip()
+        caption = f"{caption}\n{metadata.attribution}".strip()
         if _utf16_code_unit_length(caption) > TIKTOK_CAPTION_LIMIT:
             # The credit is a licence condition, so refuse the post rather than
             # trimming the attribution away to fit TikTok's caption limit.
