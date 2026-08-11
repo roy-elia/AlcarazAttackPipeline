@@ -45,9 +45,17 @@ Two ways out, and they are not equivalent:
 The scheduler's TikTok daily-post goal is gated behind the same flags
 (`scheduler.py`, `_daily_goal_enabled`), so it cannot be switched on until then.
 
-**Impact: this is the whole TikTok surface. Until it clears, every approved
-TikTok candidate will be rendered, reviewed, approved and then rejected at the
-final call.**
+The route no longer burns a cycle to rediscover this. Preflight reads the last
+refusal and stops before discovery, so nothing is rendered and no approval is
+requested that cannot be honoured (see *Landed*). Setting
+`TIKTOK_CLIENT_AUDITED=true` clears the block, and so does a later successful
+post.
+
+Until then, TikTok output is manual: the Telegram approval already carries the
+finished MP4 and the caption, so a clip can be posted by hand.
+
+**Impact: this is the whole TikTok surface, and it is the only thing left
+between the pipeline and a TikTok post.**
 
 ### 2. Move the Google OAuth consent screen from *Testing* to *In production*
 
@@ -204,6 +212,18 @@ point. **Impact: the gap between ~0.3 and 1 post/day is roughly 3x.**
 
 Working the list turned up three premises that were wrong, so the fixes are not
 what the entries described.
+
+- **A refused TikTok post no longer costs a cycle to rediscover.** Preflight
+  reads the last terminal failure for the destination and refuses the route
+  when it carries TikTok's `unaudited_client_can_only_post_to_private_accounts`.
+  It reads the refusal rather than inferring one from `TIKTOK_CLIENT_AUDITED`,
+  because the error asks for a private *account* and an unaudited client
+  posting to one is evidently fine — presuming from the flag would take that
+  setup dark. The block clears when the client is marked audited, or when a
+  post succeeds. Config validation and the publisher still encode TikTok's
+  older rule (`unaudited ⇒ SELF_ONLY`, `config.py` and `services/publisher.py`),
+  which is now necessary but no longer sufficient; both are left alone because
+  neither is wrong, only incomplete.
 
 - **No TikTok post has been proposed since 5 August** — the `youtube_to_tiktok`
   route discovered, rejected everything and exited without ever reaching
