@@ -2680,6 +2680,29 @@ def test_optimizer_grounds_arbitrary_player_names_in_visible_labels(
         action_hallucinated,
         state,
     )
+    # The edition year needs no grounding of its own - it is not an entity the
+    # check governs - so a read tournament is all "Brisbane 2026" ever needed.
+    dated = valid.model_copy(update={"title": "Djokovic and Kyrgios in Brisbane 2026"})
+    assert pipeline_graph._optimizer_metadata_is_grounded(dated, state)
+
+    # A tournament the OCR can report must be one the grounding check knows;
+    # these two lists are derived from one source so they cannot drift apart.
+    toronto_source = source.model_copy(
+        update={
+            "media_analysis": source.media_analysis.model_copy(
+                update={"visible_event_text": "Toronto"}
+            )
+        }
+    )
+    toronto_state = state.model_copy(
+        update={"active_brief": brief.model_copy(update={"source": toronto_source})}
+    )
+    toronto = valid.model_copy(
+        update={"title": "Djokovic and Kyrgios in Toronto", "hashtags": ["#tennis"]}
+    )
+    assert pipeline_graph._optimizer_metadata_is_grounded(toronto, toronto_state)
+    assert not pipeline_graph._optimizer_metadata_is_grounded(toronto, state)
+
     # Vision-read names are grounded by definition, keep their own casing, and
     # must survive alongside the broader reach tags.
     fallback_hashtags = pipeline_graph._fallback_optimized_metadata(state).hashtags

@@ -51,6 +51,8 @@ from services.highlight_miner import HighlightWindow
 from services.llm import create_structured_llm, structured_output_instructions
 from services.media_analysis import (
     FOREIGN_WATERMARK_REJECTION_REASON,
+    OCR_EVENT_ALIASES,
+    OCR_EVENT_NAMES,
     SourceCandidateRejection,
     SourceMediaAnalysisService,
 )
@@ -101,21 +103,13 @@ GROUNDED_PLAYER_NAMES = frozenset(
         "deminaur",
     }
 )
+# Derived from the list the OCR itself can produce, rather than restated. The
+# two had already drifted: OCR could report Toronto and this set could not
+# recognise it, so a correctly read tournament was dropped as ungrounded.
 GROUNDED_EVENT_NAMES = frozenset(
-    {
-        "australianopen",
-        "atpfinals",
-        "frenchopen",
-        "indianwells",
-        "madridopen",
-        "miamiopen",
-        "montecarlo",
-        "rolandgarros",
-        "romeopen",
-        "usopen",
-        "wimbledon",
-        "brisbane",
-    }
+    re.sub(r"[^a-z0-9]+", "", label.casefold())
+    for name in OCR_EVENT_NAMES
+    for label in (name, *OCR_EVENT_ALIASES[name])
 )
 GROUNDED_OUTCOME_TERMS = (
     "winner",

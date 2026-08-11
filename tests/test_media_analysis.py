@@ -105,6 +105,44 @@ def test_noisy_local_ocr_recovers_known_player_and_event_labels() -> None:
     assert event == "Brisbane"
 
 
+def test_event_ocr_reads_the_sponsor_board_courts_actually_carry() -> None:
+    """Courts spell out the title sponsor, not the tournament.
+
+    Every sampled run left `visible_event_text` empty while OCR was working
+    perfectly: on a real cached Cincinnati clip it read "Western & Southern"
+    off the courtside boards four frames out of four, and the event list held
+    neither that sponsor nor the tournament it belongs to.
+    """
+
+    _players, event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "Western & Southern\nPut our financial strength behind you."
+    )
+
+    assert event == "Cincinnati"
+
+
+def test_event_ocr_still_reads_a_tournament_named_outright() -> None:
+    for text, expected in (
+        ("NITTO ATP FINALS", "ATP Finals"),
+        ("Mutua Madrid Open", "Madrid Open"),
+        ("internazionali bnl d'italia", "Rome Open"),
+        ("BNP PARIBAS OPEN", "Indian Wells"),
+        ("Rolex Shanghai Masters", "Shanghai"),
+    ):
+        _players, event = SourceMediaAnalysisService._parse_ocr_match_context(text)
+        assert event == expected, f"{text!r} resolved to {event!r}"
+
+
+def test_advertising_hoardings_do_not_invent_a_tournament() -> None:
+    """Boards carry plenty of text; only a known event label may ground one."""
+
+    _players, event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "Gerber Life Insurance\nEmirates\nfly better\nWilson"
+    )
+
+    assert event is None
+
+
 def test_event_ocr_requires_two_distinct_timestamp_votes() -> None:
     players, event = SourceMediaAnalysisService._combine_ocr_match_contexts(
         [

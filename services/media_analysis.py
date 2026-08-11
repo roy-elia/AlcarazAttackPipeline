@@ -89,33 +89,79 @@ OCR_PLAYER_NAMES = (
     "De Minaur",
     "Paul",
 )
+# A court almost never spells out the tournament. What it carries, repeated
+# along every hoarding and read cleanly by OCR, is the title sponsor: a real
+# Cincinnati clip OCRs as "Western & Southern" in four frames out of four and
+# never as "Cincinnati". Matching only official names is why `visible_event_text`
+# came back empty on every sampled run while the OCR itself was working. Each
+# event is keyed on the branding actually visible on court as well as its name.
+#
+# Order decides ties, and the list is alphabetical so that stays predictable.
+# The loosest alias is "us open", which degrades to "open" because the token
+# scanner drops two-letter words; keeping US Open late means a more specific
+# event wins whenever one is also on screen.
 OCR_EVENT_NAMES = (
-    "Australian Open",
     "ATP Finals",
+    "Australian Open",
+    "Barcelona",
+    "Basel",
+    "Beijing",
     "Brisbane",
+    "Cincinnati",
+    "Doha",
+    "Dubai",
+    "Halle",
     "Indian Wells",
     "Madrid Open",
     "Miami Open",
     "Monte Carlo",
+    "Paris Masters",
+    "Queen's Club",
     "Roland Garros",
     "Rome Open",
+    "Shanghai",
+    "Stuttgart",
+    "Tokyo",
     "Toronto",
     "US Open",
+    "Vienna",
+    "Washington",
     "Wimbledon",
 )
 OCR_EVENT_ALIASES = {
-    "Australian Open": ("australian open",),
-    "ATP Finals": ("atp finals",),
+    "ATP Finals": ("atp finals", "nitto atp finals"),
+    # No "aus open": it is not how the event brands itself, and it is one
+    # edit away from "us open".
+    "Australian Open": ("australian open", "melbourne park"),
+    "Barcelona": ("barcelona open", "conde de godo", "barcelona"),
+    "Basel": ("swiss indoors", "basel"),
+    "Beijing": ("china open", "beijing"),
     "Brisbane": ("brisbane",),
-    "Indian Wells": ("indian wells",),
-    "Madrid Open": ("madrid open", "madrid"),
-    "Miami Open": ("miami open",),
-    "Monte Carlo": ("monte carlo",),
+    "Cincinnati": (
+        "western & southern",
+        "western and southern",
+        "cincinnati open",
+        "cincinnati",
+    ),
+    "Doha": ("qatar exxonmobil open", "qatar open"),
+    "Dubai": ("dubai duty free", "dubai tennis", "dubai"),
+    "Halle": ("terra wortmann open", "gerry weber open", "halle"),
+    "Indian Wells": ("indian wells", "bnp paribas open"),
+    "Madrid Open": ("madrid open", "mutua madrid", "madrid"),
+    "Miami Open": ("miami open", "hard rock stadium"),
+    "Monte Carlo": ("monte carlo", "rolex monte carlo"),
+    "Paris Masters": ("rolex paris masters", "paris masters", "bercy"),
+    "Queen's Club": ("queens club", "cinch championships", "hsbc championships"),
     "Roland Garros": ("roland garros", "french open"),
-    "Rome Open": ("rome open", "italian open"),
+    "Rome Open": ("rome open", "italian open", "internazionali bnl", "foro italico"),
+    "Shanghai": ("shanghai masters", "shanghai"),
+    "Stuttgart": ("boss open", "stuttgart"),
+    "Tokyo": ("japan open", "kinoshita group", "tokyo"),
     "Toronto": ("toronto", "canadian open", "national bank open"),
-    "US Open": ("us open",),
-    "Wimbledon": ("wimbledon",),
+    "US Open": ("us open", "flushing meadows"),
+    "Vienna": ("erste bank open", "vienna"),
+    "Washington": ("citi open", "mubadala citi", "washington"),
+    "Wimbledon": ("wimbledon", "all england"),
 }
 FOREIGN_WATERMARK_REJECTION_REASON = (
     "local vision found a foreign social watermark"
@@ -2236,7 +2282,11 @@ class SourceMediaAnalysisService:
     ) -> tuple[list[str], str | None]:
         """Conservatively match noisy OCR tokens to known player and event labels."""
 
-        tokens = re.findall(r"[a-z]{3,}", text.casefold())
+        # Two-letter words count: dropping them left "us open" reachable only
+        # through the bare word "open", so any board carrying it grounded the
+        # US Open - and stole "citi open" and "erste bank open" from the events
+        # that own them.
+        tokens = re.findall(r"[a-z]{2,}", text.casefold())
         candidates = set(tokens)
         for width in (2, 3):
             candidates.update(
@@ -2244,20 +2294,27 @@ class SourceMediaAnalysisService:
                 for index in range(len(tokens) - width + 1)
             )
 
-        def visible(label: str) -> bool:
+        def visible(label: str, *, slack: int) -> bool:
             compact = re.sub(r"[^a-z0-9]+", "", label.casefold())
             return any(
-                abs(len(candidate) - len(compact)) <= 2
+                abs(len(candidate) - len(compact)) <= slack
                 and SequenceMatcher(None, compact, candidate).ratio() >= 0.8
                 for candidate in candidates
             )
 
-        players = [name for name in OCR_PLAYER_NAMES if visible(name)]
+        # A surname arrives truncated by the frame edge far more often than a
+        # sponsor board does - "RGIOS" for Kyrgios - so players keep the wider
+        # slack. Event aliases are short and sponsor-shaped, where the same
+        # slack let the common word "open" stand in for "usopen".
+        players = [name for name in OCR_PLAYER_NAMES if visible(name, slack=2)]
         event = next(
             (
                 name
                 for name in OCR_EVENT_NAMES
-                if any(visible(alias) for alias in OCR_EVENT_ALIASES[name])
+                if any(
+                    visible(alias, slack=2 if len(alias) >= 12 else 1)
+                    for alias in OCR_EVENT_ALIASES[name]
+                )
             ),
             None,
         )
