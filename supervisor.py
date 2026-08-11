@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
+from services.uptime_heartbeat import SupervisorHeartbeat
 from scheduler import (
     AlreadyRunningError,
     DEFAULT_PIPELINE_ARGS,
@@ -64,6 +65,13 @@ SIDECAR_TERMINATE_GRACE_SECONDS = 3.0
 # launchd restarts this agent on its ThrottleInterval, so an unhandled fault
 # would otherwise page and respawn every 30 seconds until an operator notices.
 UNHANDLED_ERROR_BACKOFF_SECONDS = 900.0
+#: Held for the supervisor's lifetime so an idle Mac does not take the whole
+#: pipeline down with it. `-i` blocks idle system sleep, `-m` blocks disk sleep,
+#: and `-w` ties the assertion to this process so it can never outlive us.
+#: It cannot defeat a closed lid or a machine on battery, which is why the
+#: heartbeat reports gaps as well: the assertion prevents what it can, and the
+#: heartbeat makes the rest visible.
+CAFFEINATE_BIN = Path("/usr/bin/caffeinate")
 # Cycle outcomes the scheduler already reports to Telegram from inside its own
 # run. Every other non-zero exit (a bad .env, a bad flag, a held run lock, a
 # crash before its notifier exists) would otherwise fail silently, hourly.
@@ -636,6 +644,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     feedback_worker: ManagedWorker | None = None
     operations_worker: ManagedWorker | None = None
     consecutive_no_candidate_cycles = 0
+    heartbeat = SupervisorHeartbeat(
+        DEFAULT_SUPERVISOR_LOCK.parent,
+        interval_seconds=config.interval_seconds,
+    )
+    sleep_assertion = hold_sleep_assertion()
     try:
         with single_instance_lock(config.lock_path):
             if should_start_feedback_worker(config):
@@ -660,6 +673,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         port=config.operations_dashboard_port,
                         terminate_grace_seconds=config.terminate_grace_seconds,
                     )
+                # Observed before the cycle runs: the gap that matters is the
+                # one since the last cycle started, and a long cycle must not
+                # be able to disguise itself as an outage.
+                _report_heartbeat(heartbeat, notify=notify)
                 result = run_supervised_cycle(config, notify=notify)
                 if config.once or config.dry_run:
                     return result
@@ -710,6 +727,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_SUPERVISOR_ERROR
     finally:
         _stop_sidecars(feedback_worker, operations_worker, config)
+        _release_sleep_assertion(sleep_assertion)
+
+
+def _release_sleep_assertion(process: subprocess.Popen[Any] | None) -> None:
+    """Drop the power assertion promptly rather than waiting on -w to notice."""
+
+    if process is None or process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except OSError:
+        pass
 
 
 def _stop_sidecars(
@@ -846,6 +875,48 @@ def should_start_feedback_worker(config: SupervisorConfig) -> bool:
     """Return whether this supervisor instance should own the feedback listener."""
 
     return config.feedback_worker_enabled and not config.once and not config.dry_run
+
+
+def _report_heartbeat(heartbeat: SupervisorHeartbeat, *, notify: NotifyHook) -> None:
+    """Send the liveness message this cycle revealed, if there is one."""
+
+    try:
+        outcome = heartbeat.observe_cycle()
+    except Exception:  # noqa: BLE001 - liveness reporting never stops a cycle
+        return
+    message = outcome.message
+    if message:
+        _notify(notify, outcome.level, message)
+
+
+def hold_sleep_assertion() -> subprocess.Popen[Any] | None:
+    """Ask macOS not to idle-sleep while the supervisor is alive.
+
+    Returns None wherever caffeinate does not exist, because a missing power
+    assertion is a weaker guarantee, not a reason to stop orchestrating. The
+    assertion is tied to this pid, so it is released whether we exit cleanly or
+    are killed.
+
+    This does not cover a closed lid or a machine running on battery, and on
+    9-11 August 2026 that Mac slept for 39 unbroken hours on battery. The
+    heartbeat exists because this alone is not enough.
+    """
+
+    if not CAFFEINATE_BIN.is_file():
+        return None
+    try:
+        return subprocess.Popen(
+            [str(CAFFEINATE_BIN), "-i", "-m", "-w", str(os.getpid())],
+            cwd=PROJECT_DIR,
+            env=sanitized_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            shell=False,
+        )
+    except OSError:
+        return None
 
 
 def start_feedback_worker(log_path: Path) -> ManagedWorker:

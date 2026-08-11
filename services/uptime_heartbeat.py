@@ -1,0 +1,151 @@
+"""Make a silent outage visible, since a stopped machine cannot report itself.
+
+Everything runs on one Mac under LaunchAgents. When it sleeps, every worker
+stops together and nothing anywhere records that anything is wrong: the logs
+simply have no lines, and no line is exactly what a healthy idle cycle also
+writes. That is how eleven days went missing between 25 July and 5 August 2026,
+and how the machine slept for 39 unbroken hours between 9 and 11 August, taking
+a published Short's 72-hour measurement with it.
+
+An alert cannot be sent from inside the outage. It can only be sent afterwards,
+which makes the useful signal the *gap*: the first cycle after a wake knows how
+long it has been since the previous one, and that is the number worth sending.
+A daily heartbeat covers the other direction - if the machine dies for good, the
+absence of the daily message is itself the alert.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HEARTBEAT_FILENAME = "supervisor_heartbeat.json"
+#: A gap is only an outage once it is well past a normal cycle. Three cycles of
+#: slack absorbs a slow render or a backoff without crying wolf.
+OUTAGE_CYCLE_MULTIPLIER = 3.0
+#: However short the configured interval is, a gap under this is ordinary.
+MIN_OUTAGE_SECONDS = 45.0 * 60.0
+#: How often to say "still running" when nothing is wrong.
+HEARTBEAT_INTERVAL = timedelta(days=1)
+
+
+@dataclass(frozen=True, slots=True)
+class HeartbeatOutcome:
+    """What this cycle should tell the operator, if anything."""
+
+    #: How long the pipeline was not cycling, when that gap was an outage.
+    outage_gap: timedelta | None = None
+    #: Set when the daily "still running" message is due.
+    daily_due: bool = False
+
+    @property
+    def message(self) -> str | None:
+        """The operator-facing line, or None when there is nothing to say."""
+
+        if self.outage_gap is not None:
+            hours = self.outage_gap.total_seconds() / 3600.0
+            return (
+                f"No pipeline cycle ran for {hours:.1f} hours. The machine was "
+                "asleep, off, or the LaunchAgent was not loaded; nothing was "
+                "discovered or published in that window. Cycling has resumed."
+            )
+        if self.daily_due:
+            return "Pipeline supervisor is running; cycles are landing normally."
+        return None
+
+    @property
+    def level(self) -> str:
+        """Severity for the notifier."""
+
+        return "error" if self.outage_gap is not None else "info"
+
+
+class SupervisorHeartbeat:
+    """Track when cycles actually happen, and report the gaps between them."""
+
+    def __init__(
+        self,
+        runs_dir: Path,
+        *,
+        interval_seconds: float,
+        filename: str = HEARTBEAT_FILENAME,
+    ) -> None:
+        self.path = Path(runs_dir) / filename
+        self.outage_threshold = timedelta(
+            seconds=max(
+                MIN_OUTAGE_SECONDS,
+                float(interval_seconds) * OUTAGE_CYCLE_MULTIPLIER,
+            )
+        )
+
+    def observe_cycle(self, *, now: datetime | None = None) -> HeartbeatOutcome:
+        """Record that a cycle is running now and report what it revealed."""
+
+        instant = _utc(now or datetime.now(timezone.utc))
+        state = self._read()
+        last_cycle = _parse(state.get("last_cycle_at"))
+        last_daily = _parse(state.get("last_daily_at"))
+
+        outage: timedelta | None = None
+        if last_cycle is not None:
+            gap = instant - last_cycle
+            # A clock that moved backwards is not an outage.
+            if gap >= self.outage_threshold:
+                outage = gap
+
+        daily_due = last_daily is None or instant - last_daily >= HEARTBEAT_INTERVAL
+        self._write(
+            {
+                "last_cycle_at": instant.isoformat(),
+                "last_daily_at": (
+                    instant.isoformat()
+                    if daily_due or outage is not None
+                    else (last_daily.isoformat() if last_daily else instant.isoformat())
+                ),
+            }
+        )
+        # An outage report is the day's message; do not send both at once.
+        return HeartbeatOutcome(
+            outage_gap=outage,
+            daily_due=daily_due and outage is None,
+        )
+
+    def _read(self) -> dict[str, object]:
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _write(self, payload: dict[str, str]) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            self.path.chmod(0o600)
+        except OSError:
+            # Liveness reporting must never be what stops a cycle from running.
+            pass
+
+
+def _parse(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return _utc(datetime.fromisoformat(value))
+    except ValueError:
+        return None
+
+
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+__all__ = [
+    "HEARTBEAT_FILENAME",
+    "HeartbeatOutcome",
+    "SupervisorHeartbeat",
+]

@@ -1,0 +1,110 @@
+"""A stopped machine cannot report itself, so the gap has to be reported after."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from services.uptime_heartbeat import SupervisorHeartbeat
+
+START = datetime(2026, 8, 9, 9, 0, tzinfo=timezone.utc)
+
+
+def _heartbeat(tmp_path: Path, interval_seconds: float = 900.0) -> SupervisorHeartbeat:
+    return SupervisorHeartbeat(tmp_path, interval_seconds=interval_seconds)
+
+
+def test_the_first_cycle_after_a_long_sleep_reports_the_gap(tmp_path: Path) -> None:
+    """The real outage: 2026-08-09 23:48 to 2026-08-11 14:38, 39 hours.
+
+    Nothing could be sent while it was happening. The one moment the outage is
+    reportable is the cycle that follows it.
+    """
+
+    heartbeat = _heartbeat(tmp_path)
+    assert heartbeat.observe_cycle(now=START).outage_gap is None
+
+    outcome = heartbeat.observe_cycle(now=START + timedelta(hours=39))
+
+    assert outcome.outage_gap == timedelta(hours=39)
+    assert outcome.level == "error"
+    assert "39.0 hours" in (outcome.message or "")
+
+
+def test_an_ordinary_cycle_says_nothing(tmp_path: Path) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+
+    outcome = heartbeat.observe_cycle(now=START + timedelta(minutes=15))
+
+    assert outcome.outage_gap is None
+    assert outcome.daily_due is False
+    assert outcome.message is None
+
+
+def test_a_slow_cycle_is_not_an_outage(tmp_path: Path) -> None:
+    """A render plus the no-candidate backoff runs long without anything wrong."""
+
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+
+    assert heartbeat.observe_cycle(
+        now=START + timedelta(minutes=40)
+    ).outage_gap is None
+
+
+def test_the_daily_message_confirms_the_machine_is_alive(tmp_path: Path) -> None:
+    """If the Mac dies for good, the missing daily message is the alert."""
+
+    heartbeat = _heartbeat(tmp_path)
+    assert heartbeat.observe_cycle(now=START).daily_due is True
+
+    # Cycle normally for a day, so nothing here counts as a gap.
+    due_again: list[timedelta] = []
+    for step in range(1, 24 * 4 + 2):
+        offset = timedelta(minutes=15 * step)
+        outcome = heartbeat.observe_cycle(now=START + offset)
+        assert outcome.outage_gap is None
+        if outcome.daily_due:
+            due_again.append(offset)
+
+    assert due_again == [timedelta(hours=24)]
+
+
+def test_an_outage_report_replaces_the_daily_message(tmp_path: Path) -> None:
+    """One message about the same day, and the outage is the one worth sending."""
+
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+
+    outcome = heartbeat.observe_cycle(now=START + timedelta(hours=39))
+
+    assert outcome.outage_gap is not None
+    assert outcome.daily_due is False
+
+
+def test_state_survives_a_restart(tmp_path: Path) -> None:
+    """launchd restarts the supervisor; the gap must outlive the process."""
+
+    _heartbeat(tmp_path).observe_cycle(now=START)
+
+    outcome = _heartbeat(tmp_path).observe_cycle(now=START + timedelta(hours=39))
+
+    assert outcome.outage_gap == timedelta(hours=39)
+
+
+def test_unreadable_state_does_not_stop_a_cycle(tmp_path: Path) -> None:
+    (tmp_path / "supervisor_heartbeat.json").write_text("{ not json", encoding="utf-8")
+
+    outcome = _heartbeat(tmp_path).observe_cycle(now=START)
+
+    assert outcome.outage_gap is None
+
+
+def test_a_backwards_clock_is_not_an_outage(tmp_path: Path) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+
+    assert heartbeat.observe_cycle(
+        now=START - timedelta(hours=5)
+    ).outage_gap is None
