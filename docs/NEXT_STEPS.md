@@ -1,8 +1,9 @@
 # Open work
 
-Ordered by impact on visible output. Written 2026-08-06.
+Ordered by impact on visible output. Written 2026-08-06, revised 2026-08-11
+after working the code items; what changed and why is recorded under *Landed*.
 
-The headline number to keep in view: **13 publish attempts have produced 3
+The headline number to keep in view: **15 publish attempts have produced 4
 visible posts.** Nine went up private (TikTok, see item 1) and two failed.
 Everything below is ordered by how much it moves that.
 
@@ -44,82 +45,136 @@ from `Asia/Nicosia` to `America/Toronto`. Measured effect:
 Correct if the relocation is real; a silent 7-hour miss against the audience's
 peak if not.
 
+### 4. Find `example_creator_h`'s live handle, or drop the account
+
+This was filed as a config change — the account is in `APPROVED_SOURCE_ACCOUNTS`
+and `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, has an active rights grant and a
+watermark template, and appears in neither LaunchAgent's `--accounts`. Adding it
+would have done nothing. The source registry has it as `unavailable`,
+`profile_restricted` ("the profile cannot be inspected anonymously"), **53
+consecutive failures and zero candidates ever**, last checked 2026-08-11.
+
+Putting a handle that always fails into the plists is exactly the dead-handle
+mistake the gotcha below warns about. `example_creator_a` became `example_creator_d` and
+`example_creator_b` became `example_creator_b_0`; this one has had no such correction. Either find the
+live handle or remove it from the approved list, and only then add it.
+
+**Gotcha, still true:** do not edit the agents with `uninstall` + `install`.
+That regenerates the plists from defaults and previously pointed both agents at
+dead handles. Use `manage_launch_agent.py install` with explicit `--route`,
+`--discovery-mode`, `--accounts`, and `--no-sidecars` for the second route, then
+confirm with `plutil -extract ProgramArguments json -o - <plist>`.
+
+### 5. Rebuild the negative fixture set
+
+`scratchpad/wf/neg/N3_1.mp4` was byte-identical to a example_creator_i TikTok post and
+served as clean footage in the detection gate. The clips are now gone from disk
+and were never committed, so the set cannot be re-scored — it has to be
+recaptured before the solo-bar margin is re-derived from it.
+
+It did not disturb the calibration: the 0.346 margin came from `N2_4` against
+example_creator_h, and `N3_1` was only ever scored against `example_creator_b_0` and
+`example_creator_c`, whose marks it genuinely does not carry. The bar has not moved.
+What was overstated — and is now corrected in `services/renderer.py` and
+`tests/test_renderer_watermark.py` — was the claim that 0.346 held "against any
+installed template" across eight clean negatives. It rests on seven.
+
+### 6. Decide the publishing cadence
+
+Configured for 1/day/platform. Measured: W28 one post, W29 nine (all TikTok, all
+forced private), W30 zero — the sleep outage — W31 three YouTube, W32 zero so
+far.
+
+The recommendation is to change nothing. The one healthy week already landed
+three YouTube posts, which is inside the optimizer skill's 3-5/week guidance, on
+the current setting. Cadence is not the binding constraint; supply and uptime
+are. Lowering the target would make the configuration describe the shortfall
+rather than fix it. Worth revisiting once item 7 has real data.
+
 ## Code work
 
-### 4. Turn on the YouTube performance feedback loop
+### 7. Read the funnel and relax the binding gate
 
-`youtube_performance_snapshots` holds **2 rows**, and status output reports
-`{"collected": 0, "due": 0}`. Every title, tag and hook decision is currently
-unmeasured, which means the metadata work has no closing loop.
+**The instrument was lying and has been fixed; it now needs a day of data.**
 
-Start at `performance_worker.py` and `services/youtube_performance.py` and find
-why nothing is ever due. **Impact: compounding — it is what makes every later
-metadata change measurable rather than a guess.**
+Reason codes were substring-matched over the entire run log, so ordinary
+progress lines registered as rejections — `"...top clip has 412000 views."`
+produced `view_floor`, `"Source duration 42.0s is within limits."` produced
+`technical_quality`, and a line reporting a candidate *selected* from the rights
+list produced `rights_excluded`. Every barren run therefore recorded the same
+three codes, which reads like a ranking and was a list of phrases that happened
+to appear. The rows written before 2026-08-11 should not be read as one.
 
-### 5. Add `example_creator_h` to the agents' scraped accounts
+The ledger also only held 9 runs over 6 days, not the ~96/day assumed here: the
+supervisor cycles every 15 minutes but the pipeline only runs inside the posting
+window, and 39 hours of that span were lost to item 9.
 
-It is in `APPROVED_SOURCE_ACCOUNTS` and `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, has
-an active rights grant and now has a watermark template — but appears in neither
-LaunchAgent's `--accounts` nor `--backup-accounts`, so it is never scraped.
-
-**Gotcha:** do not fix this with `uninstall` + `install`. That regenerates the
-plists from defaults and previously pointed both agents at dead handles. Use
-`manage_launch_agent.py install` with explicit `--route`, `--discovery-mode` and
-`--accounts`, then confirm with `plutil -extract ProgramArguments json -o - <plist>`.
-
-**Impact: ~25% more source supply for a config change** — the other half of the
-funnel problem instrumented in item 8 below.
-
-### 6. Extract the tournament / event name
-
-`visible_event_text` was `None` on every sampled run, so searches and metadata
-both lose "wimbledon 2026"-style specificity. Costs discovery hit-rate and the
-passive search floor (~6% of lifetime views).
-
-### 7. Put a time budget on watermark detection
-
-Measured 61-65s for one clip against one template. With four templates a single
-candidate can cost ~2 minutes before rendering starts. Bound it so more
-candidates can be evaluated per posting window.
-
-### 8. Read the discovery funnel and relax the binding gate
-
-The ledger added in `060a85a` (`services/discovery_funnel.py`) counts why runs
-find nothing, with successful runs as the denominator. It starts empty; after a
-day of cycling (~96 runs) it will name the gate that is actually rejecting
-everything.
+Classification now runs per line, only over lines that record an outcome, with
+patterns anchored to what the filters actually write. Each reason carries how
+many candidates it removed, so a gate appearing in fewer runs correctly binds
+harder if it drops more — presence alone cannot rank gates that legitimately
+fire together.
 
 ```bash
-sqlite3 -column runs/.alcaraz-attack-pipeline-ledgers/discovery_funnel.sqlite "select reason_code, count(distinct run_id) runs from discovery_run_reasons where observed_at >= datetime('now','-1 day') group by 1 order by runs desc;"
+sqlite3 -column runs/.alcaraz-attack-pipeline-ledgers/discovery_funnel.sqlite "select reason_code, count(distinct run_id) runs, sum(candidate_count) candidates from discovery_run_reasons where observed_at >= datetime('now','-1 day') group by 1 order by candidates desc;"
 ```
 
-Also exposed in the operations snapshot as `discovery.funnel_1d` / `funnel_7d`.
-Likely candidate is `view_floor` (`MIN_SOURCE_VIEW_COUNT=15000`), but the point
-is not to guess. **Impact: the gap between ~0.3 and 1 post/day is roughly 3x.**
+That query needs the `candidate_count` column, which is added the first time the
+new code opens the ledger — until this branch is running, it fails with
+`no such column`. Rows written before it existed migrate to one apiece, which is
+the honest reading: the gate fired, and what it cost is unknown.
 
-### 9. Guard against the Mac sleeping
+Also in the operations snapshot as `discovery.funnel_1d` / `funnel_7d`, now with
+a `candidates` field per reason. `MIN_SOURCE_VIEW_COUNT=15000` remains the
+likely candidate, but there is still no evidence for it — that was the whole
+point. **Impact: the gap between ~0.3 and 1 post/day is roughly 3x.**
 
-Everything runs on one machine via LaunchAgents; a sleep or reboot means silent
-zero output. This already cost eleven days (25 July - 5 August). Add a power
-assertion plus a daily heartbeat to Telegram.
+### 8. Extract the tournament year into search queries
 
-### 10. Replace the contaminated negative fixture
+The event name itself is fixed (see *Landed*). What is still missing is the
+year: `"Cincinnati"` is materially weaker in search than `"Cincinnati 2026"`,
+and the year is the one token no courtside board can show — it has to come from
+the source's `published_at`.
 
-`scratchpad/wf/neg/N3_1.mp4` is byte-identical to a example_creator_i TikTok post — same
-sha256, same size, same 25.541950s duration — and has been serving as clean
-footage in the detection gate.
+Note this is **not** a grounding problem. The grounding check governs players,
+events and outcome terms only, so a bare year was never what got rejected; the
+missing tournament was. The work is in the query builders that consume
+`visible_event_text` (`graph.py`, `services/source_matcher.py`), not in
+`_optimizer_metadata_is_grounded`.
 
-It did not disturb the calibrations that used it: the 0.346 solo-bar margin came
-from `N2_4`, and the 26-pair gate only scored `N3_1` against `example_creator_b_0` and
-`example_creator_c`, whose marks it genuinely does not carry. Replace it before
-trusting the negative set again.
+## Landed since 2026-08-06
 
-### 11. Decide the publishing cadence
+Working the list turned up three premises that were wrong, so the fixes are not
+what the entries described.
 
-Configured for 1/day/platform, achieving ~0.3. The optimizer skill's guidance is
-that 3-5 posts/week signals an active channel and earns more distribution than
-sporadic bangers. Worth deciding deliberately once supply is fixed, rather than
-inheriting the current default.
+- **YouTube performance feedback loop** — was never broken. The store holds 6
+  snapshots, not 2, and `{"collected": 0, "due": 0}` was the correct reading at
+  the moment it was sampled: no window was open. The real defect was that a
+  window closing unpolled was lost permanently, which cost 2 of 8 possible
+  snapshots. Collection now stays open 48 hours past a window, and scoring is
+  normalised by a snapshot's actual observed age so a late reading cannot
+  outrank a punctual one on raw view growth.
+- **Tournament / event name** — the OCR was working perfectly. Courts spell out
+  the *title sponsor*, not the tournament: a real cached clip reads
+  `"Western & Southern"` in four frames of four, and the event list held neither
+  that sponsor nor Cincinnati. Events are now keyed on the branding actually
+  visible on court, the calendar's stops are covered, and that clip resolves.
+  The grounding check kept a second copy of the event list which had already
+  drifted — it could not recognise Toronto, so a correctly read tournament was
+  dropped as ungrounded. One list is now derived from the other.
+- **Watermark detection time budget** — measured on a 32.4s 1080x1920 source:
+  13.5s for the ffmpeg mask pass, which does not vary with template count, plus
+  ~4.2s per template matched. The scan is now bounded by a wall-clock budget
+  converted to seconds of footage, rather than by a 300-second duration cap that
+  bought wildly different amounts of work depending on clip length.
+- **Sleep guard** — confirmed as the root cause of both the funnel gap and the
+  missing 72-hour snapshot: `pmset` shows the Mac slept unbroken from
+  2026-08-09 23:48 to 2026-08-11 14:38, **39 hours**, on battery. A power
+  assertion is now held for the supervisor's lifetime, tied to its pid. It
+  cannot cover a closed lid or a machine on battery, so the gap is also
+  reported: no alert can be sent from inside an outage, and the first cycle
+  after a wake is the one moment it becomes reportable. A daily heartbeat covers
+  the case where the machine never comes back.
 
 ## Parked branch
 
