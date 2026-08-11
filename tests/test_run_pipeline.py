@@ -241,3 +241,30 @@ def test_startup_maintenance_reclaims_render_bytes_and_rotates_logs(tmp_path) ->
     assert maintenance["render_output_free_bytes"] > 0
     assert not abandoned.exists()
     assert oversized.stat().st_size == 0
+
+
+def test_the_tiktok_handle_resolves_to_its_youtube_channel() -> None:
+    """The plists name accounts in TikTok terms; YouTube uses different handles.
+
+    Both LaunchAgents pass example_creator_d, which is the creator's TikTok handle.
+    On YouTube that 404s - the channel is example_creator_a - so half the primary tier
+    of the TikTok-publishing route was fetching nothing at all.
+    """
+
+    resolved = run_pipeline._canonical_profile_names(
+        ["example_creator_d", "example_creator_b_0"],
+        source_platform=Platform.YOUTUBE_SHORTS,
+    )
+
+    assert resolved == ["example_creator_a", "example_creator_b_0"]
+
+
+def test_the_tiktok_route_keeps_the_tiktok_handles() -> None:
+    """The alias is a YouTube fact and must not touch TikTok discovery."""
+
+    resolved = run_pipeline._canonical_profile_names(
+        ["example_creator_d", "example_creator_b_0"],
+        source_platform=Platform.TIKTOK,
+    )
+
+    assert resolved == ["example_creator_d", "example_creator_b_0"]
