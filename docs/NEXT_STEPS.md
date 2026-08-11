@@ -3,26 +3,51 @@
 Ordered by impact on visible output. Written 2026-08-06, revised 2026-08-11
 after working the code items; what changed and why is recorded under *Landed*.
 
-The headline number to keep in view: **15 publish attempts have produced 4
-visible posts.** Nine went up private (TikTok, see item 1) and two failed.
-Everything below is ordered by how much it moves that.
+The headline number to keep in view: **17 publish attempts have produced 5
+visible posts.** Nine went up private (TikTok, see item 1) and three were
+refused outright. Every visible post is YouTube; TikTok has produced nothing
+since 24 July. Everything below is ordered by how much it moves that.
 
 ## Blocked on the operator — nothing in the codebase can fix these
 
 ### 1. Submit the TikTok app for the Content Posting API audit
 
-Nine of ten July posts published successfully and were forced private, because
-TikTok restricts every post from an unaudited client to private viewing. This
-is TikTok's documented behaviour, not a configuration mistake:
-<https://developers.tiktok.com/application/content-posting-api>
+**This has got worse than the entry originally said, and it is now the only
+thing standing between the pipeline and a TikTok post.** Publishing no longer
+degrades to a private post — it is refused outright. Observed live on
+2026-08-11 after a full approved cycle:
 
-The credentials are healthy — a live `creator_info` query returns the account —
-so nothing else is wrong with the route. Once approved, set
-`TIKTOK_CLIENT_AUDITED=true` and `TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE`. The
-scheduler's TikTok daily-post goal is gated behind the same flags
+```
+HTTPStatusError HTTP 403 Forbidden (unaudited_client_can_only_post_to_private_accounts)
+```
+
+Note what that error actually requires: the **account** must be private, not
+the post. `TIKTOK_PRIVACY_LEVEL` is already `SELF_ONLY` and it did not help.
+Nine July posts went up and were forced private, then 5 August failed twice and
+11 August failed the same way, so the constraint tightened somewhere between
+24 July and 5 August — either TikTok's enforcement or the account switching to
+public.
+
+Everything else on the route is healthy and verified the same day: a live
+`creator_info` query returns `alcarazattack` with `PUBLIC_TO_EVERYONE` among its
+privacy options, preflight passes, discovery finds candidates, the render
+completes and the Telegram approval arrives. The 403 is the last step and the
+only failing one.
+
+Two ways out, and they are not equivalent:
+
+- **Get the app audited** (<https://developers.tiktok.com/application/content-posting-api>),
+  then set `TIKTOK_CLIENT_AUDITED=true` and
+  `TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE`. This is the one worth having.
+- **Make the TikTok account private**, which satisfies the error literally and
+  produces posts nobody can see. That is not a fix.
+
+The scheduler's TikTok daily-post goal is gated behind the same flags
 (`scheduler.py`, `_daily_goal_enabled`), so it cannot be switched on until then.
 
-**Impact: doubles the reachable surface from one platform to two.**
+**Impact: this is the whole TikTok surface. Until it clears, every approved
+TikTok candidate will be rendered, reviewed, approved and then rejected at the
+final call.**
 
 ### 2. Move the Google OAuth consent screen from *Testing* to *In production*
 
@@ -92,7 +117,26 @@ So the order matters:
    python manage_watermark_templates.py capture --account example_creator_a --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
    ```
 
-### 6. Rebuild the negative fixture set
+### 6. Clear the three failed TikTok candidates
+
+Two from 5 August and one from 11 August sit in `approved_candidates` as
+`failed`, and their publish-ledger rows are `needs_reconciliation`. The ledger's
+`UNIQUE (source_platform, source_key, destination_platform)` means those three
+sources can never be attempted again while the rows stand.
+
+Reconciliation needs you: the TikTok grant holds only `user.info.basic` and
+`video.publish`, not `video.list`, so nothing here can ask TikTok whether the
+posts exist. Check the account, then for each thread:
+
+```bash
+python retry_publish.py --thread-id <thread> --confirm-not-published
+```
+
+The 11 August one is `vfix6`, and its 403 came back before any upload, so
+almost certainly nothing was created. Worth doing only once item 1 clears —
+retrying now just reproduces the same 403.
+
+### 7. Rebuild the negative fixture set
 
 `scratchpad/wf/neg/N3_1.mp4` was byte-identical to a example_creator_i TikTok post and
 served as clean footage in the detection gate. The clips are now gone from disk
@@ -106,7 +150,7 @@ What was overstated — and is now corrected in `services/renderer.py` and
 `tests/test_renderer_watermark.py` — was the claim that 0.346 held "against any
 installed template" across eight clean negatives. It rests on seven.
 
-### 7. Decide the publishing cadence
+### 8. Decide the publishing cadence
 
 Configured for 1/day/platform. Measured: W28 one post, W29 nine (all TikTok, all
 forced private), W30 zero — the sleep outage — W31 three YouTube, W32 zero so
@@ -116,11 +160,11 @@ The recommendation is to change nothing. The one healthy week already landed
 three YouTube posts, which is inside the optimizer skill's 3-5/week guidance, on
 the current setting. Cadence is not the binding constraint; supply and uptime
 are. Lowering the target would make the configuration describe the shortfall
-rather than fix it. Worth revisiting once item 8 has real data.
+rather than fix it. Worth revisiting once item 9 has real data.
 
 ## Code work
 
-### 8. Read the funnel and relax the binding gate
+### 9. Read the funnel and relax the binding gate
 
 **The instrument was lying and has been fixed; it now needs a day of data.**
 
@@ -179,9 +223,13 @@ what the entries described.
   never widen the search, and a scheduling hold is not exhaustion. Each now
   requires that the reason it names accounts for everything that went.
 
-  This unblocks the tier. Whether a candidate then survives local analysis,
-  vision, watermark repair and render has not been observed end to end yet —
-  the next run inside a posting window is the test.
+  **Verified end to end on 2026-08-11.** A full cycle on the fixed code:
+  preflight passed, the scout selected a source from `example_creator_a` (engagement
+  704917), local vision rejected one candidate and accepted another, the render
+  completed, the optimizer produced TikTok metadata, the Telegram approval
+  arrived and was approved, and the candidate reached the publish queue. Every
+  stage the entries above were about now works. Only TikTok's own 403 stopped
+  it — see item 1.
 - **Half the primary tier of that route was fetching nothing** — both
   LaunchAgents name accounts in TikTok terms, and `example_creator_d` is a live
   TikTok handle that 404s on YouTube, where the channel is `example_creator_a`. The
@@ -194,7 +242,7 @@ what the entries described.
   24 fetched and 11 through both the quality and rights gates after**, between
   500k and 4M views apiece.
 
-  The other half is unchanged and is real evidence for item 8: every one of
+  The other half is unchanged and is real evidence for item 9: every one of
   `example_creator_b_0`'s 12 YouTube uploads is below `MIN_SOURCE_VIEW_COUNT=15000`. That
   channel's YouTube presence is far smaller than its TikTok one, so the view
   floor genuinely binds there — but on `example_creator_a` it costs nothing, which is
