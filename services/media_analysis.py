@@ -43,6 +43,12 @@ from services.reviewer_feedback import (
 )
 from services.source_matcher import SameMomentMatcher, SameMomentProfile
 from services.subprocess_security import communicate_with_cleanup, spawn_process
+# The tournament vocabulary lives with the calendar, which depends on nothing,
+# because three modules need it: the detector that reads it off a court, the
+# grounding check that decides the optimizer may say it, and the same-moment
+# search that queries for it. Re-exported here because this is where the OCR
+# that consumes it lives.
+from services.tennis_calendar import OCR_EVENT_ALIASES, OCR_EVENT_NAMES
 
 
 MOTION_TIME_PATTERN = re.compile(r"pts_time:(?P<time>\d+(?:\.\d+)?)")
@@ -89,80 +95,6 @@ OCR_PLAYER_NAMES = (
     "De Minaur",
     "Paul",
 )
-# A court almost never spells out the tournament. What it carries, repeated
-# along every hoarding and read cleanly by OCR, is the title sponsor: a real
-# Cincinnati clip OCRs as "Western & Southern" in four frames out of four and
-# never as "Cincinnati". Matching only official names is why `visible_event_text`
-# came back empty on every sampled run while the OCR itself was working. Each
-# event is keyed on the branding actually visible on court as well as its name.
-#
-# Order decides ties, and the list is alphabetical so that stays predictable.
-# The loosest alias is "us open", which degrades to "open" because the token
-# scanner drops two-letter words; keeping US Open late means a more specific
-# event wins whenever one is also on screen.
-OCR_EVENT_NAMES = (
-    "ATP Finals",
-    "Australian Open",
-    "Barcelona",
-    "Basel",
-    "Beijing",
-    "Brisbane",
-    "Cincinnati",
-    "Doha",
-    "Dubai",
-    "Halle",
-    "Indian Wells",
-    "Madrid Open",
-    "Miami Open",
-    "Monte Carlo",
-    "Paris Masters",
-    "Queen's Club",
-    "Roland Garros",
-    "Rome Open",
-    "Shanghai",
-    "Stuttgart",
-    "Tokyo",
-    "Toronto",
-    "US Open",
-    "Vienna",
-    "Washington",
-    "Wimbledon",
-)
-OCR_EVENT_ALIASES = {
-    "ATP Finals": ("atp finals", "nitto atp finals"),
-    # No "aus open": it is not how the event brands itself, and it is one
-    # edit away from "us open".
-    "Australian Open": ("australian open", "melbourne park"),
-    "Barcelona": ("barcelona open", "conde de godo", "barcelona"),
-    "Basel": ("swiss indoors", "basel"),
-    "Beijing": ("china open", "beijing"),
-    "Brisbane": ("brisbane",),
-    "Cincinnati": (
-        "western & southern",
-        "western and southern",
-        "cincinnati open",
-        "cincinnati",
-    ),
-    "Doha": ("qatar exxonmobil open", "qatar open"),
-    "Dubai": ("dubai duty free", "dubai tennis", "dubai"),
-    "Halle": ("terra wortmann open", "gerry weber open", "halle"),
-    "Indian Wells": ("indian wells", "bnp paribas open"),
-    "Madrid Open": ("madrid open", "mutua madrid", "madrid"),
-    "Miami Open": ("miami open", "hard rock stadium"),
-    "Monte Carlo": ("monte carlo", "rolex monte carlo"),
-    "Paris Masters": ("rolex paris masters", "paris masters", "bercy"),
-    "Queen's Club": ("queens club", "cinch championships", "hsbc championships"),
-    "Roland Garros": ("roland garros", "french open"),
-    "Rome Open": ("rome open", "italian open", "internazionali bnl", "foro italico"),
-    "Shanghai": ("shanghai masters", "shanghai"),
-    "Stuttgart": ("boss open", "stuttgart"),
-    "Tokyo": ("japan open", "kinoshita group", "tokyo"),
-    "Toronto": ("toronto", "canadian open", "national bank open"),
-    "US Open": ("us open", "flushing meadows"),
-    "Vienna": ("erste bank open", "vienna"),
-    "Washington": ("citi open", "mubadala citi", "washington"),
-    "Wimbledon": ("wimbledon", "all england"),
-}
 FOREIGN_WATERMARK_REJECTION_REASON = (
     "local vision found a foreign social watermark"
 )

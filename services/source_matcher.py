@@ -17,6 +17,7 @@ from config import Settings, get_settings
 from models import MIN_TARGET_RENDER_SECONDS, SourceVideoAsset
 from services.downloader import SourceDownloadService
 from services.subprocess_security import communicate_with_cleanup, spawn_process
+from services.tennis_calendar import OCR_EVENT_ALIASES, OCR_EVENT_NAMES
 
 
 FINGERPRINT_WIDTH = 33
@@ -67,26 +68,47 @@ PLAYER_CONTEXT = {
     "tien": "learner tien",
     "zverev": "alexander zverev",
 }
-EVENT_CONTEXT = {
-    "australian open": "australian open",
-    "australianopen": "australian open",
-    "canadian open": "canadian open toronto",
-    "indian wells": "indian wells",
-    "indianwells": "indian wells",
-    "madrid open": "madrid open",
-    "miami open": "miami open",
-    "montreal": "canadian open montreal",
-    "monte carlo": "monte carlo",
-    "national bank open": "canadian open toronto",
-    "rogers cup": "canadian open toronto",
-    "roland garros": "roland garros",
-    "rolandgarros": "roland garros",
-    "rome open": "rome open",
-    "toronto": "canadian open toronto",
-    "us open": "us open",
-    "usopen": "us open",
-    "wimbledon": "wimbledon",
+#: Where the phrase that searches best differs from the tournament's own name.
+#: Everything else searches well under the name the OCR reports.
+_EVENT_SEARCH_PHRASES = {
+    "Toronto": "canadian open toronto",
+    "Roland Garros": "roland garros",
+    "Queen's Club": "queens club london",
 }
+#: Extra spellings that never appear on a court but do appear in the titles and
+#: transcripts this also reads.
+_EXTRA_EVENT_TOKENS = {
+    "montreal": "canadian open montreal",
+    "rogers cup": "canadian open toronto",
+}
+
+
+def _build_event_context() -> dict[str, str]:
+    """Derive the search vocabulary from what the OCR can actually report.
+
+    This was a third hand-maintained list of tournaments, and all three had
+    drifted apart: the OCR learned to read Cincinnati off the courtside boards
+    while this one had never heard of it, so the tournament was dropped before
+    reaching the same-moment search - the search where naming the event matters
+    most. Deriving it means a tournament the detector can read is a tournament
+    this can use.
+    """
+
+    context: dict[str, str] = {}
+    for name in OCR_EVENT_NAMES:
+        canonical = _EVENT_SEARCH_PHRASES.get(name, name.casefold())
+        for label in (name, *OCR_EVENT_ALIASES[name]):
+            spaced = re.sub(r"[^a-z0-9]+", " ", label.casefold()).strip()
+            if len(spaced) >= MIN_CONTEXT_TERM_LENGTH:
+                context[spaced] = canonical
+            compact = spaced.replace(" ", "")
+            if compact != spaced and len(compact) >= MIN_CONTEXT_TERM_LENGTH:
+                context[compact] = canonical
+    context.update(_EXTRA_EVENT_TOKENS)
+    return context
+
+
+EVENT_CONTEXT = _build_event_context()
 ACTION_CONTEXT = {
     "backhand",
     "forehand",
@@ -250,7 +272,11 @@ class SameMomentMatcher:
                     resolved_ocr_text,
                 )
                 if part
-            )
+            ),
+            # The edition a repost belongs to is the edition it was posted from.
+            edition_year=(
+                source.published_at.year if source.published_at is not None else None
+            ),
         )
         return SameMomentProfile(
             context_terms=context_terms,
@@ -539,8 +565,18 @@ class SameMomentMatcher:
             raise ValueError("same-moment source must be a regular file")
 
 
-def extract_tennis_context_terms(text: str) -> tuple[str, ...]:
-    """Return only reviewed tennis entities found in untrusted OCR/metadata."""
+def extract_tennis_context_terms(
+    text: str,
+    *,
+    edition_year: int | None = None,
+) -> tuple[str, ...]:
+    """Return only reviewed tennis entities found in untrusted OCR/metadata.
+
+    A tournament is dated when the caller knows which edition this is. The year
+    is never on a court, so it comes from when the source was posted, and it
+    only rides along with a tournament: a bare year narrows nothing and would
+    only dilute the query.
+    """
 
     normalized = re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
     padded = f" {normalized} "
@@ -550,7 +586,11 @@ def extract_tennis_context_terms(text: str) -> tuple[str, ...]:
             terms.append(canonical)
     for token, canonical in EVENT_CONTEXT.items():
         if f" {token} " in padded:
-            terms.append(canonical)
+            terms.append(
+                f"{canonical} {edition_year}"
+                if edition_year is not None
+                else canonical
+            )
     for action in sorted(ACTION_CONTEXT):
         if f" {action} " in padded:
             terms.append(action)
