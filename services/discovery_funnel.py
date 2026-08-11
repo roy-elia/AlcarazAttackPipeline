@@ -39,11 +39,15 @@ MAX_REASONS_PER_RUN = 12
 
 @dataclass(frozen=True, slots=True)
 class FunnelReason:
-    """How often one reason code fired, and when it was last seen."""
+    """How often one reason code fired, what it cost, and when it last did."""
 
     reason_code: str
     runs: int
     last_seen: datetime
+    #: Candidates this gate removed across the window. Gates legitimately fire
+    #: together, so the number of runs mentioning a code cannot rank them
+    #: against each other; this can.
+    candidates: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +67,7 @@ class FunnelSummary:
 
     @property
     def binding_reason(self) -> str | None:
-        """The code that stopped the most runs, which is where to look first."""
+        """The gate that removed the most candidates, which is where to look."""
 
         return self.reasons[0].reason_code if self.reasons else None
 
@@ -93,7 +97,7 @@ class DiscoveryFunnelLedger:
         route: str,
         exit_code: int,
         found_candidate: bool,
-        reason_codes: Sequence[str] = (),
+        reason_codes: Sequence[str] | Sequence[tuple[str, int]] = (),
         now: datetime | None = None,
     ) -> None:
         """Record one discovery run and every gate that rejected within it.
@@ -101,6 +105,9 @@ class DiscoveryFunnelLedger:
         A run that found a candidate is recorded too. Without that denominator
         a reason count cannot distinguish "this gate rejects everything" from
         "discovery simply ran more often today".
+
+        Codes may carry how many candidates they removed. Bare codes are
+        recorded as one, so a caller that does not count still reads correctly.
         """
 
         instant = self._utc(now)
@@ -117,10 +124,15 @@ class DiscoveryFunnelLedger:
             run_id = cursor.lastrowid
             connection.executemany(
                 """
-                INSERT INTO discovery_run_reasons (run_id, observed_at, reason_code)
-                VALUES (?, ?, ?)
+                INSERT INTO discovery_run_reasons (
+                    run_id, observed_at, reason_code, candidate_count
+                )
+                VALUES (?, ?, ?, ?)
                 """,
-                [(run_id, instant.isoformat(), code) for code in cleaned],
+                [
+                    (run_id, instant.isoformat(), code, count)
+                    for code, count in cleaned
+                ],
             )
             cutoff = (instant - timedelta(days=RETENTION_DAYS)).isoformat()
             connection.execute(
@@ -155,11 +167,13 @@ class DiscoveryFunnelLedger:
             ).fetchone()
             rows = connection.execute(
                 "SELECT r.reason_code code, COUNT(DISTINCT r.run_id) runs, "
+                "COALESCE(SUM(r.candidate_count), 0) candidates, "
                 "MAX(r.observed_at) last_seen "
                 "FROM discovery_run_reasons r "
                 "JOIN discovery_runs d ON d.id = r.run_id "
                 f"WHERE r.observed_at >= ?{route_clause} "
-                "GROUP BY r.reason_code ORDER BY runs DESC, code ASC",
+                "GROUP BY r.reason_code "
+                "ORDER BY candidates DESC, runs DESC, code ASC",
                 params,
             ).fetchall()
         return FunnelSummary(
@@ -171,24 +185,34 @@ class DiscoveryFunnelLedger:
                     reason_code=str(row["code"]),
                     runs=int(row["runs"]),
                     last_seen=datetime.fromisoformat(str(row["last_seen"])),
+                    candidates=int(row["candidates"] or 0),
                 )
                 for row in rows
             ),
         )
 
     @staticmethod
-    def _clean_codes(reason_codes: Iterable[str]) -> tuple[str, ...]:
-        """Keep bounded, de-duplicated codes; a code fired twice in one run is one fact."""
+    def _clean_codes(
+        reason_codes: Iterable[str | tuple[str, int]],
+    ) -> tuple[tuple[str, int], ...]:
+        """Bound and de-duplicate codes; one code fired twice is one fact."""
 
-        seen: list[str] = []
+        seen: dict[str, int] = {}
         for raw in reason_codes:
-            code = str(raw).strip()[:64]
+            if isinstance(raw, (tuple, list)):
+                label, count = (list(raw) + [1])[:2]
+            else:
+                label, count = raw, 1
+            code = str(label).strip()[:64]
             if not code or code in seen:
                 continue
-            seen.append(code)
+            try:
+                seen[code] = max(1, int(count))
+            except (TypeError, ValueError):
+                seen[code] = 1
             if len(seen) >= MAX_REASONS_PER_RUN:
                 break
-        return tuple(seen)
+        return tuple(seen.items())
 
     @staticmethod
     def _utc(now: datetime | None) -> datetime:
@@ -218,10 +242,24 @@ class DiscoveryFunnelLedger:
                 CREATE TABLE IF NOT EXISTS discovery_run_reasons (
                     run_id INTEGER NOT NULL REFERENCES discovery_runs (id),
                     observed_at TEXT NOT NULL,
-                    reason_code TEXT NOT NULL
+                    reason_code TEXT NOT NULL,
+                    candidate_count INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )
+            # Rows written before counting existed default to one, which is the
+            # honest reading: the gate fired, and how much it cost is unknown.
+            columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(discovery_run_reasons)"
+                ).fetchall()
+            }
+            if "candidate_count" not in columns:
+                connection.execute(
+                    "ALTER TABLE discovery_run_reasons "
+                    "ADD COLUMN candidate_count INTEGER NOT NULL DEFAULT 1"
+                )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS discovery_runs_observed_idx "
                 "ON discovery_runs (observed_at)"

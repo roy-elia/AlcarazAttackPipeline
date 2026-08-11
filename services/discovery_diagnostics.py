@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
+
+#: A gate only counts when it actually removed something. The filters log one
+#: line each, and only when their own count is non-zero, so the count is the
+#: evidence: "Filtered 9 candidates below 15,000 views." Matching these instead
+#: of the whole run log is what keeps an ordinary progress line - "top clip has
+#: 412000 views." - from registering as a rejection.
+_REJECTION_COUNT_PATTERN = re.compile(r"^\s*(?:filtered|held|rejected)\s+(\d+)\b")
+#: Per-source verdicts name one candidate rather than counting a batch.
+_SINGLE_REJECTION_PATTERN = re.compile(r"^\s*rejected\s+(?:source|mined)\b")
 
 _REASON_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -14,17 +24,17 @@ _REASON_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        # Anchored on the number the floor is expressed in. "views." alone
+        # matched any line that happened to end in a view count.
         "view_floor",
-        (
-            "candidates below",
-            "views.",
-        ),
+        (r"candidates below [\d,]+ views",),
     ),
     (
         "already_used",
         (
             "already published or queued",
             "already seen in preferred-profile discovery",
+            "duplicate source candidates",
         ),
     ),
     (
@@ -65,14 +75,16 @@ _REASON_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        # Every entry is anchored to the phrase the filter actually logs.
+        # "source duration" and "older than" on their own also matched lines
+        # reporting that a source had passed.
         "technical_quality",
         (
-            "local media quality threshold",
+            "candidates below the local media quality threshold",
             "combined media quality score is too low",
-            "candidates outside",
-            "source duration",
-            "mineable duration",
-            "older than",
+            r"candidates outside [\d.]+-[\d.]+s",
+            "candidates older than",
+            "younger than",
             "weighted engagement threshold",
         ),
     ),
@@ -102,6 +114,72 @@ _REASON_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
+_EXHAUSTION_PHRASE = "scout found no source videos that met the quality gates"
+#: Failures that stop discovery without rejecting any one candidate. They carry
+#: no count of their own, so they register once rather than being discarded
+#: alongside ordinary progress lines.
+_UNCOUNTED_FAILURE_CODES = frozenset(
+    {
+        "no_sources_returned",
+        "vision_unavailable",
+        "provider_unavailable",
+        "local_analysis_failed",
+    }
+)
+_UNCOUNTED_FAILURE_PATTERNS: tuple[str, ...] = tuple(
+    pattern
+    for code, patterns in _REASON_PATTERNS
+    if code in _UNCOUNTED_FAILURE_CODES
+    for pattern in patterns
+)
+
+
+def count_discovery_failure_reasons(
+    logs: Sequence[object],
+    *,
+    limit: int = 8,
+) -> tuple[tuple[str, int], ...]:
+    """Map private logs to safe codes and how many candidates each removed.
+
+    Presence cannot rank gates against each other: several legitimately fire in
+    one run, so a per-run tally of which codes appeared reads like a ranking
+    while saying only that the phrases occurred. The counts are what name the
+    gate that is actually rejecting everything, which is the question worth
+    asking when nothing has published for a week.
+
+    A failure that rejects no individual candidate - a provider outage, an
+    exhausted search - still registers once, so it cannot go unseen.
+    """
+
+    if limit < 1:
+        raise ValueError("diagnostic reason limit must be positive")
+    totals: dict[str, int] = {}
+    saw_exhaustion = False
+    for entry in logs:
+        line = str(entry).strip()
+        lowered = line.casefold()
+        if _EXHAUSTION_PHRASE in lowered:
+            saw_exhaustion = True
+        counted = _REJECTION_COUNT_PATTERN.match(lowered)
+        if counted is not None:
+            weight = int(counted.group(1))
+        elif _SINGLE_REJECTION_PATTERN.match(lowered):
+            weight = 1
+        elif _line_is_an_uncounted_failure(lowered):
+            weight = 1
+        else:
+            # Neither a rejection nor a failure: a progress line cannot be a gate.
+            continue
+        if weight <= 0:
+            continue
+        for code, patterns in _REASON_PATTERNS:
+            if any(_matches(pattern, lowered) for pattern in patterns):
+                totals[code] = totals.get(code, 0) + weight
+    if not totals and saw_exhaustion:
+        return (("quality_gate_exhausted", 1),)
+    ranked = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
+    return tuple(ranked[:limit])
+
 
 def classify_discovery_failure_logs(
     logs: Sequence[object],
@@ -110,17 +188,24 @@ def classify_discovery_failure_logs(
 ) -> tuple[str, ...]:
     """Map verbose private logs to a bounded set of safe operational codes."""
 
-    if limit < 1:
-        raise ValueError("diagnostic reason limit must be positive")
-    combined = "\n".join(str(entry).casefold() for entry in logs)
-    reasons = [
-        code
-        for code, patterns in _REASON_PATTERNS
-        if any(pattern in combined for pattern in patterns)
-    ]
-    if (
-        not reasons
-        and "scout found no source videos that met the quality gates" in combined
-    ):
-        reasons.append("quality_gate_exhausted")
-    return tuple(reasons[:limit])
+    counted = count_discovery_failure_reasons(logs, limit=limit)
+    ordered = [code for code, _weight in counted]
+    # Report in taxonomy order, which is the order callers have always seen.
+    known = [code for code, _patterns in _REASON_PATTERNS if code in ordered]
+    return tuple(known + [code for code in ordered if code not in known])[:limit]
+
+
+def _line_is_an_uncounted_failure(lowered: str) -> bool:
+    """Whether a line reports a failure that removed no individual candidate."""
+
+    return any(
+        _matches(pattern, lowered) for pattern in _UNCOUNTED_FAILURE_PATTERNS
+    )
+
+
+def _matches(pattern: str, lowered: str) -> bool:
+    """Substring for plain phrases, regex for the anchored, numeric ones."""
+
+    if any(character in pattern for character in "[\\"):
+        return re.search(pattern, lowered) is not None
+    return pattern in lowered

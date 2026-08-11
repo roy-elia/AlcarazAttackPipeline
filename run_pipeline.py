@@ -33,7 +33,10 @@ from models import (
 from services.audit import AuditService
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.cache_maintenance import CacheMaintenanceService
-from services.discovery_diagnostics import classify_discovery_failure_logs
+from services.discovery_diagnostics import (
+    classify_discovery_failure_logs,
+    count_discovery_failure_reasons,
+)
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.run_budget import (
     BudgetAmounts,
@@ -803,7 +806,9 @@ def _record_discovery_funnel(
             exit_code=exit_code,
             found_candidate=found,
             reason_codes=(
-                () if found else classify_discovery_failure_logs(result.get("logs") or [])
+                ()
+                if found
+                else count_discovery_failure_reasons(result.get("logs") or [])
             ),
         )
     except Exception:  # noqa: BLE001 - diagnostics never fail a survivable run

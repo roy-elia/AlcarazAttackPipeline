@@ -207,10 +207,13 @@ def test_the_ledger_has_nowhere_to_put_a_source_identifier(tmp_path: Path) -> No
         "exit_code",
         "found_candidate",
     }
+    # candidate_count is a tally, so it carries no more about a source than the
+    # code beside it does.
     assert columns["discovery_run_reasons"] == {
         "run_id",
         "observed_at",
         "reason_code",
+        "candidate_count",
     }
 
     # A code longer than the bound is truncated rather than stored whole, so a
@@ -224,3 +227,74 @@ def test_the_ledger_has_nowhere_to_put_a_source_identifier(tmp_path: Path) -> No
     )
     summary = ledger.summary(days=1, now=START + timedelta(hours=1))
     assert max(len(reason.reason_code) for reason in summary.reasons) <= 64
+
+
+def test_a_gate_in_fewer_runs_still_binds_if_it_drops_more(tmp_path: Path) -> None:
+    """Gates fire together, so how many runs mention one says little.
+
+    Every barren run in the real ledger recorded the same three codes. Reading
+    that as a ranking put the view floor first because it appeared in one more
+    run, when the question is which gate is actually removing the candidates.
+    """
+
+    ledger = _ledger(tmp_path)
+    for index in range(10):
+        ledger.record(
+            route="tiktok_to_youtube",
+            exit_code=20,
+            found_candidate=False,
+            reason_codes=(("view_floor", 1), ("technical_quality", 12)),
+            now=START + timedelta(minutes=15 * index),
+        )
+
+    summary = ledger.summary(days=1, now=START + timedelta(hours=6))
+
+    assert summary.binding_reason == "technical_quality"
+    by_code = {reason.reason_code: reason for reason in summary.reasons}
+    assert by_code["technical_quality"].candidates == 120
+    assert by_code["view_floor"].candidates == 10
+    # Both fired in every run, which is exactly why run counts cannot separate them.
+    assert by_code["technical_quality"].runs == by_code["view_floor"].runs == 10
+
+
+def test_a_bare_code_still_records_without_a_count(tmp_path: Path) -> None:
+    """Callers that do not count must keep working and read as one apiece."""
+
+    ledger = _ledger(tmp_path)
+    ledger.record(
+        route="tiktok_to_youtube",
+        exit_code=20,
+        found_candidate=False,
+        reason_codes=("provider_unavailable",),
+        now=START,
+    )
+
+    summary = ledger.summary(days=1, now=START + timedelta(hours=1))
+
+    assert summary.reasons[0].reason_code == "provider_unavailable"
+    assert summary.reasons[0].candidates == 1
+
+
+def test_a_ledger_written_before_counting_still_opens(tmp_path: Path) -> None:
+    """The live ledger already holds rows with no count column."""
+
+    import sqlite3
+
+    ledger = _ledger(tmp_path)
+    ledger.record(
+        route="tiktok_to_youtube",
+        exit_code=20,
+        found_candidate=False,
+        reason_codes=("view_floor",),
+        now=START,
+    )
+    with sqlite3.connect(ledger.path) as connection:
+        connection.execute(
+            "ALTER TABLE discovery_run_reasons DROP COLUMN candidate_count"
+        )
+
+    reopened = _ledger(tmp_path)
+    summary = reopened.summary(days=1, now=START + timedelta(hours=1))
+
+    assert summary.reasons[0].reason_code == "view_floor"
+    assert summary.reasons[0].candidates == 1
