@@ -454,6 +454,34 @@ class PublishLedger:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def last_terminal_error(
+        self,
+        *,
+        destination_platform: Platform,
+    ) -> str | None:
+        """Return the newest terminal failure reason for a destination, if any.
+
+        Only a failure that outranks every later attempt is interesting, so a
+        success after it clears the answer. Preflight uses this to avoid
+        spending a whole cycle rediscovering a refusal the provider has already
+        given.
+        """
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT status, error_message FROM publish_attempts
+                WHERE destination_platform = ?
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 1
+                """,
+                (destination_platform.value,),
+            ).fetchone()
+        if row is None or row["status"] == "success":
+            return None
+        error_message = row["error_message"]
+        return str(error_message) if error_message else None
+
     @staticmethod
     def _ensure_context_columns(connection: sqlite3.Connection) -> None:
         additions = {
