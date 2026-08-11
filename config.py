@@ -1219,6 +1219,21 @@ class Settings(BaseSettings):
             "lead/tail margin, which is the only footage that can reach the output."
         ),
     )
+    source_watermark_detection_budget_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=600.0,
+        description=(
+            "Wall-clock the creator-watermark scan may spend on one candidate. A "
+            "duration cap alone is a poor budget: the mask pass costs time in "
+            "proportion to the footage it decodes, so the same 300-second cap is "
+            "cheap for a short clip and two minutes of the posting window for a "
+            "long one. This converts to a number of seconds of footage at the "
+            "measured scan rate, and whichever bound is tighter decides the "
+            "window. Raising it buys deeper scanning of long sources; lowering it "
+            "buys more candidates evaluated per window."
+        ),
+    )
     source_watermark_template_dir: Path = Field(
         default=Path("runs/watermark-templates"),
         description=(

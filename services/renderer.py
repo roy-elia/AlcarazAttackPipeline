@@ -77,6 +77,12 @@ _WATERMARK_SCAN_Y = 1400
 _WATERMARK_SCAN_WIDTH = 330
 _WATERMARK_SCAN_HEIGHT = 260
 _WATERMARK_SCAN_FPS = 4
+#: Seconds of footage the mask pass decodes per second of wall clock. Measured
+#: on the reference machine over a 32.4-second 1080x1920 source: 13.5 seconds
+#: for the ffmpeg pass, which is independent of how many templates are matched
+#: against the result. Template matching adds roughly 4.2 seconds each on top,
+#: so a budget is a floor on throughput rather than a promise.
+_WATERMARK_SCAN_REALTIME_FACTOR = 2.4
 _WATERMARK_FRAME_PIXELS = _WATERMARK_SCAN_WIDTH * _WATERMARK_SCAN_HEIGHT
 _WATERMARK_LEAD_SECONDS = 2.0
 _WATERMARK_TAIL_SECONDS = 3.25
@@ -1246,6 +1252,22 @@ class VideoRenderService:
             duration_seconds=duration_seconds,
         )
 
+    def _affordable_scan_seconds(self) -> float:
+        """How much footage the detector may scan end to end, in seconds.
+
+        The configured duration cap says how long a clip may be; the budget
+        says how long the operator is willing to wait. Both are bounds on the
+        same window and the tighter one decides, so a long source degrades to
+        the approved window instead of spending the posting slot on one
+        candidate.
+        """
+
+        budget = self.settings.source_watermark_detection_budget_seconds
+        return min(
+            self.settings.source_watermark_max_scan_seconds,
+            budget * _WATERMARK_SCAN_REALTIME_FACTOR,
+        )
+
     def _source_scan_window(
         self,
         brief: CreativeBrief,
@@ -1263,7 +1285,7 @@ class VideoRenderService:
         output anyway.
         """
 
-        if duration_seconds <= self.settings.source_watermark_max_scan_seconds:
+        if duration_seconds <= self._affordable_scan_seconds():
             return (0.0, max(0.0, duration_seconds))
 
         analysis = brief.source.media_analysis

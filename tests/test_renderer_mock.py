@@ -495,6 +495,25 @@ def test_a_source_within_budget_is_scanned_end_to_end(tmp_path) -> None:
     )
     assert bounded == (16.75, 58.0)
 
+    # A time budget bounds the scan too, and by the cost of the work rather
+    # than the length of the clip. The mask pass runs at a measured multiple of
+    # realtime, so the budget converts to a number of seconds of footage.
+    budgeted = VideoRenderService(
+        settings=settings.model_copy(
+            update={"source_watermark_detection_budget_seconds": 5.0}
+        )
+    )._source_scan_window(brief, duration_seconds=64.0)
+    assert budgeted == (16.75, 58.0)
+
+    # Whichever bound is tighter wins, and a generous budget leaves the
+    # duration cap in charge so ordinary clips still scan end to end.
+    unbudgeted = VideoRenderService(
+        settings=settings.model_copy(
+            update={"source_watermark_detection_budget_seconds": 600.0}
+        )
+    )._source_scan_window(brief, duration_seconds=64.0)
+    assert unbudgeted == (0.0, 64.0)
+
 
 @pytest.mark.asyncio
 async def test_source_watermark_scan_decimates_first_and_bounds_its_output(
