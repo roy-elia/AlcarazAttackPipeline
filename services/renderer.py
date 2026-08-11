@@ -190,9 +190,17 @@ _WATERMARK_TEMPLATE_MIN_RUN_FRAMES = max(
 # drawn for exactly one scan frame; the neighbouring frames fall to ~0.45 not
 # because the mark is absent but because bright court behind a thin outline
 # inflates the IoU union. Measured peaks on their own clips are 1.000 and 0.998,
-# while the highest any of the eight clean negatives reaches against any
-# installed template is 0.346. The bar therefore sits inside a 0.65-wide gap
+# while the highest score reached over the clip/template pairs that were
+# actually scored is 0.346. The bar therefore sits inside a 0.65-wide gap
 # between real footage and a real mark, not against either edge of it.
+#
+# The margin is narrower in coverage than it once claimed. One of the eight
+# clips in that negative set, N3_1, is byte-identical to a example_creator_i post and
+# so carries that creator's mark. It stays a valid negative for the two
+# templates it was scored against, which do not appear in it, but it was never
+# scored against example_creator_i and cannot be counted as clean footage in general.
+# The 0.65 gap therefore rests on seven genuinely clean clips. Rebuild the
+# negative set before re-deriving this bar from it.
 _WATERMARK_TEMPLATE_SOLO_IOU = 0.85
 # Upper bound on an accepted run. A mark that matches for longer than this is
 # treated as permanently composited and left alone: excising it would consume
