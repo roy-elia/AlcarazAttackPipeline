@@ -1933,6 +1933,91 @@ async def test_backup_accounts_cannot_bypass_the_reuse_rights_gate(
 
 
 @pytest.mark.asyncio
+async def test_quality_rejections_still_reach_the_backup_tier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A pool the quality gates emptied is not a rights-only exhaustion.
+
+    The flag was computed from the candidates that *reached* the rights filter,
+    so whenever the last survivor of the quality gates happened to be
+    unlicensed it read as "excluded only by reuse-rights". On the live
+    youtube_to_tiktok route that was every cycle: 23 candidates fell to the
+    view floor, the engagement floor and the age ceiling, one Wimbledon clip
+    was rights-rejected, and the backup tier - which does hold rights and does
+    produce candidates - was never tried. No TikTok post was ever proposed.
+    """
+
+    thin = _youtube_candidate("thin900", account="licensed").model_copy(
+        update={"view_count": 12, "like_count": 0, "comment_count": 0}
+    )
+    # The live pool also carried a candidate inside the SOURCE_MIN_AGE_DAYS
+    # hold, which drives the sibling "held only by age" guard down the same
+    # chain. Both have to stand down before the backup tier is reachable.
+    fresh = _youtube_candidate("fresh900", account="licensed").model_copy(
+        update={"published_at": datetime.now(timezone.utc) - timedelta(hours=6)}
+    )
+    unauthorized = _youtube_candidate("rights900", account="unlicensed")
+    backup = _youtube_candidate("backup900", account="licensed")
+    tiers: list[list[str]] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            tiers.append(list(accounts))
+            if accounts == ["licensed"]:
+                return [backup]
+            return [thin, fresh, unauthorized]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "source_rights_confirmed": True,
+            "source_analysis_enabled": False,
+            "approved_source_accounts": frozenset({"licensed"}),
+            "rights_ledger_path": tmp_path / "quality-then-rights.sqlite",
+            # The live route's own numbers.
+            "min_source_view_count": 15_000,
+            "source_min_age_days": 7.0,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["primary"],
+            backup_accounts=["licensed"],
+        )
+    )
+
+    assert ["licensed"] in tiers, (
+        "the backup tier must be tried when quality gates, not rights, emptied "
+        f"the primary pool; tiers tried: {tiers}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_rights_only_exhaustion_of_primaries_does_not_escalate_to_backups(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,

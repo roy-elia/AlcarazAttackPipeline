@@ -899,7 +899,19 @@ async def _qualify_scout_candidates(
             else:
                 rights_rejected_accounts.add(account)
         qualified = rights_qualified
-        exhausted_only_by_rights = before_rights_count > 0 and not qualified
+        # "Only by rights" has to mean nothing else rejected anything. This
+        # counted just the candidates that reached the rights filter, which is
+        # already past every quality gate, so whenever the last survivor of
+        # those gates happened to be unlicensed the pool read as rights-only.
+        # On the live youtube_to_tiktok route that was every cycle - the view
+        # floor, the engagement floor and the age ceiling emptied the pool, one
+        # unlicensed clip came last - and the backup tier, which does hold
+        # rights and does produce candidates, was never tried.
+        exhausted_only_by_rights = (
+            before_rights_count > 0
+            and not qualified
+            and before_rights_count == len(videos)
+        )
         if before_rights_count != len(qualified):
             rights_log = (
                 f"Filtered {before_rights_count - len(qualified)} sources outside "
@@ -1054,10 +1066,15 @@ async def _qualify_scout_candidates(
         media_input_count=media_input_count,
         exhausted_only_by_rights=exhausted_only_by_rights,
         watermarked_rejections=watermarked_rejections,
+        # Same rule as exhausted_only_by_rights, and the same defect: a pool the
+        # view floor emptied is not one "held only by age" because a single
+        # candidate happened to sit inside the SOURCE_MIN_AGE_DAYS window. The
+        # hold has to account for everything that went, or the primaries really
+        # are exhausted and the backup tier is what exists for that.
         held_only_by_age=(
-            not qualified
-            and quality_stats.get("held_by_age", 0) > 0
-            and metadata_qualified_count == 0
+            bool(videos)
+            and not qualified
+            and quality_stats.get("held_by_age", 0) == len(videos)
         ),
     )
 
