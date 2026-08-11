@@ -69,28 +69,28 @@ dead handles. Use `manage_launch_agent.py install` with explicit `--route`,
 `--discovery-mode`, `--accounts`, and `--no-sidecars` for the second route, then
 confirm with `plutil -extract ProgramArguments json -o - <plist>`.
 
-### 5. Approve `example_creator_a`, the YouTube half of the Alcaraz account
+### 5. Capture a watermark template for `example_creator_a`
 
-The `youtube_to_tiktok` LaunchAgent scrapes `example_creator_d` and `example_creator_b_0`.
-Those are the **TikTok** handles. On YouTube, `example_creator_b_0` happens to exist, and
-`example_creator_d` returns HTTP 404 — the channel is `example_creator_a`. So half the
-primary tier of the TikTok-publishing route has been fetching nothing.
+The account is now scraped and licensed (see *Landed*), but it is not in
+`SOURCE_WATERMARK_CLEANUP_ACCOUNTS` and has no stored mark. Its TikTok
+counterpart `example_creator_d` **is** in that list, so the same creator's uploads
+very likely carry the same wordmark.
 
-Fixing it needs both halves, which is why it is here rather than done:
+The creator's own branding is only tolerated for the official channels in
+`YOUTUBE_CLEAN_REPLACEMENT_ALLOWED_ACCOUNTS`, so if these clips do carry it,
+vision will read it as a foreign watermark and reject them. Without a template
+there is nothing to repair with, and adding the account to the cleanup list
+before capturing one would leave a repair that cannot succeed.
 
-1. `example_creator_a` holds an active `youtube_shorts` rights grant but is **not** in
-   `APPROVED_SOURCE_ACCOUNTS`, and the rights filter requires both. Add it:
-   `APPROVED_SOURCE_ACCOUNTS=example_creator_h,example_creator_i,example_creator_c,example_creator_d,example_creator_b_0,example_creator_a`
-2. Map the handle for YouTube discovery, so the plists keep working in TikTok
-   terms — `YOUTUBE_PROFILE_ALIASES` in `run_pipeline.py` already does exactly
-   this for `example_creator_e`, and simply has no entry for `example_creator_d`.
+So the order matters:
 
-Doing (2) without (1) just fetches candidates the rights filter then discards.
-
-Measured now: the primary tier returns 12 videos, all from `example_creator_b_0`, and all
-12 are below `MIN_SOURCE_VIEW_COUNT=15000`. That channel's YouTube presence is
-far smaller than its TikTok one, so the view floor is genuinely binding there —
-the first real evidence for the funnel question in item 8.
+1. Watch whether `example_creator_a` candidates start getting rejected for a creator
+   mark. If they do not, nothing here is needed.
+2. If they do, capture the mark against a real clip and only then add the
+   account to `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`:
+   ```bash
+   python manage_watermark_templates.py capture --account example_creator_a --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
+   ```
 
 ### 6. Rebuild the negative fixture set
 
@@ -182,6 +182,23 @@ what the entries described.
   This unblocks the tier. Whether a candidate then survives local analysis,
   vision, watermark repair and render has not been observed end to end yet —
   the next run inside a posting window is the test.
+- **Half the primary tier of that route was fetching nothing** — both
+  LaunchAgents name accounts in TikTok terms, and `example_creator_d` is a live
+  TikTok handle that 404s on YouTube, where the channel is `example_creator_a`. The
+  alias map in `run_pipeline.py` exists for exactly this and had no entry;
+  `example_creator_a` is now in `APPROVED_SOURCE_ACCOUNTS` alongside the
+  `youtube_shorts` grant it already held. Handle drift is per platform, so the
+  mapping is YouTube-only and the plists still read in TikTok terms.
+
+  Measured on the live route, primary tier: **12 fetched and 0 usable before,
+  24 fetched and 11 through both the quality and rights gates after**, between
+  500k and 4M views apiece.
+
+  The other half is unchanged and is real evidence for item 8: every one of
+  `example_creator_b_0`'s 12 YouTube uploads is below `MIN_SOURCE_VIEW_COUNT=15000`. That
+  channel's YouTube presence is far smaller than its TikTok one, so the view
+  floor genuinely binds there — but on `example_creator_a` it costs nothing, which is
+  exactly why the floor should not be lowered globally on one route's evidence.
 
 - **YouTube performance feedback loop** — was never broken. The store holds 6
   snapshots, not 2, and `{"collected": 0, "due": 0}` was the correct reading at
