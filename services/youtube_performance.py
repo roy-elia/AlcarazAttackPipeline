@@ -41,7 +41,13 @@ REQUIRED_YOUTUBE_PERFORMANCE_SCOPES = frozenset(
     {YOUTUBE_READONLY_SCOPE, YOUTUBE_ANALYTICS_READONLY_SCOPE}
 )
 OBSERVATION_WINDOWS_HOURS = (24, 72)
-OBSERVATION_GRACE_HOURS = 24
+#: How long after a window opens the observation is still worth taking. The
+#: collector only runs when the supervisor cycles, and cycling is bursty rather
+#: than regular - two days passed between cycles on 9-11 August 2026 - so a
+#: bound tight enough to assume daily polling silently discards real posts.
+#: Past this the reading is not a late window, it is a different measurement,
+#: and `_snapshot_quality_score` normalizes for the age that remains.
+OBSERVATION_MAX_LATENESS_HOURS = 48
 YOUTUBE_DATA_API_HOST = "www.googleapis.com"
 YOUTUBE_ANALYTICS_API_HOST = "youtubeanalytics.googleapis.com"
 YOUTUBE_VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
@@ -84,6 +90,18 @@ class YouTubePerformanceSnapshot(StrictSchema):
     average_view_duration_seconds: float | None = Field(default=None, ge=0)
     average_view_percentage: float | None = Field(default=None, ge=0)
     subscribers_gained: int | None = Field(default=None, ge=0)
+
+    @property
+    def observed_age_hours(self) -> float:
+        """How old the post actually was when read, not the window it stands for.
+
+        A snapshot collected late still carries `window_hours` as its label, so
+        this is what tells a reading taken on time apart from one recovered two
+        days afterwards.
+        """
+
+        elapsed = self.fetched_at - self.published_at
+        return max(0.0, elapsed.total_seconds() / 3600.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,7 +506,7 @@ class YouTubePerformanceService:
             for window_hours in OBSERVATION_WINDOWS_HOURS:
                 opens_at = timedelta(hours=window_hours)
                 closes_at = timedelta(
-                    hours=window_hours + OBSERVATION_GRACE_HOURS
+                    hours=window_hours + OBSERVATION_MAX_LATENESS_HOURS
                 )
                 if not opens_at <= age < closes_at:
                     continue
@@ -697,6 +715,12 @@ def _snapshot_quality_score(snapshot: YouTubePerformanceSnapshot) -> float:
     views = max(0, snapshot.views)
     like_rate = snapshot.likes / max(1, views)
     comment_rate = snapshot.comments / max(1, views)
+    # Views only ever grow, so comparing raw totals ranks posts by how late the
+    # scheduler happened to read them. Rate them against the window they stand
+    # for instead; an on-time reading is unchanged by this.
+    views = round(
+        views * (snapshot.window_hours / max(1.0, snapshot.observed_age_hours))
+    )
     retention = (snapshot.average_view_percentage or 0.0) / 20.0
     subscribers = min(3.0, float(snapshot.subscribers_gained or 0))
     return (

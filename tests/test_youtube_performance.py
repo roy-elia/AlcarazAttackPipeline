@@ -288,6 +288,154 @@ async def test_collect_due_stays_silent_when_the_publisher_is_mocked(
     assert summary.collected == 0
 
 
+@pytest.mark.asyncio
+async def test_collect_due_recovers_a_window_the_poll_cadence_missed(
+    tmp_path: Path,
+) -> None:
+    """A poll that arrives after the window closed still records the observation.
+
+    The collector only runs when the supervisor cycles, and cycling is bursty:
+    two days passed between cycles on 9-11 August 2026, which silently cost the
+    72-hour observation of a real published Short. A window nobody polled is
+    worth recording late; the snapshot carries its own age, so lateness stays
+    visible rather than being disguised as an on-time reading.
+    """
+
+    settings = _live_settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    record = _published_record(ledger)
+    published_at = datetime.fromisoformat(str(record["updated_at"]))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "VideoId1234",
+                            "statistics": {
+                                "viewCount": "2335",
+                                "likeCount": "29",
+                                "commentCount": "3",
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "columnHeaders": [
+                    {"name": "views"},
+                    {"name": "estimatedMinutesWatched"},
+                    {"name": "averageViewDuration"},
+                    {"name": "averageViewPercentage"},
+                    {"name": "likes"},
+                    {"name": "comments"},
+                    {"name": "subscribersGained"},
+                ],
+                "rows": [[2300, 900.0, 23.4, 61.0, 29, 3, 5]],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with YouTubePerformanceService(
+            settings=settings,
+            client=client,
+            publish_ledger=ledger,
+        ) as service:
+            summary = await service.collect_due(
+                now=published_at + timedelta(hours=118)
+            )
+
+    # The 24-hour window is long past its own bound by now and stays abandoned;
+    # only the 72-hour reading is still close enough to mean what it says.
+    assert summary.due == 1
+    assert summary.collected == 1
+    store = YouTubePerformanceStore(settings=settings)
+    recovered = store.snapshots()
+    assert [snapshot.window_hours for snapshot in recovered] == [72]
+    assert recovered[0].observed_age_hours == pytest.approx(118.0, abs=0.1)
+
+
+@pytest.mark.asyncio
+async def test_collect_due_abandons_a_window_past_the_lateness_bound(
+    tmp_path: Path,
+) -> None:
+    """Past the bound a reading is not a late 72-hour number but a different one."""
+
+    settings = _live_settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    record = _published_record(ledger)
+    published_at = datetime.fromisoformat(str(record["updated_at"]))
+
+    def forbidden(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("collector reopened a window that is far too old to compare")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+        async with YouTubePerformanceService(
+            settings=settings,
+            client=client,
+            publish_ledger=ledger,
+        ) as service:
+            summary = await service.collect_due(
+                now=published_at + timedelta(days=14)
+            )
+
+    assert summary.due == 0
+    assert summary.collected == 0
+
+
+def test_scoring_does_not_reward_a_snapshot_for_being_collected_late(
+    tmp_path: Path,
+) -> None:
+    """Rank by accumulation rate, so poll timing cannot outrank real performance.
+
+    Raw views only ever grow, so widening the collection window would otherwise
+    hand the top rank to whichever post the scheduler happened to read latest.
+    """
+
+    settings = _settings(tmp_path)
+    store = YouTubePerformanceStore(settings=settings)
+    instant = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    # "punctual" accumulated 6000 views in 72h; "late" only 6500 in 120h, a
+    # materially worse rate that raw totals would have ranked higher.
+    samples = (
+        ("VideoA12345", "punctual", 6000, 400, 72),
+        ("VideoB12345", "late", 6500, 400, 120),
+        ("VideoC12345", "punctual", 5800, 380, 73),
+    )
+    for index, (video_id, account, views, likes, age_hours) in enumerate(samples):
+        store.record(
+            YouTubePerformanceSnapshot(
+                video_id=video_id,
+                thread_id=f"thread-{index}",
+                source_platform=Platform.TIKTOK,
+                source_key=f"tiktok:{index}",
+                origin_account=account,
+                source_id=f"source-{index}",
+                hook_text="Grounded hook",
+                metadata_title="A concise tennis title",
+                duration_seconds=36.0,
+                window_hours=72,
+                published_at=instant,
+                fetched_at=instant + timedelta(hours=age_hours),
+                views=views,
+                likes=likes,
+                comments=2,
+                analytics_views=views,
+                estimated_minutes_watched=100.0,
+                average_view_duration_seconds=24.0,
+                average_view_percentage=60.0,
+                subscribers_gained=2,
+            )
+        )
+
+    scores = store.account_scores()
+    assert scores["punctual"] > scores["late"]
+
+
 def test_mature_snapshots_generate_capped_account_learning(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     store = YouTubePerformanceStore(settings=settings)
