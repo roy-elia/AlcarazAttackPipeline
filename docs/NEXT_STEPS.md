@@ -107,7 +107,7 @@ to appear. The rows written before 2026-08-11 should not be read as one.
 
 The ledger also only held 9 runs over 6 days, not the ~96/day assumed here: the
 supervisor cycles every 15 minutes but the pipeline only runs inside the posting
-window, and 39 hours of that span were lost to item 9.
+window, and 39 hours of that span were lost to the sleep outage below.
 
 Classification now runs per line, only over lines that record an outcome, with
 patterns anchored to what the filters actually write. Each reason carries how
@@ -129,19 +129,6 @@ a `candidates` field per reason. `MIN_SOURCE_VIEW_COUNT=15000` remains the
 likely candidate, but there is still no evidence for it — that was the whole
 point. **Impact: the gap between ~0.3 and 1 post/day is roughly 3x.**
 
-### 8. Extract the tournament year into search queries
-
-The event name itself is fixed (see *Landed*). What is still missing is the
-year: `"Cincinnati"` is materially weaker in search than `"Cincinnati 2026"`,
-and the year is the one token no courtside board can show — it has to come from
-the source's `published_at`.
-
-Note this is **not** a grounding problem. The grounding check governs players,
-events and outcome terms only, so a bare year was never what got rejected; the
-missing tournament was. The work is in the query builders that consume
-`visible_event_text` (`graph.py`, `services/source_matcher.py`), not in
-`_optimizer_metadata_is_grounded`.
-
 ## Landed since 2026-08-06
 
 Working the list turned up three premises that were wrong, so the fixes are not
@@ -159,9 +146,24 @@ what the entries described.
   `"Western & Southern"` in four frames of four, and the event list held neither
   that sponsor nor Cincinnati. Events are now keyed on the branding actually
   visible on court, the calendar's stops are covered, and that clip resolves.
-  The grounding check kept a second copy of the event list which had already
-  drifted — it could not recognise Toronto, so a correctly read tournament was
-  dropped as ungrounded. One list is now derived from the other.
+  There turned out to be **three** independently maintained lists of
+  tournaments, all drifted: the grounding check could not recognise Toronto, so
+  a correctly read tournament was dropped as ungrounded, and the same-moment
+  search vocabulary had never heard of Cincinnati, so the tournament was
+  discarded before reaching the one query that most needs it. All three now
+  derive from one list, which lives in `services/tennis_calendar.py` because it
+  depends on nothing and already owns tournament identity.
+- **Tournament year in search** — carried with the event into the same-moment
+  query, taken from the source's `published_at`, and only ever alongside a
+  tournament, since a bare year narrows nothing. A courtside board reading
+  `"Western & Southern"` now produces the search term `cincinnati 2026`.
+  Broad fallback search already had its own calendar-driven tournament and year
+  (`_effective_youtube_search_query`) and was never the gap.
+
+  Worth recording that this was **not** a grounding problem, so nobody
+  re-derives the dead end: the grounding check governs players, events and
+  outcome terms only, so a bare year was never what got rejected. The missing
+  tournament was.
 - **Watermark detection time budget** — measured on a 32.4s 1080x1920 source:
   13.5s for the ffmpeg mask pass, which does not vary with template count, plus
   ~4.2s per template matched. The scan is now bounded by a wall-clock budget
