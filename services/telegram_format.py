@@ -264,7 +264,11 @@ def _render(
         # Budget the reason against what everything else already costs, so the
         # cut lands on a whole character instead of halfway through an escaped
         # entity like "&am".
-        prefix = f"<b>{_LABEL_REASON}</b> "
+        # "Reason:" only earns its place where the text really is a cause. On a
+        # success it would read as if the published link were an excuse.
+        labeled = event.severity in (Severity.FAILURE, Severity.WARNING)
+        prefix = f"<b>{_LABEL_REASON}</b> " if labeled else ""
+        plain_prefix = f"{_LABEL_REASON} " if labeled else ""
         spent = sum(len(line) + 1 for line in html_lines) + len(prefix)
         if footer_html:
             spent += len(footer_html) + 1
@@ -274,7 +278,7 @@ def _render(
         )
         suffix = _ELLIPSIS if truncated else ""
         html_lines.append(f"{prefix}{escaped}{suffix}")
-        plain_lines.append(f"{_LABEL_REASON} {kept}{suffix}")
+        plain_lines.append(f"{plain_prefix}{kept}{suffix}")
 
     if footer_html:
         html_lines.append(footer_html)

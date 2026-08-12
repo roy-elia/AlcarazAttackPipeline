@@ -55,15 +55,22 @@ Takes a typed `NotificationEvent`, returns a message string.
 `ActionInstruction` is a `StrictSchema` serializing to the specified JSON shape:
 `{"action": "process_video", "video_id": "67890"}`.
 
-Two execution tiers:
+Three execution tiers:
 
 | Command | Tier |
 |---|---|
-| `/status [id]`, `/search [keywords]`, `/report`, `/help` | executes immediately |
-| `/approve`, `/reject`, `/retry` | records the instruction, still requires the button |
+| `/status [id]`, `/report`, `/help` | answered on the spot; reads only |
+| `/search [keywords]` | recorded; runs on the next scheduled cycle |
+| `/approve`, `/reject`, `/retry` | recorded; still requires the button |
 
-The second tier is state-changing or outward-facing. Recording the instruction and
-replying with what is needed preserves the approval gate.
+`/search` is not executed inline even though it is non-destructive. A discovery
+cycle spends money on Apify and the LLM, and the scheduler's `RunBudget` and
+posting-window gates are what bound that spend. Firing a cycle from a chat message
+would step around both. Recording the request and letting the scheduler pick it up
+keeps the gates in the path.
+
+The third tier is outward-facing or destructive. Recording the instruction and
+replying with what is still needed preserves the approval gate.
 
 Arguments are validated against a charset allowlist with length caps and are never
 passed to a shell.
@@ -110,3 +117,11 @@ collision; weekly aggregation including the empty week; plain-text fallback.
 
 Executing `/approve`, `/reject`, or `/retry` without a button press. Rewriting the
 supervisor and scheduler notification call sites.
+
+## Left for a follow-up
+
+Recorded requests land in `telegram_command_requests` and are readable through
+`TelegramReviewRegistry.pending_requests()`. Nothing consumes them yet: the
+scheduler does not check for a pending `search_videos` before a cycle, and the
+approval flow does not surface a pending `retry_video`. Until that lands, `/search`
+records the intent and says so; it does not shorten the wait for the next cycle.

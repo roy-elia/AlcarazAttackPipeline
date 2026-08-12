@@ -194,3 +194,33 @@ def test_a_message_that_fits_is_not_marked_truncated() -> None:
     )
 
     assert render_event(event).truncated is False
+
+
+def test_a_success_detail_is_not_labeled_as_a_reason() -> None:
+    """"Reason: https://youtu.be/..." reads as if the link were an excuse."""
+
+    rendered = render_event(
+        NotificationEvent(
+            title="Published",
+            severity=Severity.SUCCESS,
+            reason="https://youtu.be/abc",
+            video_id="a1b2c3",
+        )
+    )
+
+    assert "Reason:" not in rendered.text
+    assert "https://youtu.be/abc" in rendered.plain
+
+
+def test_a_failure_still_labels_its_reason() -> None:
+    """The label earns its place where the text really is a cause."""
+
+    rendered = render_event(
+        NotificationEvent(
+            title="Publish failed",
+            severity=Severity.FAILURE,
+            reason="quota exceeded",
+        )
+    )
+
+    assert "<b>Reason:</b> quota exceeded" in rendered.text
