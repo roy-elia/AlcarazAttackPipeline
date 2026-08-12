@@ -93,7 +93,14 @@ async def test_operational_alert_posts_sendmessage() -> None:
         await client.aclose()
 
     assert captured["url"].endswith("/bot123:secret/sendMessage")
-    assert captured["payload"] == {"chat_id": "-100999", "text": "[error] boom"}
+    # Alerts are formatted now, so the payload carries a parse mode. What this
+    # still pins is the routing and that text with nothing to escape reaches the
+    # wire byte for byte.
+    assert captured["payload"] == {
+        "chat_id": "-100999",
+        "text": "[error] boom",
+        "parse_mode": "HTML",
+    }
 
 
 @pytest.mark.asyncio

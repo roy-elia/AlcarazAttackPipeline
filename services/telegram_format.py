@@ -71,6 +71,9 @@ class RenderedMessage:
     visible_length: int
     exceeds_target: bool
     truncated: bool = False
+    #: The same message with no markup, for resending if Telegram rejects the
+    #: entities. Built alongside the HTML rather than parsed back out of it.
+    plain: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +126,34 @@ def render_event(event: NotificationEvent) -> RenderedMessage:
     return rendered
 
 
+#: The kinds the existing notify(kind, message) producers already emit. Anything
+#: absent here still alerts; it just gets the neutral treatment, so a new
+#: producer never has to register before it can page the operator.
+_KIND_EVENTS: dict[str, tuple[Severity, str]] = {
+    "error": (Severity.FAILURE, "Pipeline error"),
+    "budget_exhausted": (Severity.WARNING, "Budget reached"),
+    "frequency_capped": (Severity.INFO, "Frequency cap"),
+    "posting_window_closed": (Severity.INFO, "Outside posting window"),
+    "cadence_met": (Severity.INFO, "Cadence met"),
+    "no_suitable_video": (Severity.INFO, "No candidate"),
+    "info": (Severity.INFO, "Pipeline"),
+}
+
+
+def event_from_kind(kind: str, message: str) -> NotificationEvent:
+    """Adapt the legacy ``notify(kind, message)`` contract onto a typed event.
+
+    Producers that only have prose keep working and still read better; the ones
+    that actually hold a video id are upgraded to build events directly.
+    """
+
+    severity, title = _KIND_EVENTS.get(
+        kind.casefold(),
+        (Severity.INFO, kind.replace("_", " ").strip().capitalize() or "Pipeline"),
+    )
+    return NotificationEvent(title=title, severity=severity, reason=message)
+
+
 def render_weekly_report(summary: WeeklySummary) -> RenderedMessage:
     """Render a week of outcomes, explaining the failures rather than counting them.
 
@@ -130,44 +161,52 @@ def render_weekly_report(summary: WeeklySummary) -> RenderedMessage:
     a glance, a report is something the operator sits down with.
     """
 
-    lines = [
-        f"📊 <b>Weekly report</b> {summary.period_start.isoformat()}"
-        f" → {summary.period_end.isoformat()}"
-    ]
+    period = f"{summary.period_start.isoformat()} → {summary.period_end.isoformat()}"
+    html_lines = [f"📊 <b>Weekly report</b> {period}"]
+    plain_lines = [f"📊 Weekly report {period}"]
 
     if summary.total <= 0:
-        lines.append("Nothing processed")
+        body = ["Nothing processed"]
     else:
-        lines.append(f"Processed: {summary.total}")
-        lines.append(f"✅ Published: {summary.successful}")
+        body = [
+            f"Processed: {summary.total}",
+            f"✅ Published: {summary.successful}",
+        ]
         if summary.rejected > 0:
-            lines.append(f"🚫 Rejected: {summary.rejected}")
-        lines.append(f"❌ Failed: {summary.failed}")
-        lines.extend(_failure_breakdown(summary.failure_reasons))
+            body.append(f"🚫 Rejected: {summary.rejected}")
+        body.append(f"❌ Failed: {summary.failed}")
 
-    text = _safe_slice("\n".join(lines), TELEGRAM_MESSAGE_LIMIT)
+    html_lines.extend(body)
+    plain_lines.extend(body)
+    for name, count in _ordered_reasons(summary.failure_reasons):
+        html_lines.append(f"{_BULLET}{escape_html(name)}: {count}")
+        plain_lines.append(f"{_BULLET}{name}: {count}")
+    remaining = len(summary.failure_reasons) - MAX_REPORTED_FAILURE_REASONS
+    if summary.total > 0 and remaining > 0:
+        html_lines.append(f"+{remaining} more")
+        plain_lines.append(f"+{remaining} more")
+
+    plain = "\n".join(plain_lines)
     return RenderedMessage(
-        text=text,
-        visible_length=len(text),
+        text=_safe_slice("\n".join(html_lines), TELEGRAM_MESSAGE_LIMIT),
+        visible_length=len(plain),
         exceeds_target=False,
         truncated=False,
+        plain=plain,
     )
 
 
-def _failure_breakdown(reasons: tuple[tuple[str, int], ...]) -> list[str]:
-    """List the worst offenders, capped, with the tail counted rather than dumped."""
+def _ordered_reasons(
+    reasons: tuple[tuple[str, int], ...],
+) -> list[tuple[str, int]]:
+    """The worst offenders first, capped so the report stays readable.
 
-    # Count descending, then name ascending: two runs over the same week must
-    # produce the same message.
+    Count descending, then name ascending: two runs over the same week must
+    produce the same message.
+    """
+
     ordered = sorted(reasons, key=lambda item: (-item[1], item[0]))
-    lines = [
-        f"{_BULLET}{escape_html(name)}: {count}"
-        for name, count in ordered[:MAX_REPORTED_FAILURE_REASONS]
-    ]
-    remaining = len(ordered) - MAX_REPORTED_FAILURE_REASONS
-    if remaining > 0:
-        lines.append(f"+{remaining} more")
-    return lines
+    return ordered[:MAX_REPORTED_FAILURE_REASONS]
 
 
 def _render(
@@ -224,6 +263,7 @@ def _render(
         visible_length=len(plain),
         exceeds_target=len(plain) > NOTIFICATION_TARGET_LENGTH,
         truncated=truncated,
+        plain=plain,
     )
 
 
