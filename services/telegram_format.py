@@ -83,6 +83,9 @@ class WeeklySummary:
     successful: int
     failed: int
     failure_reasons: tuple[tuple[str, int], ...] = field(default=())
+    # A rejection is a decision the reviewer made, not something that broke, so
+    # it is counted apart from failures rather than folded into them.
+    rejected: int = 0
 
 
 def escape_html(text: str) -> str:
@@ -137,6 +140,8 @@ def render_weekly_report(summary: WeeklySummary) -> RenderedMessage:
     else:
         lines.append(f"Processed: {summary.total}")
         lines.append(f"✅ Published: {summary.successful}")
+        if summary.rejected > 0:
+            lines.append(f"🚫 Rejected: {summary.rejected}")
         lines.append(f"❌ Failed: {summary.failed}")
         lines.extend(_failure_breakdown(summary.failure_reasons))
 

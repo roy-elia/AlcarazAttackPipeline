@@ -107,3 +107,20 @@ def test_the_report_is_exempt_from_the_single_notification_budget() -> None:
     rendered = render_weekly_report(_summary(failure_reasons=reasons))
 
     assert rendered.exceeds_target is False
+
+
+def test_rejections_are_reported_apart_from_failures() -> None:
+    """A reviewer saying no is a decision; folding it into failures misreads the week."""
+
+    rendered = render_weekly_report(
+        _summary(total=150, successful=110, rejected=10, failed=30)
+    )
+
+    assert "Rejected: 10" in rendered.text
+    assert "Failed: 30" in rendered.text
+
+
+def test_a_week_with_no_rejections_does_not_mention_them() -> None:
+    rendered = render_weekly_report(_summary(rejected=0))
+
+    assert "Rejected" not in rendered.text

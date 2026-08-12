@@ -128,6 +128,30 @@ class TelegramReviewRegistry:
             if cursor.rowcount != 1:
                 raise ValueError("Telegram review message is not registered")
 
+    def status_counts(
+        self,
+        *,
+        since: datetime,
+        until: datetime,
+    ) -> dict[str, int]:
+        """Count review outcomes registered in the half-open UTC window."""
+
+        if since.tzinfo is None or until.tzinfo is None:
+            raise ValueError("status counts require timezone-aware bounds")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT status, COUNT(*) AS total FROM telegram_review_links
+                WHERE created_at >= ? AND created_at < ?
+                GROUP BY status
+                """,
+                (
+                    since.astimezone(timezone.utc).isoformat(),
+                    until.astimezone(timezone.utc).isoformat(),
+                ),
+            ).fetchall()
+        return {str(row["status"]): int(row["total"]) for row in rows}
+
     def rejected_source_keys(
         self,
         *,
