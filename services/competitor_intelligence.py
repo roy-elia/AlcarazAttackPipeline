@@ -109,10 +109,11 @@ class PatternScore:
 
     def as_line(self) -> str:
         multiplier = f"{self.median_outperformance:.2f}x"
+        videos = "video" if self.samples == 1 else "videos"
         channels = "channel" if self.channels == 1 else "channels"
         return (
             f"{self.kind}:{self.pattern} -> {multiplier} "
-            f"({self.samples} videos, {self.channels} {channels})"
+            f"({self.samples} {videos}, {self.channels} {channels})"
         )
 
 

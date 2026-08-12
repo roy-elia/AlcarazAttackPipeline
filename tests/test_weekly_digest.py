@@ -1,0 +1,229 @@
+"""Hermetic tests for the weekly digest."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from config import Settings
+from models import Platform
+from services.competitor_intelligence import (
+    CompetitorIntelligenceStore,
+    CompetitorVideo,
+)
+from services.publish_ledger import PublishLedger
+from services.weekly_digest import (
+    MIN_OWNED_POSTS_FOR_CONFIDENCE,
+    DigestReport,
+    DigestSection,
+    build_digest,
+)
+from services.youtube_performance import (
+    YouTubePerformanceSnapshot,
+    YouTubePerformanceStore,
+)
+
+
+NOW = datetime(2026, 8, 12, 12, 0, tzinfo=timezone.utc)
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        mock_mode=True,
+        publish_ledger_path=tmp_path / "publish.sqlite",
+        youtube_performance_ledger_path=tmp_path / "performance.sqlite",
+        competitor_intelligence_ledger_path=tmp_path / "competitors.sqlite",
+        _env_file=None,
+    )
+
+
+def _snapshot(
+    video_id: str,
+    *,
+    views: int,
+    retention: float | None,
+    title: str,
+    days_ago: int = 3,
+) -> YouTubePerformanceSnapshot:
+    published = NOW - timedelta(days=days_ago)
+    return YouTubePerformanceSnapshot(
+        video_id=video_id,
+        thread_id="thread",
+        source_platform=Platform.TIKTOK,
+        source_key=f"tiktok:{video_id}",
+        metadata_title=title,
+        window_hours=24,
+        published_at=published,
+        fetched_at=NOW,
+        views=views,
+        likes=5,
+        comments=1,
+        average_view_percentage=retention,
+        metrics_source="analytics_window",
+    )
+
+
+def _competitor(video_id: str, *, views: int, title: str, tags: tuple[str, ...]):
+    return CompetitorVideo(
+        video_id=video_id,
+        channel_id="rival",
+        channel_title="Rival Edits",
+        channel_followers=40_000,
+        title=title,
+        description="",
+        tags=tags,
+        duration_seconds=30.0,
+        view_count=views,
+        like_count=10,
+        comment_count=1,
+        published_on="20260801",
+    )
+
+
+def test_digest_says_when_it_has_too_little_to_go_on(tmp_path: Path) -> None:
+    """A thin sample must be labelled, not presented in the same shape as a thick one."""
+
+    settings = _settings(tmp_path)
+    store = YouTubePerformanceStore(settings=settings)
+    store.record(_snapshot("VideoAAAAAA", views=900, retention=45.0, title="A rally"))
+
+    report = build_digest(settings, now=NOW)
+    message = report.as_message()
+
+    assert "provisional" in message
+    assert f"{MIN_OWNED_POSTS_FOR_CONFIDENCE} before these compare" in message
+    assert "no competitor channels captured yet" in message
+
+
+def test_digest_reports_throughput_against_the_period_target(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    for index in range(2):
+        ledger.claim(
+            thread_id=f"thread-{index}",
+            source_platform=Platform.TIKTOK,
+            source_key=f"tiktok:key-{index}",
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            render_id=f"render-{index}",
+            content_sha256=f"{index}" * 64,
+        )
+        ledger.mark_success(
+            thread_id=f"thread-{index}",
+            platform=Platform.YOUTUBE_SHORTS,
+            render_id=f"render-{index}",
+            url=f"https://youtube.com/shorts/vid{index}",
+            publication_id=f"vid{index}",
+        )
+
+    report = build_digest(settings, now=NOW)
+    message = report.as_message()
+
+    assert "youtube_shorts: 2 of 7 published in 7 days" in message
+    assert "tiktok: 0 of 7 published in 7 days" in message
+
+
+def test_digest_proposes_only_where_the_niche_differs_from_us(tmp_path: Path) -> None:
+    """A suggestion to keep doing what you already do is noise dressed as advice."""
+
+    settings = _settings(tmp_path)
+    performance = YouTubePerformanceStore(settings=settings)
+    # Our own titles are short: two words each.
+    for index in range(3):
+        performance.record(
+            _snapshot(
+                f"Own{index:08d}",
+                views=500,
+                retention=44.0,
+                title="Medvedev point",
+            )
+        )
+
+    competitors = CompetitorIntelligenceStore(settings=settings)
+    videos = [
+        # Ordinary videos with short titles.
+        *[
+            _competitor(f"low{index}", views=1_000, title="Big point", tags=("plain",))
+            for index in range(8)
+        ],
+        # Breakouts with medium-length titles.
+        *[
+            _competitor(
+                f"high{index}",
+                views=20_000,
+                title="The rally that ended the whole match",
+                tags=("plain", "clay season"),
+            )
+            for index in range(3)
+        ],
+    ]
+    for video in videos:
+        competitors.record(video, observed_at=NOW)
+
+    report = build_digest(settings, now=NOW)
+    message = report.as_message()
+
+    # Their medium titles outperform and ours are short, so that contrast is
+    # worth raising.
+    assert "medium" in message
+    assert "clay season" in message
+
+
+def test_message_drops_low_priority_sections_rather_than_cutting_the_tail() -> None:
+    """Truncating the end would take the proposals, which are the actionable part."""
+
+    report = DigestReport(
+        generated_at=NOW,
+        sections=(
+            DigestSection(title="Published", lines=("keep me",), priority=100),
+            DigestSection(
+                title="In the niche",
+                lines=tuple(f"filler line {index}" * 20 for index in range(40)),
+                priority=10,
+            ),
+        ),
+        proposals=("this must survive",),
+    )
+
+    message = report.as_message(limit=400)
+
+    assert len(message) <= 400
+    assert "keep me" in message
+    assert "this must survive" in message
+    assert "filler line" not in message
+
+
+def test_message_stays_inside_the_transport_budget(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    competitors = CompetitorIntelligenceStore(settings=settings)
+    for index in range(60):
+        competitors.record(
+            _competitor(
+                f"vid{index}",
+                views=1_000 + index,
+                title=f"A very long competitor title number {index} " * 3,
+                tags=tuple(f"tag-{index}-{position}" for position in range(20)),
+            ),
+            observed_at=NOW,
+        )
+
+    message = build_digest(settings, now=NOW).as_message()
+
+    assert len(message) <= 4096
+
+
+def test_digest_reads_no_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The digest is assembled from ledgers; sending is a separate, explicit step."""
+
+    import httpx
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("weekly digest attempted a network request")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "get", forbidden)
+
+    report = build_digest(_settings(tmp_path), now=NOW)
+
+    assert report.sections

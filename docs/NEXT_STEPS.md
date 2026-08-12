@@ -129,6 +129,18 @@ Not wired into the supervisor: at a weekly cadence it is a command, not a
 daemon, and adding an automatic scraper to a LaunchAgent is a decision worth
 taking deliberately.
 
+`digest_worker.py` reads this ledger, the performance ledger and the publish
+ledger into one weekly report, and `--send` delivers it to Telegram. It proposes
+and never applies: at four measured posts an auto-tuner would be fitting noise,
+and a change to the optimizer's guidance is a judgement worth keeping human. It
+also labels a thin sample as provisional rather than presenting a median of four
+in the same shape as a median of forty.
+
+The proposals only fire on a *contrast* — a pattern that outperforms elsewhere
+**and** differs from what this channel already does. On the first real run it
+correctly stayed silent: competitors' medium-length titles run 1.23x, and ours
+already median six words, so there was nothing to raise.
+
 Thresholds worth knowing, because silence usually means one of them: a channel
 needs 5+ captured videos before its median is worth normalizing against, a
 pattern needs 3+ videos, and a pattern on more than 80% of a channel's videos is
