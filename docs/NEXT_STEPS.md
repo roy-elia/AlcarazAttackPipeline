@@ -219,39 +219,62 @@ rather than fix it. Worth revisiting once item 10 has real data.
 
 ### 10. Read the funnel and relax the binding gate
 
-**The instrument was lying and has been fixed; it now needs a day of data.**
+**The instrument is verified working and the ledger is now empty of junk. What
+is left is waiting for barren runs.**
 
-Reason codes were substring-matched over the entire run log, so ordinary
-progress lines registered as rejections — `"...top clip has 412000 views."`
-produced `view_floor`, `"Source duration 42.0s is within limits."` produced
-`technical_quality`, and a line reporting a candidate *selected* from the rights
-list produced `rights_excluded`. Every barren run therefore recorded the same
-three codes, which reads like a ranking and was a list of phrases that happened
-to appear. The rows written before 2026-08-11 should not be read as one.
+The entry that stood here said the instrument had been fixed and needed a day of
+data. Both halves were right and the conclusion drawn from them was still wrong,
+so it is worth recording what actually happened.
 
-The ledger also only held 9 runs over 6 days, not the ~96/day assumed here: the
-supervisor cycles every 15 minutes but the pipeline only runs inside the posting
-window, and 39 hours of that span were lost to the sleep outage below.
+Reason codes had been substring-matched over the entire run log, so ordinary
+progress lines registered as rejections and every barren run recorded the same
+three codes. That was corrected on 2026-08-11. But reading the ledger afterwards
+still showed the identical `view_floor` / `technical_quality` / `rights_excluded`
+triple at one apiece, which looked like the fix had not taken.
 
-Classification now runs per line, only over lines that record an outcome, with
-patterns anchored to what the filters actually write. Each reason carries how
-many candidates it removed, so a gate appearing in fewer runs correctly binds
-harder if it drops more — presence alone cannot rank gates that legitimately
-fire together.
+It had. On 2026-08-12 the real `scout_node` was driven end to end with twelve
+below-floor candidates and the ledger recorded `view_floor: 12`. Two things had
+misled the reading:
+
+- `runs/last_discovery_reasons.json` is **not** evidence about the funnel. Its
+  filter keeps only lines containing `"ejected"` or `"no "`, so it drops every
+  `Filtered N ...` line by construction and can never show them.
+- The corrected recorder only reached the live tree at `13:02:38 UTC` on
+  2026-08-12, and the newest reason row was `11:56:54 UTC`. Every row in the
+  ledger predated the fix. Compare file mtimes against `observed_at` before
+  concluding anything from this table.
+
+All 32 pre-fix reason rows have been deleted (backup beside the ledger as
+`discovery_funnel.sqlite.bak-prefix-rows-20260812`). The 24 `discovery_runs`
+rows were kept, so barren-share history stays honest and those runs simply read
+as reason-unknown.
+
+What *was* broken, and is now fixed: three lines the filters actually write
+matched no pattern and were discarded before any count — the negative-verdict
+cache (now `previously_rejected`), the Telegram same-day rejection
+(`reviewer_rejected`), and local media validation (folded into
+`technical_quality`). The first is the one that matters. It runs on every repeat
+cycle and can remove most of the pool, so while it went uncounted whichever
+small live gate survived read as the binding one. It has its own code rather
+than joining `already_used` because a pool suppressed by stale verdicts is a
+supply problem and a pool cut by a threshold is a configuration problem.
+
+An end-to-end guard now covers the chain from a real scout run to the ledger.
+Both halves had been unit-tested and both passed while the live ledger filled
+with ones, because nothing asserted that the scout's logs are what the recorder
+is handed.
 
 ```bash
 sqlite3 -column runs/.alcaraz-attack-pipeline-ledgers/discovery_funnel.sqlite "select reason_code, count(distinct run_id) runs, sum(candidate_count) candidates from discovery_run_reasons where observed_at >= datetime('now','-1 day') group by 1 order by candidates desc;"
 ```
 
-That query needs the `candidate_count` column, which is added the first time the
-new code opens the ledger — until this branch is running, it fails with
-`no such column`. Rows written before it existed migrate to one apiece, which is
-the honest reading: the gate fired, and what it cost is unknown.
-
-Also in the operations snapshot as `discovery.funnel_1d` / `funnel_7d`, now with
-a `candidates` field per reason. `MIN_SOURCE_VIEW_COUNT=15000` remains the
-likely candidate, but there is still no evidence for it — that was the whole
-point. **Impact: the gap between ~0.3 and 1 post/day is roughly 3x.**
+Reasons are only written on a *barren* run, so this fills slowly and returns
+nothing until one happens. Also in the operations snapshot as
+`discovery.funnel_1d` / `funnel_7d`. `MIN_SOURCE_VIEW_COUNT=15000` remains the
+likely candidate, and there is still no evidence for it — that was the whole
+point. Tune it per route: it rejects all 12 of `example_creator_b_0`'s YouTube uploads and
+costs nothing on `example_creator_a`. **Impact: the gap between ~0.3 and 1 post/day is
+roughly 3x.**
 
 ## Landed since 2026-08-06
 
