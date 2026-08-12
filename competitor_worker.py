@@ -41,13 +41,46 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=20,
         help="How many ranked patterns to print.",
     )
+    parser.add_argument(
+        "--audition",
+        nargs="+",
+        default=None,
+        metavar="HANDLE",
+        help=(
+            "Measure handles against the production bar read off "
+            "COMPETITOR_QUALITY_REFERENCE_CHANNELS, and capture nothing."
+        ),
+    )
     parser.add_argument("--lock-path", type=Path, default=DEFAULT_LOCK_PATH)
     return parser.parse_args(argv)
 
 
+async def audition(service, handles: Sequence[str]) -> int:
+    bar, results = await service.audition(handles)
+    print(
+        f"Bar read from the reference channels: >={bar.min_height:.0f}p, "
+        f">={bar.min_fps:.0f}fps, {bar.min_duration:.0f}-{bar.max_duration:.0f}s, "
+        f">={bar.min_vertical_share * 100:.0f}% vertical\n"
+    )
+    header = (
+        f"{'handle':<24}{'subs':>9}{'n':>4}{'height':>8}{'fps':>5}"
+        f"{'secs':>6}{'vert':>7}{'med views':>11}  verdict"
+    )
+    print(header)
+    print("-" * len(header))
+    for profile, passed, failures in results:
+        verdict = "PASS" if passed else "fails: " + ", ".join(failures)
+        print(f"{profile.as_line()}  {verdict}")
+    passing = [profile.handle for profile, passed, _ in results if passed]
+    print(f"\nPipe-separated passes: {'|'.join(passing) or '(none)'}")
+    return 0
+
+
 async def run(args: argparse.Namespace) -> int:
     settings = get_settings()
-    if not settings.competitor_intelligence_enabled and not args.report_only:
+    if not settings.competitor_intelligence_enabled and not (
+        args.report_only or args.audition
+    ):
         print(
             "competitor capture is disabled; set COMPETITOR_INTELLIGENCE_ENABLED=true",
             file=sys.stderr,
@@ -55,6 +88,8 @@ async def run(args: argparse.Namespace) -> int:
         return 2
 
     service = CompetitorIntelligenceService(settings=settings)
+    if args.audition:
+        return await audition(service, args.audition)
     if not args.report_only:
         channels = args.channels if args.channels else None
         if not (channels or settings.competitor_intelligence_channels):

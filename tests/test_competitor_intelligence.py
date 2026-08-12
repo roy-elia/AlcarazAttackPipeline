@@ -10,9 +10,12 @@ import pytest
 
 from config import Settings
 from services.competitor_intelligence import (
+    ChannelProfile,
     CompetitorIntelligenceService,
     CompetitorIntelligenceStore,
     CompetitorVideo,
+    QualityBar,
+    build_profile,
     parse_competitor_output,
     rank_patterns,
     title_features,
@@ -238,3 +241,96 @@ def test_channel_command_refuses_a_handle_that_could_redirect_the_fetch(
     command = service._channel_command("@TennisTV")
     assert command[-1] == "https://www.youtube.com/@TennisTV/shorts"
     assert "--skip-download" in command
+
+
+def _profiled(
+    handle: str,
+    *,
+    height: float,
+    fps: float,
+    duration: float,
+    vertical: float = 1.0,
+) -> ChannelProfile:
+    return ChannelProfile(
+        handle=handle,
+        channel_title=handle,
+        subscribers=1_000,
+        videos=10,
+        median_height=height,
+        median_fps=fps,
+        median_duration=duration,
+        vertical_share=vertical,
+        median_views=500,
+    )
+
+
+def test_quality_bar_is_read_off_the_weakest_reference() -> None:
+    """Taking the strongest would hold peers to a standard a reference misses."""
+
+    bar = QualityBar.from_references(
+        [
+            _profiled("example_creator_a", height=1800, fps=60, duration=28),
+            _profiled("example_creator_b_0", height=1440, fps=60, duration=30),
+        ]
+    )
+
+    assert bar.min_height == 1440
+    assert bar.min_fps == 60
+    assert bar.min_duration == pytest.approx(14.0)
+    assert bar.max_duration == pytest.approx(60.0)
+
+
+def test_audition_names_every_reason_a_channel_misses() -> None:
+    bar = QualityBar.from_references(
+        [_profiled("reference", height=1440, fps=60, duration=30)]
+    )
+
+    passed, failures = bar.audition(
+        _profiled("longform", height=1280, fps=30, duration=100, vertical=0.5)
+    )
+
+    assert passed is False
+    # All four, not just the first: a channel one fix away from qualifying is a
+    # different decision from one that is a different genre entirely.
+    assert len(failures) == 4
+    assert any("height" in reason for reason in failures)
+    assert any("fps" in reason for reason in failures)
+    assert any("duration" in reason for reason in failures)
+    assert any("vertical" in reason for reason in failures)
+
+    assert bar.audition(_profiled("peer", height=1920, fps=60, duration=25))[0] is True
+
+
+def test_profile_uses_medians_so_one_outlier_cannot_describe_a_channel() -> None:
+    videos = [
+        *[
+            _video(f"plain{index}", views=1_000)
+            for index in range(9)
+        ],
+        _video("viral", views=5_000_000),
+    ]
+    videos = [
+        CompetitorVideo(
+            **{
+                **{
+                    field: getattr(video, field)
+                    for field in (
+                        "video_id", "channel_id", "channel_title", "channel_followers",
+                        "title", "description", "tags", "duration_seconds",
+                        "view_count", "like_count", "comment_count", "published_on",
+                    )
+                },
+                "width": 1080,
+                "height": 1920,
+                "fps": 60.0,
+            }
+        )
+        for video in videos
+    ]
+
+    profile = build_profile("peer", videos)
+
+    assert profile is not None
+    assert profile.median_views == 1_000
+    assert profile.vertical_share == 1.0
+    assert build_profile("empty", []) is None

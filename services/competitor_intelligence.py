@@ -51,8 +51,9 @@ from services.subprocess_security import (
 
 YOUTUBE_HANDLE_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 COMPETITOR_OUTPUT_TEMPLATE = (
-    "%(.{id,title,description,tags,duration,view_count,like_count,"
-    "comment_count,upload_date,channel,channel_id,channel_follower_count})j"
+    "%(.{id,title,description,tags,duration,width,height,fps,view_count,"
+    "like_count,comment_count,upload_date,channel,channel_id,"
+    "channel_follower_count})j"
 )
 MAX_COMPETITOR_OUTPUT_BYTES = 4 * 1024 * 1024
 MAX_PROCESS_ERROR_CHARS = 500
@@ -90,11 +91,88 @@ class CompetitorVideo:
     like_count: int | None
     comment_count: int | None
     published_on: str | None
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
 
     @property
     def hashtags(self) -> tuple[str, ...]:
         found = _HASHTAG_PATTERN.findall(f"{self.title}\n{self.description}")
         return tuple(dict.fromkeys(tag.casefold() for tag in found))
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelProfile:
+    """What a channel's recent uploads are made of, measured not guessed."""
+
+    handle: str
+    channel_title: str
+    subscribers: int
+    videos: int
+    median_height: float
+    median_fps: float
+    median_duration: float
+    vertical_share: float
+    median_views: float
+
+    def as_line(self) -> str:
+        return (
+            f"{self.handle:<24}{self.subscribers:>9,}{self.videos:>4}"
+            f"{self.median_height:>8.0f}{self.median_fps:>5.0f}"
+            f"{self.median_duration:>6.0f}{self.vertical_share * 100:>6.0f}%"
+            f"{self.median_views:>11,.0f}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class QualityBar:
+    """A production bar derived from reference channels rather than invented.
+
+    "Their level" is a measurement, not an opinion, so the bar is read off the
+    channels named as the reference. Hardcoding 1080p or 30fps would encode a
+    guess about what good looks like; reading it means the bar moves when the
+    reference does.
+    """
+
+    min_height: float
+    min_fps: float
+    min_duration: float
+    max_duration: float
+    min_vertical_share: float
+
+    @classmethod
+    def from_references(cls, profiles: Sequence[ChannelProfile]) -> "QualityBar":
+        if not profiles:
+            raise ValueError("a quality bar needs at least one reference channel")
+        durations = [profile.median_duration for profile in profiles]
+        return cls(
+            # The weakest reference sets the floor. Taking the strongest would
+            # hold peers to a standard one of the references does not meet.
+            min_height=min(profile.median_height for profile in profiles),
+            min_fps=min(profile.median_fps for profile in profiles),
+            min_duration=min(durations) * 0.5,
+            max_duration=max(durations) * 2.0,
+            min_vertical_share=0.9,
+        )
+
+    def audition(self, profile: ChannelProfile) -> tuple[bool, tuple[str, ...]]:
+        """Return whether a channel clears the bar, and every reason it does not."""
+
+        failures: list[str] = []
+        if profile.median_height < self.min_height:
+            failures.append(
+                f"height {profile.median_height:.0f} < {self.min_height:.0f}"
+            )
+        if profile.median_fps < self.min_fps:
+            failures.append(f"fps {profile.median_fps:.0f} < {self.min_fps:.0f}")
+        if not self.min_duration <= profile.median_duration <= self.max_duration:
+            failures.append(
+                f"duration {profile.median_duration:.0f}s outside "
+                f"{self.min_duration:.0f}-{self.max_duration:.0f}s"
+            )
+        if profile.vertical_share < self.min_vertical_share:
+            failures.append(f"vertical {profile.vertical_share * 100:.0f}%")
+        return (not failures, tuple(failures))
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,8 +245,8 @@ class CompetitorIntelligenceStore:
                     video_id, channel_id, channel_title, channel_followers,
                     title, description, tags, duration_seconds, view_count,
                     like_count, comment_count, published_on,
-                    first_seen_at, last_seen_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    width, height, fps, first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(video_id) DO UPDATE SET
                     channel_title = excluded.channel_title,
                     channel_followers = excluded.channel_followers,
@@ -178,6 +256,9 @@ class CompetitorIntelligenceStore:
                     view_count = excluded.view_count,
                     like_count = excluded.like_count,
                     comment_count = excluded.comment_count,
+                    width = excluded.width,
+                    height = excluded.height,
+                    fps = excluded.fps,
                     last_seen_at = excluded.last_seen_at
                 """,
                 (
@@ -193,6 +274,9 @@ class CompetitorIntelligenceStore:
                     video.like_count,
                     video.comment_count,
                     video.published_on,
+                    video.width,
+                    video.height,
+                    video.fps,
                     stamp,
                     stamp,
                 ),
@@ -245,11 +329,27 @@ class CompetitorIntelligenceStore:
                     like_count INTEGER,
                     comment_count INTEGER,
                     published_on TEXT,
+                    width INTEGER,
+                    height INTEGER,
+                    fps REAL,
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL
                 )
                 """
             )
+            # Ledgers written before production fields were captured predate
+            # these columns; they read back as null rather than blocking a load.
+            columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(competitor_videos)"
+                ).fetchall()
+            }
+            for column, kind in (("width", "INTEGER"), ("height", "INTEGER"), ("fps", "REAL")):
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE competitor_videos ADD COLUMN {column} {kind}"
+                    )
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS competitor_channel_idx
@@ -317,6 +417,55 @@ class CompetitorIntelligenceService:
             videos_new=new,
             failures=tuple(failures),
         )
+
+    async def audition(
+        self,
+        handles: Sequence[str],
+        *,
+        references: Sequence[str] | None = None,
+    ) -> tuple[QualityBar, list[tuple[ChannelProfile, bool, tuple[str, ...]]]]:
+        """Measure the reference channels, then hold each handle to that bar.
+
+        Learning metadata patterns from channels that make a different kind of
+        video teaches the wrong thing: a 100-second landscape analysis clip earns
+        its views on something this pipeline does not produce. The bar is read
+        off the reference channels so it describes the actual house standard
+        rather than a number somebody picked.
+        """
+
+        reference_handles = list(
+            references
+            if references is not None
+            else self.settings.competitor_quality_reference_channels
+        )
+        reference_profiles = [
+            profile
+            for handle in reference_handles
+            if (profile := await self.profile_channel(handle)) is not None
+        ]
+        if not reference_profiles:
+            raise ValueError(
+                "no reference channel returned videos; a quality bar cannot be "
+                "measured from nothing"
+            )
+        bar = QualityBar.from_references(reference_profiles)
+        results = []
+        for handle in handles:
+            profile = await self.profile_channel(handle)
+            if profile is None:
+                continue
+            passed, failures = bar.audition(profile)
+            results.append((profile, passed, failures))
+        return bar, results
+
+    async def profile_channel(self, handle: str) -> ChannelProfile | None:
+        """Measure one channel's recent shorts, or None when it publishes none."""
+
+        try:
+            videos = await self._fetch_channel(handle)
+        except Exception:  # noqa: BLE001 - a dead handle is a result, not a crash
+            return None
+        return build_profile(handle, videos)
 
     def rank_patterns(self, limit: int = 20) -> list[PatternScore]:
         """Rank observable patterns by within-channel outperformance."""
@@ -429,6 +578,9 @@ def _video_from_item(item: dict[str, Any]) -> CompetitorVideo | None:
         like_count=_optional_int(item.get("like_count")),
         comment_count=_optional_int(item.get("comment_count")),
         published_on=_text(item.get("upload_date"), 8) or None,
+        width=_optional_int(item.get("width")),
+        height=_optional_int(item.get("height")),
+        fps=_optional_float(item.get("fps")),
     )
 
 
@@ -450,6 +602,9 @@ def _video_from_row(row: dict[str, Any]) -> CompetitorVideo:
         like_count=_optional_int(row.get("like_count")),
         comment_count=_optional_int(row.get("comment_count")),
         published_on=row.get("published_on"),
+        width=_optional_int(row.get("width")),
+        height=_optional_int(row.get("height")),
+        fps=_optional_float(row.get("fps")),
     )
 
 
@@ -540,6 +695,41 @@ def rank_patterns(
     return ranked[:limit]
 
 
+def build_profile(
+    handle: str,
+    videos: Sequence[CompetitorVideo],
+) -> ChannelProfile | None:
+    """Summarize a channel by the median of what it actually publishes.
+
+    Medians rather than means throughout: one 4K upload or one viral clip should
+    not describe a channel that otherwise does neither.
+    """
+
+    if not videos:
+        return None
+
+    def median_of(values: Iterable[float | None]) -> float:
+        present = [float(value) for value in values if value is not None]
+        return statistics.median(present) if present else 0.0
+
+    vertical = sum(
+        1
+        for video in videos
+        if video.height and video.width and video.height > video.width
+    )
+    return ChannelProfile(
+        handle=handle.lstrip("@"),
+        channel_title=videos[0].channel_title or handle,
+        subscribers=videos[0].channel_followers or 0,
+        videos=len(videos),
+        median_height=median_of(video.height for video in videos),
+        median_fps=median_of(video.fps for video in videos),
+        median_duration=median_of(video.duration_seconds for video in videos),
+        vertical_share=vertical / len(videos),
+        median_views=median_of(float(video.view_count) for video in videos),
+    )
+
+
 def _observed_patterns(video: CompetitorVideo) -> set[tuple[str, str]]:
     """Every pattern one video carries, deduplicated across kinds."""
 
@@ -575,6 +765,9 @@ def _safe_process_error(payload: bytes) -> str:
 
 __all__ = [
     "CaptureSummary",
+    "ChannelProfile",
+    "QualityBar",
+    "build_profile",
     "CompetitorIntelligenceService",
     "CompetitorIntelligenceStore",
     "CompetitorVideo",

@@ -724,6 +724,14 @@ class Settings(BaseSettings):
             "the capture has nothing to read and says so."
         ),
     )
+    competitor_quality_reference_channels: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("example_creator_a", "example_creator_b_0"),
+        description=(
+            "Handles whose recent uploads define the production bar competing "
+            "channels are held to. The bar is measured from these rather than "
+            "hardcoded, so it moves when the reference does."
+        ),
+    )
     competitor_intelligence_ledger_path: Path = Field(
         default=Path("runs/competitor_intelligence.sqlite"),
         description="Private SQLite store for captured competitor metadata.",
@@ -2020,7 +2028,11 @@ class Settings(BaseSettings):
             return tuple(part.strip() for part in value.split("|") if part.strip())
         return value
 
-    @field_validator("competitor_intelligence_channels", mode="before")
+    @field_validator(
+        "competitor_intelligence_channels",
+        "competitor_quality_reference_channels",
+        mode="before",
+    )
     @classmethod
     def parse_competitor_intelligence_channels(cls, value: object) -> object:
         """Accept a pipe-separated handle list, with or without the @ prefix."""
@@ -2031,7 +2043,10 @@ class Settings(BaseSettings):
             )
         return value
 
-    @field_validator("competitor_intelligence_channels")
+    @field_validator(
+        "competitor_intelligence_channels",
+        "competitor_quality_reference_channels",
+    )
     @classmethod
     def validate_competitor_intelligence_channels(
         cls,
