@@ -598,6 +598,10 @@ def _live_tiktok_publisher_settings(tmp_path, *, token_path) -> Settings:
         source_rights_confirmed=True,
         approved_source_accounts={"licensed_source"},
         rights_ledger_path=tmp_path / "rights.sqlite",
+        # Preflight now reads the publish ledger to see whether TikTok has
+        # already refused this client, so leaving this at its default made
+        # these tests read the developer's real ledger and fail on its history.
+        publish_ledger_path=tmp_path / "publish.sqlite",
         tiktok_publish_enabled=True,
         tiktok_post_options_confirmed=True,
         tiktok_client_key="client-key",
