@@ -43,7 +43,10 @@ from models import (
     YouTubePlaylist,
 )
 from services.renderer import VideoRenderService
-from services.reviewer_feedback import learned_preference_instructions
+from services.reviewer_feedback import (
+    learned_preference_instructions,
+    load_feedback_watermark_intervals,
+)
 from services.scraper import ScraperService
 from services.publisher import PublishingService, TikTokPublisher, YouTubeShortsPublisher
 from services.audit import AuditService
@@ -1278,6 +1281,69 @@ def human_approval_node(state: PipelineState) -> dict:
         state,
         update,
         {"approved": approved, "decision": approval_status.value},
+    )
+    return update
+
+
+async def watermark_repair_node(state: PipelineState) -> dict:
+    """Re-render the rejected cut with the spans the reviewer reported.
+
+    Only the video is rebuilt. Title, description, tags and playlist are left
+    exactly as approved-adjacent state already holds them, because the reviewer
+    rejected a watermark, not the metadata, and silently regenerating copy they
+    have already read would put a different post in front of them.
+    """
+
+    state = PipelineState.model_validate(state)
+    if state.active_brief is None:
+        raise ValueError("watermark_repair_node requires state.active_brief")
+    intervals = _reported_watermark_intervals(state)
+    if not intervals:
+        raise ValueError("watermark_repair_node requires reported intervals")
+
+    settings = get_settings()
+    attempt = state.watermark_repair_attempts + 1
+    os.environ["MOCK_MODE"] = str(settings.mock_mode).lower()
+    render_parent = settings.render_output_dir / _safe_thread_component(
+        _audit_thread_id()
+    )
+    async with VideoRenderService(settings=settings) as renderer:
+        setattr(renderer, "rights_ledger", RightsLedger(settings.rights_ledger_path))
+        rendered_asset = await renderer.render_video(
+            state.active_brief,
+            run_dir=render_parent,
+            destination_platform=state.destination_platform,
+            reviewer_watermark_intervals=intervals,
+        )
+
+    spans = ", ".join(f"{start:.1f}-{end:.1f}s" for start, end in intervals)
+    processing_notes = list(rendered_asset.processing_notes)
+    render_output = rendered_asset.model_dump(
+        mode="json",
+        exclude_computed_fields=True,
+    )
+    render_output["processing_notes"] = processing_notes[:20]
+    failed = bool(rendered_asset.error_message)
+    update = {
+        "render_output": render_output,
+        "watermark_repair_attempts": attempt,
+        # Back to pending: the repaired cut has not been approved by anyone yet.
+        "approval_status": ApprovalDecision.PENDING.value,
+        "current_stage": (
+            PipelineStage.FAILED.value if failed else PipelineStage.RENDERING.value
+        ),
+        "logs": [
+            *state.logs,
+            f"Re-rendered attempt {attempt} of {MAX_WATERMARK_REPAIR_ATTEMPTS} "
+            f"repairing the reviewer-reported watermark at {spans}.",
+            *processing_notes,
+        ],
+    }
+    _audit_transition(
+        "watermark_repair_completed",
+        state,
+        update,
+        {"attempt": attempt, "intervals": list(intervals), "failed": failed},
     )
     return update
 
@@ -2551,6 +2617,7 @@ def build_graph(checkpointer: Any | None = None):
     workflow.add_node("scout", scout_node)
     workflow.add_node("strategy", strategy_node)
     workflow.add_node("trend_intelligence", run_trend_intelligence)
+    workflow.add_node("watermark_repair", watermark_repair_node)
     workflow.add_node("render", render_node)
     workflow.add_node("approval", human_approval_node)
     workflow.add_node("optimize", optimize_node)
@@ -2598,9 +2665,13 @@ def build_graph(checkpointer: Any | None = None):
         _route_after_approval,
         {
             "publish": "publish",
+            "watermark_repair": "watermark_repair",
             "end": END,
         },
     )
+    # Back to the same gate: a repaired cut is not published on the strength of
+    # the repair, it goes back to the person who rejected it.
+    workflow.add_edge("watermark_repair", "approval")
     workflow.add_edge("publish", END)
 
     return workflow.compile(
@@ -2640,13 +2711,49 @@ def _route_after_publication_options(state: PipelineState) -> str:
     return "end" if state.current_stage == PipelineStage.FAILED else "approval"
 
 
+MAX_WATERMARK_REPAIR_ATTEMPTS = 2
+
+
+def _reported_watermark_intervals(
+    state: PipelineState,
+) -> tuple[tuple[float, float], ...]:
+    """Read the spans the reviewer just described, if they described any.
+
+    The approval worker writes feedback to the store before resuming the graph,
+    so by the time a rejection lands here the reviewer's own words are already
+    on disk. Nothing extra has to cross the interrupt boundary.
+    """
+
+    if state.active_brief is None:
+        return ()
+    try:
+        return tuple(
+            load_feedback_watermark_intervals(
+                state.active_brief.source,
+                get_settings(),
+            )
+        )
+    except Exception:  # noqa: BLE001 - feedback is advisory, never fatal
+        return ()
+
+
 def _route_after_approval(state: PipelineState) -> str:
-    """Continue only after an explicit human approval decision."""
+    """Continue only after an explicit human approval decision.
+
+    One exception: a rejection whose feedback names watermark timings is a
+    repair request rather than a verdict on the edit. The reviewer has said
+    what is wrong and where, so the fix is applied to that exact cut and sent
+    back, rather than discarding a render that is otherwise wanted.
+    """
 
     state = PipelineState.model_validate(state)
-    if state.approval_status != ApprovalDecision.APPROVED:
+    if state.approval_status == ApprovalDecision.APPROVED:
+        return "publish"
+    if state.watermark_repair_attempts >= MAX_WATERMARK_REPAIR_ATTEMPTS:
         return "end"
-    return "publish"
+    if not _reported_watermark_intervals(state):
+        return "end"
+    return "watermark_repair"
 
 
 def _approval_response_to_bool(

@@ -4180,3 +4180,118 @@ def test_reach_expansion_invents_no_player(creative_brief: CreativeBrief) -> Non
 
     for absent in ("medvedev", "tsitsipas", "kyrgios", "wimbledon"):
         assert absent not in joined
+
+
+def test_rejection_without_reported_timings_still_ends_the_run() -> None:
+    """Only a watermark report reopens a rejection; plain dislike is terminal."""
+
+    state = PipelineState(
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        approval_status=ApprovalDecision.REJECTED,
+    )
+
+    assert pipeline_graph._route_after_approval(state) == "end"
+
+
+def test_reported_timings_route_a_rejection_into_repair(
+    monkeypatch: pytest.MonkeyPatch,
+    creative_brief: CreativeBrief,
+) -> None:
+    monkeypatch.setattr(
+        pipeline_graph,
+        "_reported_watermark_intervals",
+        lambda _state: ((5.0, 8.0),),
+    )
+    state = PipelineState(
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+        approval_status=ApprovalDecision.REJECTED,
+    )
+
+    assert pipeline_graph._route_after_approval(state) == "watermark_repair"
+
+
+def test_repair_stops_after_the_attempt_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+    creative_brief: CreativeBrief,
+) -> None:
+    """A mark the repair cannot remove must not loop the reviewer forever."""
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "_reported_watermark_intervals",
+        lambda _state: ((5.0, 8.0),),
+    )
+    state = PipelineState(
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+        approval_status=ApprovalDecision.REJECTED,
+        watermark_repair_attempts=pipeline_graph.MAX_WATERMARK_REPAIR_ATTEMPTS,
+    )
+
+    assert pipeline_graph._route_after_approval(state) == "end"
+
+
+def test_an_approved_render_never_diverts_into_repair(
+    monkeypatch: pytest.MonkeyPatch,
+    creative_brief: CreativeBrief,
+) -> None:
+    monkeypatch.setattr(
+        pipeline_graph,
+        "_reported_watermark_intervals",
+        lambda _state: ((5.0, 8.0),),
+    )
+    state = PipelineState(
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+        approval_status=ApprovalDecision.APPROVED,
+    )
+
+    assert pipeline_graph._route_after_approval(state) == "publish"
+
+
+def test_reviewer_intervals_override_the_cleanup_account_gate(tmp_path) -> None:
+    """A person who watched the cut outranks an account allowlist."""
+
+    from services.renderer import VideoRenderService
+
+    settings = Settings(
+        mock_mode=True,
+        source_watermark_cleanup_accounts=set(),
+        render_output_dir=tmp_path,
+        _env_file=None,
+    )
+    service = VideoRenderService(settings=settings)
+    try:
+        brief = _brief_for_watermark_test()
+        # Not in the allowlist, so nothing would be cleaned without a report.
+        assert service._should_clean_source_watermark(brief) is False
+        assert service._watermark_cleanup_intervals(brief) == ()
+
+        service._reviewer_watermark_intervals = ((5.0, 8.0),)
+        assert service._should_clean_source_watermark(brief) is True
+        assert service._watermark_cleanup_intervals(brief) == ((5.0, 8.0),)
+    finally:
+        pass
+
+
+def _brief_for_watermark_test() -> CreativeBrief:
+    return CreativeBrief(
+        source=SourceVideoAsset(
+            platform=Platform.YOUTUBE_SHORTS,
+            origin_account="somebody_new",
+            video_url="https://cdn.example.com/source.mp4",
+            view_count=100_000,
+            comment_count=10,
+            save_count=10,
+            audio_id="sound-1",
+            raw_transcript="Alcaraz rips a return winner.",
+        ),
+        hook_text="Alcaraz return winner",
+        clips=[VideoEditClip(start_time=0, end_time=30, overlay_text=None)],
+        fact_checks=[],
+    )

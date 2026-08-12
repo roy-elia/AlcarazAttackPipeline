@@ -1066,6 +1066,16 @@ class PipelineState(StrictSchema):
         validation_alias=AliasChoices("destination_platform", "target_platform"),
         description="Platform where the approved video will be published.",
     )
+    watermark_repair_attempts: int = Field(
+        default=0,
+        ge=0,
+        le=2,
+        description=(
+            "Re-renders already spent repairing a watermark a reviewer reported. "
+            "Bounded so a reviewer who keeps seeing a mark the repair cannot "
+            "remove is told that, rather than looped indefinitely."
+        ),
+    )
     target_accounts: list[str] = Field(
         ...,
         min_length=0,

@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Sequence
 from uuid import uuid4
 
 import httpx
@@ -715,6 +715,8 @@ class VideoRenderService:
         self.settings = settings or get_settings()
         self._client = client or httpx.AsyncClient(timeout=self.settings.request_timeout_seconds)
         self._owns_client = client is None
+        # Set per render_video call; empty for every render nobody has reviewed.
+        self._reviewer_watermark_intervals: tuple[tuple[float, float], ...] = ()
         self._gpu_tunnel = (
             GpuTunnelService(self.settings)
             if self.settings.gpu_tunnel_enabled
@@ -759,9 +761,18 @@ class VideoRenderService:
         *,
         run_dir: Path | str | None = None,
         destination_platform: Platform | None = None,
+        reviewer_watermark_intervals: Sequence[tuple[float, float]] = (),
     ) -> RenderedAsset:
-        """Validate a CreativeBrief and render it into a local MP4."""
+        """Validate a CreativeBrief and render it into a local MP4.
 
+        reviewer_watermark_intervals carries rendered-timeline spans a human
+        reviewer reported after watching this exact cut. They override the
+        configured cleanup-account gate: a person who has watched the video and
+        named the seconds is better evidence that a mark is there than an
+        account's presence in a config list.
+        """
+
+        self._reviewer_watermark_intervals = tuple(reviewer_watermark_intervals)
         self._validate_brief_for_render(brief)
         render_id = f"mock-render-{uuid4().hex[:12]}"
         if self.settings.use_mock_renderer:
@@ -1051,6 +1062,10 @@ class VideoRenderService:
     def _should_clean_source_watermark(self, brief: CreativeBrief) -> bool:
         """Require evidence before applying destructive source-mark cleanup.
 
+        A reviewer who watched this cut and named the seconds is evidence in its
+        own right, and stronger than any stored heuristic, so it short-circuits
+        the checks below.
+
         An installed template is the strongest evidence available, so it is
         accepted on its own. The scan then only ever fires on that one creator's
         stored shape, and it returns nothing at all when no template is
@@ -1069,6 +1084,8 @@ class VideoRenderService:
         reviewer-confirmed intervals can drive cleanup on their own.
         """
 
+        if self._reviewer_watermark_intervals:
+            return True
         source_account = brief.source.origin_account.casefold().lstrip("@")
         if source_account not in self.settings.source_watermark_cleanup_accounts:
             return False
@@ -1089,14 +1106,21 @@ class VideoRenderService:
         self,
         brief: CreativeBrief,
     ) -> tuple[tuple[float, float], ...]:
-        """Return bounded rendered-time intervals for explicit cleanup accounts."""
+        """Return bounded rendered-time intervals for cleanup.
 
-        source_account = brief.source.origin_account.casefold().lstrip("@")
-        if source_account not in self.settings.source_watermark_cleanup_accounts:
-            return ()
+        Reviewer-reported spans win over both the account gate and the stored
+        history: they describe the cut in front of the reviewer, not the account
+        in general.
+        """
 
         duration_seconds = sum(clip.duration_seconds for clip in brief.clips)
-        learned = load_feedback_watermark_intervals(brief.source, self.settings)
+        if self._reviewer_watermark_intervals:
+            learned = self._reviewer_watermark_intervals
+        else:
+            source_account = brief.source.origin_account.casefold().lstrip("@")
+            if source_account not in self.settings.source_watermark_cleanup_accounts:
+                return ()
+            learned = load_feedback_watermark_intervals(brief.source, self.settings)
         bounded: list[tuple[float, float]] = []
         for start, end in learned:
             safe_start = max(0.0, min(start, duration_seconds))
