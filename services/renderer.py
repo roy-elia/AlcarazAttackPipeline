@@ -289,25 +289,6 @@ class _WatermarkTemplate:
         return tuple(bits.bit_count() for bits in self.row_bits)
 
 
-@dataclass(frozen=True, slots=True)
-class _WatermarkMatchPlan:
-    """Precomputed shifted-template and window bitmaps for one template.
-
-    Each candidate offset contributes two full-crop bitmaps: the template
-    itself, and the solid rectangle it occupies.  Both are built once per scan
-    so the per-frame cost is a pair of big-integer AND/popcount pairs per
-    offset, with no Python-level pixel loop anywhere.
-    """
-
-    offsets: tuple[tuple[int, int], ...]
-    templates: tuple[int, ...]
-    windows: tuple[int, ...]
-    probe: int
-    population: int
-    minimum_intersection: int
-    fade_minimum_intersection: int
-
-
 def _watermark_mask_filter(
     *,
     fit_vertical: bool,
@@ -1759,41 +1740,6 @@ class VideoRenderService:
                 )
             )
         return regions
-
-    def _watermark_grown_boundary(
-        payload: bytes,
-        plan: _WatermarkMatchPlan,
-        *,
-        core_frame: int,
-        step: int,
-        frame_count: int,
-    ) -> int:
-        """Walk out from a confirmed core frame while the mark is still fading.
-
-        Stops at the first frame scoring below ``_WATERMARK_TEMPLATE_FADE_IOU``,
-        at the clip edge, or at ``_WATERMARK_TEMPLATE_MAX_FADE_SECONDS`` of
-        growth, whichever comes first. Only a handful of frames are ever scored,
-        so the strict per-frame pre-gate on the main pass stays intact.
-        """
-
-        limit = int(
-            _WATERMARK_TEMPLATE_MAX_FADE_SECONDS * _WATERMARK_SCAN_FPS
-        )
-        boundary = core_frame
-        for distance in range(1, limit + 1):
-            candidate = core_frame + step * distance
-            if candidate < 0 or candidate >= frame_count:
-                break
-            score, _delta_y = _watermark_best_offset(
-                _watermark_frame_bits(payload, candidate),
-                plan,
-                minimum_intersection=plan.fade_minimum_intersection,
-            )
-            if score < _WATERMARK_TEMPLATE_FADE_IOU:
-                break
-            boundary = candidate
-        return boundary
-
 
     @staticmethod
     def _merge_watermark_cleanup_regions(
