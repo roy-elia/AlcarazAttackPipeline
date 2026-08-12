@@ -54,6 +54,26 @@ post.
 Until then, TikTok output is manual: the Telegram approval already carries the
 finished MP4 and the caption, so a clip can be posted by hand.
 
+**The draft route is the one automated way round the audit, and it is unbuilt.**
+TikTok's Content Posting API has a second mode, `/v2/post/publish/inbox/video/init/`,
+which uploads to the creator's drafts for them to publish in the app. It is not
+audit-gated, because a human finishes the post — which is the concern the audit
+exists to address. Two things stand in the way:
+
+1. It needs the `video.upload` scope. The grant holds `user.info.basic` and
+   `video.publish`; `services/tiktok_oauth.py` has never requested more:
+   ```bash
+   python authorize_tiktok.py --scopes user.info.basic video.publish video.upload
+   ```
+2. **A draft is not a publication.** The upload and polling are the same, but
+   recording a draft as a success would put it in the publish ledger, the
+   candidate queue and the 24/72-hour performance snapshots — corrupting the
+   feedback loop with posts that may never go live. It needs its own outcome
+   state across those three, which is the real work.
+
+Do (1) first: it is two minutes, and it settles whether TikTok even allows the
+endpoint for an unaudited client before (2) is worth building.
+
 **Impact: this is the whole TikTok surface, and it is the only thing left
 between the pipeline and a TikTok post.**
 
@@ -94,7 +114,7 @@ had no such correction. Either find the live handle or remove it from the
 approved list, and only then add it.
 
 Note that the drift is per platform — `example_creator_a` is dead on TikTok and is the
-live *YouTube* channel, which is what item 5 is about.
+live *YouTube* channel, which is what item 6 is about.
 
 **Gotcha, still true:** do not edit the agents with `uninstall` + `install`.
 That regenerates the plists from defaults and previously pointed both agents at
@@ -102,7 +122,32 @@ dead handles. Use `manage_launch_agent.py install` with explicit `--route`,
 `--discovery-mode`, `--accounts`, and `--no-sidecars` for the second route, then
 confirm with `plutil -extract ProgramArguments json -o - <plist>`.
 
-### 5. Capture a watermark template for `example_creator_a`
+### 5. Reject another creator's finished edit
+
+On 2026-08-12 a Kyrgios vs Čilić clip from Queen's reached the TikTok upload
+page carrying a third party's burned-in captions — *"LOOKING INTO HIS BOX…"*,
+*"ANOTHER MESSAGE TO HIS BOX"*, *"BRO'S PLANNING SOMETHING."* Two gates should
+have stopped it and neither did:
+
+- `REJECT_PREEDITED_SOURCE_FORMATS=true`, but `source_looks_preedited` reads
+  title and description metadata, and the source was titled "Bro forgot he was
+  in a real match 💀" — nothing about a compilation.
+- Vision reported `large_obstructive_text: False` and
+  `persistent_decorative_text: False`. The second pass,
+  `_request_creator_text_confirmation`, exists to clear those flags when text is
+  just broadcast furniture, and it cleared genuine creator captions.
+
+The promising signal is that burned-in captions **OCR cleanly** — large, level,
+high contrast — while broadcast noise OCRs as garbage, which is exactly what the
+frame-by-frame dump showed. A deterministic check on the OCR text we already
+extract could refuse to let the confirmation pass clear the flags.
+
+Not built, deliberately: separating a creator caption from a sponsor board
+needs calibration against more than the one contaminated example we have, and
+an over-eager rule starves discovery. Collect a handful of known-bad and
+known-good clips first.
+
+### 6. Capture a watermark template for `example_creator_a`
 
 The account is now scraped and licensed (see *Landed*), but it is not in
 `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` and has no stored mark. Its TikTok
@@ -125,7 +170,7 @@ So the order matters:
    python manage_watermark_templates.py capture --account example_creator_a --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
    ```
 
-### 6. Clear the three failed TikTok candidates
+### 7. Clear the three failed TikTok candidates
 
 Two from 5 August and one from 11 August sit in `approved_candidates` as
 `failed`, and their publish-ledger rows are `needs_reconciliation`. The ledger's
@@ -144,7 +189,7 @@ The 11 August one is `vfix6`, and its 403 came back before any upload, so
 almost certainly nothing was created. Worth doing only once item 1 clears —
 retrying now just reproduces the same 403.
 
-### 7. Rebuild the negative fixture set
+### 8. Rebuild the negative fixture set
 
 `scratchpad/wf/neg/N3_1.mp4` was byte-identical to a example_creator_i TikTok post and
 served as clean footage in the detection gate. The clips are now gone from disk
@@ -158,7 +203,7 @@ What was overstated — and is now corrected in `services/renderer.py` and
 `tests/test_renderer_watermark.py` — was the claim that 0.346 held "against any
 installed template" across eight clean negatives. It rests on seven.
 
-### 8. Decide the publishing cadence
+### 9. Decide the publishing cadence
 
 Configured for 1/day/platform. Measured: W28 one post, W29 nine (all TikTok, all
 forced private), W30 zero — the sleep outage — W31 three YouTube, W32 zero so
@@ -168,11 +213,11 @@ The recommendation is to change nothing. The one healthy week already landed
 three YouTube posts, which is inside the optimizer skill's 3-5/week guidance, on
 the current setting. Cadence is not the binding constraint; supply and uptime
 are. Lowering the target would make the configuration describe the shortfall
-rather than fix it. Worth revisiting once item 9 has real data.
+rather than fix it. Worth revisiting once item 10 has real data.
 
 ## Code work
 
-### 9. Read the funnel and relax the binding gate
+### 10. Read the funnel and relax the binding gate
 
 **The instrument was lying and has been fixed; it now needs a day of data.**
 
@@ -262,7 +307,7 @@ what the entries described.
   24 fetched and 11 through both the quality and rights gates after**, between
   500k and 4M views apiece.
 
-  The other half is unchanged and is real evidence for item 9: every one of
+  The other half is unchanged and is real evidence for item 10: every one of
   `example_creator_b_0`'s 12 YouTube uploads is below `MIN_SOURCE_VIEW_COUNT=15000`. That
   channel's YouTube presence is far smaller than its TikTok one, so the view
   floor genuinely binds there — but on `example_creator_a` it costs nothing, which is
