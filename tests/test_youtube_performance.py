@@ -479,3 +479,49 @@ def test_mature_snapshots_generate_capped_account_learning(tmp_path: Path) -> No
     instructions = store.learned_instructions()
     assert any("seconds" in instruction for instruction in instructions)
     assert any("title words" in instruction for instruction in instructions)
+
+
+def test_a_column_from_another_branch_does_not_make_rows_unreadable(
+    tmp_path: Path,
+) -> None:
+    """A ledger is shared state; a reader must not fail over a column it ignores.
+
+    On 2026-08-12 another worktree running against this same private file left a
+    `metrics_source` column behind. The snapshot schema forbids extras, so every
+    row became unreadable, the strategist raised on each cycle, and the only
+    publishing route stopped for a day.
+    """
+
+    import sqlite3
+
+    settings = _settings(tmp_path)
+    store = YouTubePerformanceStore(settings=settings)
+    instant = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    store.record(
+        YouTubePerformanceSnapshot(
+            video_id="VideoZ12345",
+            thread_id="thread-z",
+            source_platform=Platform.TIKTOK,
+            source_key="tiktok:z",
+            origin_account="creator",
+            source_id="source-z",
+            hook_text="Grounded hook",
+            metadata_title="A concise tennis title",
+            duration_seconds=36.0,
+            window_hours=72,
+            published_at=instant,
+            fetched_at=instant + timedelta(hours=72),
+            views=1000,
+            likes=50,
+            comments=3,
+        )
+    )
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "ALTER TABLE youtube_performance_snapshots "
+            "ADD COLUMN metrics_source TEXT DEFAULT 'analytics_window'"
+        )
+
+    recovered = YouTubePerformanceStore(settings=settings).snapshots()
+
+    assert [snapshot.video_id for snapshot in recovered] == ["VideoZ12345"]

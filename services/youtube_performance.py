@@ -212,9 +212,17 @@ class YouTubePerformanceStore:
         query += " ORDER BY fetched_at DESC"
         with self._connection() as connection:
             rows = connection.execute(query, parameters).fetchall()
+        # SELECT * returns whatever columns the file happens to carry, and the
+        # snapshot schema forbids extras, so one column added by a branch
+        # running against the same private ledger makes every row unreadable.
+        # That is what happened on 2026-08-12: a `metrics_source` column left by
+        # another worktree crashed the strategist on every cycle and took the
+        # only publishing route down. A reader has no business failing over a
+        # column it does not need.
+        known = set(YouTubePerformanceSnapshot.model_fields)
         snapshots: list[YouTubePerformanceSnapshot] = []
         for row in rows:
-            payload = dict(row)
+            payload = {key: value for key, value in dict(row).items() if key in known}
             payload.pop("id", None)
             snapshots.append(YouTubePerformanceSnapshot.model_validate(payload))
         return snapshots
