@@ -157,7 +157,14 @@ def test_event_ocr_requires_two_distinct_timestamp_votes() -> None:
     assert event == "Madrid Open"
 
 
-def test_single_timestamp_event_ocr_is_not_grounding_evidence() -> None:
+def test_a_single_timestamp_grounds_neither_an_event_nor_a_player() -> None:
+    """One frame is not evidence, for a name any more than for a tournament.
+
+    Players used to be grounded on a single frame while tournaments needed two.
+    That asymmetry was backwards: OCR over broadcast footage is mostly noise,
+    and one frame of it is enough to fish out a surname by chance.
+    """
+
     players, event = SourceMediaAnalysisService._combine_ocr_match_contexts(
         [
             (["Djokovic"], "Rome Open"),
@@ -167,8 +174,23 @@ def test_single_timestamp_event_ocr_is_not_grounding_evidence() -> None:
         ]
     )
 
-    assert players == ["Djokovic", "Kyrgios"]
+    assert players == []
     assert event is None
+
+
+def test_a_name_seen_at_two_timestamps_is_grounding_evidence() -> None:
+    """A scoreboard persists across frames; noise does not repeat itself."""
+
+    players, _event = SourceMediaAnalysisService._combine_ocr_match_contexts(
+        [
+            (["Djokovic"], None),
+            (["Djokovic", "Kyrgios"], None),
+            ([], None),
+            (["Kyrgios"], None),
+        ]
+    )
+
+    assert players == ["Djokovic", "Kyrgios"]
 
 
 def test_exact_reviewer_watermark_feedback_overrides_cached_vision() -> None:
@@ -3412,3 +3434,34 @@ def test_a_source_shorter_than_the_mining_target_is_not_mined(monkeypatch) -> No
     )
     assert mined
     assert mined[0].end_time - mined[0].start_time == pytest.approx(30.0, abs=1.0)
+
+
+def test_ocr_noise_does_not_invent_a_player_name() -> None:
+    """A fabricated name is far worse than a missed one.
+
+    On 2026-08-12 a Kyrgios vs Cilic clip was captioned "Zverev at his best"
+    and tagged #Zverev, because the OCR token "sine" matched Sinner: four
+    characters against a six-character surname, landing exactly on the 0.80
+    ratio bar. The name went straight into the title, caption and hashtags, so
+    the pipeline was one approval away from publicly mislabelling an athlete.
+    """
+
+    players, _event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "sine  Quor  RADO  webuyanycar.com  ATP WORLD TOUR"
+    )
+
+    assert players == []
+
+
+def test_a_surname_cut_by_the_frame_edge_is_still_read() -> None:
+    """Truncation is the normal failure and must keep working.
+
+    "RGIOS" is Kyrgios with the start cropped away, and "JOF OVIC" is Djokovic
+    corrupted mid-word. Both are far closer to their name than noise is.
+    """
+
+    players, _event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "RGIOS\nJOF OVIC"
+    )
+
+    assert players == ["Djokovic", "Kyrgios"]

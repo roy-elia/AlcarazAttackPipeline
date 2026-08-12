@@ -2234,11 +2234,36 @@ class SourceMediaAnalysisService:
                 for candidate in candidates
             )
 
-        # A surname arrives truncated by the frame edge far more often than a
-        # sponsor board does - "RGIOS" for Kyrgios - so players keep the wider
-        # slack. Event aliases are short and sponsor-shaped, where the same
-        # slack let the common word "open" stand in for "usopen".
-        players = [name for name in OCR_PLAYER_NAMES if visible(name, slack=2)]
+        def named(label: str) -> bool:
+            """Whether a surname is really on screen, rather than nearly so.
+
+            A missed name costs a slightly duller caption. An invented one puts
+            the wrong athlete in the title, the caption and the hashtags of a
+            public post, so this side has to be the strict one. On 2026-08-12 a
+            Kyrgios vs Cilic clip went out as "Zverev at his best" because the
+            OCR token "sine" scored exactly 0.80 against Sinner - four
+            characters standing in for six.
+
+            Truncation is the honest failure and stays supported: a frame edge
+            cuts "Kyrgios" down to "RGIOS", which is still a run of the name.
+            Noise is not, so a candidate has to either contain that run or be
+            close to the name's full length.
+            """
+
+            compact = re.sub(r"[^a-z0-9]+", "", label.casefold())
+            for candidate in candidates:
+                if abs(len(candidate) - len(compact)) > 2:
+                    continue
+                if SequenceMatcher(None, compact, candidate).ratio() < 0.8:
+                    continue
+                contiguous = candidate in compact or compact in candidate
+                if contiguous and len(candidate) >= 5:
+                    return True
+                if len(candidate) >= len(compact) - 1:
+                    return True
+            return False
+
+        players = [name for name in OCR_PLAYER_NAMES if named(name)]
         event = next(
             (
                 name
@@ -2256,12 +2281,24 @@ class SourceMediaAnalysisService:
     def _combine_ocr_match_contexts(
         contexts: Sequence[tuple[list[str], str | None]],
     ) -> tuple[list[str], str | None]:
-        """Require tournament agreement across distinct sampled timestamps."""
+        """Require agreement across distinct sampled timestamps.
 
-        visible_players = {
-            player for players, _event in contexts for player in players
+        Tournaments always needed two votes; players were grounded on a single
+        frame. That asymmetry was backwards. OCR over broadcast footage returns
+        mostly noise, and one frame of it is enough to fish a surname out by
+        chance - a Kyrgios vs Cilic clip was captioned "Zverev at his best" on
+        2026-08-12 that way. Noise does not repeat the same wrong name at a
+        second timestamp; a scoreboard does.
+
+        A name held back costs a duller caption. A name invented goes in the
+        title, the caption and the hashtags of a public post.
+        """
+
+        player_votes = {
+            name: sum(name in players for players, _event in contexts)
+            for name in OCR_PLAYER_NAMES
         }
-        players = [name for name in OCR_PLAYER_NAMES if name in visible_players]
+        players = [name for name in OCR_PLAYER_NAMES if player_votes[name] >= 2]
         event_counts = {
             name: sum(event == name for _players, event in contexts)
             for name in OCR_EVENT_NAMES
