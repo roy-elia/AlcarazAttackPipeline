@@ -88,3 +88,77 @@ def test_registry_returns_only_same_route_recent_rejections(tmp_path) -> None:
             destination_platform=Platform.YOUTUBE_SHORTS,
             since=datetime(2026, 7, 24),
         )
+
+
+def _registry(tmp_path) -> TelegramReviewRegistry:
+    return TelegramReviewRegistry.from_settings(
+        Settings(
+            telegram_review_registry_path=tmp_path / "telegram-reviews.sqlite",
+            _env_file=None,
+        )
+    )
+
+
+def _render_link(message_id: int, render_id: str) -> TelegramReviewLink:
+    return TelegramReviewLink(
+        message_id=message_id,
+        thread_id=f"thread-{message_id}",
+        render_id=render_id,
+        content_sha256=f"{message_id:064x}",
+        approved=True,
+        status="published",
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+
+
+def test_a_short_reference_finds_the_one_render_it_names(tmp_path) -> None:
+    """Operators type six characters off a notification, not a full render id."""
+
+    registry = _registry(tmp_path)
+    registry.register(_render_link(1, "remotion-a1b2c3d4e5f6"))
+    registry.register(_render_link(2, "remotion-999999999999"))
+
+    found = registry.links_by_render_reference("a1b2c3")
+
+    assert [link.render_id for link in found] == ["remotion-a1b2c3d4e5f6"]
+
+
+def test_a_reference_matching_two_renders_returns_both_to_be_refused(tmp_path) -> None:
+    """Acting on the wrong video is worse than asking which one was meant."""
+
+    registry = _registry(tmp_path)
+    registry.register(_render_link(1, "remotion-aaaaaa111111"))
+    registry.register(_render_link(2, "remotion-aaaaaa222222"))
+
+    assert len(registry.links_by_render_reference("aaaaaa")) == 2
+
+
+def test_an_exact_render_id_is_not_shadowed_by_a_substring_match(tmp_path) -> None:
+    registry = _registry(tmp_path)
+    registry.register(_render_link(1, "remotion-abc123"))
+    registry.register(_render_link(2, "remotion-abc1234567"))
+
+    found = registry.links_by_render_reference("remotion-abc123")
+
+    assert [link.render_id for link in found] == ["remotion-abc123"]
+
+
+def test_an_unknown_reference_finds_nothing(tmp_path) -> None:
+    assert _registry(tmp_path).links_by_render_reference("nothere") == []
+
+
+def test_a_command_request_is_recorded_until_something_consumes_it(tmp_path) -> None:
+    registry = _registry(tmp_path)
+
+    request_id = registry.record_request(
+        {"action": "search_videos", "query": "alcaraz backhand"}
+    )
+    pending = registry.pending_requests()
+
+    assert [row["action"] for row in pending] == ["search_videos"]
+    assert pending[0]["query"] == "alcaraz backhand"
+
+    registry.mark_request_consumed(request_id)
+
+    assert registry.pending_requests() == []

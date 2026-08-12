@@ -34,9 +34,11 @@ from services.reviewer_feedback import (
 )
 from services.telegram_format import (
     NotificationEvent,
+    RenderedMessage,
     escape_html,
     event_from_kind,
     render_event,
+    render_text,
 )
 
 
@@ -64,6 +66,10 @@ class RetryableTelegramError(RuntimeError):
     def __init__(self, status_code: int | None, message: str) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class TelegramEntityError(RuntimeError):
+    """Telegram refused our markup, so the same text can go out unformatted."""
 
 
 class TelegramAuthError(RuntimeError):
@@ -556,8 +562,9 @@ class HumanApprovalService:
         *,
         reply_markup: dict[str, Any] | None = None,
         reply_to_message_id: int | None = None,
+        parse_mode: str | None = None,
     ) -> dict[str, Any]:
-        """Send a bounded plain-text Telegram message and return its result."""
+        """Send a bounded Telegram message and return its result."""
 
         normalized = text.strip()
         if not normalized or len(normalized) > TELEGRAM_MESSAGE_LIMIT:
@@ -566,6 +573,8 @@ class HumanApprovalService:
             "chat_id": self._require_chat_id(),
             "text": normalized,
         }
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         if reply_to_message_id is not None:
@@ -575,6 +584,12 @@ class HumanApprovalService:
             json=payload,
         )
         _raise_for_retryable_status(response)
+        if (
+            parse_mode is not None
+            and response.status_code == 400
+            and _is_entity_parse_error(response)
+        ):
+            raise TelegramEntityError("Telegram rejected the message entities")
         _raise_for_telegram_status(response)
         result = self._telegram_result(response.json())
         if not isinstance(result, dict):
@@ -611,7 +626,21 @@ class HumanApprovalService:
 
         if self.settings.use_mock_telegram:
             return
-        await self._send_text(message[:TELEGRAM_MESSAGE_LIMIT])
+        await self.send_rendered(render_text(message[:TELEGRAM_MESSAGE_LIMIT]))
+
+    async def send_rendered(self, rendered: RenderedMessage) -> None:
+        """Send a formatted message, degrading to plain text if Telegram refuses it.
+
+        Same reasoning as the operational alert path: our own formatting must
+        never be the reason a status never arrives.
+        """
+
+        if self.settings.use_mock_telegram:
+            return
+        try:
+            await self._send_text(rendered.text, parse_mode="HTML")
+        except TelegramEntityError:
+            await self._send_text(rendered.plain or rendered.text)
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),

@@ -101,6 +101,29 @@ def escape_html(text: str) -> str:
     )
 
 
+def short_render_id(render_id: str) -> str:
+    """The six-character handle an operator reads off a message and types back.
+
+    Render ids look like ``remotion-a1b2c3d4e5f6``; the discriminating part is
+    the suffix, so a leading slice of the whole id would name every render.
+    """
+
+    tail = render_id.rsplit("-", 1)[-1] or render_id
+    return tail[:6].casefold()
+
+
+def render_text(text: str) -> RenderedMessage:
+    """Wrap ready-made prose as a message, escaped rather than trusted."""
+
+    plain = _clean(text) if "\n" not in text else text.strip()
+    return RenderedMessage(
+        text=_safe_slice(escape_html(plain), TELEGRAM_MESSAGE_LIMIT),
+        visible_length=len(plain),
+        exceeds_target=len(plain) > NOTIFICATION_TARGET_LENGTH,
+        plain=plain[:TELEGRAM_MESSAGE_LIMIT],
+    )
+
+
 def render_event(event: NotificationEvent) -> RenderedMessage:
     """Render an event, shedding optional context before it overruns the target.
 

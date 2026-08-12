@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from config import get_settings
+from models import Platform
 from scheduler import AlreadyRunningError, single_instance_lock
+from services.publish_ledger import PublishLedger
 from services.reviewer_feedback import (
     FeedbackStore,
     ReviewerFeedback,
@@ -23,7 +25,13 @@ from services.telegram import (
     TelegramAuthError,
     send_operational_alert,
 )
+from services.telegram_command_runner import respond_to_command
+from services.telegram_format import RenderedMessage
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
+
+
+#: The live publishing route. Commands report on and queue work for this one.
+COMMAND_DESTINATION = Platform.YOUTUBE_SHORTS
 
 
 EXIT_RETRYABLE_TELEGRAM = 75
@@ -96,15 +104,45 @@ def feedback_from_update(
     )
 
 
+def command_reply_for_update(
+    update: dict[str, Any],
+    *,
+    service: HumanApprovalService,
+    registry: TelegramReviewRegistry,
+    ledger: PublishLedger,
+    destination_platform: Platform = COMMAND_DESTINATION,
+) -> RenderedMessage | None:
+    """Answer an authorized command, or return None so feedback capture proceeds.
+
+    Commands pass the same chat and reviewer gate replies already pass, so a
+    stranger cannot drive the pipeline by typing one.
+    """
+
+    message = update.get("message")
+    if not isinstance(message, dict) or not service._message_is_authorized(message):
+        return None
+    replied = message.get("reply_to_message")
+    reply_id = replied.get("message_id") if isinstance(replied, dict) else None
+    return respond_to_command(
+        str(message.get("text") or ""),
+        registry=registry,
+        ledger=ledger,
+        destination_platform=destination_platform,
+        reply_to_message_id=reply_id if isinstance(reply_id, int) else None,
+    )
+
+
 async def poll_once(
     *,
     settings: Any,
     service: HumanApprovalService,
     registry: TelegramReviewRegistry,
+    ledger: PublishLedger | None = None,
 ) -> int:
     """Consume one bounded batch of Telegram updates and persist replies."""
 
     recorded = 0
+    resolved_ledger = ledger or PublishLedger(settings)
     async with service._poller_lock():
         updates = await service._get_updates(
             offset=registry.cursor(),
@@ -114,16 +152,27 @@ async def poll_once(
         for update in updates:
             if not isinstance(update, dict):
                 continue
-            candidate = feedback_from_update(
+            # Commands are checked first so "/retry a1b2c3" is not filed as a
+            # note about the video's content.
+            reply = command_reply_for_update(
                 update,
                 service=service,
                 registry=registry,
+                ledger=resolved_ledger,
             )
-            if candidate is not None:
-                _link, review = candidate
-                feedback_store.record(review)
-                await service._send_feedback_acknowledgement(review.categories)
-                recorded += 1
+            if reply is not None:
+                await service.send_rendered(reply)
+            else:
+                candidate = feedback_from_update(
+                    update,
+                    service=service,
+                    registry=registry,
+                )
+                if candidate is not None:
+                    _link, review = candidate
+                    feedback_store.record(review)
+                    await service._send_feedback_acknowledgement(review.categories)
+                    recorded += 1
             update_id = update.get("update_id")
             if isinstance(update_id, int):
                 registry.advance_cursor(update_id + 1)

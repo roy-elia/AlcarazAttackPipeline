@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Any, Iterator, Literal
 
 from pydantic import Field
 
@@ -101,6 +101,10 @@ class TelegramReviewRegistry:
             ).fetchone()
         if row is None:
             return None
+        return self._link(row)
+
+    @staticmethod
+    def _link(row: sqlite3.Row) -> "TelegramReviewLink":
         return TelegramReviewLink(
             message_id=int(row["message_id"]),
             thread_id=str(row["thread_id"]),
@@ -131,26 +135,109 @@ class TelegramReviewRegistry:
     def status_counts(
         self,
         *,
-        since: datetime,
-        until: datetime,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> dict[str, int]:
-        """Count review outcomes registered in the half-open UTC window."""
+        """Count review outcomes, over a half-open UTC window or over everything."""
 
-        if since.tzinfo is None or until.tzinfo is None:
-            raise ValueError("status counts require timezone-aware bounds")
+        clauses: list[str] = []
+        parameters: list[str] = []
+        for bound, comparison in ((since, ">="), (until, "<")):
+            if bound is None:
+                continue
+            if bound.tzinfo is None:
+                raise ValueError("status counts require timezone-aware bounds")
+            clauses.append(f"created_at {comparison} ?")
+            parameters.append(bound.astimezone(timezone.utc).isoformat())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT status, COUNT(*) AS total FROM telegram_review_links
+                {where}
+                GROUP BY status
+                """,
+                tuple(parameters),
+            ).fetchall()
+        return {str(row["status"]): int(row["total"]) for row in rows}
+
+    def links_by_render_reference(
+        self,
+        reference: str,
+        *,
+        limit: int = 5,
+    ) -> list["TelegramReviewLink"]:
+        """Resolve the short handle an operator types off a notification.
+
+        An exact render id wins outright. Otherwise every render containing the
+        reference comes back, so a caller that gets more than one can ask which
+        was meant instead of acting on the wrong video.
+        """
+
+        normalized = reference.strip().casefold()
+        if not normalized:
+            return []
+        with self._connection() as connection:
+            exact = connection.execute(
+                "SELECT * FROM telegram_review_links WHERE lower(render_id) = ?",
+                (normalized,),
+            ).fetchall()
+            rows = exact or connection.execute(
+                """
+                SELECT * FROM telegram_review_links
+                WHERE instr(lower(render_id), ?) > 0
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (normalized, max(1, limit)),
+            ).fetchall()
+        return [self._link(row) for row in rows]
+
+    def record_request(self, instruction: dict[str, str]) -> int:
+        """Durably record a requested action for another process to carry out."""
+
+        action = instruction.get("action")
+        if not action:
+            raise ValueError("a command request needs an action")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO telegram_command_requests
+                    (action, video_id, query, requested_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    str(action),
+                    instruction.get("video_id"),
+                    instruction.get("query"),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        return int(cursor.lastrowid)
+
+    def pending_requests(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return requests nothing has carried out yet, oldest first."""
+
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT status, COUNT(*) AS total FROM telegram_review_links
-                WHERE created_at >= ? AND created_at < ?
-                GROUP BY status
+                SELECT * FROM telegram_command_requests
+                WHERE consumed_at IS NULL
+                ORDER BY id ASC
+                LIMIT ?
                 """,
-                (
-                    since.astimezone(timezone.utc).isoformat(),
-                    until.astimezone(timezone.utc).isoformat(),
-                ),
+                (max(1, limit),),
             ).fetchall()
-        return {str(row["status"]): int(row["total"]) for row in rows}
+        return [dict(row) for row in rows]
+
+    def mark_request_consumed(self, request_id: int) -> None:
+        """Close out a request so it is not carried out twice."""
+
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE telegram_command_requests SET consumed_at = ? WHERE id = ?",
+                (datetime.now(timezone.utc).isoformat(), request_id),
+            )
 
     def rejected_source_keys(
         self,
@@ -234,6 +321,18 @@ class TelegramReviewRegistry:
                 CREATE TABLE IF NOT EXISTS telegram_review_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telegram_command_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL,
+                    video_id TEXT,
+                    query TEXT,
+                    requested_at TEXT NOT NULL,
+                    consumed_at TEXT
                 )
                 """
             )
