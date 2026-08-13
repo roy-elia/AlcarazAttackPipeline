@@ -9,7 +9,7 @@ revision can reach the reviewer at all.
 from __future__ import annotations
 
 from config import Settings
-from models import PipelineStage, PipelineState, Platform
+from models import PipelineStage, PipelineState, Platform, revision_fingerprint
 
 
 def _settings(**overrides) -> Settings:
@@ -42,3 +42,38 @@ def test_pipeline_state_carries_revision_progress() -> None:
     assert state.excluded_source_keys == []
     assert state.revision_fingerprint is None
     assert PipelineStage.REVISING.value == "revising"
+
+
+def test_fingerprint_changes_only_when_reviewed_content_changes() -> None:
+    """Every part the reviewer sees has to move the digest."""
+
+    brief = {"hook_text": "Alcaraz return winner", "clips": [{"start_time": 0, "end_time": 30}]}
+    metadata = {"title": "Alcaraz return winner"}
+
+    baseline = revision_fingerprint(
+        brief=brief, metadata=metadata, content_sha256="a" * 64
+    )
+
+    assert baseline == revision_fingerprint(
+        brief=brief, metadata=metadata, content_sha256="a" * 64
+    )
+    assert baseline != revision_fingerprint(
+        brief=brief, metadata={"title": "Different"}, content_sha256="a" * 64
+    )
+    assert baseline != revision_fingerprint(
+        brief=brief, metadata=metadata, content_sha256="b" * 64
+    )
+    assert baseline != revision_fingerprint(
+        brief={"hook_text": "Something else", "clips": []},
+        metadata=metadata,
+        content_sha256="a" * 64,
+    )
+
+
+def test_fingerprint_ignores_key_order() -> None:
+    """Serialisation order is not a change; treating it as one hides no-ops."""
+
+    first = revision_fingerprint(brief={"a": 1, "b": 2}, metadata=None, content_sha256="")
+    second = revision_fingerprint(brief={"b": 2, "a": 1}, metadata=None, content_sha256="")
+
+    assert first == second

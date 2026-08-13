@@ -6,6 +6,8 @@ not contain API clients, orchestration nodes, or business workflow execution.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import datetime
 from enum import Enum
@@ -1339,3 +1341,30 @@ class PipelineState(StrictSchema):
                 raise ValueError("publication result platform must match its mapping key")
 
         return self
+
+
+def revision_fingerprint(
+    *,
+    brief: dict | None,
+    metadata: dict | None,
+    content_sha256: str,
+) -> str:
+    """Digest what the reviewer was shown, so an unchanged revision is detectable.
+
+    A revision that returns the same brief, the same metadata and the same render
+    is not a revision. Sending it back would spend a round and the reviewer's
+    attention on a video they cannot tell from the one they just rejected, so the
+    loop compares this digest and refuses rather than trusting each repair to
+    police itself.
+
+    Key order is not content, so the payload is serialised sorted; otherwise a
+    reserialisation would read as a change and wave a no-op through.
+    """
+
+    payload = json.dumps(
+        {"brief": brief, "metadata": metadata, "content_sha256": content_sha256},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
