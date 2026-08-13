@@ -9,7 +9,7 @@ import pytest
 
 from config import Settings
 from services.reviewer_feedback import FeedbackCategory
-from services.telegram import HumanApprovalService
+from services.telegram import REJECT_REASONS, HumanApprovalService
 
 
 def _settings(tmp_path) -> Settings:
@@ -214,3 +214,32 @@ async def test_expired_callback_acknowledgement_does_not_discard_decision(
         await service._clear_inline_keyboard(
             {"message_id": 10, "chat": {"id": 555000111}}
         )
+
+
+def test_reject_reasons_cover_only_what_phase_one_can_repair() -> None:
+    """A button that files a reason nothing repairs reads as a promise."""
+
+    assert REJECT_REASONS == (
+        (FeedbackCategory.BAD_METADATA, "Bad title/caption"),
+        (FeedbackCategory.TOO_LONG, "Too long"),
+        (FeedbackCategory.SOURCE_WATERMARK, "Watermark visible"),
+        (FeedbackCategory.OTHER, "Other"),
+    )
+
+
+def test_the_reason_keyboard_is_keyed_by_the_same_approval_id() -> None:
+    markup = HumanApprovalService._reason_markup("approval-1")
+
+    buttons = [button for row in markup["inline_keyboard"] for button in row]
+    assert [button["callback_data"] for button in buttons] == [
+        "reason:bad_metadata:approval-1",
+        "reason:too_long:approval-1",
+        "reason:source_watermark:approval-1",
+        "reason:other:approval-1",
+    ]
+
+
+def test_the_reason_keyboard_is_withheld_when_no_rounds_remain() -> None:
+    """Asking why, when nothing can be done about the answer, is a false promise."""
+
+    assert HumanApprovalService._reason_markup("approval-1", rounds_remaining=0) is None

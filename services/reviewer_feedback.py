@@ -91,6 +91,15 @@ class TelegramReviewOutcome(StrictSchema):
         max_length=8,
         description="Deterministic quality categories extracted from the feedback.",
     )
+    reason: FeedbackCategory | None = Field(
+        default=None,
+        description=(
+            "Reason the reviewer selected when rejecting. Authoritative over "
+            "anything classify_feedback infers from the accompanying text: the "
+            "reviewer knows why they rejected, and a misread reason spends a "
+            "render repairing something nobody complained about."
+        ),
+    )
 
     @field_validator("feedback_text", mode="before")
     @classmethod

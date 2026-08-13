@@ -43,6 +43,17 @@ APPROVAL_CAPTION_SUFFIX = (
     "Tap Approve to publish or Reject to discard."
 )
 
+# Only reasons the pipeline can currently repair are offered. A button that
+# files a reason nothing acts on is worse than no button: it reads as a promise
+# the loop cannot keep. "Other" is the honest home for everything else - it
+# stores the note and ends the run, which is what used to happen to all of them.
+REJECT_REASONS: tuple[tuple[FeedbackCategory, str], ...] = (
+    (FeedbackCategory.BAD_METADATA, "Bad title/caption"),
+    (FeedbackCategory.TOO_LONG, "Too long"),
+    (FeedbackCategory.SOURCE_WATERMARK, "Watermark visible"),
+    (FeedbackCategory.OTHER, "Other"),
+)
+
 
 @dataclass(frozen=True, slots=True)
 class TelegramReviewSession:
@@ -332,6 +343,32 @@ class HumanApprovalService:
                         "callback_data": f"feedback:{approval_id}",
                     }
                 ],
+            ]
+        }
+
+    @staticmethod
+    def _reason_markup(
+        approval_id: str,
+        rounds_remaining: int = 1,
+    ) -> dict[str, Any] | None:
+        """Reason keyboard shown after Reject, keyed by the same approval id.
+
+        Returns ``None`` when no revision rounds remain, so Reject stays the
+        single terminal press it has always been. Asking why, when nothing can
+        be done about the answer, would be a promise the loop cannot keep.
+        """
+
+        if rounds_remaining <= 0:
+            return None
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": label,
+                        "callback_data": f"reason:{category.value}:{approval_id}",
+                    }
+                ]
+                for category, label in REJECT_REASONS
             ]
         }
 
