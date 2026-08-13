@@ -17,7 +17,12 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import Field, field_validator, model_validator
 
 from config import Settings, get_settings
-from models import Platform, SourceVideoAsset, StrictSchema
+from models import (
+    MAX_FEEDBACK_TEXT_LENGTH,
+    Platform,
+    SourceVideoAsset,
+    StrictSchema,
+)
 from services.checkpoint_security import (
     dedicated_storage_path,
     ensure_dedicated_storage_directory,
@@ -27,7 +32,6 @@ from services.checkpoint_security import (
 from services.source_quality import source_content_score
 
 
-MAX_FEEDBACK_TEXT_LENGTH = 2_000
 SCHEMA_VERSION = 1
 
 _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[^\s,;]+")

@@ -27,6 +27,10 @@ from pydantic import (
 MIN_ACCEPTABLE_SOURCE_SECONDS = 15.0
 MIN_TARGET_RENDER_SECONDS = 30.0
 MAX_TARGET_RENDER_SECONDS = 45.0
+# Lives here rather than in services.reviewer_feedback because that module
+# imports this one, and PipelineState needs the same bound. Re-exported there
+# so existing importers are undisturbed.
+MAX_FEEDBACK_TEXT_LENGTH = 2_000
 # Frame-rounding across up to 12 clips at 30 fps drifts at most ~0.4s, plus MP4
 # container/audio padding (~0.2s). The rendered-duration gate widens the exact
 # 30-45s clip-seconds bounds by this tolerance so a valid brief is never
@@ -72,6 +76,7 @@ class PipelineStage(str, Enum):
     AWAITING_APPROVAL = "awaiting_approval"
     APPROVED = "approved"
     REJECTED = "rejected"
+    REVISING = "revising"
     PUBLISHED = "published"
     FAILED = "failed"
 
@@ -1046,6 +1051,46 @@ class PipelineState(StrictSchema):
         default_factory=list,
         max_length=50,
         description="Source assets selected by the Scout agent.",
+    )
+    revision_round: int = Field(
+        default=0,
+        ge=0,
+        description="Revision rounds already spent on the current review.",
+    )
+    # Carried as the FeedbackCategory *value* rather than the enum:
+    # services.reviewer_feedback imports this module, so importing the enum
+    # back would close a cycle. The revision node validates it.
+    revision_reason: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Reviewer-selected rejection reason driving the revision.",
+    )
+    revision_feedback: str | None = Field(
+        default=None,
+        max_length=MAX_FEEDBACK_TEXT_LENGTH,
+        description="Reviewer free text accompanying the selected reason.",
+    )
+    revision_route: str | None = Field(
+        default=None,
+        max_length=32,
+        description="Graph node the planned repair re-enters.",
+    )
+    revision_summary: str | None = Field(
+        default=None,
+        max_length=200,
+        description="One line telling the reviewer what the revision changed.",
+    )
+    excluded_source_keys: list[str] = Field(
+        default_factory=list,
+        max_length=50,
+        description="Source keys the reviewer rejected outright during this run.",
+    )
+    revision_fingerprint: str | None = Field(
+        default=None,
+        description=(
+            "Digest of the brief, metadata and render last shown to the "
+            "reviewer, used to refuse re-sending an unchanged revision."
+        ),
     )
     paid_scrape_started: bool | None = Field(
         default=None,
