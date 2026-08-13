@@ -42,7 +42,11 @@ from models import (
     TikTokPrivacyLevel,
 )
 from services.renderer import VideoRenderService
-from services.reviewer_feedback import learned_preference_instructions
+from services.brief_revision import plan_revision
+from services.reviewer_feedback import (
+    FeedbackCategory,
+    learned_preference_instructions,
+)
 from services.scraper import ScraperService
 from services.publisher import PublishingService, TikTokPublisher, YouTubeShortsPublisher
 from services.audit import AuditService
@@ -1292,6 +1296,60 @@ def human_approval_node(state: PipelineState) -> dict:
     return update
 
 
+async def revision_node(state: PipelineState) -> dict:
+    """Turn a reasoned rejection into the narrowest repair that can serve it.
+
+    Kept separate from the approval node so that one stays about the decision
+    and the routing functions stay pure. All the judgement lives in
+    ``plan_revision``, which is a pure function and tested as one.
+    """
+
+    state = PipelineState.model_validate(state)
+    if state.active_brief is None:
+        raise ValueError("revision_node requires state.active_brief")
+    if state.revision_reason is None:
+        raise ValueError("revision_node requires state.revision_reason")
+
+    # The reason crossed a checkpoint as a string, so it is parsed rather than
+    # trusted: an unknown one is a bug or a tampered payload, and either way
+    # guessing a repair from it would spend a render on a fiction.
+    reason = FeedbackCategory(state.revision_reason)
+
+    plan = plan_revision(
+        state.active_brief,
+        reason,
+        feedback=state.revision_feedback,
+    )
+    round_number = state.revision_round + 1
+    update: dict[str, Any] = {
+        "current_stage": PipelineStage.REVISING.value,
+        "revision_round": round_number,
+        "revision_route": plan.route,
+        "revision_summary": plan.summary,
+        "logs": [
+            *state.logs,
+            f"Revision {round_number} ({reason.value}): {plan.summary}.",
+        ],
+    }
+    if plan.brief is not None:
+        update["active_brief"] = plan.brief.model_dump(
+            mode="json",
+            exclude_computed_fields=True,
+        )
+    _audit_transition(
+        "revision_planned",
+        state,
+        update,
+        {
+            "reason": reason.value,
+            "route": plan.route,
+            "round": round_number,
+            "edited_brief": plan.brief is not None,
+        },
+    )
+    return update
+
+
 async def optimize_node(state: PipelineState) -> dict:
     """Agent 4: generate metadata that the reviewer will approve with the video."""
 
@@ -2398,6 +2456,7 @@ def build_graph(checkpointer: Any | None = None):
     workflow.add_node("trend_intelligence", run_trend_intelligence)
     workflow.add_node("render", render_node)
     workflow.add_node("approval", human_approval_node)
+    workflow.add_node("revision", revision_node)
     workflow.add_node("optimize", optimize_node)
     workflow.add_node("publication_options", publication_options_node)
     workflow.add_node("publish", publish_node)
@@ -2443,6 +2502,21 @@ def build_graph(checkpointer: Any | None = None):
         _route_after_approval,
         {
             "publish": "publish",
+            "revision": "revision",
+            "end": END,
+        },
+    )
+    # Every repair target already runs forward to approval on the existing
+    # edges - optimize through publication_options, render through
+    # trend_intelligence and optimize, strategy through render - so the loop
+    # closes without any new machinery. The round cap is what bounds it.
+    workflow.add_conditional_edges(
+        "revision",
+        _route_after_revision,
+        {
+            "optimize": "optimize",
+            "render": "render",
+            "strategy": "strategy",
             "end": END,
         },
     )
@@ -2486,12 +2560,30 @@ def _route_after_publication_options(state: PipelineState) -> str:
 
 
 def _route_after_approval(state: PipelineState) -> str:
-    """Continue only after an explicit human approval decision."""
+    """Continue only after an explicit human approval decision.
+
+    A rejection is no longer automatically the end of the run: when the reviewer
+    named a reason and rounds remain, it routes to the repair instead.
+    """
 
     state = PipelineState.model_validate(state)
-    if state.approval_status != ApprovalDecision.APPROVED:
-        return "end"
-    return "publish"
+    if state.approval_status == ApprovalDecision.APPROVED:
+        return "publish"
+    if (
+        state.revision_reason is not None
+        and state.revision_round < get_settings().revision_max_rounds
+    ):
+        return "revision"
+    return "end"
+
+
+def _route_after_revision(state: PipelineState) -> str:
+    """Send the planned repair to the narrowest node that can perform it."""
+
+    state = PipelineState.model_validate(state)
+    if state.revision_route in {"optimize", "render", "strategy"}:
+        return state.revision_route
+    return "end"
 
 
 def _approval_response_to_bool(
