@@ -30,6 +30,7 @@ from models import (
 from services.media_integrity import require_matching_sha256
 from services.oauth_tokens import AccessTokenSource, build_access_token_source
 from services.url_security import validate_public_source_url
+from services.youtube_playlists import playlist_ids_for
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
@@ -230,6 +231,7 @@ class YouTubeShortsPublisher:
             upload_url=upload_url,
         )
         await self._wait_for_youtube_processing(video_id)
+        await self._file_into_playlists(video_id, title)
         return PublicationResult(
             platform=Platform.YOUTUBE_SHORTS,
             visibility=self.settings.youtube_privacy_status,
@@ -237,6 +239,46 @@ class YouTubeShortsPublisher:
             post_id=video_id,
             share_url=f"https://youtube.com/shorts/{video_id}",
         )
+
+    async def _file_into_playlists(self, video_id: str, title: str) -> None:
+        """Add the published Short to the standing playlists its title earns.
+
+        Best-effort by construction. The upload is the product and the video is
+        already live by the time this runs; a filing failure must never turn a
+        live post into a failed run, because the publish ledger would then hold
+        the source as unusable forever.
+
+        The granted token carries `youtube.upload`, which does not permit
+        `playlistItems.insert`, so every call here answers 403 until the
+        operator re-authorizes with the wider `youtube` scope. That is the
+        expected dormant state, not an error worth failing on.
+        """
+
+        playlist_ids = playlist_ids_for(title, settings=self.settings)
+        if not playlist_ids or self.settings.use_mock_publisher:
+            return
+        try:
+            token = await self._access_token()
+        except Exception:  # noqa: BLE001 - filing never fails a live post
+            return
+        for playlist_id in playlist_ids:
+            try:
+                await self._client.post(
+                    self._youtube_api_url("/playlistItems"),
+                    params={"part": "snippet"},
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "snippet": {
+                            "playlistId": playlist_id,
+                            "resourceId": {
+                                "kind": "youtube#video",
+                                "videoId": video_id,
+                            },
+                        }
+                    },
+                )
+            except Exception:  # noqa: BLE001 - see the docstring
+                continue
 
     async def fetch_channel_identity(self) -> YouTubeChannelIdentity:
         """Query the authenticated destination channel for approval and revalidation."""

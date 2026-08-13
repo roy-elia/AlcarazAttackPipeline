@@ -1715,6 +1715,16 @@ class Settings(BaseSettings):
         default="private",
         description="Visibility for a YouTube upload; private is the safe canary default.",
     )
+    youtube_playlist_id_goat_moments: str | None = Field(
+        default=None,
+        description="Playlist a published Short joins when its title names a "
+        "legend (Federer, Nadal, Djokovic, Murray). Unset disables that filing.",
+    )
+    youtube_playlist_id_next_gen: str | None = Field(
+        default=None,
+        description="Playlist a published Short joins when its title names a "
+        "current-generation player. Unset disables that filing.",
+    )
     youtube_chunk_size_bytes: int = Field(
         default=8 * 1024 * 1024,
         ge=256 * 1024,

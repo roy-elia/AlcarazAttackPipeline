@@ -1060,3 +1060,149 @@ async def test_tiktok_refuses_to_drop_attribution_that_does_not_fit(tmp_path) ->
     await publisher.aclose()
 
     assert requests == []
+
+
+def _youtube_upload_handler(
+    playlist_calls: list[dict],
+    *,
+    playlist_status: int = 200,
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Drive a whole successful YouTube upload, recording playlist inserts."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/channels"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "UC0000000000000000000000",
+                            "snippet": {"title": "Alcaraz Channel", "customUrl": "@alcaraz"},
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and path.endswith("/playlistItems"):
+            playlist_calls.append(json.loads(request.content))
+            if playlist_status != 200:
+                return httpx.Response(playlist_status, json={"error": {"message": "nope"}})
+            return httpx.Response(200, json={"id": "plitem"})
+        if request.method == "POST" and path.endswith("/videos"):
+            return httpx.Response(
+                200, headers={"Location": "https://upload.example/session"}, json={}
+            )
+        if request.method == "PUT":
+            return httpx.Response(200, json={"id": "vid-xyz"})
+        if request.method == "GET" and path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                json={"items": [{"processingDetails": {"processingStatus": "succeeded"}}]},
+            )
+        return httpx.Response(404)
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_a_published_short_is_filed_into_the_playlists_its_title_earns(
+    tmp_path,
+) -> None:
+    """Two playlists were configured months before anything read them.
+
+    A cross-era title joins both, because those head-to-head clips are the
+    channel's best performers and filing them under one era hides them.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 1024)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_playlist_id_goat_moments="PL_goat",
+        youtube_playlist_id_next_gen="PL_nextgen",
+    )
+    calls: list[dict] = []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_youtube_upload_handler(calls)))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Nadal vs Alcaraz: epic rally",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video), metadata, approved_channel_identity=_channel_identity()
+    )
+    await publisher.aclose()
+
+    assert str(result.share_url) == "https://youtube.com/shorts/vid-xyz"
+    assert [c["snippet"]["playlistId"] for c in calls] == ["PL_goat", "PL_nextgen"]
+    assert calls[0]["snippet"]["resourceId"] == {
+        "kind": "youtube#video",
+        "videoId": "vid-xyz",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_playlist_refusal_never_fails_a_video_that_published(
+    tmp_path,
+) -> None:
+    """Filing is a nicety; the upload is the product.
+
+    The granted token holds youtube.upload, which does not permit
+    playlistItems.insert, so until the operator re-authorizes every insert
+    returns 403. That must not turn a live post into a failed run - the ledger
+    would mark the source unusable forever.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 1024)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_playlist_id_goat_moments="PL_goat",
+    )
+    calls: list[dict] = []
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_youtube_upload_handler(calls, playlist_status=403))
+    )
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Djokovic slices past",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video), metadata, approved_channel_identity=_channel_identity()
+    )
+    await publisher.aclose()
+
+    assert result.publication_id == "vid-xyz"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_playlist_is_configured_means_no_extra_request(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 1024)
+    settings = _live_settings(tmp_path, youtube_access_token="tok")
+    calls: list[dict] = []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_youtube_upload_handler(calls)))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Nadal vs Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    await publisher.publish_short(
+        str(video), metadata, approved_channel_identity=_channel_identity()
+    )
+    await publisher.aclose()
+
+    assert calls == []
