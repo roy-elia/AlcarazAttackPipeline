@@ -103,8 +103,14 @@ async def test_feedback_reply_then_reject_returns_typed_review(
             _callback("feedback"),
             _reply("The video is squished and text covers the shots."),
             _callback("reject"),
+            _callback("reason:other"),
         ],
     )
+
+    async def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "_replace_inline_keyboard", noop)
     try:
         outcome = await service._wait_for_review(
             "approval-1",
@@ -119,21 +125,30 @@ async def test_feedback_reply_then_reject_returns_typed_review(
         FeedbackCategory.SQUISHED_VIDEO,
         FeedbackCategory.TEXT_OBSTRUCTS_ACTION,
     ]
-    assert answers == ["Reply with your feedback", "Rejected"]
+    # Reject now asks why before it commits, so the reviewer is prompted twice.
+    assert answers == ["Reply with your feedback", "Why?", "Rejected"]
 
 
 @pytest.mark.asyncio
-async def test_reject_without_feedback_finishes_immediately(
+async def test_reject_without_feedback_still_ends_the_review(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Silence is a complete rejection; the reason list does not demand prose."""
+
     service, answers = await _service_with_updates(
         tmp_path,
         monkeypatch,
         [
             _callback("reject"),
+            _callback("reason:other"),
         ],
     )
+
+    async def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "_replace_inline_keyboard", noop)
     try:
         outcome = await service._wait_for_review(
             "approval-1",
@@ -145,7 +160,8 @@ async def test_reject_without_feedback_finishes_immediately(
     assert outcome.approved is False
     assert outcome.feedback_text is None
     assert outcome.categories == []
-    assert answers == ["Rejected"]
+    assert outcome.reason is FeedbackCategory.OTHER
+    assert answers == ["Why?", "Rejected"]
 
 
 @pytest.mark.asyncio
@@ -243,3 +259,97 @@ def test_the_reason_keyboard_is_withheld_when_no_rounds_remain() -> None:
     """Asking why, when nothing can be done about the answer, is a false promise."""
 
     assert HumanApprovalService._reason_markup("approval-1", rounds_remaining=0) is None
+
+
+@pytest.mark.asyncio
+async def test_reject_asks_for_a_reason_before_it_terminates(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject alone is no longer a decision; the reason completes it."""
+
+    service, _answers = await _service_with_updates(
+        tmp_path,
+        monkeypatch,
+        [_callback("reject"), _callback("reason:too_long")],
+    )
+
+    async def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "_replace_inline_keyboard", noop)
+    try:
+        outcome = await service._wait_for_review(
+            "approval-1",
+            details_message_id=10,
+        )
+    finally:
+        await service.aclose()
+
+    assert outcome.approved is False
+    assert outcome.reason is FeedbackCategory.TOO_LONG
+
+
+@pytest.mark.asyncio
+async def test_the_reason_button_outranks_the_classifier(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reviewer knows why they rejected; their prose is only a hint.
+
+    The text here classifies as a watermark complaint. The button says the edit
+    ran long. A repair driven by the text would inpaint a mark nobody minded and
+    leave the length alone.
+    """
+
+    service, _answers = await _service_with_updates(
+        tmp_path,
+        monkeypatch,
+        [
+            _callback("feedback"),
+            _reply("the watermark is all over this"),
+            _callback("reject"),
+            _callback("reason:too_long"),
+        ],
+    )
+
+    async def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "_replace_inline_keyboard", noop)
+    try:
+        outcome = await service._wait_for_review(
+            "approval-1",
+            details_message_id=10,
+        )
+    finally:
+        await service.aclose()
+
+    assert outcome.reason is FeedbackCategory.TOO_LONG
+    assert outcome.feedback_text == "the watermark is all over this"
+    assert FeedbackCategory.SOURCE_WATERMARK in outcome.categories
+
+
+@pytest.mark.asyncio
+async def test_reject_stays_terminal_when_no_rounds_remain(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With nothing left to spend, Reject is the single press it always was."""
+
+    service, _answers = await _service_with_updates(
+        tmp_path,
+        monkeypatch,
+        [_callback("reject")],
+    )
+    try:
+        outcome = await service._wait_for_review(
+            "approval-1",
+            details_message_id=10,
+            rounds_remaining=0,
+        )
+    finally:
+        await service.aclose()
+
+    assert outcome.approved is False
+    assert outcome.reason is None
