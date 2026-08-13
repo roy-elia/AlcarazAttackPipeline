@@ -456,3 +456,57 @@ async def test_oversize_render_fails_closed(tmp_path) -> None:
     await service.aclose()
 
     assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_a_transient_timeout_does_not_burn_the_rendered_video(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every other outbound Telegram call is retried; sendVideo was not.
+
+    One ReadTimeout ended the cycle with exit 21, and because the publish
+    ledger holds UNIQUE (source_platform, source_key, destination_platform)
+    the source could never be attempted again - a network blip permanently
+    burned it. Two candidates were lost that way on 2026-08-12. This is the
+    most expensive call the pipeline makes and was the only one unprotected.
+    """
+
+    attempts: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        attempts.append(request)
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("simulated transport blip")
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 7}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+
+    async def fake_probe(*_args: object, **_kwargs: object) -> MediaFileInfo:
+        return MediaFileInfo(
+            duration_seconds=30.0,
+            width=1080,
+            height=1920,
+            fps=30,
+            video_codec="h264",
+            has_audio=True,
+        )
+
+    monkeypatch.setattr(telegram_module, "probe_media_file", fake_probe)
+
+    video = _mp4(tmp_path)
+    result = await service._send_approval_video(
+        video_path=str(video),
+        brief_summary="Hook: test",
+        approval_id="abc123",
+        expected_sha256=sha256_file(video),
+        publish_target=Platform.TIKTOK,
+    )
+    await service.aclose()
+
+    assert len(attempts) == 2, "the blip should have been retried, not fatal"
+    assert result["message_id"] == 7
+    # The file must be re-read on the retry, not sent as an exhausted handle.
+    assert b'name="video"' in attempts[1].content

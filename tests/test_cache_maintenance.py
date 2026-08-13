@@ -239,3 +239,30 @@ def test_idle_approval_locks_are_reclaimed_but_held_locks_survive(tmp_path) -> N
     assert not idle.exists()
     assert held.exists()
     assert recent.exists()
+
+
+def test_the_sweep_removes_the_thread_directory_it_just_emptied(tmp_path) -> None:
+    """Only the render directory was collected, never its parent.
+
+    Each cycle leaves one more empty thread directory behind; 66 had built up
+    on the live machine. They cost almost no space, but they make the run root
+    unreadable and they hide the directories that do still hold bytes.
+    """
+
+    render_dir = tmp_path / "renders"
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True)
+    settings = _media_settings(tmp_path, render_dir)
+
+    emptied = _aged_render_dir(render_dir / "spent-thread", "remotion-old", age_days=30)
+    # A sibling that keeps something the sweep may not take.
+    kept_parent = render_dir / "mixed-thread"
+    _aged_render_dir(kept_parent, "remotion-also-old", age_days=30)
+    (kept_parent / "operator-notes.txt").write_text("keep me", encoding="utf-8")
+
+    CacheMaintenanceService(settings=settings).prune_expired_media(runs_dir=runs_dir)
+
+    assert not emptied.exists()
+    assert not emptied.parent.exists(), "the emptied thread directory should go too"
+    assert kept_parent.exists(), "a thread directory still holding data must survive"
+    assert (kept_parent / "operator-notes.txt").exists()

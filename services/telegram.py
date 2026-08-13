@@ -220,6 +220,17 @@ class HumanApprovalService:
                 details_message_id=details_message_id,
             )
 
+    @retry(
+        # The only outbound call that was not retried, and the most expensive
+        # one to lose: the ledger's UNIQUE (source, destination) row means a
+        # cycle ended by a blip here burns that source permanently. A duplicate
+        # review message is the cheaper failure, and approval stays digest-bound
+        # so only one of them can ever publish.
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=1, max=30),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
     async def _send_approval_video(
         self,
         video_path: str,
