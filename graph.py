@@ -49,7 +49,12 @@ from services.reviewer_feedback import (
     learned_preference_instructions,
 )
 from services.scraper import ScraperService
-from services.publisher import PublishingService, TikTokPublisher, YouTubeShortsPublisher
+from services.publisher import (
+    PublishingService,
+    TikTokPublisher,
+    YouTubeShortsPublisher,
+    build_tiktok_caption,
+)
 from services.audit import AuditService
 from services.downloader import SourceDownloadService
 from services.highlight_miner import HighlightWindow
@@ -2773,6 +2778,29 @@ def _metadata_summary(state: PipelineState) -> str:
     )
 
 
+def _paste_ready_caption(state: PipelineState) -> str:
+    """Show the exact caption to paste, as one block with nothing else in it.
+
+    The metadata block above breaks the same text into Caption / Hashtags /
+    Attribution lines, which is right for reviewing it and useless for copying
+    it: TikTok wants the three joined. Since this route makes the creator paste
+    it by hand on every post, the joined string is worth repeating verbatim.
+    """
+
+    metadata = _metadata_for_platform(state)
+    if metadata is None:
+        return ""
+    try:
+        caption = build_tiktok_caption(metadata)
+    except ValueError:
+        # The attribution does not fit; the publisher refuses this render for
+        # the same reason, so promising a caption here would be a lie.
+        return "\n\nNo postable caption: the required credit does not fit."
+    if not caption:
+        return ""
+    return f"\n\nCaption to paste (copy this whole line):\n{caption}"
+
+
 def _destination_options_summary(state: PipelineState) -> str:
     if state.destination_platform == Platform.YOUTUBE_SHORTS:
         identity = state.youtube_channel_identity
@@ -2795,11 +2823,10 @@ def _destination_options_summary(state: PipelineState) -> str:
         return (
             "\n\nDestination: your TikTok DRAFTS, not the feed.\n"
             "This upload does not post anything. You finish it in the TikTok "
-            "app, where you choose the caption, the privacy level and whether "
-            "comments, duets and stitches are allowed.\n"
-            "The caption below is NOT sent to TikTok - paste it yourself, and "
-            "keep the credit line: it is a condition of the licence for this "
-            "footage."
+            "app, where you choose the privacy level and whether comments, "
+            "duets and stitches are allowed.\n"
+            "Approving here covers the video and this caption together."
+            f"{_paste_ready_caption(state)}"
         )
     options = state.tiktok_creator_options
     if options is None:

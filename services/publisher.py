@@ -889,18 +889,7 @@ class TikTokPublisher:
         return TikTokCreatorOptions.model_validate(creator_options)
 
     def _build_caption(self, metadata: OptimizedMetadata) -> str:
-        caption_parts = [metadata.caption, *metadata.hashtags]
-        caption = " ".join(part for part in caption_parts if part).strip()
-        if not metadata.attribution:
-            return caption
-        caption = f"{caption} {metadata.attribution}".strip()
-        if _utf16_code_unit_length(caption) > TIKTOK_CAPTION_LIMIT:
-            # The credit is a licence condition, so refuse the post rather than
-            # trimming the attribution away to fit TikTok's caption limit.
-            raise ValueError(
-                "TikTok caption cannot fit the required source attribution"
-            )
-        return caption
+        return build_tiktok_caption(metadata)
 
     async def _initialize_tiktok_upload(
         self,
@@ -1289,6 +1278,27 @@ class PublishingService:
             )
 
         raise ValueError(f"unsupported publishing platform: {platform}")
+
+
+def build_tiktok_caption(metadata: OptimizedMetadata) -> str:
+    """Join the caption exactly as TikTok would receive it.
+
+    Module-level because the draft route never sends this to TikTok - the
+    creator pastes it in the app - so the approval message has to show the
+    same string the publisher would have posted. Two implementations would
+    drift, and the one the human sees is the one that matters here.
+    """
+
+    caption_parts = [metadata.caption, *metadata.hashtags]
+    caption = " ".join(part for part in caption_parts if part).strip()
+    if not metadata.attribution:
+        return caption
+    caption = f"{caption} {metadata.attribution}".strip()
+    if _utf16_code_unit_length(caption) > TIKTOK_CAPTION_LIMIT:
+        # The credit is a licence condition, so refuse the post rather than
+        # trimming the attribution away to fit TikTok's caption limit.
+        raise ValueError("TikTok caption cannot fit the required source attribution")
+    return caption
 
 
 def validate_local_video_source(output_path: str, settings: Settings) -> Path:

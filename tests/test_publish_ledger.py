@@ -500,10 +500,23 @@ def test_the_draft_approval_says_it_is_not_a_post(monkeypatch, tmp_path) -> None
     monkeypatch.setattr(config, "get_settings", lambda: settings)
     monkeypatch.setattr(graph, "get_settings", lambda: settings)
 
+    from models import OptimizedMetadata
+
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="Alcaraz turns defence into attack",
+        hashtags=["#tennis"],
+        attribution="Clip: @example_creator_d",
+    )
+    monkeypatch.setattr(graph, "_metadata_for_platform", lambda _state: metadata)
     state = type("S", (), {"destination_platform": Platform.TIKTOK})()
     summary = graph._destination_options_summary(state)
 
     assert "DRAFTS" in summary
     assert "does not post anything" in summary
-    assert "NOT sent to TikTok" in summary
-    assert "licence" in summary
+    # One approval has to cover the caption too, because the creator pastes it
+    # by hand and TikTok never receives what we generated.
+    assert (
+        "Alcaraz turns defence into attack #tennis Clip: @example_creator_d" in summary
+    )
