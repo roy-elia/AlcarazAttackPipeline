@@ -12,6 +12,7 @@ import pytest
 import approval_worker
 import scheduler
 import supervisor
+from config import Settings
 
 
 def _config(tmp_path: Path, **overrides: object) -> supervisor.SupervisorConfig:
@@ -853,3 +854,27 @@ def test_the_gap_after_an_outage_is_reported_to_the_operator(
     level, message = sent[0]
     assert level == "error"
     assert "39.0 hours" in message
+
+
+def test_the_approval_window_covers_every_revision_round() -> None:
+    """One decision's worth of patience is not enough once revisions exist.
+
+    The supervisor gives each cycle a fresh thread id, so a window that expires
+    mid-revision strands that thread: no later cycle ever looks at it again.
+    """
+
+    settings = Settings(
+        mock_mode=True,
+        telegram_approval_timeout_seconds=600,
+        telegram_poll_timeout_seconds=30,
+        request_timeout_seconds=30,
+        _env_file=None,
+    )
+
+    single = supervisor._minimum_approval_timeout(settings, revision_max_rounds=0)
+    looped = supervisor._minimum_approval_timeout(settings, revision_max_rounds=2)
+
+    assert looped > single * 2
+    # A render is the slow part of a round and the pipeline already allows
+    # itself half an hour for one, so two rounds add at least an hour.
+    assert looped - single * 3 >= 3600
