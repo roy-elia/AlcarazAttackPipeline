@@ -205,6 +205,15 @@ class Settings(BaseSettings):
         default=10, ge=0,
         description="Hard per-UTC-day publish-attempt ceiling across all runs.",
     )
+    revision_max_rounds: int = Field(
+        default=2, ge=0, le=5,
+        description=(
+            "Revision rounds one review may request before a rejection becomes "
+            "terminal. Each rendering round also consumes one render from the "
+            "daily ceiling. Zero disables the revision loop entirely and "
+            "restores plain terminal rejection."
+        ),
+    )
     scheduler_runs_per_day: int = Field(
         default=1,
         ge=1,

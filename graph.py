@@ -42,7 +42,11 @@ from models import (
     TikTokPrivacyLevel,
 )
 from services.renderer import VideoRenderService
-from services.reviewer_feedback import learned_preference_instructions
+from services.brief_revision import plan_revision
+from services.reviewer_feedback import (
+    FeedbackCategory,
+    learned_preference_instructions,
+)
 from services.scraper import ScraperService
 from services.publisher import PublishingService, TikTokPublisher, YouTubeShortsPublisher
 from services.audit import AuditService
@@ -1263,6 +1267,22 @@ def human_approval_node(state: PipelineState) -> dict:
                 else None
             ),
             "brief_summary": _brief_summary(state),
+            # Carried so the worker can tell an unchanged revision from a real
+            # one without reloading graph state to do it.
+            "brief": (
+                state.active_brief.model_dump(
+                    mode="json", exclude_computed_fields=True
+                )
+                if state.active_brief is not None
+                else None
+            ),
+            "metadata": (
+                approval_metadata.model_dump(mode="json")
+                if (approval_metadata := _metadata_for_platform(state)) is not None
+                else None
+            ),
+            "revision_round": state.revision_round,
+            "revision_summary": state.revision_summary,
         }
     )
     approved = _approval_response_to_bool(
@@ -1270,6 +1290,7 @@ def human_approval_node(state: PipelineState) -> dict:
         expected_sha256=state.render_output.content_sha256,
         expected_approval_sha256=approval_sha256,
     )
+    reason = _approval_response_reason(approval_response)
     approval_status = (
         ApprovalDecision.APPROVED if approved else ApprovalDecision.REJECTED
     )
@@ -1278,6 +1299,12 @@ def human_approval_node(state: PipelineState) -> dict:
     update = {
         "approval_status": approval_status.value,
         "current_stage": current_stage.value,
+        # Cleared on approval so a reason from an earlier round cannot survive
+        # into a decision that is not a rejection.
+        "revision_reason": None if approved else reason,
+        "revision_feedback": (
+            None if approved else approval_response.get("feedback_text")
+        ),
         "logs": [
             *state.logs,
             f"Human approval returned {approval_status.value}.",
@@ -1288,6 +1315,60 @@ def human_approval_node(state: PipelineState) -> dict:
         state,
         update,
         {"approved": approved, "decision": approval_status.value},
+    )
+    return update
+
+
+async def revision_node(state: PipelineState) -> dict:
+    """Turn a reasoned rejection into the narrowest repair that can serve it.
+
+    Kept separate from the approval node so that one stays about the decision
+    and the routing functions stay pure. All the judgement lives in
+    ``plan_revision``, which is a pure function and tested as one.
+    """
+
+    state = PipelineState.model_validate(state)
+    if state.active_brief is None:
+        raise ValueError("revision_node requires state.active_brief")
+    if state.revision_reason is None:
+        raise ValueError("revision_node requires state.revision_reason")
+
+    # The reason crossed a checkpoint as a string, so it is parsed rather than
+    # trusted: an unknown one is a bug or a tampered payload, and either way
+    # guessing a repair from it would spend a render on a fiction.
+    reason = FeedbackCategory(state.revision_reason)
+
+    plan = plan_revision(
+        state.active_brief,
+        reason,
+        feedback=state.revision_feedback,
+    )
+    round_number = state.revision_round + 1
+    update: dict[str, Any] = {
+        "current_stage": PipelineStage.REVISING.value,
+        "revision_round": round_number,
+        "revision_route": plan.route,
+        "revision_summary": plan.summary,
+        "logs": [
+            *state.logs,
+            f"Revision {round_number} ({reason.value}): {plan.summary}.",
+        ],
+    }
+    if plan.brief is not None:
+        update["active_brief"] = plan.brief.model_dump(
+            mode="json",
+            exclude_computed_fields=True,
+        )
+    _audit_transition(
+        "revision_planned",
+        state,
+        update,
+        {
+            "reason": reason.value,
+            "route": plan.route,
+            "round": round_number,
+            "edited_brief": plan.brief is not None,
+        },
     )
     return update
 
@@ -2398,6 +2479,7 @@ def build_graph(checkpointer: Any | None = None):
     workflow.add_node("trend_intelligence", run_trend_intelligence)
     workflow.add_node("render", render_node)
     workflow.add_node("approval", human_approval_node)
+    workflow.add_node("revision", revision_node)
     workflow.add_node("optimize", optimize_node)
     workflow.add_node("publication_options", publication_options_node)
     workflow.add_node("publish", publish_node)
@@ -2443,6 +2525,21 @@ def build_graph(checkpointer: Any | None = None):
         _route_after_approval,
         {
             "publish": "publish",
+            "revision": "revision",
+            "end": END,
+        },
+    )
+    # Every repair target already runs forward to approval on the existing
+    # edges - optimize through publication_options, render through
+    # trend_intelligence and optimize, strategy through render - so the loop
+    # closes without any new machinery. The round cap is what bounds it.
+    workflow.add_conditional_edges(
+        "revision",
+        _route_after_revision,
+        {
+            "optimize": "optimize",
+            "render": "render",
+            "strategy": "strategy",
             "end": END,
         },
     )
@@ -2486,12 +2583,30 @@ def _route_after_publication_options(state: PipelineState) -> str:
 
 
 def _route_after_approval(state: PipelineState) -> str:
-    """Continue only after an explicit human approval decision."""
+    """Continue only after an explicit human approval decision.
+
+    A rejection is no longer automatically the end of the run: when the reviewer
+    named a reason and rounds remain, it routes to the repair instead.
+    """
 
     state = PipelineState.model_validate(state)
-    if state.approval_status != ApprovalDecision.APPROVED:
-        return "end"
-    return "publish"
+    if state.approval_status == ApprovalDecision.APPROVED:
+        return "publish"
+    if (
+        state.revision_reason is not None
+        and state.revision_round < get_settings().revision_max_rounds
+    ):
+        return "revision"
+    return "end"
+
+
+def _route_after_revision(state: PipelineState) -> str:
+    """Send the planned repair to the narrowest node that can perform it."""
+
+    state = PipelineState.model_validate(state)
+    if state.revision_route in {"optimize", "render", "strategy"}:
+        return state.revision_route
+    return "end"
 
 
 def _approval_response_to_bool(
@@ -2513,6 +2628,30 @@ def _approval_response_to_bool(
     if response.get("approval_sha256") != expected_approval_sha256:
         raise ValueError("approval resume payload does not match the reviewed post details")
     return approved
+
+
+def _approval_response_reason(response: Any) -> str | None:
+    """Extract the reviewer's rejection reason, refusing anything unrecognised.
+
+    The reason arrives from a separate process and decides which repair the
+    pipeline spends a render on, so an unknown value is rejected here rather
+    than carried inward to be guessed at later. Absence is fine: approvals name
+    no reason, and neither does a rejection with nothing left to spend.
+    """
+
+    if not isinstance(response, dict):
+        raise ValueError("approval resume payload must be a JSON object")
+    reason = response.get("reason")
+    if reason is None:
+        return None
+    if not isinstance(reason, str):
+        raise ValueError("approval resume payload reason must be a string")
+    try:
+        return FeedbackCategory(reason).value
+    except ValueError as exc:
+        raise ValueError(
+            "approval resume payload names an unknown rejection reason"
+        ) from exc
 
 
 def _approval_payload_sha256(state: PipelineState) -> str:

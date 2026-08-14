@@ -242,7 +242,9 @@ async def test_publish_review_delivers_untruncated_details_after_the_video(
         *,
         details_message_id: int | None,
         summary_message_id: int | None = None,
+        rounds_remaining: int = 1,
     ) -> TelegramReviewOutcome:
+        del rounds_remaining
         waited["details_message_id"] = details_message_id
         waited["summary_message_id"] = summary_message_id
         return TelegramReviewOutcome(approved=True)
@@ -402,6 +404,16 @@ async def test_reply_to_the_details_message_is_recorded_as_feedback(
                 "message": {"message_id": 20, "chat": {"id": -100999}},
             },
         },
+        # Reject now opens the reason list, so the decision needs a second press.
+        {
+            "update_id": 3,
+            "callback_query": {
+                "id": "callback-reason",
+                "data": "reason:other:approval-1",
+                "from": {"id": 42},
+                "message": {"message_id": 20, "chat": {"id": -100999}},
+            },
+        },
     ]
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: None))
@@ -418,6 +430,7 @@ async def test_reply_to_the_details_message_is_recorded_as_feedback(
     monkeypatch.setattr(service, "_answer_callback_query", noop)
     monkeypatch.setattr(service, "_send_feedback_acknowledgement", noop)
     monkeypatch.setattr(service, "_clear_inline_keyboard", noop)
+    monkeypatch.setattr(service, "_replace_inline_keyboard", noop)
 
     outcome = await service._wait_for_review(
         "approval-1",

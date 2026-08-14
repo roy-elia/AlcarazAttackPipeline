@@ -249,9 +249,29 @@ A review arrives as two messages: the video, which carries the buttons, and a
 reply to it holding the full post details. Tap **Add feedback** under the video,
 or reply to the details message. Describe the problems in normal language, then
 tap **Reject**. The bot confirms the fixed quality categories it recognized and
-sends a completion update to the same chat. Nothing enforces that a rejection
-carries feedback — **Reject** works on its own, it just teaches the pipeline
-nothing. Feedback text by itself can never approve or publish a video.
+sends a completion update to the same chat. Feedback text by itself can never
+approve or publish a video.
+
+**Reject** then asks why. The reasons offered are the ones the pipeline can
+actually repair — a bad title or caption, an edit that runs long, a visible
+creator mark — and the button you press is authoritative rather than inferred
+from your words, so a note about the watermark cannot be read as a complaint
+about length. Choosing **Other** stores the note and ends the run, which is what
+every rejection used to do.
+
+A bad title is regenerated against the render that already exists, so it costs
+no GPU time and comes back in seconds. The other two rebuild the video and
+return it to the same chat, leading with what changed — `38s to 31s` — so you
+can judge whether it understood before watching anything. Each video gets two
+revision rounds; the third rejection is terminal, and on the last round no
+reason is asked for because nothing could act on it. Set `REVISION_MAX_ROUNDS=0`
+to restore plain terminal rejection.
+
+Two things a revision will never do. It will not reach you unchanged: what came
+back is compared against what you were shown, and if nothing moved the run ends
+saying the note could not be applied. And it will not render past the daily
+ceiling — each rebuilding round is charged to `RUN_BUDGET_MAX_DAILY_RENDERS`
+before it starts, and a spent day records the rejection without revising.
 
 Sanitized feedback is kept in a private local SQLite database. Later runs use only
 fixed categories, plus a small capped signal from approved source accounts, to

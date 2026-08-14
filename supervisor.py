@@ -541,6 +541,34 @@ def run_supervised_cycle(
     return approval_result
 
 
+# A render is the slow part of a revision round, and the pipeline already allows
+# itself half an hour for one.
+_REVISION_RENDER_ALLOWANCE_SECONDS = 1800.0
+
+
+def _minimum_approval_timeout(settings: Any, *, revision_max_rounds: int) -> float:
+    """Patience for every decision the reviewer may be asked for, plus the renders.
+
+    Sized for a single decision, this window expires part-way through a revision
+    and strands the thread: the supervisor gives each cycle a fresh thread id, so
+    nothing ever returns to the one left waiting.
+
+    Derived from ``revision_max_rounds`` rather than set alongside it, so raising
+    the cap cannot quietly leave the window behind.
+    """
+
+    per_decision = (
+        settings.telegram_approval_timeout_seconds
+        + settings.telegram_poll_timeout_seconds
+        + settings.request_timeout_seconds
+        + 30
+    )
+    return (
+        per_decision * (revision_max_rounds + 1)
+        + _REVISION_RENDER_ALLOWANCE_SECONDS * revision_max_rounds
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
@@ -559,11 +587,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    minimum_approval_timeout = (
-        settings.telegram_approval_timeout_seconds
-        + settings.telegram_poll_timeout_seconds
-        + settings.request_timeout_seconds
-        + 30
+    minimum_approval_timeout = _minimum_approval_timeout(
+        settings, revision_max_rounds=settings.revision_max_rounds
     )
     approval_timeout = args.approval_timeout or minimum_approval_timeout
     if (
