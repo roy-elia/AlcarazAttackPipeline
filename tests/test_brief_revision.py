@@ -145,13 +145,39 @@ def test_the_watermark_route_re_renders_without_editing_the_brief() -> None:
         FeedbackCategory.BORING_SOURCE,
         FeedbackCategory.NO_TENNIS_ACTION,
         FeedbackCategory.WEAK_HOOK,
-        FeedbackCategory.OTHER,
     ],
 )
-def test_reasons_without_a_repair_end_the_run_rather_than_pretending(reason) -> None:
-    """Phase one does not own these; routing them anyway would fake a fix."""
+def test_the_subjective_reasons_reach_the_strategist(reason) -> None:
+    """These need judgement, not arithmetic, so they go back to the model.
+
+    The brief is left alone: the strategist rebuilds it, and handing it a
+    half-edited one would mix a mechanical change into a generated one.
+    """
 
     plan = plan_revision(_brief((0, 30)), reason, feedback=None)
 
+    assert plan.route == "strategy"
+    assert plan.brief is None
+
+
+def test_other_still_ends_the_run() -> None:
+    """An unclassified note cannot be routed honestly, so it is not routed."""
+
+    plan = plan_revision(_brief((0, 30)), FeedbackCategory.OTHER, feedback=None)
+
     assert plan.route == "end"
     assert plan.brief is None
+
+
+def test_a_wrong_clip_is_named_as_one_so_the_source_can_be_dropped() -> None:
+    """Re-cutting footage the reviewer called boring cannot fix it."""
+
+    for reason in (FeedbackCategory.BORING_SOURCE, FeedbackCategory.NO_TENNIS_ACTION):
+        plan = plan_revision(_brief((0, 30)), reason, feedback=None)
+
+        assert plan.discards_source is True
+
+    for reason in (FeedbackCategory.WEAK_MOMENT, FeedbackCategory.WEAK_HOOK):
+        plan = plan_revision(_brief((0, 30)), reason, feedback=None)
+
+        assert plan.discards_source is False

@@ -232,15 +232,53 @@ async def test_expired_callback_acknowledgement_does_not_discard_decision(
         )
 
 
-def test_reject_reasons_cover_only_what_phase_one_can_repair() -> None:
+def test_reject_reasons_cover_only_what_the_pipeline_can_repair() -> None:
     """A button that files a reason nothing repairs reads as a promise."""
 
     assert REJECT_REASONS == (
         (FeedbackCategory.BAD_METADATA, "Bad title/caption"),
+        (FeedbackCategory.WEAK_HOOK, "Weak hook"),
         (FeedbackCategory.TOO_LONG, "Too long"),
         (FeedbackCategory.SOURCE_WATERMARK, "Watermark visible"),
+        (FeedbackCategory.WEAK_MOMENT, "Wrong moment"),
+        (FeedbackCategory.BORING_SOURCE, "Wrong clip"),
         (FeedbackCategory.OTHER, "Other"),
     )
+
+
+def test_every_offered_reason_has_a_repair_behind_it() -> None:
+    """The buttons and the router must not drift apart.
+
+    "Other" is the deliberate exception: it stores the note and ends the run,
+    which is what it says on the button.
+    """
+
+    from models import CreativeBrief, SourceVideoAsset, VideoEditClip
+    from models import Platform as _Platform
+    from services.brief_revision import plan_revision
+
+    brief = CreativeBrief(
+        source=SourceVideoAsset(
+            platform=_Platform.YOUTUBE_SHORTS,
+            origin_account="example_creator_e",
+            video_url="https://cdn.example.com/source.mp4",
+            view_count=1,
+            comment_count=1,
+            save_count=1,
+            audio_id="sound-1",
+            raw_transcript="Alcaraz rips a return winner.",
+        ),
+        hook_text="Alcaraz return winner",
+        clips=[VideoEditClip(start_time=0, end_time=40)],
+        fact_checks=[],
+    )
+
+    for category, label in REJECT_REASONS:
+        route = plan_revision(brief, category, feedback=None).route
+        if category is FeedbackCategory.OTHER:
+            assert route == "end", label
+        else:
+            assert route in {"optimize", "render", "strategy"}, label
 
 
 def test_the_reason_keyboard_is_keyed_by_the_same_approval_id() -> None:
@@ -249,8 +287,11 @@ def test_the_reason_keyboard_is_keyed_by_the_same_approval_id() -> None:
     buttons = [button for row in markup["inline_keyboard"] for button in row]
     assert [button["callback_data"] for button in buttons] == [
         "reason:bad_metadata:approval-1",
+        "reason:weak_hook:approval-1",
         "reason:too_long:approval-1",
         "reason:source_watermark:approval-1",
+        "reason:weak_moment:approval-1",
+        "reason:boring_source:approval-1",
         "reason:other:approval-1",
     ]
 

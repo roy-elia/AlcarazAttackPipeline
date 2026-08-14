@@ -1360,6 +1360,16 @@ async def revision_node(state: PipelineState) -> dict:
             mode="json",
             exclude_computed_fields=True,
         )
+    if plan.discards_source:
+        # The complaint was about the footage, so the clip is retired for the
+        # rest of the run. Without this the strategist would rank its way
+        # straight back to the video the reviewer just turned down.
+        discarded = canonical_source_key(state.active_brief.source)
+        if discarded not in state.excluded_source_keys:
+            update["excluded_source_keys"] = [
+                *state.excluded_source_keys,
+                discarded,
+            ]
     _audit_transition(
         "revision_planned",
         state,
@@ -1369,6 +1379,7 @@ async def revision_node(state: PipelineState) -> dict:
             "route": plan.route,
             "round": round_number,
             "edited_brief": plan.brief is not None,
+            "discarded_source": plan.discards_source,
         },
     )
     return update
@@ -2514,7 +2525,14 @@ def build_graph(checkpointer: Any | None = None):
             "end": END,
         },
     )
-    workflow.add_edge("strategy", "render")
+    workflow.add_conditional_edges(
+        "strategy",
+        _route_after_strategy,
+        {
+            "render": "render",
+            "optimize": "optimize",
+        },
+    )
     workflow.add_conditional_edges(
         "render",
         _route_after_render,
@@ -2611,6 +2629,25 @@ def _route_after_approval(state: PipelineState) -> str:
     ):
         return "revision"
     return "end"
+
+
+def _route_after_strategy(state: PipelineState) -> str:
+    """Rebuild the video, unless only the hook changed and it is not in it.
+
+    ``render_burn_hook_text`` is off by default, which means the hook reaches
+    the audience through the title rather than the frame. When that holds, a
+    rewritten hook needs the optimizer and nothing else, so the round costs no
+    GPU time at all. Any other revision, and every first pass, still renders.
+    """
+
+    state = PipelineState.model_validate(state)
+    if (
+        state.revision_reason == FeedbackCategory.WEAK_HOOK.value
+        and state.render_output is not None
+        and not get_settings().render_burn_hook_text
+    ):
+        return "optimize"
+    return "render"
 
 
 def _route_after_revision(state: PipelineState) -> str:

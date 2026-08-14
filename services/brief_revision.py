@@ -32,6 +32,20 @@ _MIN_CLIP_SECONDS = 2.0
 
 _ALREADY_MINIMAL = "already at the minimum length"
 
+# Reasons that condemn the footage rather than the edit. Re-cutting a clip the
+# reviewer called boring cannot make it interesting, so the source is dropped
+# and the next already-analysed candidate is tried instead.
+_WRONG_CLIP_REASONS = frozenset(
+    {FeedbackCategory.BORING_SOURCE, FeedbackCategory.NO_TENNIS_ACTION}
+)
+
+# Reasons that need judgement rather than arithmetic. The strategist rebuilds
+# the brief, so no partially-edited one is handed to it.
+_STRATEGIST_REASONS = _WRONG_CLIP_REASONS | {
+    FeedbackCategory.WEAK_MOMENT,
+    FeedbackCategory.WEAK_HOOK,
+}
+
 
 @dataclass(frozen=True)
 class RevisionPlan:
@@ -41,11 +55,14 @@ class RevisionPlan:
     regenerates metadata against the existing render, ``render`` rebuilds the
     video, ``strategy`` re-cuts it, and ``end`` means the reason cannot be acted
     on and the run should stop. ``brief`` is set only when the plan edited it.
+    ``discards_source`` marks the rejections aimed at the footage rather than
+    what was made of it.
     """
 
     route: str
     brief: CreativeBrief | None
     summary: str
+    discards_source: bool = False
 
 
 def plan_revision(
@@ -77,10 +94,29 @@ def plan_revision(
         )
     if reason is FeedbackCategory.TOO_LONG:
         return _plan_trim(brief)
+    if reason in _STRATEGIST_REASONS:
+        discards_source = reason in _WRONG_CLIP_REASONS
+        return RevisionPlan(
+            route="strategy",
+            # Left alone deliberately: the strategist rebuilds it, and handing
+            # over a half-edited brief would mix a mechanical change into a
+            # generated one, so neither could be judged on its own.
+            brief=None,
+            summary=(
+                "trying the next clip"
+                if discards_source
+                else (
+                    "rewriting the hook"
+                    if reason is FeedbackCategory.WEAK_HOOK
+                    else "re-cutting the same clip"
+                )
+            ),
+            discards_source=discards_source,
+        )
     return RevisionPlan(
         route="end",
         brief=None,
-        summary="that reason needs a re-cut, which is not available yet",
+        summary="that reason names nothing the pipeline can repair",
     )
 
 

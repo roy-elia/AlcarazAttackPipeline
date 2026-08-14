@@ -252,20 +252,30 @@ tap **Reject**. The bot confirms the fixed quality categories it recognized and
 sends a completion update to the same chat. Feedback text by itself can never
 approve or publish a video.
 
-**Reject** then asks why. The reasons offered are the ones the pipeline can
-actually repair — a bad title or caption, an edit that runs long, a visible
-creator mark — and the button you press is authoritative rather than inferred
-from your words, so a note about the watermark cannot be read as a complaint
-about length. Choosing **Other** stores the note and ends the run, which is what
-every rejection used to do.
+**Reject** then asks why. Every reason offered has a repair behind it, and the
+button you press is authoritative rather than inferred from your words, so a
+note mentioning the watermark cannot be read as a complaint about length.
+Choosing **Other** stores the note and ends the run, which is what every
+rejection used to do.
 
-A bad title is regenerated against the render that already exists, so it costs
-no GPU time and comes back in seconds. The other two rebuild the video and
-return it to the same chat, leading with what changed — `38s to 31s` — so you
-can judge whether it understood before watching anything. Each video gets two
-revision rounds; the third rejection is terminal, and on the last round no
-reason is asked for because nothing could act on it. Set `REVISION_MAX_ROUNDS=0`
-to restore plain terminal rejection.
+What each reason costs differs, and the cheap ones are the common ones:
+
+- **Bad title/caption** and **Weak hook** regenerate text against the render you
+  already have. No GPU time, back in seconds. The hook only qualifies while
+  `RENDER_BURN_HOOK_TEXT` is off, which is the default — the hook reaches the
+  audience through the title rather than the frame.
+- **Too long** trims the existing clips by arithmetic, and **Watermark visible**
+  re-renders the same plan through the inpainting path. Both rebuild the video.
+- **Wrong moment** sends the clip back to the strategist for a different cut,
+  pinned to the same footage. **Wrong clip** does the opposite: it retires that
+  source for the rest of the run and tries the next already-analysed candidate,
+  because re-cutting footage you called boring cannot fix it.
+
+Revisions return to the same chat leading with what changed — `38s to 31s` — so
+you can judge whether it understood before watching anything. Each video gets two
+revision rounds; the third rejection is terminal, and on the last round no reason
+is asked for because nothing could act on it. Set `REVISION_MAX_ROUNDS=0` to
+restore plain terminal rejection.
 
 Two things a revision will never do. It will not reach you unchanged: what came
 back is compared against what you were shown, and if nothing moved the run ends
