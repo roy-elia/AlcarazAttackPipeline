@@ -1798,7 +1798,13 @@ def _with_required_attribution(
 
     attribution = _required_attribution_text(state, settings)
     if attribution is None:
-        return metadata
+        # No grant asks for a credit, so any attribution here came from the
+        # optimizer inventing one. That is model output being published as a
+        # licence term, and on the draft route it is text the creator would
+        # paste by hand without knowing it was never required. Drop it.
+        if metadata.attribution is None:
+            return metadata
+        return metadata.model_copy(update={"attribution": None})
     return metadata.model_copy(update={"attribution": attribution})
 
 
