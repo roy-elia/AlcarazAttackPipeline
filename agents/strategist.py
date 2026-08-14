@@ -29,6 +29,7 @@ from services.reviewer_feedback import (
     load_feedback_account_scores,
     load_feedback_category_counts,
     load_creative_preference_profile,
+    sanitize_feedback_text,
 )
 from services.source_quality import canonical_source_key, source_quality_sort_key
 from services.youtube_performance import load_youtube_performance_account_scores
@@ -179,7 +180,9 @@ async def run_strategist(state: PipelineState) -> dict:
     if settings.use_mock_strategist:
         generated_brief = CreativeBrief(
             source=selected_video,
-            hook_text=_mock_hook_text(selected_video),
+            hook_text=_mock_hook_text(
+                selected_video, revision_round=state.revision_round
+            ),
             clips=planned_clips,
             fact_checks=[],
         )
@@ -207,6 +210,9 @@ async def run_strategist(state: PipelineState) -> dict:
         " Learned operator preferences: " + " ".join(preference_instructions)
         if preference_instructions
         else ""
+    )
+    revision_block = _revision_instruction_block(
+        state.revision_reason, state.revision_feedback
     )
     schema_instructions = (
         "\n\n" + structured_output_instructions(StrategistDirection)
@@ -251,6 +257,9 @@ async def run_strategist(state: PipelineState) -> dict:
                 "scores, tournaments, records, quotes, player statistics, or outcomes "
                 "that are not visible in the supplied evidence."
                 f"{preference_block}"
+                # Last, so this round's rejection is the most recent thing the
+                # model reads before it answers.
+                f"{revision_block}"
                 f"{schema_instructions}",
             ),
             (
@@ -292,15 +301,50 @@ async def run_strategist(state: PipelineState) -> dict:
     }
 
 
-def _mock_hook_text(selected_video: SourceVideoAsset) -> str:
-    """Use source metadata for mock hooks instead of generic placeholder text."""
+def _mock_hook_text(
+    selected_video: SourceVideoAsset,
+    *,
+    revision_round: int = 0,
+) -> str:
+    """Use source metadata for mock hooks instead of generic placeholder text.
+
+    ``revision_round`` shifts the window so a mock re-cut differs from what it
+    replaced. Without that every mock revision returns the brief it started
+    from, trips the no-change guard, and makes the loop look broken for a reason
+    that only exists in the fixture.
+    """
 
     transcript = selected_video.raw_transcript.strip()
     if transcript and transcript != "No transcript available.":
         words = re.sub(r"[^A-Za-z0-9' -]+", " ", transcript).split()
         if words:
-            return " ".join(words[:7])[:56]
-    return "Tennis rally point"
+            start = revision_round % len(words)
+            rotated = words[start:] + words[:start]
+            return " ".join(rotated[:7])[:56]
+    return f"Tennis rally point {revision_round}" if revision_round else "Tennis rally point"
+
+
+def _revision_instruction_block(
+    revision_reason: str | None,
+    revision_feedback: str | None,
+) -> str:
+    """Turn this round's rejection into a direct instruction for the strategist.
+
+    Deliberately separate from the learned-preference block. A learned
+    preference is a standing tendency across many reviews; this is one person
+    saying what is wrong with the video in front of them, and it should carry
+    more weight for exactly one re-cut and none thereafter.
+    """
+
+    if not revision_reason:
+        return ""
+    words = sanitize_feedback_text(revision_feedback) if revision_feedback else ""
+    detail = f' They said: "{words}"' if words else ""
+    return (
+        f" The reviewer rejected the previous cut of this video for"
+        f" {revision_reason}.{detail} Address that specifically; the rest of the"
+        " brief was acceptable."
+    )
 
 
 def _grounded_hook_text(candidate: str, source: SourceVideoAsset) -> str:

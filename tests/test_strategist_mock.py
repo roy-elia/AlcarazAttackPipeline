@@ -374,3 +374,44 @@ def test_a_first_pass_pins_nothing() -> None:
     )
 
     assert strategist_module._revision_source(state) is None
+
+
+def test_the_mock_strategist_varies_its_hook_by_revision_round() -> None:
+    """Otherwise a mock re-cut returns the same brief and the loop looks alive.
+
+    The no-change guard would catch it, but every mock revision would die there
+    and the loop would appear broken for a reason that is only ever a fixture.
+    """
+
+    video = _asset("same", 10)
+
+    first = strategist_module._mock_hook_text(video, revision_round=0)
+    second = strategist_module._mock_hook_text(video, revision_round=1)
+    third = strategist_module._mock_hook_text(video, revision_round=2)
+
+    assert len({first, second, third}) == 3
+
+
+def test_reviewer_words_become_a_direct_instruction() -> None:
+    """Their words steer this one re-cut; they are not a learned preference."""
+
+    block = strategist_module._revision_instruction_block(
+        FeedbackCategory.WEAK_MOMENT.value, "the rally drags before the winner"
+    )
+
+    assert "the rally drags before the winner" in block
+    assert block.strip().startswith("The reviewer rejected")
+
+
+def test_a_revision_without_words_still_names_the_reason() -> None:
+    """A pressed button with no prose is still a usable instruction."""
+
+    block = strategist_module._revision_instruction_block(
+        FeedbackCategory.WEAK_HOOK.value, None
+    )
+
+    assert "weak_hook" in block
+
+
+def test_a_first_pass_carries_no_revision_instruction() -> None:
+    assert strategist_module._revision_instruction_block(None, None) == ""
