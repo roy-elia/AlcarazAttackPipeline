@@ -21,6 +21,7 @@ from models import (
     OptimizedMetadata,
     Platform,
     PublicationResult,
+    PublicationState,
     RenderedAsset,
     TikTokCreatorOptions,
     TikTokPostConsent,
@@ -31,6 +32,7 @@ from models import (
 from services.media_integrity import require_matching_sha256
 from services.oauth_tokens import AccessTokenSource, build_access_token_source
 from services.url_security import validate_public_source_url
+from services.youtube_playlists import playlist_ids_for
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
@@ -242,6 +244,46 @@ class YouTubeShortsPublisher:
             playlist=playlist,
             playlist_error=playlist_error,
         )
+
+    async def _file_into_playlists(self, video_id: str, title: str) -> None:
+        """Add the published Short to the standing playlists its title earns.
+
+        Best-effort by construction. The upload is the product and the video is
+        already live by the time this runs; a filing failure must never turn a
+        live post into a failed run, because the publish ledger would then hold
+        the source as unusable forever.
+
+        The granted token carries `youtube.upload`, which does not permit
+        `playlistItems.insert`, so every call here answers 403 until the
+        operator re-authorizes with the wider `youtube` scope. That is the
+        expected dormant state, not an error worth failing on.
+        """
+
+        playlist_ids = playlist_ids_for(title, settings=self.settings)
+        if not playlist_ids or self.settings.use_mock_publisher:
+            return
+        try:
+            token = await self._access_token()
+        except Exception:  # noqa: BLE001 - filing never fails a live post
+            return
+        for playlist_id in playlist_ids:
+            try:
+                await self._client.post(
+                    self._youtube_api_url("/playlistItems"),
+                    params={"part": "snippet"},
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "snippet": {
+                            "playlistId": playlist_id,
+                            "resourceId": {
+                                "kind": "youtube#video",
+                                "videoId": video_id,
+                            },
+                        }
+                    },
+                )
+            except Exception:  # noqa: BLE001 - see the docstring
+                continue
 
     async def fetch_channel_identity(self) -> YouTubeChannelIdentity:
         """Query the authenticated destination channel for approval and revalidation."""
@@ -775,6 +817,142 @@ class TikTokPublisher:
             privacy_level=approved_post_consent.privacy_level,
         )
 
+    async def draft_video(
+        self,
+        video_path: str,
+        metadata: OptimizedMetadata,
+        *,
+        revalidate_rights: Callable[[], None] | None = None,
+        claim_publication: Callable[[], None] | None = None,
+    ) -> PublicationResult:
+        """Upload to the creator's TikTok drafts instead of publishing.
+
+        The inbox endpoint is not gated behind the Content Posting API audit,
+        because a human finishes the post in the app. Verified live on
+        2026-08-14: it returned 200 from this unaudited client on the same day
+        Direct Post was still refusing with 403.
+
+        What the creator gains in control, the pipeline loses in guarantees.
+        TikTok is sent no post_info at all, so the caption, privacy level and
+        interaction settings are theirs, and none of the consent machinery that
+        binds those choices for a direct post means anything here. The caption
+        is still built, and a clip whose licence attribution will not fit is
+        still refused - not because TikTok will see it, but because handing over
+        a clip that cannot be credited within the caption we show is the same
+        breach whether we post it or they do.
+        """
+
+        if metadata.platform != Platform.TIKTOK:
+            raise ValueError("TikTokPublisher requires tiktok metadata")
+        if not self.settings.tiktok_draft_route_enabled:
+            raise ValueError(
+                "TikTok drafting requires TIKTOK_DRAFT_ROUTE_ENABLED=true"
+            )
+
+        caption = self._build_caption(metadata)
+        if _utf16_code_unit_length(caption) > TIKTOK_CAPTION_LIMIT:
+            raise ValueError("TikTok caption exceeds the 2,200 character limit")
+
+        if self.settings.use_mock_publisher:
+            if claim_publication is not None:
+                claim_publication()
+            await asyncio.sleep(1)
+            return PublicationResult(
+                platform=Platform.TIKTOK,
+                state=PublicationState.DRAFTED,
+                visibility="draft",
+                publication_id=f"mock-draft-{uuid4().hex[:12]}",
+            )
+
+        if not self.settings.tiktok_publish_enabled:
+            raise ValueError(
+                "live TikTok drafting is disabled; set TIKTOK_PUBLISH_ENABLED=true"
+            )
+
+        source_path = validate_local_video_source(video_path, self.settings)
+        video_size = source_path.stat().st_size
+        if video_size > TIKTOK_MAX_SINGLE_CHUNK_BYTES:
+            raise ValueError("rendered video exceeds the TikTok single-chunk upload limit")
+
+        if revalidate_rights is not None:
+            revalidate_rights()
+        if claim_publication is not None:
+            claim_publication()
+
+        payload = await self._initialize_tiktok_draft(video_size=video_size)
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        upload_url = data.get("upload_url")
+        if not upload_url:
+            raise ValueError("TikTok draft init response missing upload_url")
+
+        await validate_public_source_url(
+            str(upload_url),
+            resolve_dns=self.settings.provider_upload_dns_validation_enabled,
+            allowed_host_suffixes=(
+                self.settings.tiktok_upload_host_suffixes
+                if self.settings.publisher_allow_test_endpoints
+                else TIKTOK_UPLOAD_HOST_SUFFIXES
+            ),
+        )
+        await self._upload_tiktok_file(
+            source_path,
+            upload_url=str(upload_url),
+            video_size=video_size,
+        )
+        publish_id = self._parse_tiktok_publish_id(data)
+        return await self._wait_for_tiktok_draft(publish_id)
+
+    async def _initialize_tiktok_draft(self, *, video_size: int) -> dict[str, Any]:
+        """Initialize an inbox upload, which carries source_info and nothing else."""
+
+        token = await self._access_token()
+        response = await self._client.post(
+            self._tiktok_url(self.settings.tiktok_inbox_publish_path),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            json={
+                "source_info": {
+                    "source": "FILE_UPLOAD",
+                    "video_size": video_size,
+                    "chunk_size": video_size,
+                    "total_chunk_count": 1,
+                }
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        self._tiktok_data(payload, context="draft initialization")
+        return payload
+
+    async def _wait_for_tiktok_draft(self, publish_id: str) -> PublicationResult:
+        """Wait for the upload to land in the creator's drafts.
+
+        SEND_TO_USER_INBOX is terminal here and is as far as this route ever
+        gets: there is no post to poll for, and no share URL will ever appear
+        unless the creator publishes it themselves.
+        """
+
+        deadline = time.monotonic() + self.settings.tiktok_publish_status_timeout_seconds
+        while time.monotonic() < deadline:
+            payload = await self._fetch_tiktok_status(publish_id)
+            data = self._tiktok_data(payload, context="draft status")
+            status = str(data.get("status") or "").upper()
+            if status == "FAILED":
+                reason = str(data.get("fail_reason") or "unknown")[:120]
+                raise RuntimeError(f"TikTok draft upload failed: {reason}")
+            if status in {"SEND_TO_USER_INBOX", "PUBLISH_COMPLETE"}:
+                return PublicationResult(
+                    platform=Platform.TIKTOK,
+                    state=PublicationState.DRAFTED,
+                    visibility="draft",
+                    publication_id=publish_id,
+                )
+            await asyncio.sleep(self.settings.tiktok_publish_poll_interval_seconds)
+
+        raise TimeoutError("TikTok draft did not reach the creator's inbox in time")
+
     async def fetch_creator_options(self) -> TikTokCreatorOptions:
         """Fetch current account permissions that must be shown before consent."""
 
@@ -802,26 +980,9 @@ class TikTokPublisher:
         return TikTokCreatorOptions.model_validate(creator_options)
 
     def _build_caption(self, metadata: OptimizedMetadata) -> str:
-        """One line of copy, a blank line, then the hashtags on their own line.
+        """Delegate so the draft route and the publish route cannot drift."""
 
-        Running the hashtags inline behind the copy pushes the hook out of the
-        one line TikTok shows before the "more" tap. Kept apart, the hook owns
-        that line and the tags sit under it.
-        """
-
-        caption = " ".join(metadata.caption.split())
-        hashtag_line = " ".join(dict.fromkeys(metadata.hashtags))
-        caption = "\n\n".join(block for block in (caption, hashtag_line) if block)
-        if not metadata.attribution:
-            return caption
-        caption = f"{caption}\n{metadata.attribution}".strip()
-        if _utf16_code_unit_length(caption) > TIKTOK_CAPTION_LIMIT:
-            # The credit is a licence condition, so refuse the post rather than
-            # trimming the attribution away to fit TikTok's caption limit.
-            raise ValueError(
-                "TikTok caption cannot fit the required source attribution"
-            )
-        return caption
+        return build_tiktok_caption(metadata)
 
     async def _initialize_tiktok_upload(
         self,
@@ -1184,6 +1345,17 @@ class PublishingService:
                 settings=self.settings,
                 client=self._client,
             )
+            if self.settings.tiktok_draft_route_enabled:
+                return platform, await publisher.draft_video(
+                    video_path,
+                    platform_metadata,
+                    revalidate_rights=revalidate_rights,
+                    claim_publication=(
+                        None
+                        if before_external_side_effect is None
+                        else lambda: before_external_side_effect(platform)
+                    ),
+                )
             return platform, await publisher.publish_video(
                 video_path,
                 platform_metadata,
@@ -1199,6 +1371,31 @@ class PublishingService:
             )
 
         raise ValueError(f"unsupported publishing platform: {platform}")
+
+
+def build_tiktok_caption(metadata: OptimizedMetadata) -> str:
+    """Join the caption exactly as TikTok would receive it.
+
+    Module-level because the draft route never sends this to TikTok - the
+    creator pastes it in the app - so the approval message has to show the
+    same string the publisher would have posted. Two implementations would
+    drift, and the one the human sees is the one that matters here.
+    """
+
+    # One line of copy, a blank line, then the hashtags on their own line.
+    # Running the tags inline behind the copy pushes the hook out of the single
+    # line TikTok shows before the "more" tap; kept apart, the hook owns it.
+    caption = " ".join(metadata.caption.split())
+    hashtag_line = " ".join(dict.fromkeys(metadata.hashtags))
+    caption = "\n\n".join(block for block in (caption, hashtag_line) if block)
+    if not metadata.attribution:
+        return caption
+    caption = f"{caption}\n{metadata.attribution}".strip()
+    if _utf16_code_unit_length(caption) > TIKTOK_CAPTION_LIMIT:
+        # The credit is a licence condition, so refuse the post rather than
+        # trimming the attribution away to fit TikTok's caption limit.
+        raise ValueError("TikTok caption cannot fit the required source attribution")
+    return caption
 
 
 def validate_local_video_source(output_path: str, settings: Settings) -> Path:

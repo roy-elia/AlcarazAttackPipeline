@@ -1934,6 +1934,91 @@ async def test_backup_accounts_cannot_bypass_the_reuse_rights_gate(
 
 
 @pytest.mark.asyncio
+async def test_quality_rejections_still_reach_the_backup_tier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A pool the quality gates emptied is not a rights-only exhaustion.
+
+    The flag was computed from the candidates that *reached* the rights filter,
+    so whenever the last survivor of the quality gates happened to be
+    unlicensed it read as "excluded only by reuse-rights". On the live
+    youtube_to_tiktok route that was every cycle: 23 candidates fell to the
+    view floor, the engagement floor and the age ceiling, one Wimbledon clip
+    was rights-rejected, and the backup tier - which does hold rights and does
+    produce candidates - was never tried. No TikTok post was ever proposed.
+    """
+
+    thin = _youtube_candidate("thin900", account="licensed").model_copy(
+        update={"view_count": 12, "like_count": 0, "comment_count": 0}
+    )
+    # The live pool also carried a candidate inside the SOURCE_MIN_AGE_DAYS
+    # hold, which drives the sibling "held only by age" guard down the same
+    # chain. Both have to stand down before the backup tier is reachable.
+    fresh = _youtube_candidate("fresh900", account="licensed").model_copy(
+        update={"published_at": datetime.now(timezone.utc) - timedelta(hours=6)}
+    )
+    unauthorized = _youtube_candidate("rights900", account="unlicensed")
+    backup = _youtube_candidate("backup900", account="licensed")
+    tiers: list[list[str]] = []
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            tiers.append(list(accounts))
+            if accounts == ["licensed"]:
+                return [backup]
+            return [thin, fresh, unauthorized]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "source_rights_confirmed": True,
+            "source_analysis_enabled": False,
+            "approved_source_accounts": frozenset({"licensed"}),
+            "rights_ledger_path": tmp_path / "quality-then-rights.sqlite",
+            # The live route's own numbers.
+            "min_source_view_count": 15_000,
+            "source_min_age_days": 7.0,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["primary"],
+            backup_accounts=["licensed"],
+        )
+    )
+
+    assert ["licensed"] in tiers, (
+        "the backup tier must be tried when quality gates, not rights, emptied "
+        f"the primary pool; tiers tried: {tiers}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_rights_only_exhaustion_of_primaries_does_not_escalate_to_backups(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -2770,6 +2855,29 @@ def test_optimizer_grounds_arbitrary_player_names_in_visible_labels(
         action_hallucinated,
         state,
     )
+    # The edition year needs no grounding of its own - it is not an entity the
+    # check governs - so a read tournament is all "Brisbane 2026" ever needed.
+    dated = valid.model_copy(update={"title": "Djokovic and Kyrgios in Brisbane 2026"})
+    assert pipeline_graph._optimizer_metadata_is_grounded(dated, state)
+
+    # A tournament the OCR can report must be one the grounding check knows;
+    # these two lists are derived from one source so they cannot drift apart.
+    toronto_source = source.model_copy(
+        update={
+            "media_analysis": source.media_analysis.model_copy(
+                update={"visible_event_text": "Toronto"}
+            )
+        }
+    )
+    toronto_state = state.model_copy(
+        update={"active_brief": brief.model_copy(update={"source": toronto_source})}
+    )
+    toronto = valid.model_copy(
+        update={"title": "Djokovic and Kyrgios in Toronto", "hashtags": ["#tennis"]}
+    )
+    assert pipeline_graph._optimizer_metadata_is_grounded(toronto, toronto_state)
+    assert not pipeline_graph._optimizer_metadata_is_grounded(toronto, state)
+
     # Vision-read names are grounded by definition, keep their own casing, and
     # must survive alongside the broader reach tags.
     fallback_hashtags = pipeline_graph._fallback_optimized_metadata(state).hashtags
@@ -4192,66 +4300,6 @@ def test_rejection_without_reported_timings_still_ends_the_run() -> None:
     )
 
     assert pipeline_graph._route_after_approval(state) == "end"
-
-
-def test_reported_timings_route_a_rejection_into_repair(
-    monkeypatch: pytest.MonkeyPatch,
-    creative_brief: CreativeBrief,
-) -> None:
-    monkeypatch.setattr(
-        pipeline_graph,
-        "_reported_watermark_intervals",
-        lambda _state: ((5.0, 8.0),),
-    )
-    state = PipelineState(
-        destination_platform=Platform.TIKTOK,
-        target_accounts=["example_creator_e"],
-        active_brief=creative_brief,
-        approval_status=ApprovalDecision.REJECTED,
-    )
-
-    assert pipeline_graph._route_after_approval(state) == "watermark_repair"
-
-
-def test_repair_stops_after_the_attempt_ceiling(
-    monkeypatch: pytest.MonkeyPatch,
-    creative_brief: CreativeBrief,
-) -> None:
-    """A mark the repair cannot remove must not loop the reviewer forever."""
-
-    monkeypatch.setattr(
-        pipeline_graph,
-        "_reported_watermark_intervals",
-        lambda _state: ((5.0, 8.0),),
-    )
-    state = PipelineState(
-        destination_platform=Platform.TIKTOK,
-        target_accounts=["example_creator_e"],
-        active_brief=creative_brief,
-        approval_status=ApprovalDecision.REJECTED,
-        watermark_repair_attempts=pipeline_graph.MAX_WATERMARK_REPAIR_ATTEMPTS,
-    )
-
-    assert pipeline_graph._route_after_approval(state) == "end"
-
-
-def test_an_approved_render_never_diverts_into_repair(
-    monkeypatch: pytest.MonkeyPatch,
-    creative_brief: CreativeBrief,
-) -> None:
-    monkeypatch.setattr(
-        pipeline_graph,
-        "_reported_watermark_intervals",
-        lambda _state: ((5.0, 8.0),),
-    )
-    state = PipelineState(
-        destination_platform=Platform.TIKTOK,
-        target_accounts=["example_creator_e"],
-        active_brief=creative_brief,
-        approval_status=ApprovalDecision.APPROVED,
-    )
-
-    assert pipeline_graph._route_after_approval(state) == "publish"
 
 
 def test_reviewer_intervals_override_the_cleanup_account_gate(tmp_path) -> None:

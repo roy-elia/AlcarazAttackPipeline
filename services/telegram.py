@@ -43,6 +43,20 @@ APPROVAL_CAPTION_SUFFIX = (
     "Tap Approve to publish or Reject to discard."
 )
 
+# Only reasons the pipeline can currently repair are offered. A button that
+# files a reason nothing acts on is worse than no button: it reads as a promise
+# the loop cannot keep. "Other" is the honest home for everything else - it
+# stores the note and ends the run, which is what used to happen to all of them.
+REJECT_REASONS: tuple[tuple[FeedbackCategory, str], ...] = (
+    (FeedbackCategory.BAD_METADATA, "Bad title/caption"),
+    (FeedbackCategory.WEAK_HOOK, "Weak hook"),
+    (FeedbackCategory.TOO_LONG, "Too long"),
+    (FeedbackCategory.SOURCE_WATERMARK, "Watermark visible"),
+    (FeedbackCategory.WEAK_MOMENT, "Wrong moment"),
+    (FeedbackCategory.BORING_SOURCE, "Wrong clip"),
+    (FeedbackCategory.OTHER, "Other"),
+)
+
 
 @dataclass(frozen=True, slots=True)
 class TelegramReviewSession:
@@ -161,11 +175,16 @@ class HumanApprovalService:
         brief_summary: str,
         expected_sha256: str | None = None,
         publish_target: Platform | None = None,
+        rounds_remaining: int = 1,
     ) -> TelegramReviewSession:
         """Send a creator-facing review and return its opaque message handle.
 
         The callback contains only an unguessable approval id. The video path,
         metadata, and content digest remain in the worker's checkpoint state.
+
+        ``rounds_remaining`` is how many revisions the run can still afford; at
+        zero the reviewer is not offered a reason, because nothing could act on
+        one.
         """
 
         resolved = validate_local_video_source(video_path, self.settings)
@@ -214,12 +233,24 @@ class HumanApprovalService:
                 approval_id,
                 details_message_id=details_message_id,
                 summary_message_id=summary_message_id,
+                rounds_remaining=rounds_remaining,
             )
             return TelegramReviewSession(
                 outcome=outcome,
                 details_message_id=details_message_id,
             )
 
+    @retry(
+        # The only outbound call that was not retried, and the most expensive
+        # one to lose: the ledger's UNIQUE (source, destination) row means a
+        # cycle ended by a blip here burns that source permanently. A duplicate
+        # review message is the cheaper failure, and approval stays digest-bound
+        # so only one of them can ever publish.
+        retry=retry_if_exception(_is_retryable_exception),
+        wait=wait_exponential(multiplier=1, min=1, max=30),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
     async def _send_approval_video(
         self,
         video_path: str,
@@ -324,14 +355,46 @@ class HumanApprovalService:
             ]
         }
 
+    @staticmethod
+    def _reason_markup(
+        approval_id: str,
+        rounds_remaining: int = 1,
+    ) -> dict[str, Any] | None:
+        """Reason keyboard shown after Reject, keyed by the same approval id.
+
+        Returns ``None`` when no revision rounds remain, so Reject stays the
+        single terminal press it has always been. Asking why, when nothing can
+        be done about the answer, would be a promise the loop cannot keep.
+        """
+
+        if rounds_remaining <= 0:
+            return None
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": label,
+                        "callback_data": f"reason:{category.value}:{approval_id}",
+                    }
+                ]
+                for category, label in REJECT_REASONS
+            ]
+        }
+
     async def _wait_for_review(
         self,
         approval_id: str,
         *,
         details_message_id: int | None,
         summary_message_id: int | None = None,
+        rounds_remaining: int = 1,
     ) -> TelegramReviewOutcome:
-        """Wait for scoped text feedback and a matching terminal button press."""
+        """Wait for scoped text feedback and a matching terminal button press.
+
+        ``rounds_remaining`` is how many revisions the run can still afford. At
+        zero the reason list is never offered, because a reason nothing can act
+        on is a question asked for show.
+        """
 
         deadline = time.monotonic() + self.settings.telegram_approval_timeout_seconds
         offset: int | None = None
@@ -379,6 +442,13 @@ class HumanApprovalService:
                     f"approve:{approval_id}",
                     f"reject:{approval_id}",
                     f"feedback:{approval_id}",
+                    # Reasons are enumerated rather than prefix-matched, so a
+                    # callback still has to name both a known reason and this
+                    # exact approval to be heard at all.
+                    *(
+                        f"reason:{category.value}:{approval_id}"
+                        for category, _label in REJECT_REASONS
+                    ),
                 }
                 if data not in expected_actions:
                     continue
@@ -408,6 +478,50 @@ class HumanApprovalService:
                     feedback_prompt_ids.add(prompt_id)
                     continue
 
+                if data.startswith("reject:"):
+                    reason_markup = self._reason_markup(
+                        approval_id, rounds_remaining=rounds_remaining
+                    )
+                    if reason_markup is None:
+                        # Nothing left to spend on a repair, so Reject stays the
+                        # single terminal press it has always been.
+                        if callback_query_id:
+                            await self._answer_callback_query(
+                                callback_query_id=str(callback_query_id),
+                                text="Rejected",
+                            )
+                        await self._finalize_review_message(
+                            callback_message, approved=False
+                        )
+                        return TelegramReviewOutcome(
+                            approved=False,
+                            feedback_text=feedback_text,
+                            categories=categories,
+                        )
+                    if callback_query_id:
+                        await self._answer_callback_query(
+                            callback_query_id=str(callback_query_id),
+                            text="Why?",
+                        )
+                    await self._replace_inline_keyboard(callback_message, reason_markup)
+                    continue
+
+                if data.startswith("reason:"):
+                    _prefix, raw_reason, _identifier = data.split(":", 2)
+                    reason = FeedbackCategory(raw_reason)
+                    if callback_query_id:
+                        await self._answer_callback_query(
+                            callback_query_id=str(callback_query_id),
+                            text="Rejected",
+                        )
+                    await self._finalize_review_message(callback_message, approved=False)
+                    return TelegramReviewOutcome(
+                        approved=False,
+                        feedback_text=feedback_text,
+                        categories=categories,
+                        reason=reason,
+                    )
+
                 approved = data.startswith("approve:")
 
                 if callback_query_id:
@@ -416,35 +530,7 @@ class HumanApprovalService:
                         text="Approved" if approved else "Rejected",
                     )
 
-                if isinstance(callback_message, dict):
-                    chat = callback_message.get("chat") if isinstance(callback_message.get("chat"), dict) else {}
-                    chat_id = chat.get("id")
-                    message_id = callback_message.get("message_id")
-
-                    if chat_id is not None and message_id is not None:
-                        is_sandbox = self.settings.use_mock_publisher
-                        status_msg = "✅ Approved (Simulating Sandbox Post...)" if is_sandbox else "✅ Approved (Publishing Live...)"
-                        if not approved:
-                            status_msg = "❌ Rejected (Canceled)"
-
-                        current_caption = str(callback_message.get("caption") or "")
-                        clean_caption = current_caption.replace(APPROVAL_CAPTION_SUFFIX, "")
-                        updated_caption = f"{clean_caption}\n\n*Status:* {status_msg}"
-
-                        try:
-                            await self._post_telegram(
-                                self._telegram_method_url("editMessageCaption"),
-                                json={
-                                    "chat_id": chat_id,
-                                    "message_id": message_id,
-                                    "caption": updated_caption[:TELEGRAM_CAPTION_LIMIT],
-                                    "reply_markup": {"inline_keyboard": []},
-                                },
-                            )
-                        except Exception:
-                            await self._clear_inline_keyboard(callback_message)
-                    else:
-                        await self._clear_inline_keyboard(callback_message)
+                await self._finalize_review_message(callback_message, approved=approved)
 
                 return TelegramReviewOutcome(
                     approved=approved,
@@ -453,6 +539,57 @@ class HumanApprovalService:
                 )
 
         raise TimeoutError("timed out waiting for Telegram approval callback")
+
+    async def _finalize_review_message(
+        self,
+        callback_message: object,
+        *,
+        approved: bool,
+    ) -> None:
+        """Stamp the decision onto the review message and retire its keyboard.
+
+        Shared by every terminal path so a rejection that went through the
+        reason list is finished exactly like one that did not.
+        """
+
+        if not isinstance(callback_message, dict):
+            return
+        chat = (
+            callback_message.get("chat")
+            if isinstance(callback_message.get("chat"), dict)
+            else {}
+        )
+        chat_id = chat.get("id")
+        message_id = callback_message.get("message_id")
+        if chat_id is None or message_id is None:
+            await self._clear_inline_keyboard(callback_message)
+            return
+
+        is_sandbox = self.settings.use_mock_publisher
+        status_msg = (
+            "✅ Approved (Simulating Sandbox Post...)"
+            if is_sandbox
+            else "✅ Approved (Publishing Live...)"
+        )
+        if not approved:
+            status_msg = "❌ Rejected (Canceled)"
+
+        current_caption = str(callback_message.get("caption") or "")
+        clean_caption = current_caption.replace(APPROVAL_CAPTION_SUFFIX, "")
+        updated_caption = f"{clean_caption}\n\n*Status:* {status_msg}"
+
+        try:
+            await self._post_telegram(
+                self._telegram_method_url("editMessageCaption"),
+                json={
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "caption": updated_caption[:TELEGRAM_CAPTION_LIMIT],
+                    "reply_markup": {"inline_keyboard": []},
+                },
+            )
+        except Exception:  # noqa: BLE001 - a cosmetic edit cannot void a decision
+            await self._clear_inline_keyboard(callback_message)
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),
@@ -534,6 +671,38 @@ class HumanApprovalService:
         if response.status_code == 400:
             # Keyboard cleanup is best-effort after the scoped decision has
             # already been authenticated and accepted locally.
+            return
+        _raise_for_telegram_status(response)
+
+    async def _replace_inline_keyboard(
+        self,
+        message: object,
+        markup: dict[str, Any],
+    ) -> None:
+        """Swap one keyboard for another on the message under review.
+
+        Used to turn the review keyboard into the reason list, so the follow-up
+        question lands on the same message the reviewer was already looking at.
+        """
+
+        if not isinstance(message, dict):
+            return
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        chat_id = chat.get("id")
+        message_id = message.get("message_id")
+        if chat_id is None or message_id is None:
+            return
+
+        response = await self._post_telegram(
+            self._telegram_method_url("editMessageReplyMarkup"),
+            json={
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reply_markup": markup,
+            },
+        )
+        _raise_for_retryable_status(response)
+        if response.status_code == 400:
             return
         _raise_for_telegram_status(response)
         self._telegram_result(response.json())

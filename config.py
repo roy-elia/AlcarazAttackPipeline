@@ -205,6 +205,15 @@ class Settings(BaseSettings):
         default=10, ge=0,
         description="Hard per-UTC-day publish-attempt ceiling across all runs.",
     )
+    revision_max_rounds: int = Field(
+        default=2, ge=0, le=5,
+        description=(
+            "Revision rounds one review may request before a rejection becomes "
+            "terminal. Each rendering round also consumes one render from the "
+            "daily ceiling. Zero disables the revision loop entirely and "
+            "restores plain terminal rejection."
+        ),
+    )
     scheduler_runs_per_day: int = Field(
         default=1,
         ge=1,
@@ -1036,6 +1045,28 @@ class Settings(BaseSettings):
         gt=0,
         description="Minimum probed frame rate accepted by the local media gate.",
     )
+    source_min_video_bitrate_bps: int = Field(
+        default=600_000,
+        ge=0,
+        description=(
+            "Minimum probed source bitrate; below this the footage carries no "
+            "detail a render can preserve. Set to 0 to disable. Sampled TikTok "
+            "sources run 399k-1597k, so this floor drops only the worst tier; "
+            "raise it deliberately and watch candidate supply, because the pool "
+            "is small and the pixel gates already reject a large share."
+        ),
+    )
+    source_max_upscale_factor: float = Field(
+        default=1.0,
+        ge=0,
+        description=(
+            "Largest enlargement the 1080x1920 contain fit may apply to a "
+            "source; above it the render ships blown-up footage. Set to 0 to "
+            "disable. At the default of 1.0 nothing is ever enlarged, which "
+            "drops the 720x900 tier - in the sampled pool that is the whole of "
+            "@example_creator_d, so raising it trades picture quality for supply."
+        ),
+    )
     source_reject_ambiguous_aspect_ratios: bool = Field(
         default=False,
         description="Reject square and 3:4/4:5 crops instead of containing them on the 9:16 canvas.",
@@ -1214,9 +1245,12 @@ class Settings(BaseSettings):
         description="Remotion composition id rendered for the final edit.",
     )
     remotion_render_timeout_seconds: float = Field(
-        default=600.0,
+        default=1200.0,
         gt=0,
-        description="Maximum wall-clock seconds for a single Remotion render invocation.",
+        description=(
+            "Maximum wall-clock seconds for a single Remotion render invocation; "
+            "doubled alongside the move to 60 fps, which doubles the frame count."
+        ),
     )
     remotion_node_bin: str = Field(
         default="node",
@@ -1259,6 +1293,21 @@ class Settings(BaseSettings):
             "clip, so anything within budget is scanned end to end. Longer sources "
             "fall back to scanning the approved window plus the detector's own "
             "lead/tail margin, which is the only footage that can reach the output."
+        ),
+    )
+    source_watermark_detection_budget_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=600.0,
+        description=(
+            "Wall-clock the creator-watermark scan may spend on one candidate. A "
+            "duration cap alone is a poor budget: the mask pass costs time in "
+            "proportion to the footage it decodes, so the same 300-second cap is "
+            "cheap for a short clip and two minutes of the posting window for a "
+            "long one. This converts to a number of seconds of footage at the "
+            "measured scan rate, and whichever bound is tighter decides the "
+            "window. Raising it buys deeper scanning of long sources; lowering it "
+            "buys more candidates evaluated per window."
         ),
     )
     source_watermark_template_dir: Path = Field(
@@ -1846,6 +1895,10 @@ class Settings(BaseSettings):
         default="/v2/post/publish/video/init/",
         description="Endpoint path for TikTok video publish initialization.",
     )
+    tiktok_inbox_publish_path: str = Field(
+        default="/v2/post/publish/inbox/video/init/",
+        description="Endpoint path for uploading to the creator's TikTok drafts.",
+    )
     tiktok_creator_info_path: str = Field(
         default="/v2/post/publish/creator_info/query/",
         description="Endpoint path for current TikTok account publishing permissions.",
@@ -1889,6 +1942,12 @@ class Settings(BaseSettings):
     tiktok_client_audited: bool = Field(
         default=False,
         description="Whether TikTok has approved the client for non-private Direct Post visibility.",
+    )
+    tiktok_draft_route_enabled: bool = Field(
+        default=False,
+        description="Upload to the creator's TikTok drafts instead of publishing directly. "
+        "The inbox endpoint is not audit-gated, because a human finishes the post - "
+        "which also means the caption, privacy and attribution are theirs to set.",
     )
     tiktok_allow_comment: bool = Field(
         default=False,

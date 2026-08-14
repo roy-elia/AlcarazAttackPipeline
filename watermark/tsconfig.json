@@ -10,6 +10,9 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "noUnusedLocals": true,
+    // The timing tests run under `node --test`, whose ESM resolver needs the
+    // explicit .ts specifier. Safe here because noEmit is set.
+    "allowImportingTsExtensions": true,
     "allowJs": true,
     "checkJs": true
   },

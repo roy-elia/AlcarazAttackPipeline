@@ -105,6 +105,44 @@ def test_noisy_local_ocr_recovers_known_player_and_event_labels() -> None:
     assert event == "Brisbane"
 
 
+def test_event_ocr_reads_the_sponsor_board_courts_actually_carry() -> None:
+    """Courts spell out the title sponsor, not the tournament.
+
+    Every sampled run left `visible_event_text` empty while OCR was working
+    perfectly: on a real cached Cincinnati clip it read "Western & Southern"
+    off the courtside boards four frames out of four, and the event list held
+    neither that sponsor nor the tournament it belongs to.
+    """
+
+    _players, event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "Western & Southern\nPut our financial strength behind you."
+    )
+
+    assert event == "Cincinnati"
+
+
+def test_event_ocr_still_reads_a_tournament_named_outright() -> None:
+    for text, expected in (
+        ("NITTO ATP FINALS", "ATP Finals"),
+        ("Mutua Madrid Open", "Madrid Open"),
+        ("internazionali bnl d'italia", "Rome Open"),
+        ("BNP PARIBAS OPEN", "Indian Wells"),
+        ("Rolex Shanghai Masters", "Shanghai"),
+    ):
+        _players, event = SourceMediaAnalysisService._parse_ocr_match_context(text)
+        assert event == expected, f"{text!r} resolved to {event!r}"
+
+
+def test_advertising_hoardings_do_not_invent_a_tournament() -> None:
+    """Boards carry plenty of text; only a known event label may ground one."""
+
+    _players, event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "Gerber Life Insurance\nEmirates\nfly better\nWilson"
+    )
+
+    assert event is None
+
+
 def test_event_ocr_requires_two_distinct_timestamp_votes() -> None:
     players, event = SourceMediaAnalysisService._combine_ocr_match_contexts(
         [
@@ -119,7 +157,14 @@ def test_event_ocr_requires_two_distinct_timestamp_votes() -> None:
     assert event == "Madrid Open"
 
 
-def test_single_timestamp_event_ocr_is_not_grounding_evidence() -> None:
+def test_a_single_timestamp_grounds_neither_an_event_nor_a_player() -> None:
+    """One frame is not evidence, for a name any more than for a tournament.
+
+    Players used to be grounded on a single frame while tournaments needed two.
+    That asymmetry was backwards: OCR over broadcast footage is mostly noise,
+    and one frame of it is enough to fish out a surname by chance.
+    """
+
     players, event = SourceMediaAnalysisService._combine_ocr_match_contexts(
         [
             (["Djokovic"], "Rome Open"),
@@ -129,8 +174,23 @@ def test_single_timestamp_event_ocr_is_not_grounding_evidence() -> None:
         ]
     )
 
-    assert players == ["Djokovic", "Kyrgios"]
+    assert players == []
     assert event is None
+
+
+def test_a_name_seen_at_two_timestamps_is_grounding_evidence() -> None:
+    """A scoreboard persists across frames; noise does not repeat itself."""
+
+    players, _event = SourceMediaAnalysisService._combine_ocr_match_contexts(
+        [
+            (["Djokovic"], None),
+            (["Djokovic", "Kyrgios"], None),
+            ([], None),
+            (["Kyrgios"], None),
+        ]
+    )
+
+    assert players == ["Djokovic", "Kyrgios"]
 
 
 def test_exact_reviewer_watermark_feedback_overrides_cached_vision() -> None:
@@ -3198,6 +3258,91 @@ def test_media_gate_accepts_long_source_only_when_mining_is_enabled() -> None:
     service._validate_hard_media_requirements(360, 1920, 1080, 30)
 
 
+def test_media_gate_rejects_source_below_the_bitrate_floor() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_video_bitrate_bps=600_000,
+        _env_file=None,
+    )
+
+    # Observed worst tier of the TikTok source pool: a 399 kbps re-encode that
+    # clears every pixel and frame-rate gate but carries no recoverable detail.
+    with pytest.raises(ValueError, match="bitrate"):
+        service._validate_hard_media_requirements(
+            37, 1440, 1800, 60, bitrate_bps=399_000
+        )
+
+    service._validate_hard_media_requirements(37, 1440, 1800, 60, bitrate_bps=600_000)
+
+
+def test_media_gate_skips_the_bitrate_floor_when_it_cannot_be_measured() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_video_bitrate_bps=600_000,
+        _env_file=None,
+    )
+
+    # ffprobe reports 0 when neither the stream nor the container advertises a
+    # bitrate; refusing those would drop otherwise-valid sources.
+    service._validate_hard_media_requirements(37, 1440, 1800, 60, bitrate_bps=0)
+    service._validate_hard_media_requirements(37, 1440, 1800, 60, bitrate_bps=None)
+
+
+def test_media_gate_rejects_sources_the_composition_would_enlarge() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    # The deployed long-edge floor is 880, which is what lets the 720x900 tier
+    # through to the upscale check in the first place.
+    service.settings = Settings(
+        mock_mode=True, source_min_long_edge_pixels=880, _env_file=None
+    )
+
+    # The 720x900 tier that produced the worst upload: the 1080x1920 contain fit
+    # has to enlarge it 1.5x, so the render ships blown-up 356 kbps footage.
+    with pytest.raises(ValueError, match="enlarge"):
+        service._validate_hard_media_requirements(37, 720, 900, 30)
+
+    # Native and downscaled sources are untouched.
+    service._validate_hard_media_requirements(37, 1080, 1440, 60)
+    service._validate_hard_media_requirements(37, 1440, 1080, 60)
+
+
+def test_media_gate_upscale_ceiling_is_configurable_and_disablable() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_long_edge_pixels=880,
+        source_max_upscale_factor=1.5,
+        _env_file=None,
+    )
+    service._validate_hard_media_requirements(37, 720, 900, 30)
+
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_long_edge_pixels=880,
+        source_max_upscale_factor=0,
+        _env_file=None,
+    )
+    service._validate_hard_media_requirements(37, 720, 900, 30)
+
+
+def test_media_gate_exempts_previews_from_the_bitrate_floor() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_video_bitrate_bps=600_000,
+        _env_file=None,
+    )
+
+    # Previews are deliberately fetched at 360p, so they sit far below the floor
+    # the full-quality source has to clear.
+    service._validate_hard_media_requirements(
+        37, 360, 450, 30, bitrate_bps=120_000, preview_mode=True
+    )
+
+
 def test_window_black_ratio_ignores_black_intro_outside_selected_segment() -> None:
     ratio = SourceMediaAnalysisService._black_ratio_for_window(
         [(0.0, 20.0), (100.0, 101.0)],
@@ -3374,3 +3519,34 @@ def test_a_source_shorter_than_the_mining_target_is_not_mined(monkeypatch) -> No
     )
     assert mined
     assert mined[0].end_time - mined[0].start_time == pytest.approx(30.0, abs=1.0)
+
+
+def test_ocr_noise_does_not_invent_a_player_name() -> None:
+    """A fabricated name is far worse than a missed one.
+
+    On 2026-08-12 a Kyrgios vs Cilic clip was captioned "Zverev at his best"
+    and tagged #Zverev, because the OCR token "sine" matched Sinner: four
+    characters against a six-character surname, landing exactly on the 0.80
+    ratio bar. The name went straight into the title, caption and hashtags, so
+    the pipeline was one approval away from publicly mislabelling an athlete.
+    """
+
+    players, _event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "sine  Quor  RADO  webuyanycar.com  ATP WORLD TOUR"
+    )
+
+    assert players == []
+
+
+def test_a_surname_cut_by_the_frame_edge_is_still_read() -> None:
+    """Truncation is the normal failure and must keep working.
+
+    "RGIOS" is Kyrgios with the start cropped away, and "JOF OVIC" is Djokovic
+    corrupted mid-word. Both are far closer to their name than noise is.
+    """
+
+    players, _event = SourceMediaAnalysisService._parse_ocr_match_context(
+        "RGIOS\nJOF OVIC"
+    )
+
+    assert players == ["Djokovic", "Kyrgios"]

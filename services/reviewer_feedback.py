@@ -17,7 +17,12 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import Field, field_validator, model_validator
 
 from config import Settings, get_settings
-from models import Platform, SourceVideoAsset, StrictSchema
+from models import (
+    MAX_FEEDBACK_TEXT_LENGTH,
+    Platform,
+    SourceVideoAsset,
+    StrictSchema,
+)
 from services.checkpoint_security import (
     dedicated_storage_path,
     ensure_dedicated_storage_directory,
@@ -27,7 +32,6 @@ from services.checkpoint_security import (
 from services.source_quality import source_content_score
 
 
-MAX_FEEDBACK_TEXT_LENGTH = 2_000
 SCHEMA_VERSION = 1
 
 _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
@@ -86,6 +90,15 @@ class TelegramReviewOutcome(StrictSchema):
         default_factory=list,
         max_length=8,
         description="Deterministic quality categories extracted from the feedback.",
+    )
+    reason: FeedbackCategory | None = Field(
+        default=None,
+        description=(
+            "Reason the reviewer selected when rejecting. Authoritative over "
+            "anything classify_feedback infers from the accompanying text: the "
+            "reviewer knows why they rejected, and a misread reason spends a "
+            "render repairing something nobody complained about."
+        ),
     )
 
     @field_validator("feedback_text", mode="before")

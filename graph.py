@@ -35,6 +35,7 @@ from models import (
     OptimizedMetadata,
     Platform,
     PublicationResult,
+    PublicationState,
     PipelineStage,
     PipelineState,
     SourceVideoAsset,
@@ -43,18 +44,26 @@ from models import (
     YouTubePlaylist,
 )
 from services.renderer import VideoRenderService
+from services.brief_revision import plan_revision
 from services.reviewer_feedback import (
+    FeedbackCategory,
     learned_preference_instructions,
-    load_feedback_watermark_intervals,
 )
 from services.scraper import ScraperService
-from services.publisher import PublishingService, TikTokPublisher, YouTubeShortsPublisher
+from services.publisher import (
+    PublishingService,
+    TikTokPublisher,
+    YouTubeShortsPublisher,
+    build_tiktok_caption,
+)
 from services.audit import AuditService
 from services.downloader import SourceDownloadService
 from services.highlight_miner import HighlightWindow
 from services.llm import create_structured_llm, structured_output_instructions
 from services.media_analysis import (
     FOREIGN_WATERMARK_REJECTION_REASON,
+    OCR_EVENT_ALIASES,
+    OCR_EVENT_NAMES,
     SourceCandidateRejection,
     SourceMediaAnalysisService,
 )
@@ -105,21 +114,13 @@ GROUNDED_PLAYER_NAMES = frozenset(
         "deminaur",
     }
 )
+# Derived from the list the OCR itself can produce, rather than restated. The
+# two had already drifted: OCR could report Toronto and this set could not
+# recognise it, so a correctly read tournament was dropped as ungrounded.
 GROUNDED_EVENT_NAMES = frozenset(
-    {
-        "australianopen",
-        "atpfinals",
-        "frenchopen",
-        "indianwells",
-        "madridopen",
-        "miamiopen",
-        "montecarlo",
-        "rolandgarros",
-        "romeopen",
-        "usopen",
-        "wimbledon",
-        "brisbane",
-    }
+    re.sub(r"[^a-z0-9]+", "", label.casefold())
+    for name in OCR_EVENT_NAMES
+    for label in (name, *OCR_EVENT_ALIASES[name])
 )
 GROUNDED_OUTCOME_TERMS = (
     "winner",
@@ -909,7 +910,19 @@ async def _qualify_scout_candidates(
             else:
                 rights_rejected_accounts.add(account)
         qualified = rights_qualified
-        exhausted_only_by_rights = before_rights_count > 0 and not qualified
+        # "Only by rights" has to mean nothing else rejected anything. This
+        # counted just the candidates that reached the rights filter, which is
+        # already past every quality gate, so whenever the last survivor of
+        # those gates happened to be unlicensed the pool read as rights-only.
+        # On the live youtube_to_tiktok route that was every cycle - the view
+        # floor, the engagement floor and the age ceiling emptied the pool, one
+        # unlicensed clip came last - and the backup tier, which does hold
+        # rights and does produce candidates, was never tried.
+        exhausted_only_by_rights = (
+            before_rights_count > 0
+            and not qualified
+            and before_rights_count == len(videos)
+        )
         if before_rights_count != len(qualified):
             rights_log = (
                 f"Filtered {before_rights_count - len(qualified)} sources outside "
@@ -1064,10 +1077,15 @@ async def _qualify_scout_candidates(
         media_input_count=media_input_count,
         exhausted_only_by_rights=exhausted_only_by_rights,
         watermarked_rejections=watermarked_rejections,
+        # Same rule as exhausted_only_by_rights, and the same defect: a pool the
+        # view floor emptied is not one "held only by age" because a single
+        # candidate happened to sit inside the SOURCE_MIN_AGE_DAYS window. The
+        # hold has to account for everything that went, or the primaries really
+        # are exhausted and the backup tier is what exists for that.
         held_only_by_age=(
-            not qualified
-            and quality_stats.get("held_by_age", 0) > 0
-            and metadata_qualified_count == 0
+            bool(videos)
+            and not qualified
+            and quality_stats.get("held_by_age", 0) == len(videos)
         ),
     )
 
@@ -1256,6 +1274,22 @@ def human_approval_node(state: PipelineState) -> dict:
                 else None
             ),
             "brief_summary": _brief_summary(state),
+            # Carried so the worker can tell an unchanged revision from a real
+            # one without reloading graph state to do it.
+            "brief": (
+                state.active_brief.model_dump(
+                    mode="json", exclude_computed_fields=True
+                )
+                if state.active_brief is not None
+                else None
+            ),
+            "metadata": (
+                approval_metadata.model_dump(mode="json")
+                if (approval_metadata := _metadata_for_platform(state)) is not None
+                else None
+            ),
+            "revision_round": state.revision_round,
+            "revision_summary": state.revision_summary,
         }
     )
     approved = _approval_response_to_bool(
@@ -1263,6 +1297,7 @@ def human_approval_node(state: PipelineState) -> dict:
         expected_sha256=state.render_output.content_sha256,
         expected_approval_sha256=approval_sha256,
     )
+    reason = _approval_response_reason(approval_response)
     approval_status = (
         ApprovalDecision.APPROVED if approved else ApprovalDecision.REJECTED
     )
@@ -1271,6 +1306,12 @@ def human_approval_node(state: PipelineState) -> dict:
     update = {
         "approval_status": approval_status.value,
         "current_stage": current_stage.value,
+        # Cleared on approval so a reason from an earlier round cannot survive
+        # into a decision that is not a rejection.
+        "revision_reason": None if approved else reason,
+        "revision_feedback": (
+            None if approved else approval_response.get("feedback_text")
+        ),
         "logs": [
             *state.logs,
             f"Human approval returned {approval_status.value}.",
@@ -1285,65 +1326,67 @@ def human_approval_node(state: PipelineState) -> dict:
     return update
 
 
-async def watermark_repair_node(state: PipelineState) -> dict:
-    """Re-render the rejected cut with the spans the reviewer reported.
+async def revision_node(state: PipelineState) -> dict:
+    """Turn a reasoned rejection into the narrowest repair that can serve it.
 
-    Only the video is rebuilt. Title, description, tags and playlist are left
-    exactly as approved-adjacent state already holds them, because the reviewer
-    rejected a watermark, not the metadata, and silently regenerating copy they
-    have already read would put a different post in front of them.
+    Kept separate from the approval node so that one stays about the decision
+    and the routing functions stay pure. All the judgement lives in
+    ``plan_revision``, which is a pure function and tested as one.
     """
 
     state = PipelineState.model_validate(state)
     if state.active_brief is None:
-        raise ValueError("watermark_repair_node requires state.active_brief")
-    intervals = _reported_watermark_intervals(state)
-    if not intervals:
-        raise ValueError("watermark_repair_node requires reported intervals")
+        raise ValueError("revision_node requires state.active_brief")
+    if state.revision_reason is None:
+        raise ValueError("revision_node requires state.revision_reason")
 
-    settings = get_settings()
-    attempt = state.watermark_repair_attempts + 1
-    os.environ["MOCK_MODE"] = str(settings.mock_mode).lower()
-    render_parent = settings.render_output_dir / _safe_thread_component(
-        _audit_thread_id()
-    )
-    async with VideoRenderService(settings=settings) as renderer:
-        setattr(renderer, "rights_ledger", RightsLedger(settings.rights_ledger_path))
-        rendered_asset = await renderer.render_video(
-            state.active_brief,
-            run_dir=render_parent,
-            destination_platform=state.destination_platform,
-            reviewer_watermark_intervals=intervals,
-        )
+    # The reason crossed a checkpoint as a string, so it is parsed rather than
+    # trusted: an unknown one is a bug or a tampered payload, and either way
+    # guessing a repair from it would spend a render on a fiction.
+    reason = FeedbackCategory(state.revision_reason)
 
-    spans = ", ".join(f"{start:.1f}-{end:.1f}s" for start, end in intervals)
-    processing_notes = list(rendered_asset.processing_notes)
-    render_output = rendered_asset.model_dump(
-        mode="json",
-        exclude_computed_fields=True,
+    plan = plan_revision(
+        state.active_brief,
+        reason,
+        feedback=state.revision_feedback,
     )
-    render_output["processing_notes"] = processing_notes[:20]
-    failed = bool(rendered_asset.error_message)
-    update = {
-        "render_output": render_output,
-        "watermark_repair_attempts": attempt,
-        # Back to pending: the repaired cut has not been approved by anyone yet.
-        "approval_status": ApprovalDecision.PENDING.value,
-        "current_stage": (
-            PipelineStage.FAILED.value if failed else PipelineStage.RENDERING.value
-        ),
+    round_number = state.revision_round + 1
+    update: dict[str, Any] = {
+        "current_stage": PipelineStage.REVISING.value,
+        "revision_round": round_number,
+        "revision_route": plan.route,
+        "revision_summary": plan.summary,
         "logs": [
             *state.logs,
-            f"Re-rendered attempt {attempt} of {MAX_WATERMARK_REPAIR_ATTEMPTS} "
-            f"repairing the reviewer-reported watermark at {spans}.",
-            *processing_notes,
+            f"Revision {round_number} ({reason.value}): {plan.summary}.",
         ],
     }
+    if plan.brief is not None:
+        update["active_brief"] = plan.brief.model_dump(
+            mode="json",
+            exclude_computed_fields=True,
+        )
+    if plan.discards_source:
+        # The complaint was about the footage, so the clip is retired for the
+        # rest of the run. Without this the strategist would rank its way
+        # straight back to the video the reviewer just turned down.
+        discarded = canonical_source_key(state.active_brief.source)
+        if discarded not in state.excluded_source_keys:
+            update["excluded_source_keys"] = [
+                *state.excluded_source_keys,
+                discarded,
+            ]
     _audit_transition(
-        "watermark_repair_completed",
+        "revision_planned",
         state,
         update,
-        {"attempt": attempt, "intervals": list(intervals), "failed": failed},
+        {
+            "reason": reason.value,
+            "route": plan.route,
+            "round": round_number,
+            "edited_brief": plan.brief is not None,
+            "discarded_source": plan.discards_source,
+        },
     )
     return update
 
@@ -1931,7 +1974,13 @@ def _with_required_attribution(
 
     attribution = _required_attribution_text(state, settings)
     if attribution is None:
-        return metadata
+        # No grant asks for a credit, so any attribution here came from the
+        # optimizer inventing one. That is model output being published as a
+        # licence term, and on the draft route it is text the creator would
+        # paste by hand without knowing it was never required. Drop it.
+        if metadata.attribution is None:
+            return metadata
+        return metadata.model_copy(update={"attribution": None})
     return metadata.model_copy(update={"attribution": attribution})
 
 
@@ -2562,19 +2611,31 @@ async def _publish_node(
             }
             _audit_transition("publish_reconciliation_required", state, update)
             return update
-        ledger.mark_success(
-            thread_id=thread_id,
-            platform=state.destination_platform,
-            render_id=state.render_output.render_id,
-            url=(
-                str(publication_result.share_url)
-                if publication_result.share_url is not None
-                else ""
-            ),
-            publication_id=(
-                publication_result.publication_id or publication_result.post_id
-            ),
-        )
+        if publication_result.state is PublicationState.DRAFTED:
+            # Not a publication: it reached the creator's drafts and only they
+            # can turn it into a post. Recording it as a success would satisfy
+            # the daily goal with something nobody can see, and would clear the
+            # preflight guard that is holding Direct Post back.
+            ledger.mark_drafted(
+                thread_id=thread_id,
+                platform=state.destination_platform,
+                render_id=state.render_output.render_id,
+                publish_id=publication_result.publication_id or "",
+            )
+        else:
+            ledger.mark_success(
+                thread_id=thread_id,
+                platform=state.destination_platform,
+                render_id=state.render_output.render_id,
+                url=(
+                    str(publication_result.share_url)
+                    if publication_result.share_url is not None
+                    else ""
+                ),
+                publication_id=(
+                    publication_result.publication_id or publication_result.post_id
+                ),
+            )
 
     published_urls = {
         platform: str(result.share_url)
@@ -2617,9 +2678,9 @@ def build_graph(checkpointer: Any | None = None):
     workflow.add_node("scout", scout_node)
     workflow.add_node("strategy", strategy_node)
     workflow.add_node("trend_intelligence", run_trend_intelligence)
-    workflow.add_node("watermark_repair", watermark_repair_node)
     workflow.add_node("render", render_node)
     workflow.add_node("approval", human_approval_node)
+    workflow.add_node("revision", revision_node)
     workflow.add_node("optimize", optimize_node)
     workflow.add_node("publication_options", publication_options_node)
     workflow.add_node("publish", publish_node)
@@ -2641,7 +2702,14 @@ def build_graph(checkpointer: Any | None = None):
             "end": END,
         },
     )
-    workflow.add_edge("strategy", "render")
+    workflow.add_conditional_edges(
+        "strategy",
+        _route_after_strategy,
+        {
+            "render": "render",
+            "optimize": "optimize",
+        },
+    )
     workflow.add_conditional_edges(
         "render",
         _route_after_render,
@@ -2665,13 +2733,24 @@ def build_graph(checkpointer: Any | None = None):
         _route_after_approval,
         {
             "publish": "publish",
-            "watermark_repair": "watermark_repair",
+            "revision": "revision",
             "end": END,
         },
     )
-    # Back to the same gate: a repaired cut is not published on the strength of
-    # the repair, it goes back to the person who rejected it.
-    workflow.add_edge("watermark_repair", "approval")
+    # Every repair target already runs forward to approval on the existing
+    # edges - optimize through publication_options, render through
+    # trend_intelligence and optimize, strategy through render - so the loop
+    # closes without any new machinery. The round cap is what bounds it.
+    workflow.add_conditional_edges(
+        "revision",
+        _route_after_revision,
+        {
+            "optimize": "optimize",
+            "render": "render",
+            "strategy": "strategy",
+            "end": END,
+        },
+    )
     workflow.add_edge("publish", END)
 
     return workflow.compile(
@@ -2711,49 +2790,50 @@ def _route_after_publication_options(state: PipelineState) -> str:
     return "end" if state.current_stage == PipelineStage.FAILED else "approval"
 
 
-MAX_WATERMARK_REPAIR_ATTEMPTS = 2
-
-
-def _reported_watermark_intervals(
-    state: PipelineState,
-) -> tuple[tuple[float, float], ...]:
-    """Read the spans the reviewer just described, if they described any.
-
-    The approval worker writes feedback to the store before resuming the graph,
-    so by the time a rejection lands here the reviewer's own words are already
-    on disk. Nothing extra has to cross the interrupt boundary.
-    """
-
-    if state.active_brief is None:
-        return ()
-    try:
-        return tuple(
-            load_feedback_watermark_intervals(
-                state.active_brief.source,
-                get_settings(),
-            )
-        )
-    except Exception:  # noqa: BLE001 - feedback is advisory, never fatal
-        return ()
-
-
 def _route_after_approval(state: PipelineState) -> str:
     """Continue only after an explicit human approval decision.
 
-    One exception: a rejection whose feedback names watermark timings is a
-    repair request rather than a verdict on the edit. The reviewer has said
-    what is wrong and where, so the fix is applied to that exact cut and sent
-    back, rather than discarding a render that is otherwise wanted.
+    A rejection is no longer automatically the end of the run: when the reviewer
+    named a reason and rounds remain, it routes to the repair instead.
     """
 
     state = PipelineState.model_validate(state)
     if state.approval_status == ApprovalDecision.APPROVED:
         return "publish"
-    if state.watermark_repair_attempts >= MAX_WATERMARK_REPAIR_ATTEMPTS:
-        return "end"
-    if not _reported_watermark_intervals(state):
-        return "end"
-    return "watermark_repair"
+    if (
+        state.revision_reason is not None
+        and state.revision_round < get_settings().revision_max_rounds
+    ):
+        return "revision"
+    return "end"
+
+
+def _route_after_strategy(state: PipelineState) -> str:
+    """Rebuild the video, unless only the hook changed and it is not in it.
+
+    ``render_burn_hook_text`` is off by default, which means the hook reaches
+    the audience through the title rather than the frame. When that holds, a
+    rewritten hook needs the optimizer and nothing else, so the round costs no
+    GPU time at all. Any other revision, and every first pass, still renders.
+    """
+
+    state = PipelineState.model_validate(state)
+    if (
+        state.revision_reason == FeedbackCategory.WEAK_HOOK.value
+        and state.render_output is not None
+        and not get_settings().render_burn_hook_text
+    ):
+        return "optimize"
+    return "render"
+
+
+def _route_after_revision(state: PipelineState) -> str:
+    """Send the planned repair to the narrowest node that can perform it."""
+
+    state = PipelineState.model_validate(state)
+    if state.revision_route in {"optimize", "render", "strategy"}:
+        return state.revision_route
+    return "end"
 
 
 def _approval_response_to_bool(
@@ -2775,6 +2855,30 @@ def _approval_response_to_bool(
     if response.get("approval_sha256") != expected_approval_sha256:
         raise ValueError("approval resume payload does not match the reviewed post details")
     return approved
+
+
+def _approval_response_reason(response: Any) -> str | None:
+    """Extract the reviewer's rejection reason, refusing anything unrecognised.
+
+    The reason arrives from a separate process and decides which repair the
+    pipeline spends a render on, so an unknown value is rejected here rather
+    than carried inward to be guessed at later. Absence is fine: approvals name
+    no reason, and neither does a rejection with nothing left to spend.
+    """
+
+    if not isinstance(response, dict):
+        raise ValueError("approval resume payload must be a JSON object")
+    reason = response.get("reason")
+    if reason is None:
+        return None
+    if not isinstance(reason, str):
+        raise ValueError("approval resume payload reason must be a string")
+    try:
+        return FeedbackCategory(reason).value
+    except ValueError as exc:
+        raise ValueError(
+            "approval resume payload names an unknown rejection reason"
+        ) from exc
 
 
 def _approval_payload_sha256(state: PipelineState) -> str:
@@ -2883,6 +2987,29 @@ def _metadata_summary(state: PipelineState) -> str:
     )
 
 
+def _paste_ready_caption(state: PipelineState) -> str:
+    """Show the exact caption to paste, as one block with nothing else in it.
+
+    The metadata block above breaks the same text into Caption / Hashtags /
+    Attribution lines, which is right for reviewing it and useless for copying
+    it: TikTok wants the three joined. Since this route makes the creator paste
+    it by hand on every post, the joined string is worth repeating verbatim.
+    """
+
+    metadata = _metadata_for_platform(state)
+    if metadata is None:
+        return ""
+    try:
+        caption = build_tiktok_caption(metadata)
+    except ValueError:
+        # The attribution does not fit; the publisher refuses this render for
+        # the same reason, so promising a caption here would be a lie.
+        return "\n\nNo postable caption: the required credit does not fit."
+    if not caption:
+        return ""
+    return f"\n\nCaption to paste (copy all of it, blank line included):\n{caption}"
+
+
 def _destination_options_summary(state: PipelineState) -> str:
     if state.destination_platform == Platform.YOUTUBE_SHORTS:
         identity = state.youtube_channel_identity
@@ -2896,6 +3023,20 @@ def _destination_options_summary(state: PipelineState) -> str:
         )
     if state.destination_platform != Platform.TIKTOK:
         return ""
+    if get_settings().tiktok_draft_route_enabled:
+        # Approving a draft is not approving a post, and saying otherwise would
+        # collect consent for something that does not happen. TikTok receives
+        # no caption, privacy level or interaction settings on this route, so
+        # every one of those choices - including the credit the licence
+        # requires - is made by the human in the app afterwards.
+        return (
+            "\n\nDestination: your TikTok DRAFTS, not the feed.\n"
+            "This upload does not post anything. You finish it in the TikTok "
+            "app, where you choose the privacy level and whether comments, "
+            "duets and stitches are allowed.\n"
+            "Approving here covers the video and this caption together."
+            f"{_paste_ready_caption(state)}"
+        )
     options = state.tiktok_creator_options
     if options is None:
         return "\n\nTikTok creator options are unavailable."

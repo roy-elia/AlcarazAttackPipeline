@@ -10,6 +10,19 @@ import {
   useCurrentFrame,
 } from "remotion";
 
+import { loadFont } from "@remotion/google-fonts/Montserrat";
+
+import {
+  channelMarkFrames,
+  channelMarkTopOffset,
+  CHANNEL_MARK_FADE_SECONDS,
+  planSegments,
+  totalDurationInFrames,
+} from "./editTiming";
+import type { AlcarazEditClip } from "./editTiming";
+
+const { fontFamily: MARK_FONT } = loadFont("normal", { weights: ["600"] });
+
 /**
  * AlcarazEdit — the pipeline's real renderer.
  *
@@ -22,7 +35,11 @@ import {
  */
 
 /* ---------------------------------------------------------------- config */
-export const ALCARAZ_EDIT_FPS = 30;
+// The sources are 60 fps and the subject is fast enough that halving the frame
+// rate is the most visible loss in the whole chain. Every overlay timing below
+// derives from this constant, so raising it retimes the composition intact; a
+// 30 fps source simply renders duplicate frames.
+export const ALCARAZ_EDIT_FPS = 60;
 export const ALCARAZ_EDIT_WIDTH = 1080;
 export const ALCARAZ_EDIT_HEIGHT = 1920;
 
@@ -34,18 +51,7 @@ const PREMOUNT_FRAMES = 15;
 const TEXT_FONT = "Arial, Helvetica, sans-serif";
 
 /* ----------------------------------------------------------------- props */
-export type AlcarazEditClip = {
-  /** Clip start time in seconds within the source video. */
-  startInSeconds: number;
-  /** Clip end time in seconds within the source video. */
-  endInSeconds: number;
-  /** Optional burned-in text shown during this clip. */
-  overlayText: string | null;
-  /** Typed editorial treatment; replay labels never alter source geometry. */
-  role: "primary" | "replay";
-  /** Source playback speed; replay emphasis may be slower than real time. */
-  playbackRate: number;
-};
+export type { AlcarazEditClip };
 
 export type AlcarazEditProps = {
   /** Basename resolved via staticFile(), or an http(s) URL (Studio preview). */
@@ -101,49 +107,57 @@ export const fitSourceInsideCanvas = (
   };
 };
 
-/* ------------------------------------------------------- integer planning */
-type Segment = {
-  startFrame: number;
-  endFrame: number;
-  mediaTrimBeforeFrame: number;
-  mediaTrimAfterFrame: number;
-  durationInFrames: number;
-  overlayText: string | null;
-  role: "primary" | "replay";
-  playbackRate: number;
-};
-
 /**
- * Round each endpoint to an integer frame (not the duration) so the summed
- * segment durations exactly equal the composition duration — no drift.
+ * The channel handle, held at the top of the picture for five seconds.
+ *
+ * Anchored below the measured letterbox bar rather than at a fixed y, so it
+ * never lands on the black on a source with a different aspect ratio.
  */
-const planSegments = (clips: AlcarazEditClip[], fps: number): Segment[] =>
-  clips.map((clip) => {
-    const startFrame = Math.round(clip.startInSeconds * fps);
-    const endFrame = Math.round(clip.endInSeconds * fps);
-    const sourceDurationInFrames = Math.max(1, endFrame - startFrame);
-    const playbackRate = Math.min(2, Math.max(0.5, clip.playbackRate));
-    const durationInFrames = Math.max(
-      1,
-      Math.round(sourceDurationInFrames / playbackRate),
-    );
-    return {
-      startFrame,
-      endFrame,
-      // Remotion trims source frames before applying playbackRate.
-      mediaTrimBeforeFrame: startFrame,
-      // OffthreadVideo's internal Sequence still needs the stretched timeline
-      // endpoint or a slowed segment becomes blank before its parent ends.
-      mediaTrimAfterFrame: startFrame + durationInFrames,
-      durationInFrames,
-      overlayText: clip.overlayText,
-      role: clip.role,
-      playbackRate,
-    };
-  });
-
-const totalDurationInFrames = (segments: Segment[]): number =>
-  segments.reduce((sum, segment) => sum + segment.durationInFrames, 0);
+const ChannelMark: React.FC<{
+  durationInFrames: number;
+  topOffset: number;
+}> = ({ durationInFrames, topOffset }) => {
+  const frame = useCurrentFrame();
+  const fade = Math.max(
+    1,
+    Math.min(
+      Math.round(CHANNEL_MARK_FADE_SECONDS * ALCARAZ_EDIT_FPS),
+      Math.floor(durationInFrames / 2),
+    ),
+  );
+  const opacity = interpolate(
+    frame,
+    [0, fade, Math.max(fade + 1, durationInFrames - fade), durationInFrames],
+    [0, 1, 1, 0],
+    { extrapolateLeft: "clamp", extrapolateRight: "clamp" },
+  );
+  return (
+    <AbsoluteFill style={{ alignItems: "center", justifyContent: "flex-start" }}>
+      <div
+        style={{
+          marginTop: topOffset,
+          fontFamily: MARK_FONT,
+          fontWeight: 600,
+          fontSize: 40,
+          letterSpacing: 0.48,
+          color: "#FFFFFF",
+          // Soft shadow so white type stays legible over bright footage
+          // without ever reading as a box.
+          textShadow:
+            "0 1px 2px rgba(0,0,0,0.40), 0 2px 10px rgba(0,0,0,0.28), 0 0 1px rgba(0,0,0,0.35)",
+          // 92% keeps it refined rather than a harsh pure white.
+          opacity: opacity * 0.92,
+          whiteSpace: "pre",
+          lineHeight: 1,
+        }}
+      >
+        {/* the "@" sits back so the name reads first */}
+        <span style={{ opacity: 0.62 }}>@</span>
+        <span>alcarazattack</span>
+      </div>
+    </AbsoluteFill>
+  );
+};
 
 export const calculateAlcarazEditMetadata: CalculateMetadataFunction<
   AlcarazEditProps
@@ -312,6 +326,10 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
     Math.floor((ALCARAZ_EDIT_HEIGHT - fittedSource.height) / 2),
   );
   const hasSafeLetterbox = topLetterboxHeight >= MIN_SAFE_LETTERBOX_HEIGHT;
+  const markFrames = channelMarkFrames(
+    Math.max(1, totalDurationInFrames(segments)),
+    ALCARAZ_EDIT_FPS,
+  );
   const openingText = contextText || hookText;
 
   return (
@@ -396,6 +414,13 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
           />
         </Sequence>
       ) : null}
+
+      <Sequence durationInFrames={markFrames} layout="none">
+        <ChannelMark
+          durationInFrames={markFrames}
+          topOffset={channelMarkTopOffset(topLetterboxHeight)}
+        />
+      </Sequence>
     </AbsoluteFill>
   );
 };

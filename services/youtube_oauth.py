@@ -29,9 +29,11 @@ DEFAULT_YOUTUBE_OAUTH_SCOPES = (
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
     "https://www.googleapis.com/auth/yt-analytics.readonly",
-    # playlistItems.insert is not covered by youtube.upload. A token minted
-    # before this scope existed keeps uploading fine and fails only the playlist
-    # call, so adding a playlist means re-running authorize_youtube.py.
+    # playlistItems.insert is not covered by youtube.upload, so filing a
+    # published Short into a playlist needs this wider write scope. Only a new
+    # authorization picks it up; the health worker checks the upload and
+    # performance scopes alone, so an already-granted token stays ready and
+    # publishing is unaffected until the operator re-runs authorize_youtube.py.
     "https://www.googleapis.com/auth/youtube",
 )
 _MAX_CALLBACK_HEADER_BYTES = 8 * 1024

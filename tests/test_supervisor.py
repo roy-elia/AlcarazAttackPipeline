@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import pytest
 import approval_worker
 import scheduler
 import supervisor
+from config import Settings
 
 
 def _config(tmp_path: Path, **overrides: object) -> supervisor.SupervisorConfig:
@@ -766,3 +768,113 @@ def test_backoff_treats_a_launch_agent_stop_as_a_clean_stop(
     monkeypatch.setattr(supervisor.time, "sleep", interrupted)
 
     supervisor._backoff_after_unhandled_error(0.0)
+
+
+def test_a_missing_caffeinate_does_not_stop_the_supervisor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A weaker power guarantee is not a reason to stop orchestrating."""
+
+    monkeypatch.setattr(supervisor, "CAFFEINATE_BIN", tmp_path / "absent")
+
+    assert supervisor.hold_sleep_assertion() is None
+
+
+def test_the_sleep_assertion_is_tied_to_this_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An assertion that outlived the supervisor would pin the Mac awake."""
+
+    launched: dict[str, object] = {}
+
+    class _FakePopen:
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            launched["terminated"] = True
+
+    def _fake_popen(command, **kwargs):
+        launched["command"] = list(command)
+        return _FakePopen()
+
+    monkeypatch.setattr(supervisor, "CAFFEINATE_BIN", Path(sys.executable))
+    monkeypatch.setattr(supervisor.subprocess, "Popen", _fake_popen)
+
+    process = supervisor.hold_sleep_assertion()
+    command = launched["command"]
+
+    assert command[1:4] == ["-i", "-m", "-w"]
+    assert command[4] == str(os.getpid())
+
+    supervisor._release_sleep_assertion(process)
+    assert launched.get("terminated") is True
+
+
+def test_a_heartbeat_failure_never_stops_a_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[tuple[str, str]] = []
+
+    class _Broken:
+        def observe_cycle(self):
+            raise RuntimeError("state is unreadable")
+
+    supervisor._report_heartbeat(
+        _Broken(), notify=lambda level, message: sent.append((level, message))
+    )
+
+    assert sent == []
+
+
+def test_the_gap_after_an_outage_is_reported_to_the_operator(
+    tmp_path: Path,
+) -> None:
+    """A silent 39-hour sleep has to arrive as a message once cycling resumes."""
+
+    from datetime import datetime, timedelta, timezone
+
+    from services.uptime_heartbeat import SupervisorHeartbeat
+
+    sent: list[tuple[str, str]] = []
+    heartbeat = SupervisorHeartbeat(tmp_path, interval_seconds=900.0)
+    start = datetime(2026, 8, 9, 20, 0, tzinfo=timezone.utc)
+    heartbeat.observe_cycle(now=start)
+
+    class _Resumed:
+        def observe_cycle(self):
+            return heartbeat.observe_cycle(now=start + timedelta(hours=39))
+
+    supervisor._report_heartbeat(
+        _Resumed(), notify=lambda level, message: sent.append((level, message))
+    )
+
+    assert len(sent) == 1
+    level, message = sent[0]
+    assert level == "error"
+    assert "39.0 hours" in message
+
+
+def test_the_approval_window_covers_every_revision_round() -> None:
+    """One decision's worth of patience is not enough once revisions exist.
+
+    The supervisor gives each cycle a fresh thread id, so a window that expires
+    mid-revision strands that thread: no later cycle ever looks at it again.
+    """
+
+    settings = Settings(
+        mock_mode=True,
+        telegram_approval_timeout_seconds=600,
+        telegram_poll_timeout_seconds=30,
+        request_timeout_seconds=30,
+        _env_file=None,
+    )
+
+    single = supervisor._minimum_approval_timeout(settings, revision_max_rounds=0)
+    looped = supervisor._minimum_approval_timeout(settings, revision_max_rounds=2)
+
+    assert looped > single * 2
+    # A render is the slow part of a round and the pipeline already allows
+    # itself half an hour for one, so two rounds add at least an hour.
+    assert looped - single * 3 >= 3600

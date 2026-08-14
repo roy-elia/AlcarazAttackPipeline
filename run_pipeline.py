@@ -33,7 +33,10 @@ from models import (
 from services.audit import AuditService
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.cache_maintenance import CacheMaintenanceService
-from services.discovery_diagnostics import classify_discovery_failure_logs
+from services.discovery_diagnostics import (
+    classify_discovery_failure_logs,
+    count_discovery_failure_reasons,
+)
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.run_budget import (
     BudgetAmounts,
@@ -54,8 +57,14 @@ DEFAULT_TIKTOK_SEARCH_QUERIES = [
     "Alcaraz Sinner rally winner",
     "tennis diving winner reaction",
 ]
+# The LaunchAgents name source accounts in TikTok terms, because that is the
+# route most of them came from. These are the same creators' YouTube channels,
+# which are not the same strings: example_creator_d is a live TikTok handle and a 404
+# on YouTube. Handle drift is per platform - example_creator_a is dead on TikTok and is
+# the live YouTube channel - so the mapping only applies to YouTube discovery.
 YOUTUBE_PROFILE_ALIASES = {
     "alcaraz aep": "example_creator_a",
+    "example_creator_d": "example_creator_a",
     "example_creator_e": "example_creator_a",
     "sinner aep": "example_creator_b",
     "example_creator_f": "example_creator_b",
@@ -803,7 +812,9 @@ def _record_discovery_funnel(
             exit_code=exit_code,
             found_candidate=found,
             reason_codes=(
-                () if found else classify_discovery_failure_logs(result.get("logs") or [])
+                ()
+                if found
+                else count_discovery_failure_reasons(result.get("logs") or [])
             ),
         )
     except Exception:  # noqa: BLE001 - diagnostics never fail a survivable run

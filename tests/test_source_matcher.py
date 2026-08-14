@@ -239,6 +239,53 @@ def test_context_extraction_recovers_scoreboard_opponent_and_event() -> None:
     )
 
 
+def test_context_extraction_knows_every_tournament_the_ocr_can_report() -> None:
+    """Three lists of tournaments had drifted apart independently.
+
+    The OCR learned to read Cincinnati off the courtside boards and this list
+    had never heard of it, so the tournament was dropped before it could reach
+    the same-moment search - the one search where naming the event matters most.
+    """
+
+    from services.media_analysis import OCR_EVENT_NAMES
+
+    missing = [
+        name
+        for name in OCR_EVENT_NAMES
+        if not extract_tennis_context_terms(name)
+    ]
+
+    assert missing == []
+    assert extract_tennis_context_terms("Western & Southern") == ("cincinnati",)
+
+
+def test_the_edition_year_rides_along_with_a_tournament() -> None:
+    """"Cincinnati" and "Cincinnati 2026" are very different searches.
+
+    The year is the one token no courtside board can show, so it comes from
+    when the source was posted rather than from the frames.
+    """
+
+    terms = extract_tennis_context_terms(
+        "ALCARAZ v SINNER at Cincinnati. Great rally.",
+        edition_year=2026,
+    )
+
+    assert "cincinnati 2026" in terms
+    assert "cincinnati" not in terms
+
+
+def test_a_year_without_a_tournament_is_not_a_search_term() -> None:
+    """A bare year narrows nothing and would only dilute the query."""
+
+    terms = extract_tennis_context_terms(
+        "ALCARAZ v SINNER. Great rally.",
+        edition_year=2026,
+    )
+
+    assert "2026" not in " ".join(terms)
+
+
 @pytest.mark.asyncio
 async def test_build_profile_uses_local_ocr_context(
     monkeypatch: pytest.MonkeyPatch,

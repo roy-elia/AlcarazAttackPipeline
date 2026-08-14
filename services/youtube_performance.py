@@ -107,6 +107,18 @@ class YouTubePerformanceSnapshot(StrictSchema):
         ),
     )
 
+    @property
+    def observed_age_hours(self) -> float:
+        """How old the post actually was when read, not the window it stands for.
+
+        A snapshot collected late still carries `window_hours` as its label, so
+        this is what tells a reading taken on time apart from one recovered two
+        days afterwards.
+        """
+
+        elapsed = self.fetched_at - self.published_at
+        return max(0.0, elapsed.total_seconds() / 3600.0)
+
 
 @dataclass(frozen=True, slots=True)
 class DueObservation:
@@ -317,9 +329,17 @@ class YouTubePerformanceStore:
         query += " ORDER BY fetched_at DESC"
         with self._connection() as connection:
             rows = connection.execute(query, parameters).fetchall()
+        # SELECT * returns whatever columns the file happens to carry, and the
+        # snapshot schema forbids extras, so one column added by a branch
+        # running against the same private ledger makes every row unreadable.
+        # That is what happened on 2026-08-12: a `metrics_source` column left by
+        # another worktree crashed the strategist on every cycle and took the
+        # only publishing route down. A reader has no business failing over a
+        # column it does not need.
+        known = set(YouTubePerformanceSnapshot.model_fields)
         snapshots: list[YouTubePerformanceSnapshot] = []
         for row in rows:
-            payload = dict(row)
+            payload = {key: value for key, value in dict(row).items() if key in known}
             payload.pop("id", None)
             snapshots.append(YouTubePerformanceSnapshot.model_validate(payload))
         return snapshots
@@ -922,6 +942,12 @@ def _snapshot_quality_score(snapshot: YouTubePerformanceSnapshot) -> float:
     views = max(0, snapshot.views)
     like_rate = snapshot.likes / max(1, views)
     comment_rate = snapshot.comments / max(1, views)
+    # Views only ever grow, so comparing raw totals ranks posts by how late the
+    # scheduler happened to read them. Rate them against the window they stand
+    # for instead; an on-time reading is unchanged by this.
+    views = round(
+        views * (snapshot.window_hours / max(1.0, snapshot.observed_age_hours))
+    )
     retention = (snapshot.average_view_percentage or 0.0) / 20.0
     subscribers = min(3.0, float(snapshot.subscribers_gained or 0))
     return (

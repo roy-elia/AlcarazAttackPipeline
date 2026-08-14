@@ -598,6 +598,10 @@ def _live_tiktok_publisher_settings(tmp_path, *, token_path) -> Settings:
         source_rights_confirmed=True,
         approved_source_accounts={"licensed_source"},
         rights_ledger_path=tmp_path / "rights.sqlite",
+        # Preflight now reads the publish ledger to see whether TikTok has
+        # already refused this client, so leaving this at its default made
+        # these tests read the developer's real ledger and fail on its history.
+        publish_ledger_path=tmp_path / "publish.sqlite",
         tiktok_publish_enabled=True,
         tiktok_post_options_confirmed=True,
         tiktok_client_key="client-key",
@@ -760,3 +764,125 @@ async def test_blank_scraper_api_key_still_blocks_paid_discovery(tmp_path) -> No
     async with PreflightService(settings=blank) as preflight:
         with pytest.raises(ValueError, match="paid discovery requires SCRAPER_API_KEY"):
             await preflight.validate(state)
+
+
+UNAUDITED_403 = (
+    "HTTPStatusError HTTP 403 Forbidden "
+    "(unaudited_client_can_only_post_to_private_accounts)"
+)
+
+
+def _tiktok_publisher_settings(tmp_path, **overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "mock_mode": True,
+        "mock_publisher": False,
+        "mock_renderer": False,
+        "mock_telegram": False,
+        "telegram_bot_token": "test-token",
+        "telegram_chat_id": "1",
+        "telegram_allowed_user_ids": {1},
+        "source_rights_confirmed": True,
+        "approved_source_accounts": {"example_creator_e"},
+        "tiktok_publish_enabled": True,
+        "tiktok_post_options_confirmed": True,
+        "tiktok_access_token": SecretStr("test-tiktok-token"),
+        "tiktok_client_audited": False,
+        "tiktok_privacy_level": TikTokPrivacyLevel.SELF_ONLY,
+        "publish_ledger_path": tmp_path / "publish.sqlite",
+        "rights_ledger_path": tmp_path / "rights.sqlite",
+        "_env_file": None,
+    }
+    values.update(overrides)
+    settings = Settings(**values)
+    RightsLedger(settings.rights_ledger_path).add(
+        _grant(
+            account="example_creator_e",
+            source=Platform.YOUTUBE_SHORTS,
+            destination=Platform.TIKTOK,
+        )
+    )
+    return settings
+
+
+def _record_tiktok_failure(settings: Settings, error_message: str) -> None:
+    """Put one terminal TikTok publish failure in the ledger."""
+
+    from services.publish_ledger import PublishLedger
+
+    ledger = PublishLedger(settings=settings)
+    ledger.claim(
+        thread_id="burned-cycle",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:burned",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-burned",
+        content_sha256="b" * 64,
+    )
+    ledger.mark_needs_reconciliation(
+        thread_id="burned-cycle",
+        platform=Platform.TIKTOK,
+        render_id="render-burned",
+        error_message=error_message,
+    )
+
+
+def test_a_repeat_of_the_unaudited_403_is_refused_before_a_render(tmp_path) -> None:
+    """One 403 is TikTok's answer; a second costs a whole cycle to hear it again.
+
+    Observed 2026-08-11: discovery, download, vision, render and a human
+    approval all completed, and TikTok then refused the post outright. Nothing
+    upstream can change that verdict, so spending the next cycle to collect it
+    again wastes the render and, worse, asks for an approval that cannot be
+    honoured.
+    """
+
+    settings = _tiktok_publisher_settings(tmp_path)
+    _record_tiktok_failure(settings, UNAUDITED_403)
+
+    with pytest.raises(ValueError, match="audit"):
+        PreflightService(settings=settings)._validate_publisher(_state())
+
+
+def test_the_same_403_stops_blocking_once_the_client_is_audited(tmp_path) -> None:
+    """The operator flipping the flag is what clears it; the old row is history."""
+
+    settings = _tiktok_publisher_settings(
+        tmp_path,
+        tiktok_client_audited=True,
+        tiktok_privacy_level=TikTokPrivacyLevel.PUBLIC_TO_EVERYONE,
+        allow_public_posts=True,
+    )
+    _record_tiktok_failure(settings, UNAUDITED_403)
+
+    PreflightService(settings=settings)._validate_publisher(_state())
+
+
+def test_an_unrelated_publish_failure_does_not_block_the_route(tmp_path) -> None:
+    """Only TikTok's own audit verdict is permanent. A timeout is worth retrying."""
+
+    settings = _tiktok_publisher_settings(tmp_path)
+    _record_tiktok_failure(settings, "HTTPStatusError HTTP 503 Service Unavailable")
+
+    PreflightService(settings=settings)._validate_publisher(_state())
+
+
+def test_an_unaudited_client_with_no_such_failure_is_left_alone(tmp_path) -> None:
+    """A private account may well post fine unaudited, so do not presume."""
+
+    settings = _tiktok_publisher_settings(tmp_path)
+
+    PreflightService(settings=settings)._validate_publisher(_state())
+
+
+def test_the_403_stops_blocking_when_the_draft_route_is_on(tmp_path) -> None:
+    """The audit gates Direct Post, not the inbox.
+
+    Verified live 2026-08-14: inbox init returned 200 from this unaudited
+    client while Direct Post still refused with the 403. Keeping the whole
+    route blocked would then be refusing work TikTok is willing to accept.
+    """
+
+    settings = _tiktok_publisher_settings(tmp_path, tiktok_draft_route_enabled=True)
+    _record_tiktok_failure(settings, UNAUDITED_403)
+
+    PreflightService(settings=settings)._validate_publisher(_state())

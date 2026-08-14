@@ -211,7 +211,11 @@ class OperationsStatusService:
             "barren_share": round(summary.barren_share, 3),
             "binding_reason": summary.binding_reason,
             "reasons": [
-                {"code": reason.reason_code, "runs": reason.runs}
+                {
+                    "code": reason.reason_code,
+                    "runs": reason.runs,
+                    "candidates": reason.candidates,
+                }
                 for reason in summary.reasons[:8]
             ],
         }

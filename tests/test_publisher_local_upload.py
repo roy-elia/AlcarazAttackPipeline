@@ -18,6 +18,7 @@ from config import Settings
 from models import (
     OptimizedMetadata,
     Platform,
+    PublicationState,
     TikTokCreatorOptions,
     TikTokPostConsent,
     YouTubeChannelIdentity,
@@ -1238,3 +1239,310 @@ async def test_tiktok_refuses_to_drop_attribution_that_does_not_fit(tmp_path) ->
     await publisher.aclose()
 
     assert requests == []
+
+
+def _youtube_upload_handler(
+    playlist_calls: list[dict],
+    *,
+    playlist_status: int = 200,
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Drive a whole successful YouTube upload, recording playlist inserts."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/channels"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "UC0000000000000000000000",
+                            "snippet": {"title": "Alcaraz Channel", "customUrl": "@alcaraz"},
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and path.endswith("/playlistItems"):
+            playlist_calls.append(json.loads(request.content))
+            if playlist_status != 200:
+                return httpx.Response(playlist_status, json={"error": {"message": "nope"}})
+            return httpx.Response(200, json={"id": "plitem"})
+        if request.method == "POST" and path.endswith("/videos"):
+            return httpx.Response(
+                200, headers={"Location": "https://upload.example/session"}, json={}
+            )
+        if request.method == "PUT":
+            return httpx.Response(200, json={"id": "vid-xyz"})
+        if request.method == "GET" and path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                json={"items": [{"processingDetails": {"processingStatus": "succeeded"}}]},
+            )
+        return httpx.Response(404)
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_a_published_short_is_filed_into_the_playlists_its_title_earns(
+    tmp_path,
+) -> None:
+    """A published Short is filed into the one playlist its subject earns.
+
+    A cross-era title joins both, because those head-to-head clips are the
+    channel's best performers and filing them under one era hides them.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 1024)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_playlist_id_goat_moments="PL_goat",
+        youtube_playlist_id_next_gen="PL_nextgen",
+    )
+    calls: list[dict] = []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_youtube_upload_handler(calls)))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Nadal vs Alcaraz: epic rally",
+        playlist=YouTubePlaylist.NEXT_GEN,
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video), metadata, approved_channel_identity=_channel_identity()
+    )
+    await publisher.aclose()
+
+    assert str(result.share_url) == "https://youtube.com/shorts/vid-xyz"
+    # One playlist, not both: Next Gen wins a mixed draw, which is what that
+    # playlist promises. Filing the same video twice was the rejected option.
+    assert [c["snippet"]["playlistId"] for c in calls] == ["PL_nextgen"]
+    assert calls[0]["snippet"]["resourceId"] == {
+        "kind": "youtube#video",
+        "videoId": "vid-xyz",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_playlist_refusal_never_fails_a_video_that_published(
+    tmp_path,
+) -> None:
+    """Filing is a nicety; the upload is the product.
+
+    The granted token holds youtube.upload, which does not permit
+    playlistItems.insert, so until the operator re-authorizes every insert
+    returns 403. That must not turn a live post into a failed run - the ledger
+    would mark the source unusable forever.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 1024)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_playlist_id_goat_moments="PL_goat",
+    )
+    calls: list[dict] = []
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_youtube_upload_handler(calls, playlist_status=403))
+    )
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Djokovic slices past",
+        caption="clean return",
+        hashtags=["#tennis"],
+        playlist=YouTubePlaylist.GOAT_MOMENTS,
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video), metadata, approved_channel_identity=_channel_identity()
+    )
+    await publisher.aclose()
+
+    assert result.publication_id == "vid-xyz"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_playlist_is_configured_means_no_extra_request(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 1024)
+    settings = _live_settings(tmp_path, youtube_access_token="tok")
+    calls: list[dict] = []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_youtube_upload_handler(calls)))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Nadal vs Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    await publisher.publish_short(
+        str(video), metadata, approved_channel_identity=_channel_identity()
+    )
+    await publisher.aclose()
+
+    assert calls == []
+
+
+def _draft_handler(
+    init_bodies: list[dict],
+    put_requests: list[httpx.Request],
+    *,
+    status: str = "SEND_TO_USER_INBOX",
+) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "creator_info/query" in request.url.path:
+            return httpx.Response(
+                200, json={"data": _creator_options().model_dump(mode="json")}
+            )
+        if request.method == "POST" and "publish/inbox/video/init" in request.url.path:
+            init_bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "publish_id": "v_inbox_file~v2.1",
+                        "upload_url": "https://tiktok-upload.example/put",
+                    }
+                },
+            )
+        if request.method == "PUT":
+            put_requests.append(request)
+            return httpx.Response(201)
+        if request.method == "POST" and "publish/status/fetch" in request.url.path:
+            return httpx.Response(200, json={"data": {"status": status}})
+        return httpx.Response(404)
+
+    return handler
+
+
+def _draft_metadata() -> OptimizedMetadata:
+    return OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="Great point — timing or movement?",
+        hashtags=["#tennis"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_upload_sends_no_post_info(tmp_path) -> None:
+    """The inbox endpoint takes source_info only.
+
+    Caption, privacy and interactions are chosen by the creator in the app when
+    they finish the post, so there is nothing for us to send and nothing to
+    enforce a privacy policy against.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_draft_route_enabled=True,
+    )
+    init_bodies: list[dict] = []
+    put_requests: list[httpx.Request] = []
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_draft_handler(init_bodies, put_requests))
+    )
+
+    publisher = TikTokPublisher(settings=settings, client=client)
+    result = await publisher.draft_video(str(video), _draft_metadata())
+    await publisher.aclose()
+
+    assert "post_info" not in init_bodies[0]
+    assert init_bodies[0]["source_info"]["source"] == "FILE_UPLOAD"
+    assert init_bodies[0]["source_info"]["video_size"] == 10_000
+    assert result.state is PublicationState.DRAFTED
+    assert result.publication_id == "v_inbox_file~v2.1"
+    assert result.share_url is None
+    assert put_requests[0].headers["Content-Range"] == "bytes 0-9999/10000"
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_upload_does_not_need_the_audit(tmp_path) -> None:
+    """The audit gates Direct Post, not the inbox.
+
+    Verified live on 2026-08-14: inbox init returned 200 from this unaudited
+    client while Direct Post was still refusing with 403.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_draft_route_enabled=True,
+        tiktok_client_audited=False,
+        allow_public_posts=False,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_draft_handler([], [])))
+
+    publisher = TikTokPublisher(settings=settings, client=client)
+    result = await publisher.draft_video(str(video), _draft_metadata())
+    await publisher.aclose()
+
+    assert result.state is PublicationState.DRAFTED
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_refuses_when_the_route_is_disabled(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_draft_handler([], [])))
+
+    publisher = TikTokPublisher(settings=settings, client=client)
+    with pytest.raises(ValueError, match="TIKTOK_DRAFT_ROUTE_ENABLED"):
+        await publisher.draft_video(str(video), _draft_metadata())
+    await publisher.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_still_requires_the_grant_attribution(tmp_path) -> None:
+    """TikTok never receives the caption on this route.
+
+    The creator types it in the app, so the attribution a grant requires is
+    only enforceable by refusing to hand over a clip whose credit will not fit
+    the caption we show them.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_draft_route_enabled=True,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_draft_handler([], [])))
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="x" * 2_190,
+        hashtags=[],
+        attribution="credit to @someone-with-a-long-handle",
+    )
+
+    publisher = TikTokPublisher(settings=settings, client=client)
+    with pytest.raises(ValueError, match="attribution"):
+        await publisher.draft_video(str(video), metadata)
+    await publisher.aclose()

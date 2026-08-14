@@ -1156,12 +1156,19 @@ def test_one_near_perfect_frame_counts_as_much_as_a_short_run() -> None:
 
 
 def test_the_solo_bar_sits_above_what_clean_footage_reaches() -> None:
-    """Measured on the eight clean negatives in the detection gate.
+    """Measured on the negatives in the detection gate.
 
-    The highest IoU any of them reached against any installed template, at the
-    home window the solo rule fires in, was 0.346 (N2_4 against example_creator_h). Real
-    marks peak at 0.998-1.000 on their own clips, so the bar sits in a 0.65-wide
-    gap rather than being finely balanced against either side.
+    The highest IoU reached over the clip/template pairs that were scored, at
+    the home window the solo rule fires in, was 0.346 (N2_4 against example_creator_h).
+    Real marks peak at 0.998-1.000 on their own clips, so the bar sits in a
+    0.65-wide gap rather than being finely balanced against either side.
+
+    The set was eight clips and one of them, N3_1, is byte-identical to a
+    example_creator_i post, so it carries that mark and is not clean footage. It was
+    only ever scored against example_creator_b_0 and example_creator_c, whose marks it
+    genuinely does not carry, so it did not inflate the 0.346 - but the gap
+    rests on seven clean clips, not eight, and the set needs rebuilding before
+    this bar is re-derived from it.
     """
 
     assert renderer_module._WATERMARK_TEMPLATE_SOLO_IOU >= 0.80
