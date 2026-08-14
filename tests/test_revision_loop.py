@@ -32,6 +32,7 @@ from models import (
     revision_fingerprint,
 )
 from services.reviewer_feedback import FeedbackCategory, TelegramReviewOutcome
+from services.source_quality import canonical_source_key
 
 
 def _settings(**overrides) -> Settings:
@@ -197,8 +198,10 @@ async def test_bad_metadata_reaches_optimize_without_a_new_render(
 
 @pytest.mark.asyncio
 async def test_a_reason_with_no_repair_routes_nowhere(rejected_state) -> None:
+    """"Other" is the only reason left that names nothing repairable."""
+
     state = rejected_state.model_copy(
-        update={"revision_reason": FeedbackCategory.WEAK_MOMENT.value}
+        update={"revision_reason": FeedbackCategory.OTHER.value}
     )
 
     update = await revision_node(state)
@@ -538,3 +541,55 @@ async def test_a_metadata_revision_is_never_charged_a_render(
 
     assert charged == []
     assert len(sent) == 2
+
+
+# --- phase two: the strategist routes -------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_clip_is_added_to_the_exclusions(rejected_state) -> None:
+    """Naming the clip as the problem is what lets the next one be tried."""
+
+    state = rejected_state.model_copy(
+        update={"revision_reason": FeedbackCategory.BORING_SOURCE.value}
+    )
+
+    update = await revision_node(state)
+
+    assert _route_after_revision(state.model_copy(update=update)) == "strategy"
+    assert update["excluded_source_keys"] == [
+        canonical_source_key(state.active_brief.source)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_weak_moment_keeps_the_clip(rejected_state) -> None:
+    """They asked for a different cut, not a different video."""
+
+    state = rejected_state.model_copy(
+        update={"revision_reason": FeedbackCategory.WEAK_MOMENT.value}
+    )
+
+    update = await revision_node(state)
+
+    assert _route_after_revision(state.model_copy(update=update)) == "strategy"
+    assert "excluded_source_keys" not in update
+
+
+@pytest.mark.asyncio
+async def test_exclusions_accumulate_across_rounds(rejected_state) -> None:
+    """Two bad clips in a run means neither comes back."""
+
+    state = rejected_state.model_copy(
+        update={
+            "revision_reason": FeedbackCategory.NO_TENNIS_ACTION.value,
+            "excluded_source_keys": ["youtube_shorts:already-dropped"],
+        }
+    )
+
+    update = await revision_node(state)
+
+    assert update["excluded_source_keys"] == [
+        "youtube_shorts:already-dropped",
+        canonical_source_key(state.active_brief.source),
+    ]

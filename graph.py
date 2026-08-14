@@ -1360,6 +1360,16 @@ async def revision_node(state: PipelineState) -> dict:
             mode="json",
             exclude_computed_fields=True,
         )
+    if plan.discards_source:
+        # The complaint was about the footage, so the clip is retired for the
+        # rest of the run. Without this the strategist would rank its way
+        # straight back to the video the reviewer just turned down.
+        discarded = canonical_source_key(state.active_brief.source)
+        if discarded not in state.excluded_source_keys:
+            update["excluded_source_keys"] = [
+                *state.excluded_source_keys,
+                discarded,
+            ]
     _audit_transition(
         "revision_planned",
         state,
@@ -1369,6 +1379,7 @@ async def revision_node(state: PipelineState) -> dict:
             "route": plan.route,
             "round": round_number,
             "edited_brief": plan.brief is not None,
+            "discarded_source": plan.discards_source,
         },
     )
     return update

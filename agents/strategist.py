@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from pydantic import Field
 
@@ -30,7 +30,7 @@ from services.reviewer_feedback import (
     load_feedback_category_counts,
     load_creative_preference_profile,
 )
-from services.source_quality import source_quality_sort_key
+from services.source_quality import canonical_source_key, source_quality_sort_key
 from services.youtube_performance import load_youtube_performance_account_scores
 
 
@@ -87,11 +87,29 @@ class StrategistDirection(StrictSchema):
     )
 
 
-def _best_source_video(videos: list[SourceVideoAsset]) -> SourceVideoAsset:
-    """Return the scouted source asset with the strongest quality score."""
+def _best_source_video(
+    videos: list[SourceVideoAsset],
+    *,
+    excluded_source_keys: Sequence[str] = (),
+) -> SourceVideoAsset:
+    """Return the scouted source asset with the strongest quality score.
+
+    ``excluded_source_keys`` retires clips the reviewer rejected outright this
+    run. Without it the ranking would lead straight back to the video they just
+    turned down, which is the one answer that cannot be right.
+    """
 
     if not videos:
         raise ValueError("run_strategist requires at least one scouted video")
+    if excluded_source_keys:
+        excluded = frozenset(excluded_source_keys)
+        videos = [
+            video for video in videos if canonical_source_key(video) not in excluded
+        ]
+        if not videos:
+            raise ValueError(
+                "every scouted video has been rejected by the reviewer this run"
+            )
     settings = get_settings()
     feedback_counts = load_feedback_category_counts(settings)
     account_scores = load_feedback_account_scores(settings)
@@ -111,12 +129,35 @@ def _best_source_video(videos: list[SourceVideoAsset]) -> SourceVideoAsset:
     )
 
 
+def _revision_source(state: PipelineState) -> SourceVideoAsset | None:
+    """Hold the clip still when the reviewer asked for a different cut of it.
+
+    Re-ranking would not simply be redundant here, it would be wrong: the
+    rejection just recorded moves ``feedback_source_priority``, so the pool can
+    reorder underneath a request that was only ever about the edit. Returns
+    ``None`` when the run is not revising, or when the complaint was about the
+    footage itself and a different clip is the point.
+    """
+
+    if state.active_brief is None or state.revision_reason is None:
+        return None
+    if state.revision_reason in {
+        FeedbackCategory.BORING_SOURCE.value,
+        FeedbackCategory.NO_TENNIS_ACTION.value,
+    }:
+        return None
+    return state.active_brief.source
+
+
 async def run_strategist(state: PipelineState) -> dict:
     """Generate a CreativeBrief from the strongest scouted source video."""
 
     state = PipelineState.model_validate(state)
     settings = get_settings()
-    selected_video = _best_source_video(state.scouted_videos)
+    selected_video = _revision_source(state) or _best_source_video(
+        state.scouted_videos,
+        excluded_source_keys=state.excluded_source_keys,
+    )
     feedback_counts = load_feedback_category_counts(settings)
     preference_profile = load_creative_preference_profile(
         settings,
