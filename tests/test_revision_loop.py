@@ -15,8 +15,10 @@ import pytest
 
 import approval_worker
 from config import Settings
+import graph as graph_module
 from graph import (
     _approval_response_reason,
+    _route_after_strategy,
     _route_after_approval,
     _route_after_revision,
     revision_node,
@@ -593,3 +595,80 @@ async def test_exclusions_accumulate_across_rounds(rejected_state) -> None:
         "youtube_shorts:already-dropped",
         canonical_source_key(state.active_brief.source),
     ]
+
+
+# --- phase two: the hook is usually not in the video ----------------------
+
+
+def _hook_state(rejected_state, **overrides) -> PipelineState:
+    return rejected_state.model_copy(
+        update={
+            "revision_reason": FeedbackCategory.WEAK_HOOK.value,
+            "render_output": _render_output(),
+            **overrides,
+        }
+    )
+
+
+def _render_output():
+    from models import RenderedAsset
+
+    return RenderedAsset(
+        provider="remotion",
+        render_id="render-1",
+        output_path="/tmp/render.mp4",
+        content_sha256="a" * 64,
+        duration_seconds=32.0,
+    )
+
+
+def test_a_weak_hook_skips_the_render_when_the_hook_is_not_in_the_video(
+    rejected_state, monkeypatch
+) -> None:
+    """The default build never burns the hook in, so only the title changes."""
+
+    monkeypatch.setattr(
+        graph_module,
+        "get_settings",
+        lambda: _settings(render_burn_hook_text=False),
+    )
+
+    assert _route_after_strategy(_hook_state(rejected_state)) == "optimize"
+
+
+def test_a_weak_hook_re_renders_when_the_hook_is_burned_in(
+    rejected_state, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        graph_module,
+        "get_settings",
+        lambda: _settings(render_burn_hook_text=True),
+    )
+
+    assert _route_after_strategy(_hook_state(rejected_state)) == "render"
+
+
+def test_a_first_pass_always_renders(rejected_state, monkeypatch) -> None:
+    """Nothing has been rendered yet, so there is nothing to optimize against."""
+
+    monkeypatch.setattr(
+        graph_module,
+        "get_settings",
+        lambda: _settings(render_burn_hook_text=False),
+    )
+    first_pass = _state()
+
+    assert _route_after_strategy(first_pass) == "render"
+
+
+def test_other_revision_reasons_still_render(rejected_state, monkeypatch) -> None:
+    monkeypatch.setattr(
+        graph_module,
+        "get_settings",
+        lambda: _settings(render_burn_hook_text=False),
+    )
+    state = _hook_state(
+        rejected_state, revision_reason=FeedbackCategory.WEAK_MOMENT.value
+    )
+
+    assert _route_after_strategy(state) == "render"

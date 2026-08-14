@@ -163,11 +163,19 @@ async def run_strategist(state: PipelineState) -> dict:
         settings,
         destination_platform=state.destination_platform,
     )
-    planned_clips = _planned_clips(
-        selected_video,
-        feedback_counts=feedback_counts,
-        preference_profile=preference_profile,
-    )
+    if (
+        state.revision_reason == FeedbackCategory.WEAK_HOOK.value
+        and state.active_brief is not None
+    ):
+        # Only the hook was wrong. Re-planning the clips would answer a
+        # complaint nobody made, and would make the change impossible to judge.
+        planned_clips = list(state.active_brief.clips)
+    else:
+        planned_clips = _planned_clips(
+            selected_video,
+            feedback_counts=feedback_counts,
+            preference_profile=preference_profile,
+        )
     if settings.use_mock_strategist:
         generated_brief = CreativeBrief(
             source=selected_video,
