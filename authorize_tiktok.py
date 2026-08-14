@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import webbrowser
 from collections.abc import Sequence
 
 from config import get_settings
@@ -30,6 +31,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=list(DEFAULT_TIKTOK_OAUTH_SCOPES),
         help="TikTok OAuth scopes; video.publish is always required.",
     )
+    parser.add_argument(
+        "--paste-redirect",
+        action="store_true",
+        help=(
+            "Do not listen for the callback; paste the URL the browser landed "
+            "on instead. Use when the registered redirect host is unreachable, "
+            "which is the normal state of a Cloudflare quick tunnel."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -41,10 +51,24 @@ async def main(argv: Sequence[str] | None = None) -> int:
             request = service.create_authorization_request(args.scopes)
             print("Open this temporary TikTok authorization URL:")
             print(request.url)
-            token = await service.authorize(
-                request,
-                launch_browser=not args.no_browser,
-            )
+            if args.paste_redirect:
+                if not args.no_browser:
+                    await asyncio.to_thread(webbrowser.open, request.url, 2, True)
+                print()
+                print(
+                    "Approve it in the browser. It will then fail to load the "
+                    "redirect page, which is expected -- the address bar still "
+                    "holds the code."
+                )
+                pasted = await asyncio.to_thread(
+                    input, "Paste that full address here: "
+                )
+                token = await service.authorize_with_redirect_url(request, pasted)
+            else:
+                token = await service.authorize(
+                    request,
+                    launch_browser=not args.no_browser,
+                )
     except (OAuthTokenError, ValueError) as exc:
         print(json.dumps({"authorized": False, "error": str(exc)}, indent=2))
         return 1
