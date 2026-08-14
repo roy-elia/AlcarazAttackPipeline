@@ -49,8 +49,11 @@ APPROVAL_CAPTION_SUFFIX = (
 # stores the note and ends the run, which is what used to happen to all of them.
 REJECT_REASONS: tuple[tuple[FeedbackCategory, str], ...] = (
     (FeedbackCategory.BAD_METADATA, "Bad title/caption"),
+    (FeedbackCategory.WEAK_HOOK, "Weak hook"),
     (FeedbackCategory.TOO_LONG, "Too long"),
     (FeedbackCategory.SOURCE_WATERMARK, "Watermark visible"),
+    (FeedbackCategory.WEAK_MOMENT, "Wrong moment"),
+    (FeedbackCategory.BORING_SOURCE, "Wrong clip"),
     (FeedbackCategory.OTHER, "Other"),
 )
 
