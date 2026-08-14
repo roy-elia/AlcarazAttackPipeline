@@ -35,6 +35,7 @@ from models import (
     OptimizedMetadata,
     Platform,
     PublicationResult,
+    PublicationState,
     PipelineStage,
     PipelineState,
     SourceVideoAsset,
@@ -2423,19 +2424,31 @@ async def _publish_node(
             }
             _audit_transition("publish_reconciliation_required", state, update)
             return update
-        ledger.mark_success(
-            thread_id=thread_id,
-            platform=state.destination_platform,
-            render_id=state.render_output.render_id,
-            url=(
-                str(publication_result.share_url)
-                if publication_result.share_url is not None
-                else ""
-            ),
-            publication_id=(
-                publication_result.publication_id or publication_result.post_id
-            ),
-        )
+        if publication_result.state is PublicationState.DRAFTED:
+            # Not a publication: it reached the creator's drafts and only they
+            # can turn it into a post. Recording it as a success would satisfy
+            # the daily goal with something nobody can see, and would clear the
+            # preflight guard that is holding Direct Post back.
+            ledger.mark_drafted(
+                thread_id=thread_id,
+                platform=state.destination_platform,
+                render_id=state.render_output.render_id,
+                publish_id=publication_result.publication_id or "",
+            )
+        else:
+            ledger.mark_success(
+                thread_id=thread_id,
+                platform=state.destination_platform,
+                render_id=state.render_output.render_id,
+                url=(
+                    str(publication_result.share_url)
+                    if publication_result.share_url is not None
+                    else ""
+                ),
+                publication_id=(
+                    publication_result.publication_id or publication_result.post_id
+                ),
+            )
 
     published_urls = {
         platform: str(result.share_url)
@@ -2773,6 +2786,21 @@ def _destination_options_summary(state: PipelineState) -> str:
         )
     if state.destination_platform != Platform.TIKTOK:
         return ""
+    if get_settings().tiktok_draft_route_enabled:
+        # Approving a draft is not approving a post, and saying otherwise would
+        # collect consent for something that does not happen. TikTok receives
+        # no caption, privacy level or interaction settings on this route, so
+        # every one of those choices - including the credit the licence
+        # requires - is made by the human in the app afterwards.
+        return (
+            "\n\nDestination: your TikTok DRAFTS, not the feed.\n"
+            "This upload does not post anything. You finish it in the TikTok "
+            "app, where you choose the caption, the privacy level and whether "
+            "comments, duets and stitches are allowed.\n"
+            "The caption below is NOT sent to TikTok - paste it yourself, and "
+            "keep the credit line: it is a condition of the licence for this "
+            "footage."
+        )
     options = state.tiktok_creator_options
     if options is None:
         return "\n\nTikTok creator options are unavailable."

@@ -18,6 +18,7 @@ from config import Settings
 from models import (
     OptimizedMetadata,
     Platform,
+    PublicationState,
     TikTokCreatorOptions,
     TikTokPostConsent,
     YouTubeChannelIdentity,
@@ -1206,3 +1207,160 @@ async def test_no_playlist_is_configured_means_no_extra_request(tmp_path) -> Non
     await publisher.aclose()
 
     assert calls == []
+
+
+def _draft_handler(
+    init_bodies: list[dict],
+    put_requests: list[httpx.Request],
+    *,
+    status: str = "SEND_TO_USER_INBOX",
+) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "creator_info/query" in request.url.path:
+            return httpx.Response(
+                200, json={"data": _creator_options().model_dump(mode="json")}
+            )
+        if request.method == "POST" and "publish/inbox/video/init" in request.url.path:
+            init_bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "publish_id": "v_inbox_file~v2.1",
+                        "upload_url": "https://tiktok-upload.example/put",
+                    }
+                },
+            )
+        if request.method == "PUT":
+            put_requests.append(request)
+            return httpx.Response(201)
+        if request.method == "POST" and "publish/status/fetch" in request.url.path:
+            return httpx.Response(200, json={"data": {"status": status}})
+        return httpx.Response(404)
+
+    return handler
+
+
+def _draft_metadata() -> OptimizedMetadata:
+    return OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="Great point — timing or movement?",
+        hashtags=["#tennis"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_upload_sends_no_post_info(tmp_path) -> None:
+    """The inbox endpoint takes source_info only.
+
+    Caption, privacy and interactions are chosen by the creator in the app when
+    they finish the post, so there is nothing for us to send and nothing to
+    enforce a privacy policy against.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_draft_route_enabled=True,
+    )
+    init_bodies: list[dict] = []
+    put_requests: list[httpx.Request] = []
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_draft_handler(init_bodies, put_requests))
+    )
+
+    publisher = TikTokPublisher(settings=settings, client=client)
+    result = await publisher.draft_video(str(video), _draft_metadata())
+    await publisher.aclose()
+
+    assert "post_info" not in init_bodies[0]
+    assert init_bodies[0]["source_info"]["source"] == "FILE_UPLOAD"
+    assert init_bodies[0]["source_info"]["video_size"] == 10_000
+    assert result.state is PublicationState.DRAFTED
+    assert result.publication_id == "v_inbox_file~v2.1"
+    assert result.share_url is None
+    assert put_requests[0].headers["Content-Range"] == "bytes 0-9999/10000"
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_upload_does_not_need_the_audit(tmp_path) -> None:
+    """The audit gates Direct Post, not the inbox.
+
+    Verified live on 2026-08-14: inbox init returned 200 from this unaudited
+    client while Direct Post was still refusing with 403.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_draft_route_enabled=True,
+        tiktok_client_audited=False,
+        allow_public_posts=False,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_draft_handler([], [])))
+
+    publisher = TikTokPublisher(settings=settings, client=client)
+    result = await publisher.draft_video(str(video), _draft_metadata())
+    await publisher.aclose()
+
+    assert result.state is PublicationState.DRAFTED
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_refuses_when_the_route_is_disabled(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_draft_handler([], [])))
+
+    publisher = TikTokPublisher(settings=settings, client=client)
+    with pytest.raises(ValueError, match="TIKTOK_DRAFT_ROUTE_ENABLED"):
+        await publisher.draft_video(str(video), _draft_metadata())
+    await publisher.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_still_requires_the_grant_attribution(tmp_path) -> None:
+    """TikTok never receives the caption on this route.
+
+    The creator types it in the app, so the attribution a grant requires is
+    only enforceable by refusing to hand over a clip whose credit will not fit
+    the caption we show them.
+    """
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"B" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_draft_route_enabled=True,
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_draft_handler([], [])))
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz",
+        caption="x" * 2_190,
+        hashtags=[],
+        attribution="credit to @someone-with-a-long-handle",
+    )
+
+    publisher = TikTokPublisher(settings=settings, client=client)
+    with pytest.raises(ValueError, match="attribution"):
+        await publisher.draft_video(str(video), metadata)
+    await publisher.aclose()
