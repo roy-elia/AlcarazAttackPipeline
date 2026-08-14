@@ -414,3 +414,127 @@ async def test_the_rounds_offered_shrink_towards_the_cap(
     await approval_worker.main()
 
     assert sent == [2, 1, 0]
+
+
+# --- render budget ---------------------------------------------------------
+
+
+def _budget_settings(tmp_path, *, renders: int) -> Settings:
+    return Settings(
+        mock_mode=False,
+        mock_publisher=True,
+        telegram_bot_token="test-token",
+        telegram_chat_id="1",
+        telegram_allowed_user_ids={1},
+        run_budget_enabled=True,
+        run_budget_path=tmp_path / "budget" / "run_budget.sqlite",
+        run_budget_max_daily_renders=renders,
+        _env_file=None,
+    )
+
+
+def test_only_the_reasons_that_rebuild_the_video_reserve_a_render() -> None:
+    """The metadata route is the cheap one; charging it a render would be a lie."""
+
+    assert approval_worker._will_render(FeedbackCategory.TOO_LONG) is True
+    assert approval_worker._will_render(FeedbackCategory.SOURCE_WATERMARK) is True
+    assert approval_worker._will_render(FeedbackCategory.BAD_METADATA) is False
+    assert approval_worker._will_render(FeedbackCategory.OTHER) is False
+    assert approval_worker._will_render(None) is False
+
+
+def test_each_revision_render_consumes_one_from_the_daily_ceiling(
+    tmp_path, monkeypatch
+) -> None:
+    """A run reserves one render up front, so revisions must charge their own."""
+
+    settings = _budget_settings(tmp_path, renders=2)
+    monkeypatch.setattr(approval_worker, "get_settings", lambda: settings)
+
+    assert approval_worker._reserve_revision_render(thread_id="t", round_index=1)
+    assert approval_worker._reserve_revision_render(thread_id="t", round_index=2)
+    assert not approval_worker._reserve_revision_render(thread_id="t", round_index=3)
+
+
+def test_the_same_round_cannot_be_charged_twice(tmp_path, monkeypatch) -> None:
+    """Reservation ids are derived, so a retried round is not a second render."""
+
+    settings = _budget_settings(tmp_path, renders=2)
+    monkeypatch.setattr(approval_worker, "get_settings", lambda: settings)
+
+    assert approval_worker._reserve_revision_render(thread_id="t", round_index=1)
+    assert approval_worker._reserve_revision_render(thread_id="t", round_index=1)
+    # Still one render spent, so a second distinct round is affordable.
+    assert approval_worker._reserve_revision_render(thread_id="t", round_index=2)
+
+
+def test_a_disabled_budget_does_not_block_revisions(tmp_path, monkeypatch) -> None:
+    settings = Settings(mock_mode=True, run_budget_enabled=False, _env_file=None)
+    monkeypatch.setattr(approval_worker, "get_settings", lambda: settings)
+
+    assert approval_worker._reserve_revision_render(thread_id="t", round_index=99)
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_render_ceiling_ends_the_run_without_revising(
+    tmp_path, monkeypatch
+) -> None:
+    """The charge lands before the resume, because resuming runs the render.
+
+    Reserving afterwards would bill a GPU that had already spent, which is the
+    same as not having a ceiling at all.
+    """
+
+    sent, statuses = _install_worker(
+        monkeypatch,
+        tmp_path,
+        interrupts=[
+            _interrupt(sha="a" * 64, brief={"hook_text": "one"}),
+            _interrupt(sha="c" * 64, brief={"hook_text": "two"}),
+        ],
+        reviews=[
+            TelegramReviewOutcome(approved=False, reason=FeedbackCategory.TOO_LONG),
+        ],
+    )
+    monkeypatch.setattr(
+        approval_worker, "_reserve_revision_render", lambda **_k: False
+    )
+
+    exit_code = await approval_worker.main()
+
+    assert exit_code == 0
+    assert len(sent) == 1
+    assert any("render ceiling" in message for message in statuses)
+
+
+@pytest.mark.asyncio
+async def test_a_metadata_revision_is_never_charged_a_render(
+    tmp_path, monkeypatch
+) -> None:
+    """Regenerating a title against an existing render costs no GPU at all."""
+
+    charged: list[int] = []
+    sent, _statuses = _install_worker(
+        monkeypatch,
+        tmp_path,
+        interrupts=[
+            _interrupt(sha="a" * 64, brief={"hook_text": "one"}),
+            _interrupt(sha="c" * 64, brief={"hook_text": "two"}),
+        ],
+        reviews=[
+            TelegramReviewOutcome(
+                approved=False, reason=FeedbackCategory.BAD_METADATA
+            ),
+            TelegramReviewOutcome(approved=True),
+        ],
+    )
+    monkeypatch.setattr(
+        approval_worker,
+        "_reserve_revision_render",
+        lambda **kwargs: charged.append(kwargs["round_index"]) or True,
+    )
+
+    await approval_worker.main()
+
+    assert charged == []
+    assert len(sent) == 2

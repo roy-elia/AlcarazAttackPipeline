@@ -138,6 +138,7 @@ class _ReviewRoundOutcome:
     review_message_id: int | None = None
     result: dict[str, Any] | None = None
     reason: str | None = None
+    budget_blocked: bool = False
 
 
 async def _run_review_round(
@@ -154,6 +155,7 @@ async def _run_review_round(
     brief_summary: str,
     publish_target: Platform,
     rounds_remaining: int = 0,
+    round_index: int = 1,
 ) -> "_ReviewRoundOutcome":
     """Send one review, record the decision, and resume the graph with it."""
 
@@ -331,10 +333,34 @@ async def _run_review_round(
         )
         return _ReviewRoundOutcome(exit_code=EXIT_BUDGET_EXHAUSTED)
 
+    # Charged before the resume, because resuming runs the repair and the render
+    # with it. Reserving afterwards would bill a GPU that had already spent.
+    # A day that cannot afford the render drops the reason instead, which makes
+    # this an ordinary terminal rejection rather than a failure.
+    effective_reason = review.reason
+    budget_blocked = False
+    if (
+        not approved
+        and _will_render(effective_reason)
+        and not _reserve_revision_render(
+            thread_id=args.thread_id, round_index=round_index
+        )
+    ):
+        budget_blocked = True
+        effective_reason = None
+        audit.record_event(
+            thread_id=args.thread_id,
+            event_type="revision_render_budget_exhausted",
+            stage="rejected",
+            payload={"round": round_index},
+        )
+
     await _edit_review_status(
         settings,
         review_message_id,
-        "Publishing..." if approved else "Rejected ❌",
+        "Publishing..."
+        if approved
+        else ("Revising ♻️" if effective_reason is not None else "Rejected ❌"),
     )
     try:
         result = await app.ainvoke(
@@ -346,7 +372,9 @@ async def _run_review_round(
                     # The reason is what decides which repair the graph spends
                     # a render on, so it travels with the decision itself.
                     "reason": (
-                        review.reason.value if review.reason is not None else None
+                        effective_reason.value
+                        if effective_reason is not None
+                        else None
                     ),
                     "feedback_text": review.feedback_text,
                 }
@@ -391,7 +419,8 @@ async def _run_review_round(
         approved=approved,
         review_message_id=review_message_id,
         result=result,
-        reason=review.reason.value if review.reason is not None else None,
+        reason=effective_reason.value if effective_reason is not None else None,
+        budget_blocked=budget_blocked,
     )
 
 
@@ -470,6 +499,7 @@ async def main() -> int:
                     brief_summary=brief_summary,
                     publish_target=publish_target,
                     rounds_remaining=settings.revision_max_rounds - round_index,
+                    round_index=round_index + 1,
                 )
                 if round_outcome.exit_code is not None:
                     return round_outcome.exit_code
@@ -477,6 +507,14 @@ async def main() -> int:
                 review_message_id = round_outcome.review_message_id
                 result = round_outcome.result
                 if approved:
+                    break
+
+                if round_outcome.budget_blocked:
+                    await _send_status_update(
+                        settings,
+                        "The daily render ceiling is reached, so the rejection "
+                        "was recorded without a revision.",
+                    )
                     break
 
                 try:
@@ -902,6 +940,56 @@ def _completion_status_message(
     if current_stage == "failed":
         return "The review was approved, but the pipeline failed before publication."
     return f"Review complete. Pipeline stopped at stage: {current_stage or 'unknown'}."
+
+
+def _will_render(reason: FeedbackCategory | None) -> bool:
+    """Whether a reason's repair rebuilds the video, and so costs a render.
+
+    Bad metadata regenerates text against the render that already exists, so it
+    never touches the GPU. Charging it a render would misreport the day.
+    """
+
+    return reason in {FeedbackCategory.TOO_LONG, FeedbackCategory.SOURCE_WATERMARK}
+
+
+def _reserve_revision_render(*, thread_id: str, round_index: int) -> bool:
+    """Consume one render from the daily ceiling for a revision round.
+
+    A run reserves a single render before it starts. Revisions add more inside
+    that same run, so without this they would render off the books and the
+    ceiling would stop meaning anything. Returns False when the day is spent,
+    which the caller turns into a plain terminal rejection rather than a fault.
+
+    The reservation id is derived from the thread and the round, so a retried
+    round settles onto the same reservation instead of buying a second render.
+    """
+
+    settings = get_settings()
+    if not settings.run_budget_enabled:
+        return True
+    budget = RunBudget(
+        settings.run_budget_path,
+        DailyCeilings(
+            scraper_usd=Decimal(str(settings.run_budget_max_daily_scraper_usd)),
+            scraper_runs=settings.run_budget_max_daily_scraper_runs,
+            renders=settings.run_budget_max_daily_renders,
+            publish_attempts=settings.run_budget_max_daily_publish_attempts,
+        ),
+    )
+    reservation_id = "revision-" + hashlib.sha256(
+        f"{thread_id}:{round_index}".encode("utf-8")
+    ).hexdigest()
+    existing = budget.reservation(reservation_id)
+    if existing is not None:
+        return existing.state != "released"
+    try:
+        reservation = budget.reserve(
+            BudgetAmounts(renders=1), reservation_id=reservation_id
+        )
+    except BudgetExceeded:
+        return False
+    budget.commit(reservation.reservation_id)
+    return True
 
 
 def _reserve_publish_attempt(
