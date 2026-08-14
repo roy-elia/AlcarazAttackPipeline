@@ -1,7 +1,7 @@
 # Reject-with-reason revision loop
 
 Date: 2026-08-13
-Status: approved, not implemented
+Status: implemented, both phases
 
 ## Problem
 
@@ -109,15 +109,20 @@ example `38s -> 31s, dropped clip 2, hook unchanged`.
 ### Verification before re-review
 
 After any revision path produces a candidate, the result is compared against what
-it replaced in the dimension the reason named: duration actually decreased for
-too long, `hook_text` actually differs for weak hook, metadata actually differs
-for bad metadata, the source key actually differs for wrong clip.
+the reviewer was last shown. If it did not change, the run ends and they are told
+the note could not be applied. A revision round must never cost a render and the
+reviewer's attention only to deliver something indistinguishable from what they
+rejected. This applies to the generated paths as much as the deterministic ones,
+since a model asked to re-cut may return what it returned before.
 
-If it did not change, the run ends and the operator is told the note could not be
-applied. A revision round must never cost a render and the operator's attention
-only to deliver something indistinguishable from what they rejected. This applies
-to the generated paths as much as the deterministic ones, since a model asked to
-re-cut may return what it returned before.
+**Amended during implementation.** This section originally specified a
+per-dimension check - duration decreased for too long, `hook_text` differs for
+weak hook, and so on. What shipped is a single fingerprint over the brief, the
+metadata and the render digest, held in `revision_fingerprint`. It is uniform
+across every route and catches no-ops a per-dimension check would wave through,
+such as a re-cut that changes the clips but leaves the rendered bytes identical.
+The one dimension-specific check that survives is inside `_plan_trim`, because
+that one can refuse *before* a render is spent rather than after.
 
 ### Graph
 
@@ -240,6 +245,12 @@ accurate cases, and the metadata route needs no render at all.
 The generated routes follow: weak hook, weak moment, and the wrong-clip fallback
 to the next scouted candidate. They carry the model-dependent accuracy risk and
 the strategist changes, and none of the first phase depends on them.
+
+**Both phases shipped.** One thing phase two turned out better than written:
+`RENDER_BURN_HOOK_TEXT` is off by default, so a rewritten hook reaches the
+audience through the title rather than the frame and needs no render at all. Weak
+hook therefore joined bad metadata as a repair that costs no GPU time, which the
+design had treated as a conditional edge case rather than the normal path.
 
 ## Testing
 
