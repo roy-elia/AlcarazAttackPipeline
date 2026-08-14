@@ -322,3 +322,158 @@ def test_publish_ledger_rejects_symlinked_legacy_path(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="symlink"):
         PublishLedger(settings=settings)
+
+
+def _claim_tiktok(ledger: PublishLedger, *, thread_id: str, digest: str) -> dict:
+    return ledger.claim(
+        thread_id=thread_id,
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:source-abc",
+        destination_platform=Platform.TIKTOK,
+        render_id=f"render-{thread_id}",
+        content_sha256=digest,
+    )
+
+
+def test_a_draft_does_not_clear_an_earlier_audit_refusal(tmp_path) -> None:
+    """A draft says nothing about whether Direct Post works.
+
+    last_terminal_error is what the preflight audit guard reads, and it returns
+    None as soon as the newest row is not a failure. If a draft counted as one
+    of those, uploading a draft would silently reopen the route that TikTok
+    refuses, and the next cycle would spend a full render re-earning the 403.
+    """
+
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    _claim_tiktok(ledger, thread_id="refused", digest="c" * 64)
+    ledger.mark_needs_reconciliation(
+        thread_id="refused",
+        platform=Platform.TIKTOK,
+        render_id="render-refused",
+        error_message=(
+            "HTTPStatusError HTTP 403 Forbidden "
+            "(unaudited_client_can_only_post_to_private_accounts)"
+        ),
+    )
+    assert "unaudited_client" in (
+        ledger.last_terminal_error(destination_platform=Platform.TIKTOK) or ""
+    )
+
+    ledger.claim(
+        thread_id="drafted",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:source-def",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-drafted",
+        content_sha256="d" * 64,
+    )
+    ledger.mark_drafted(
+        thread_id="drafted",
+        platform=Platform.TIKTOK,
+        render_id="render-drafted",
+        publish_id="v_inbox_file~v2.123",
+    )
+
+    assert "unaudited_client" in (
+        ledger.last_terminal_error(destination_platform=Platform.TIKTOK) or ""
+    )
+
+
+def test_a_draft_is_not_a_published_post(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    _claim_tiktok(ledger, thread_id="one", digest="e" * 64)
+    ledger.mark_drafted(
+        thread_id="one",
+        platform=Platform.TIKTOK,
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.456",
+    )
+
+    assert ledger.has_successful_post(destination_platform=Platform.TIKTOK) is False
+    assert (
+        ledger.successful_publish_count(
+            destination_platform=Platform.TIKTOK,
+            since=datetime.now(timezone.utc) - timedelta(days=1),
+        )
+        == 0
+    )
+    assert ledger.successful_publications(destination_platform=Platform.TIKTOK) == []
+
+
+def test_a_draft_still_consumes_its_source(tmp_path) -> None:
+    """Otherwise every cycle re-renders the same clip into another duplicate draft."""
+
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    _claim_tiktok(ledger, thread_id="one", digest="f" * 64)
+    ledger.mark_drafted(
+        thread_id="one",
+        platform=Platform.TIKTOK,
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.789",
+    )
+
+    assert ledger.successful_source_keys(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+    ) == {"youtube_shorts:source-abc"}
+
+
+def test_an_existing_ledger_migrates_to_accept_drafts(tmp_path) -> None:
+    """The live ledger predates the draft state and its CHECK forbids it.
+
+    SQLite cannot alter a CHECK constraint in place, so opening an older
+    database has to rebuild the table rather than fail on the first draft.
+    """
+
+    settings = _settings(tmp_path)
+    path = settings.publish_ledger_path.with_name("publish-ledger.mock.sqlite")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE publish_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                source_platform TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                destination_platform TEXT NOT NULL,
+                render_id TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('in_progress', 'success', 'needs_reconciliation')
+                ),
+                url TEXT,
+                error_message TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE (source_platform, source_key, destination_platform),
+                UNIQUE (destination_platform, content_sha256)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO publish_attempts (
+                thread_id, source_platform, source_key, destination_platform,
+                render_id, content_sha256, status, url, error_message, updated_at
+            ) VALUES (
+                'old', 'youtube_shorts', 'youtube_shorts:kept', 'tiktok',
+                'render-old', ?, 'success', 'https://tiktok.com/kept', NULL,
+                '2026-07-24T16:27:29+00:00'
+            )
+            """,
+            ("0" * 64,),
+        )
+
+    ledger = PublishLedger(settings=settings)
+    _claim_tiktok(ledger, thread_id="new", digest="1" * 64)
+    ledger.mark_drafted(
+        thread_id="new",
+        platform=Platform.TIKTOK,
+        render_id="render-new",
+        publish_id="v_inbox_file~v2.migrated",
+    )
+
+    assert ledger.successful_source_keys(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+    ) == {"youtube_shorts:kept", "youtube_shorts:source-abc"}
