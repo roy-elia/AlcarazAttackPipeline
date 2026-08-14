@@ -477,3 +477,33 @@ def test_an_existing_ledger_migrates_to_accept_drafts(tmp_path) -> None:
         source_platform=Platform.YOUTUBE_SHORTS,
         destination_platform=Platform.TIKTOK,
     ) == {"youtube_shorts:kept", "youtube_shorts:source-abc"}
+
+
+def test_the_draft_approval_says_it_is_not_a_post(monkeypatch, tmp_path) -> None:
+    """Approving a draft must not read as approving a publication.
+
+    On this route TikTok is sent no caption, privacy level or interaction
+    settings, so presenting the usual post-options block would collect consent
+    for choices that are actually made later, by hand, in the app.
+    """
+
+    import config
+    import graph
+    from models import Platform
+
+    settings = Settings(
+        mock_mode=True,
+        tiktok_draft_route_enabled=True,
+        publish_ledger_path=tmp_path / "publish-ledger.sqlite",
+        _env_file=None,
+    )
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    monkeypatch.setattr(graph, "get_settings", lambda: settings)
+
+    state = type("S", (), {"destination_platform": Platform.TIKTOK})()
+    summary = graph._destination_options_summary(state)
+
+    assert "DRAFTS" in summary
+    assert "does not post anything" in summary
+    assert "NOT sent to TikTok" in summary
+    assert "licence" in summary

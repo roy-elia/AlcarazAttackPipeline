@@ -133,6 +133,8 @@ class PublicationState(str, Enum):
     """Terminal state returned after a provider accepts and processes a post."""
 
     COMPLETED = "completed"
+    DRAFTED = "drafted"
+    """Accepted into the creator's drafts; only a human can turn it into a post."""
 
 
 class FactVerificationStatus(str, Enum):
@@ -995,6 +997,12 @@ class PublicationResult(StrictSchema):
 
     @model_validator(mode="after")
     def require_public_tiktok_share_url(self) -> "PublicationResult":
+        if self.state is PublicationState.DRAFTED:
+            # A draft has no URL because it is not a post yet, and no privacy
+            # level because the creator chooses one when they publish it.
+            if self.share_url is not None or self.post_id is not None:
+                raise ValueError("a drafted publication cannot carry a post id or URL")
+            return self
         if (
             self.platform == Platform.TIKTOK
             and self.visibility != TikTokPrivacyLevel.SELF_ONLY.value
