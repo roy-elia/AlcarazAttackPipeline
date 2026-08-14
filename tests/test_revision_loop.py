@@ -11,7 +11,12 @@ from __future__ import annotations
 import pytest
 
 from config import Settings
-from graph import _route_after_approval, _route_after_revision, revision_node
+from graph import (
+    _approval_response_reason,
+    _route_after_approval,
+    _route_after_revision,
+    revision_node,
+)
 from models import (
     ApprovalDecision,
     CreativeBrief,
@@ -207,3 +212,25 @@ async def test_an_unknown_reason_is_refused_rather_than_guessed(
 
     with pytest.raises(ValueError):
         await revision_node(state)
+
+
+def test_a_known_reason_survives_the_resume_payload() -> None:
+    assert (
+        _approval_response_reason({"reason": FeedbackCategory.TOO_LONG.value})
+        == FeedbackCategory.TOO_LONG.value
+    )
+
+
+def test_an_absent_reason_is_not_an_error() -> None:
+    """Approvals carry no reason, and neither does a reject with nothing to say."""
+
+    assert _approval_response_reason({}) is None
+    assert _approval_response_reason({"reason": None}) is None
+
+
+@pytest.mark.parametrize("value", ["not_a_category", "", 7, ["too_long"]])
+def test_an_unrecognised_reason_is_refused_at_the_boundary(value) -> None:
+    """The payload crosses a process boundary, so it is checked on arrival."""
+
+    with pytest.raises(ValueError):
+        _approval_response_reason({"reason": value})
