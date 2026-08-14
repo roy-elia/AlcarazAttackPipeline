@@ -23,7 +23,7 @@ from langgraph.types import Command
 
 from graph import _describe_publish_failure, build_graph
 from config import get_settings
-from models import Platform
+from models import Platform, revision_fingerprint
 from services.reviewer_feedback import (
     FeedbackCategory,
     FeedbackStore,
@@ -164,6 +164,7 @@ async def _run_review_round(
                 brief_summary=brief_summary,
                 expected_sha256=content_sha256,
                 publish_target=publish_target,
+                rounds_remaining=rounds_remaining,
             )
     except TimeoutError:
         audit.record_event(
@@ -342,6 +343,12 @@ async def _run_review_round(
                     "approved": approved,
                     "content_sha256": content_sha256,
                     "approval_sha256": approval_sha256,
+                    # The reason is what decides which repair the graph spends
+                    # a render on, so it travels with the decision itself.
+                    "reason": (
+                        review.reason.value if review.reason is not None else None
+                    ),
+                    "feedback_text": review.feedback_text,
                 }
             ),
             config=config,
@@ -442,23 +449,81 @@ async def main() -> int:
                     runs_dir=Path(args.runs_dir),
                 )
 
-            round_outcome = await _run_review_round(
-                settings=settings,
-                args=args,
-                audit=audit,
-                app=app,
-                config=config,
-                interrupt_payload=interrupt_payload,
-                output_path=output_path,
+            # What the reviewer was shown this round. A revision that comes back
+            # matching this is not a revision, and is never sent back out.
+            previous_fingerprint = revision_fingerprint(
+                brief=interrupt_payload.get("brief"),
+                metadata=interrupt_payload.get("metadata"),
                 content_sha256=content_sha256,
-                approval_sha256=approval_sha256,
-                brief_summary=brief_summary,
-                publish_target=publish_target,
             )
-            if round_outcome.exit_code is not None:
-                return round_outcome.exit_code
-            approved = round_outcome.approved
-            review_message_id = round_outcome.review_message_id
+            for round_index in range(settings.revision_max_rounds + 1):
+                round_outcome = await _run_review_round(
+                    settings=settings,
+                    args=args,
+                    audit=audit,
+                    app=app,
+                    config=config,
+                    interrupt_payload=interrupt_payload,
+                    output_path=output_path,
+                    content_sha256=content_sha256,
+                    approval_sha256=approval_sha256,
+                    brief_summary=brief_summary,
+                    publish_target=publish_target,
+                    rounds_remaining=settings.revision_max_rounds - round_index,
+                )
+                if round_outcome.exit_code is not None:
+                    return round_outcome.exit_code
+                approved = round_outcome.approved
+                review_message_id = round_outcome.review_message_id
+                result = round_outcome.result
+                if approved:
+                    break
+
+                try:
+                    interrupt_payload = await _pending_interrupt_payload(app, config)
+                except NoPendingApprovalError:
+                    # The graph ran to the end: this rejection was terminal.
+                    break
+
+                content_sha256 = str(interrupt_payload["content_sha256"])
+                approval_sha256 = str(interrupt_payload["approval_sha256"])
+                fingerprint = revision_fingerprint(
+                    brief=interrupt_payload.get("brief"),
+                    metadata=interrupt_payload.get("metadata"),
+                    content_sha256=content_sha256,
+                )
+                if fingerprint == previous_fingerprint:
+                    # Nothing the reviewer could tell apart from what they just
+                    # rejected. Resume terminally so the thread is not left
+                    # waiting on a review that will never be worth sending.
+                    result = await app.ainvoke(
+                        Command(
+                            resume={
+                                "approved": False,
+                                "content_sha256": content_sha256,
+                                "approval_sha256": approval_sha256,
+                                "reason": None,
+                                "feedback_text": None,
+                            }
+                        ),
+                        config=config,
+                    )
+                    audit.record_event(
+                        thread_id=args.thread_id,
+                        event_type="revision_produced_no_change",
+                        stage="rejected",
+                        payload={"round": round_index + 1},
+                    )
+                    await _send_status_update(
+                        settings,
+                        "That note could not be applied - the revision came back "
+                        "unchanged, so nothing was sent and the run ended.",
+                    )
+                    break
+
+                previous_fingerprint = fingerprint
+                output_path = str(interrupt_payload["output_path"])
+                brief_summary = str(interrupt_payload.get("brief_summary") or "")
             result = round_outcome.result
 
     current_stage = _stage_value(result.get("current_stage"))
