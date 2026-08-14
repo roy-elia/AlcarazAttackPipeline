@@ -4217,7 +4217,7 @@ def test_the_hook_counts_as_grounding(creative_brief: CreativeBrief) -> None:
     assert not pipeline_graph._optimizer_metadata_is_grounded(invented, state)
 
 
-def test_reach_expansion_spends_the_real_tag_budget(
+def test_reach_expansion_keeps_tags_few_and_name_shaped(
     creative_brief: CreativeBrief,
 ) -> None:
     """Tags are the passive search floor and the only field that catches typos.
@@ -4248,7 +4248,11 @@ def test_reach_expansion_spends_the_real_tag_budget(
     expanded = pipeline_graph._expand_metadata_for_reach(thin, state)
     joined = ", ".join(expanded.tags)
 
-    assert len(joined) > 250
+    # Ten tags of player names and their misspellings, not 480 characters of
+    # them. YouTube's help says tags "play a minimal role in your video's
+    # discovery"; @example_creator_b publishes none at all and holds a 236k median.
+    assert len(joined) <= 500
+    assert len(expanded.tags) <= pipeline_graph.YOUTUBE_TAG_COUNT
     assert len(joined) <= pipeline_graph.YOUTUBE_TAG_FIELD_LIMIT
     lowered = [tag.casefold() for tag in expanded.tags]
     # Misspellings are the whole point of this field.

@@ -2155,7 +2155,15 @@ class VideoRenderService:
             "sourceWidth": source_width,
             "sourceHeight": source_height,
             "hookText": brief.hook_text if burn_hook_text else "",
-            "contextText": brief.hook_text if editorial_edit else "",
+            # Context on a replay is deliberate - it says what is being replayed
+            # - so it is NOT gated on render_burn_hook_text, which switches a
+            # different feature that happens to reuse the same string.
+            #
+            # It is gated on clean_footage. AlcarazEdit resolves openingText as
+            # `contextText || hookText`, so an ungated contextText burned text
+            # into every replay edit even after a reviewer had explicitly asked
+            # for none. A lock a code path can walk around is not a lock.
+            "contextText": brief.hook_text if editorial_edit and not clean_footage else "",
             "muteSource": False,
             "clips": [
                 {

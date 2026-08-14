@@ -43,7 +43,16 @@ async def test_publishing_service_mock_mode_returns_platform_urls() -> None:
 
 
 @pytest.mark.asyncio
-async def test_youtube_publisher_adds_shorts_marker_in_mock_mode() -> None:
+async def test_no_shorts_marker_is_added_to_the_title() -> None:
+    """Since 15 Oct 2024 a Short is classified by aspect ratio and duration.
+
+    This replaces a test that asserted a #Shorts marker was added. It could not
+    actually see the branch it covered: it built metadata with no hashtags and
+    asserted on the title and description joined together, so a marker landing
+    in either satisfied it. In production every YouTube hashtag list already
+    ended with #shorts, so the title branch was unreachable.
+    """
+
     metadata = OptimizedMetadata(
         platform=Platform.YOUTUBE_SHORTS,
         title="Alcaraz return winner",
@@ -54,7 +63,8 @@ async def test_youtube_publisher_adds_shorts_marker_in_mock_mode() -> None:
     title, description = publisher._ensure_shorts_marker(metadata)
     await publisher.aclose()
 
-    assert "#shorts" in f"{title} {description}".lower()
+    assert title == "Alcaraz return winner"
+    assert "#shorts" not in description.lower()
 
 
 @pytest.mark.asyncio

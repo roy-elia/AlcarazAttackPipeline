@@ -428,12 +428,15 @@ class YouTubeShortsPublisher:
         tail = "\n".join(line for line in (hashtag_line, *credit_lines) if line)
         description = "\n\n".join(block for block in (caption, tail) if block)
 
-        if "#shorts" not in title.lower() and "#shorts" not in description.lower():
-            if len(title) + len(" #Shorts") <= 100:
-                title = f"{title} #Shorts"
-            else:
-                description = f"{description}\n#Shorts" if description else "#Shorts"
-
+        # No #Shorts marker is added. Since 15 October 2024 YouTube classifies a
+        # Short by aspect ratio and duration alone, and none of its current
+        # Shorts pages asks for the tag. The branch that used to append it to
+        # the title was already unreachable: _expand_metadata_for_reach ends
+        # every YouTube hashtag list with #shorts, which lands in the tail
+        # above, so the guard never saw a description without it. The one test
+        # covering it built metadata with no hashtags and asserted on the
+        # title and description joined together, so it could not tell the two
+        # branches apart and reported the dead one as covered.
         return title, description
 
     @retry(

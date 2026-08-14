@@ -1047,3 +1047,47 @@ async def test_a_non_h264_source_is_re_encoded_before_rendering(tmp_path) -> Non
 
 def test_only_h264_is_treated_as_directly_renderable() -> None:
     assert renderer_module._RENDERABLE_SOURCE_CODEC == "h264"
+
+
+def test_replay_context_still_respects_a_clean_footage_request(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reviewer asking for no burned text must not be overridden by a replay.
+
+    AlcarazEdit resolves the opening text as `contextText || hookText`, so
+    contextText reaching the composition puts words on screen whatever hookText
+    says. It used to be set for every editorial edit with no reference to the
+    clean-footage feedback, which meant the one instruction a reviewer can give
+    about burned text was silently ignored on exactly the edits most likely to
+    carry it.
+    """
+
+    monkeypatch.setattr(
+        "services.renderer.feedback_prefers_clean_footage",
+        lambda _settings=None: True,
+    )
+    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    brief = _brief().model_copy(
+        update={
+            "clips": [
+                VideoEditClip(start_time=0, end_time=30),
+                VideoEditClip(
+                    start_time=27.5,
+                    end_time=30,
+                    role=VideoEditRole.REPLAY,
+                    playback_rate=0.8,
+                ),
+            ]
+        }
+    )
+
+    props = VideoRenderService(settings=settings)._map_brief_to_props(
+        brief,
+        "source.mp4",
+    )
+
+    assert props["contextText"] == ""
+    assert props["hookText"] == ""
+    # The replay itself is untouched; only the words over it are withheld.
+    assert [clip["role"] for clip in props["clips"]] == ["primary", "replay"]
