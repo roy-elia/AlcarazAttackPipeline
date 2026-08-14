@@ -994,6 +994,28 @@ class Settings(BaseSettings):
         gt=0,
         description="Minimum probed frame rate accepted by the local media gate.",
     )
+    source_min_video_bitrate_bps: int = Field(
+        default=600_000,
+        ge=0,
+        description=(
+            "Minimum probed source bitrate; below this the footage carries no "
+            "detail a render can preserve. Set to 0 to disable. Sampled TikTok "
+            "sources run 399k-1597k, so this floor drops only the worst tier; "
+            "raise it deliberately and watch candidate supply, because the pool "
+            "is small and the pixel gates already reject a large share."
+        ),
+    )
+    source_max_upscale_factor: float = Field(
+        default=1.0,
+        ge=0,
+        description=(
+            "Largest enlargement the 1080x1920 contain fit may apply to a "
+            "source; above it the render ships blown-up footage. Set to 0 to "
+            "disable. At the default of 1.0 nothing is ever enlarged, which "
+            "drops the 720x900 tier - in the sampled pool that is the whole of "
+            "@example_creator_d, so raising it trades picture quality for supply."
+        ),
+    )
     source_reject_ambiguous_aspect_ratios: bool = Field(
         default=False,
         description="Reject square and 3:4/4:5 crops instead of containing them on the 9:16 canvas.",
@@ -1172,9 +1194,12 @@ class Settings(BaseSettings):
         description="Remotion composition id rendered for the final edit.",
     )
     remotion_render_timeout_seconds: float = Field(
-        default=600.0,
+        default=1200.0,
         gt=0,
-        description="Maximum wall-clock seconds for a single Remotion render invocation.",
+        description=(
+            "Maximum wall-clock seconds for a single Remotion render invocation; "
+            "doubled alongside the move to 60 fps, which doubles the frame count."
+        ),
     )
     remotion_node_bin: str = Field(
         default="node",

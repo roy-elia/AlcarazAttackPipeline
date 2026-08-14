@@ -1,12 +1,18 @@
 # Open work
 
-Ordered by impact on visible output. Written 2026-08-06, revised 2026-08-11
-after working the code items; what changed and why is recorded under *Landed*.
+Ordered by impact on visible output. Written 2026-08-06, revised 2026-08-11 and
+2026-08-13 after working the code items; what changed and why is recorded under
+*Landed*.
 
-The headline number to keep in view: **17 publish attempts have produced 5
+The headline number to keep in view: **19 publish attempts have produced 7
 visible posts.** Nine went up private (TikTok, see item 1) and three were
 refused outright. Every visible post is YouTube; TikTok has produced nothing
 since 24 July. Everything below is ordered by how much it moves that.
+
+Two of those posts are new since the last revision, both via `tiktok_to_youtube`:
+`example_creator_b_0` on 12 August and `example_creator_d` on 13 August. The route works. What it
+now loses candidates to is the renderer, not discovery — item 10a, which was not
+in this document before and is the largest measured loss in it.
 
 ## Blocked on the operator — nothing in the codebase can fix these
 
@@ -83,6 +89,18 @@ Testing-mode refresh tokens expire every 7 days. When it lapses, all YouTube
 publishing stops — and YouTube is currently the only channel producing visible
 posts.
 
+**This is no longer hypothetical. It has already fired at least once:** the
+`tiktok_to_youtube` run at 2026-08-12T12:59Z ended at preflight with
+
+```
+Preflight failed: youtube OAuth refresh was rejected (HTTP 400)
+```
+
+It recovered by itself — the health row read `ready` again at 2026-08-13T20:06Z
+and the route published that afternoon — so the cost was one cycle rather than
+an outage. That is luck, not design: the 7-day clock is still running and the
+next lapse is as likely to land on a run of cycles as on one.
+
 **Impact: prevents a total outage of the only working channel.**
 
 ### 3. Decide the 25 August timezone transition
@@ -104,8 +122,10 @@ This was filed as a config change — the account is in `APPROVED_SOURCE_ACCOUNT
 and `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, has an active rights grant and a
 watermark template, and appears in neither LaunchAgent's `--accounts`. Adding it
 would have done nothing. The source registry has it as `unavailable`,
-`profile_restricted` ("the profile cannot be inspected anonymously"), **53
-consecutive failures and zero candidates ever**, last checked 2026-08-11.
+`profile_restricted` ("the profile cannot be inspected anonymously"), **81
+consecutive failures and zero candidates ever**, last checked 2026-08-13. It was
+53 failures on 2026-08-11, so the health worker is still retrying it every few
+hours and it is still answering the same way.
 
 Putting a handle that always fails into the plists is exactly the dead-handle
 mistake the gotcha below warns about. On TikTok the creator moved from
@@ -206,21 +226,69 @@ installed template" across eight clean negatives. It rests on seven.
 ### 9. Decide the publishing cadence
 
 Configured for 1/day/platform. Measured: W28 one post, W29 nine (all TikTok, all
-forced private), W30 zero — the sleep outage — W31 three YouTube, W32 zero so
-far.
+forced private), W30 zero — the sleep outage — W31 three YouTube, **W32 three
+YouTube** (11, 12 and 13 August).
 
-The recommendation is to change nothing. The one healthy week already landed
-three YouTube posts, which is inside the optimizer skill's 3-5/week guidance, on
-the current setting. Cadence is not the binding constraint; supply and uptime
-are. Lowering the target would make the configuration describe the shortfall
-rather than fix it. Worth revisiting once item 10 has real data.
+The recommendation is to change nothing, and it is now on two weeks of evidence
+rather than one. Both healthy weeks landed three YouTube posts, inside the
+optimizer skill's 3-5/week guidance, on the current setting. Cadence is not the
+binding constraint; supply and uptime are. Lowering the target would make the
+configuration describe the shortfall rather than fix it.
+
+Note what the repeat tells you: two consecutive weeks at exactly three, against
+a configured target of seven, is not noise. Roughly one cycle in four that
+reaches the renderer is being lost there (item 10a), which is the same order as
+the gap.
 
 ## Code work
 
 ### 10. Read the funnel and relax the binding gate
 
 **The instrument is verified working and the ledger is now empty of junk. What
-is left is waiting for barren runs.**
+is left is waiting for barren runs — and as of 2026-08-13 none can arrive.**
+
+Reasons are only written on a barren run (`exit 20`), and barren runs came
+almost entirely from `youtube_to_tiktok`. Since the audit-refusal guard landed
+in `services/preflight.py`, that route stops at preflight, never reaches
+discovery, and records no reason. `tiktok_to_youtube` keeps finding candidates,
+so it writes none either. **Zero barren runs since the recorder fix**, and the
+reasons table is still empty as of 2026-08-13.
+
+The funnel is therefore correct and idle, not broken. It starts filling again
+when TikTok is unblocked (item 1), or whenever `tiktok_to_youtube` has a
+genuinely barren cycle. Do not remove the guard to collect data — it exists to
+stop rendering posts TikTok will refuse, which is the more expensive mistake.
+
+**Correction to the paragraph above, which said the guard produces `exit 21`.**
+It does, but so does everything else that fails: 21 is `EXIT_PIPELINE_ERROR`,
+the fallback in `_terminal_exit_code` (`run_pipeline.py`) for any run that ends
+`FAILED` without `SCOUT_NO_CANDIDATES_LOG` in its logs. It is not a preflight
+code and cannot be read as one.
+
+The ledger holds **nine** `exit 21` runs since 8 August, and six of them are
+`tiktok_to_youtube`, which the TikTok guard cannot refuse. Reconstructed from
+the per-thread audit, one code covers four unrelated conditions:
+
+| cause | runs |
+| --- | --- |
+| render failed (item 10a) | 4 |
+| TikTok unaudited preflight refusal — working as intended (item 1) | 2 |
+| YouTube OAuth refresh rejected, HTTP 400 (item 2) | 1 |
+| scout crashed with `RuntimeError`; preflight failed with an empty reason | 2 |
+
+Three of those four are conditions somebody would want alerting on, and none of
+them is distinguishable from the exit code, from the funnel row, or from the
+scheduler's view. This is how a one-in-four render loss stayed invisible for
+five days, and it is worth fixing before the next instrument is built: **a
+generic error bucket is not a diagnosis, and the funnel inherits whatever the
+exit code got wrong**, because `_record_discovery_funnel` derives
+`found_candidate` from it.
+
+Worth being precise about the limit this exposes: **the funnel instruments
+discovery, and the binding constraint is downstream of discovery.** A full
+reasons table would still not have shown item 10a. Do not expect this
+instrument to answer "why is output low" — it answers "why did discovery come
+back empty", which is a narrower question than the one being asked.
 
 The entry that stood here said the instrument had been fixed and needed a day of
 data. Both halves were right and the conclusion drawn from them was still wrong,
@@ -276,10 +344,93 @@ point. Tune it per route: it rejects all 12 of `example_creator_b_0`'s YouTube u
 costs nothing on `example_creator_a`. **Impact: the gap between ~0.3 and 1 post/day is
 roughly 3x.**
 
+### 10a. Renders are failing about one time in four
+
+Found on 2026-08-13 while checking item 10's premises, and it is the largest
+measured loss in this document that nothing was watching.
+
+**4 of the 18 renders since 1 August failed outright** (13 of 62 all time). Each
+failure is a candidate that had already passed preflight, discovery, the quality
+gates, rights, vision and the strategist — the whole expensive part of a cycle —
+and was thrown away at the last step. Since 8 August, three of the four are the
+same error:
+
+```
+TimeoutError: source watermark timing analysis timed out
+```
+
+on 8, 11 and 13 August. The fourth is `TimeoutError: Remotion render timed out`
+on 11 August.
+
+The obvious explanation is wrong, so it is recorded here before someone spends a
+day on it. Two of the three failing sources were HEVC and logged the re-encode,
+which makes "HEVC decodes too slowly for the budget" the natural reading. It is
+not true. Measured on this machine:
+
+| | 24s of footage | mask pass |
+| --- | --- | --- |
+| 1080x1920 decode only | 0.5s | |
+| 2160x3840 decode only | 1.7s | |
+| 1080x1920 full pass | | 9.6s |
+| 2160x3840 full pass | | 10.9s |
+
+and over a full 72-second window, H.264 took 31.6s against HEVC's 31.6s.
+**Decode is about 5% of the cost.** The per-pixel `geq` threshold dominates, and
+it runs *after* the `scale` to 1080x1920, so neither the source codec nor its
+resolution meaningfully changes the bill. `_WATERMARK_SCAN_REALTIME_FACTOR = 2.4`
+is a good constant.
+
+Which leaves contention as the only candidate. The window is capped at
+`30s budget × 2.4 = 72s` of footage, costing ~31s on an idle machine against a
+120s `SOURCE_ANALYSIS_TIMEOUT_SECONDS` — nearly 4x of headroom. Overrunning that
+means the machine was busy, and it plainly is: two LaunchAgent routes, the
+supervisor's workers, and ollama in the same logs failing with `timed out
+waiting for llama-server to start`.
+
+No constant survives that, which is why the fix is not a bigger number. On
+overrun the scan now narrows to the window the edit actually draws from and
+tries once more, failing the render only if that window cannot be scanned
+either (see *Landed*). The guarantee is intact — footage outside that window
+cannot reach the output — and the cost of a busy machine is a less thorough scan
+of frames nobody will see, instead of a lost post.
+
+**Impact: recovers the watermark-timeout half — 3 of the 4 August failures, so
+about one render in six.** Not the 3x item 10 hopes for, and it should not be
+sold as that. What makes it worth doing first is that the number is measured
+rather than assumed, it needs no operator action, and it does not wait on data
+that cannot arrive until item 1 clears.
+
+Still open here, and deliberately not done:
+
+- The `Remotion render timed out` half is unfixed in the committed tree. The
+  uncommitted work in the main worktree raises `remotion_render_timeout_seconds`
+  from 600 to 1200 alongside a move to 60 fps, which doubles the frame count;
+  that is the right shape and it needs committing.
+- Nothing alerts on a failed render. The funnel counts discovery, the ledger
+  counts publishes, and a candidate that dies between them is recorded only in
+  the per-thread audit. A render-failure count in the operations snapshot would
+  have surfaced this on 8 August rather than 13 August.
+
 ## Landed since 2026-08-06
 
 Working the list turned up three premises that were wrong, so the fixes are not
-what the entries described.
+what the entries described. A fourth turned up on 2026-08-13.
+
+- **A watermark scan that overruns no longer costs the whole post.**
+  `_scan_source_watermark_regions` in `services/renderer.py` catches the timeout
+  and retries against the approved window — the one `_source_scan_window`
+  already falls back to for a source too long to scan whole — failing the render
+  only when that window cannot be scanned either, because past that point the
+  only thing left to give up is the guarantee that no other creator's mark
+  reaches the output. The narrowing is recorded as a processing note, so a
+  degraded scan is visible on the render rather than silent. Item 10a has the
+  measurements behind it.
+
+  What this does *not* do is make the scan faster, and it should not be read as
+  making the machine's load acceptable. It converts a lost post into a scan that
+  covers less of a source the viewer never sees. If the narrowed window starts
+  timing out too, the answer is fewer things running at once, not another
+  fallback.
 
 - **A refused TikTok post no longer costs a cycle to rediscover.** Preflight
   reads the last terminal failure for the destination and refuses the route

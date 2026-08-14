@@ -109,10 +109,20 @@ const main = async () => {
 
   assertInputPropsMatchDefaults(inputProps, composition.defaultProps);
 
+  // colorSpace defaults to "default", which tags the output BT.601 (ffprobe
+  // reports color_space=bt470bg) with unknown primaries and transfer, while the
+  // TikTok sources are limited-range BT.709. Players and the platform
+  // transcoders then apply the wrong YUV->RGB matrix and range, so the upload
+  // came back with shifted colour and crushed contrast against its own source.
+  // jpegQuality defaults to 80: Chromium re-compresses every frame before it
+  // ever reaches the encoder, measured here at ~43 dB PSNR against the
+  // lossless frame. The footage is already soft enough without paying that.
   await renderMedia({
     composition,
     serveUrl,
     codec: "h264",
+    colorSpace: "bt709",
+    jpegQuality: 100,
     outputLocation: outputPath,
     inputProps,
     overwrite: true,

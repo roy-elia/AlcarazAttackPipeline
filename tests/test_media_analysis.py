@@ -3258,6 +3258,91 @@ def test_media_gate_accepts_long_source_only_when_mining_is_enabled() -> None:
     service._validate_hard_media_requirements(360, 1920, 1080, 30)
 
 
+def test_media_gate_rejects_source_below_the_bitrate_floor() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_video_bitrate_bps=600_000,
+        _env_file=None,
+    )
+
+    # Observed worst tier of the TikTok source pool: a 399 kbps re-encode that
+    # clears every pixel and frame-rate gate but carries no recoverable detail.
+    with pytest.raises(ValueError, match="bitrate"):
+        service._validate_hard_media_requirements(
+            37, 1440, 1800, 60, bitrate_bps=399_000
+        )
+
+    service._validate_hard_media_requirements(37, 1440, 1800, 60, bitrate_bps=600_000)
+
+
+def test_media_gate_skips_the_bitrate_floor_when_it_cannot_be_measured() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_video_bitrate_bps=600_000,
+        _env_file=None,
+    )
+
+    # ffprobe reports 0 when neither the stream nor the container advertises a
+    # bitrate; refusing those would drop otherwise-valid sources.
+    service._validate_hard_media_requirements(37, 1440, 1800, 60, bitrate_bps=0)
+    service._validate_hard_media_requirements(37, 1440, 1800, 60, bitrate_bps=None)
+
+
+def test_media_gate_rejects_sources_the_composition_would_enlarge() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    # The deployed long-edge floor is 880, which is what lets the 720x900 tier
+    # through to the upscale check in the first place.
+    service.settings = Settings(
+        mock_mode=True, source_min_long_edge_pixels=880, _env_file=None
+    )
+
+    # The 720x900 tier that produced the worst upload: the 1080x1920 contain fit
+    # has to enlarge it 1.5x, so the render ships blown-up 356 kbps footage.
+    with pytest.raises(ValueError, match="enlarge"):
+        service._validate_hard_media_requirements(37, 720, 900, 30)
+
+    # Native and downscaled sources are untouched.
+    service._validate_hard_media_requirements(37, 1080, 1440, 60)
+    service._validate_hard_media_requirements(37, 1440, 1080, 60)
+
+
+def test_media_gate_upscale_ceiling_is_configurable_and_disablable() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_long_edge_pixels=880,
+        source_max_upscale_factor=1.5,
+        _env_file=None,
+    )
+    service._validate_hard_media_requirements(37, 720, 900, 30)
+
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_long_edge_pixels=880,
+        source_max_upscale_factor=0,
+        _env_file=None,
+    )
+    service._validate_hard_media_requirements(37, 720, 900, 30)
+
+
+def test_media_gate_exempts_previews_from_the_bitrate_floor() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_min_video_bitrate_bps=600_000,
+        _env_file=None,
+    )
+
+    # Previews are deliberately fetched at 360p, so they sit far below the floor
+    # the full-quality source has to clear.
+    service._validate_hard_media_requirements(
+        37, 360, 450, 30, bitrate_bps=120_000, preview_mode=True
+    )
+
+
 def test_window_black_ratio_ignores_black_intro_outside_selected_segment() -> None:
     ratio = SourceMediaAnalysisService._black_ratio_for_window(
         [(0.0, 20.0), (100.0, 101.0)],
