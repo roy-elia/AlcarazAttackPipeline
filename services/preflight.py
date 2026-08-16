@@ -24,13 +24,9 @@ from services.publisher import (
     is_safe_visibility,
 )
 from services.youtube_performance import REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
-from services.publish_ledger import PublishLedger
+from services.publish_ledger import UNAUDITED_CLIENT_MARKER, PublishLedger
 from services.rights_ledger import RightsLedger
 from services.gpu_tunnel import GpuTunnelError, GpuTunnelService
-
-#: TikTok's own words for "this client may not post here". Matched rather than
-#: inferred, because the same client posting to a private account is fine.
-UNAUDITED_CLIENT_MARKER = "unaudited_client_can_only_post_to_private_accounts"
 
 
 YOUTUBE_UPLOAD_SCOPES = frozenset(

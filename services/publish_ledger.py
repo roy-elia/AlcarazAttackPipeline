@@ -17,6 +17,11 @@ from services.checkpoint_security import (
     secure_private_file,
 )
 
+# TikTok's refusal when an unaudited client asks Direct Post for a non-private
+# post. It names the client, not the clip, and it is returned before anything is
+# created - which is what makes a row carrying it safe to supersede.
+UNAUDITED_CLIENT_MARKER = "unaudited_client_can_only_post_to_private_accounts"
+
 
 class PublishLedger:
     """Atomically claim source/platform publications before external side effects."""
@@ -57,6 +62,41 @@ class PublishLedger:
                 (thread_id, platform.value, render_id),
             ).fetchone()
         return self._record(row)
+
+    def _supersedes_audit_refusal(
+        self,
+        existing: sqlite3.Row,
+        *,
+        destination_platform: Platform,
+    ) -> bool:
+        """Say whether a blocking row is a spent audit refusal, not a live claim.
+
+        TikTok answers Direct Post from an unaudited client with a 403 that names
+        the client and creates nothing, so the source it reserved was never
+        spent. Once the inbox route carries the post - or the audit clears - that
+        row describes a path the pipeline no longer takes, and holding the source
+        key on it only buys a render and a human approval for a publish that is
+        refused at the last step.
+
+        This mirrors the carve-out in services/preflight.py, which already lets
+        these cycles start for the same reason. The two gates disagreeing is what
+        let an approved render reach the publish node and die there.
+
+        The test is deliberately narrow. Only the audit marker proves nothing was
+        created; any other reconciliation reason stays blocked for the operator,
+        because a row that might describe a real upload must never be reused.
+        """
+
+        if destination_platform is not Platform.TIKTOK:
+            return False
+        if existing["status"] != "needs_reconciliation":
+            return False
+        if UNAUDITED_CLIENT_MARKER not in (existing["error_message"] or ""):
+            return False
+        return (
+            self.settings.tiktok_draft_route_enabled
+            or self.settings.tiktok_client_audited
+        )
 
     def successful_source_keys(
         self,
@@ -222,6 +262,56 @@ class PublishLedger:
                                 "operator confirmed provider did not publish; "
                                 "retry reopened"
                             ),
+                            "updated_at": now,
+                            "claimed": True,
+                        }
+                    if self._supersedes_audit_refusal(
+                        existing, destination_platform=destination_platform
+                    ):
+                        now = self._now()
+                        connection.execute(
+                            """
+                            UPDATE publish_attempts
+                            SET thread_id = ?, render_id = ?, content_sha256 = ?,
+                                approval_sha256 = ?, status = 'in_progress',
+                                url = NULL, error_message = ?, publication_id = NULL,
+                                origin_account = ?, source_id = ?, hook_text = ?,
+                                metadata_title = ?, duration_seconds = ?,
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                thread_id,
+                                render_id,
+                                content_sha256,
+                                approval_sha256,
+                                (
+                                    "superseded: TikTok refused the prior Direct Post "
+                                    "attempt as an unaudited client, so nothing was "
+                                    "created and the source is unspent"
+                                ),
+                                context["origin_account"],
+                                context["source_id"],
+                                context["hook_text"],
+                                context["metadata_title"],
+                                duration_seconds,
+                                now,
+                                existing["id"],
+                            ),
+                        )
+                        connection.commit()
+                        return {
+                            "thread_id": thread_id,
+                            "source_platform": source_platform.value,
+                            "source_key": source_key,
+                            "destination_platform": destination_platform.value,
+                            "render_id": render_id,
+                            "content_sha256": content_sha256,
+                            "approval_sha256": approval_sha256,
+                            "status": "in_progress",
+                            "url": None,
+                            "error_message": None,
+                            "publication_id": None,
                             "updated_at": now,
                             "claimed": True,
                         }

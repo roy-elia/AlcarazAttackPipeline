@@ -231,6 +231,106 @@ def test_stale_in_progress_claim_is_aged_into_reconciliation(tmp_path) -> None:
         ledger.recover_stale_claims(now=datetime(2000, 1, 1))
 
 
+def _tiktok_settings(tmp_path, **overrides) -> Settings:
+    return Settings(
+        mock_mode=True,
+        publish_ledger_path=tmp_path / "publish-ledger.sqlite",
+        _env_file=None,
+        **overrides,
+    )
+
+
+def _refused_direct_post(ledger: PublishLedger, *, error: str) -> None:
+    """Leave the ledger holding one TikTok source refused before it uploaded."""
+
+    claimed = ledger.claim(
+        thread_id="old",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:zverev",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-old",
+        content_sha256="a" * 64,
+    )
+    assert claimed["claimed"] is True
+    ledger.mark_needs_reconciliation(
+        thread_id="old",
+        platform=Platform.TIKTOK,
+        render_id="render-old",
+        error_message=error,
+    )
+
+
+def _reclaim_same_source(ledger: PublishLedger) -> dict:
+    """Claim a fresh render of the source the refused attempt never spent."""
+
+    return ledger.claim(
+        thread_id="new",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:zverev",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-new",
+        content_sha256="b" * 64,
+    )
+
+
+def test_draft_route_reclaims_a_source_direct_post_refused_unaudited(tmp_path) -> None:
+    """The audit refusal is Direct Post's answer, so it must not hold the inbox.
+
+    A 403 naming the unaudited client is proof TikTok created nothing, and the
+    inbox endpoint is not gated behind that audit. Leaving the row to block the
+    source key spends a render and a human approval on a publish that is then
+    refused at the last step - the waste preflight already refuses to cause.
+    """
+
+    ledger = PublishLedger(
+        settings=_tiktok_settings(tmp_path, tiktok_draft_route_enabled=True)
+    )
+    _refused_direct_post(
+        ledger,
+        error=(
+            "HTTPStatusError HTTP 403 Forbidden "
+            "(unaudited_client_can_only_post_to_private_accounts)"
+        ),
+    )
+
+    reclaimed = _reclaim_same_source(ledger)
+
+    assert reclaimed["claimed"] is True
+    assert reclaimed["thread_id"] == "new"
+    assert reclaimed["render_id"] == "render-new"
+    assert reclaimed["status"] == "in_progress"
+
+
+def test_audit_refusal_still_blocks_while_direct_post_is_the_only_route(
+    tmp_path,
+) -> None:
+    """With no inbox route the refusal still describes the only path available."""
+
+    ledger = PublishLedger(
+        settings=_tiktok_settings(tmp_path, tiktok_draft_route_enabled=False)
+    )
+    _refused_direct_post(
+        ledger,
+        error=(
+            "HTTPStatusError HTTP 403 Forbidden "
+            "(unaudited_client_can_only_post_to_private_accounts)"
+        ),
+    )
+
+    assert _reclaim_same_source(ledger)["claimed"] is False
+
+
+def test_draft_route_does_not_reclaim_an_unexplained_reconciliation(tmp_path) -> None:
+    """Only the audit refusal proves nothing was created; other errors do not."""
+
+    ledger = PublishLedger(
+        settings=_tiktok_settings(tmp_path, tiktok_draft_route_enabled=True)
+    )
+    _refused_direct_post(ledger, error="HTTPStatusError")
+
+    assert _reclaim_same_source(ledger)["claimed"] is False
+
+
 def test_reconciliation_retry_requires_the_approved_publish_options(tmp_path) -> None:
     ledger = PublishLedger(settings=_settings(tmp_path))
 
