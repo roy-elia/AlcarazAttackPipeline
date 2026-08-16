@@ -553,6 +553,42 @@ class PublishLedger:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def failure_reasons(
+        self,
+        *,
+        destination_platform: Platform,
+        since: datetime,
+        until: datetime,
+    ) -> tuple[tuple[str, int], ...]:
+        """Group terminal failure messages in a half-open window by exact text.
+
+        Returned verbatim. Redaction belongs to whoever is about to display
+        them, because this ledger is also read by callers that need the real
+        provider message.
+        """
+
+        if since.tzinfo is None or until.tzinfo is None:
+            raise ValueError("failure reason counts require timezone-aware bounds")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT error_message, COUNT(*) AS total FROM publish_attempts
+                WHERE destination_platform = ?
+                  AND status = 'needs_reconciliation'
+                  AND error_message IS NOT NULL AND error_message != ''
+                  AND updated_at >= ? AND updated_at < ?
+                GROUP BY error_message
+                """,
+                (
+                    destination_platform.value,
+                    since.astimezone(timezone.utc).isoformat(),
+                    until.astimezone(timezone.utc).isoformat(),
+                ),
+            ).fetchall()
+        return tuple(
+            (str(row["error_message"]), int(row["total"])) for row in rows
+        )
+
     def last_terminal_error(
         self,
         *,

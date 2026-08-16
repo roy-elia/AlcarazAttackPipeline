@@ -1,0 +1,284 @@
+"""Tests for the weekly pipeline summary and the stores it reads."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
+
+from config import Settings
+from models import Platform
+from services.publish_ledger import PublishLedger
+from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
+from services.weekly_report import build_weekly_summary, weekly_window
+
+
+MONDAY = datetime(2026, 8, 10, 9, 0, tzinfo=timezone.utc)
+
+
+def _settings(tmp_path, **overrides: object) -> Settings:
+    params: dict[str, object] = {
+        "telegram_review_registry_path": tmp_path / "telegram-reviews.sqlite",
+        "publish_ledger_path": tmp_path / "publish_ledger.sqlite",
+        "mock_mode": True,
+        "_env_file": None,
+    }
+    params.update(overrides)
+    return Settings(**params)
+
+
+def _link(message_id: int, status: str, created_at: datetime) -> TelegramReviewLink:
+    return TelegramReviewLink(
+        message_id=message_id,
+        thread_id=f"thread-{message_id}",
+        render_id=f"render{message_id:04d}",
+        content_sha256=f"{message_id:064x}",
+        approved=status != "rejected",
+        status=status,
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        created_at=created_at,
+    )
+
+
+def test_a_monday_run_reports_the_week_that_just_ended() -> None:
+    """Run on Monday, the trailing seven days are exactly last Mon-Sun."""
+
+    start, end = weekly_window(MONDAY)
+
+    assert start == date(2026, 8, 3)
+    assert end == date(2026, 8, 9)
+    assert start.weekday() == 0
+    assert end.weekday() == 6
+
+
+def test_an_on_demand_run_reports_the_seven_days_up_to_yesterday() -> None:
+    """A midweek /report should describe the last week, not wait for Monday."""
+
+    start, end = weekly_window(datetime(2026, 8, 13, 15, 0, tzinfo=timezone.utc))
+
+    assert start == date(2026, 8, 6)
+    assert end == date(2026, 8, 12)
+
+
+def test_the_summary_counts_each_review_outcome_separately(tmp_path) -> None:
+    """A rejection is a decision, not a failure, and must not inflate failures."""
+
+    settings = _settings(tmp_path)
+    registry = TelegramReviewRegistry.from_settings(settings)
+    inside = MONDAY - timedelta(days=3)
+    for message_id, status in (
+        (1, "published"),
+        (2, "published"),
+        (3, "rejected"),
+        (4, "failed"),
+    ):
+        registry.register(_link(message_id, status, inside))
+
+    summary = build_weekly_summary(
+        registry=registry,
+        ledger=PublishLedger(settings),
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert summary.total == 4
+    assert summary.successful == 2
+    assert summary.rejected == 1
+    assert summary.failed == 1
+
+
+def test_reviews_outside_the_window_are_not_counted(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    registry = TelegramReviewRegistry.from_settings(settings)
+    registry.register(_link(1, "published", MONDAY - timedelta(days=3)))
+    registry.register(_link(2, "published", MONDAY - timedelta(days=30)))
+    registry.register(_link(3, "published", MONDAY))
+
+    summary = build_weekly_summary(
+        registry=registry,
+        ledger=PublishLedger(settings),
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert summary.total == 1
+
+
+def test_an_empty_week_summarizes_to_zeros_rather_than_failing(tmp_path) -> None:
+    settings = _settings(tmp_path)
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=PublishLedger(settings),
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert summary.total == 0
+    assert summary.successful == 0
+    assert summary.failed == 0
+    assert summary.failure_reasons == ()
+
+
+def _record_failure(
+    ledger: PublishLedger,
+    *,
+    index: int,
+    message: str,
+    updated_at: datetime,
+    destination: Platform = Platform.YOUTUBE_SHORTS,
+) -> None:
+    ledger.claim(
+        thread_id=f"thread-{index}",
+        source_platform=Platform.TIKTOK,
+        source_key=f"source-{index}",
+        destination_platform=destination,
+        render_id=f"render{index:04d}",
+        content_sha256=f"{index:064x}",
+    )
+    ledger.mark_needs_reconciliation(
+        f"thread-{index}",
+        destination,
+        f"render{index:04d}",
+        message,
+    )
+    # updated_at is stamped at write time, so reaching the window boundary at
+    # all means backdating the row the way a real prior week would have.
+    connection = sqlite3.connect(ledger.path)
+    try:
+        connection.execute(
+            "UPDATE publish_attempts SET updated_at = ? WHERE thread_id = ?",
+            (updated_at.isoformat(), f"thread-{index}"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_failures_are_grouped_by_reason_so_the_report_explains_itself(
+    tmp_path,
+) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings)
+    inside = MONDAY - timedelta(days=2)
+    _record_failure(ledger, index=1, message="quota exceeded", updated_at=inside)
+    _record_failure(ledger, index=2, message="quota exceeded", updated_at=inside)
+    _record_failure(ledger, index=3, message="upload timeout", updated_at=inside)
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert dict(summary.failure_reasons) == {"quota exceeded": 2, "upload timeout": 1}
+
+
+def test_failures_from_an_earlier_week_stay_out_of_this_report(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings)
+    _record_failure(
+        ledger, index=1, message="quota exceeded", updated_at=MONDAY - timedelta(days=2)
+    )
+    _record_failure(
+        ledger, index=2, message="ancient bug", updated_at=MONDAY - timedelta(days=40)
+    )
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert dict(summary.failure_reasons) == {"quota exceeded": 1}
+
+
+def test_a_credential_in_a_failure_reason_never_reaches_the_report(tmp_path) -> None:
+    """Provider errors echo request context, and this text is sent to a chat."""
+
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings)
+    _record_failure(
+        ledger,
+        index=1,
+        message="refused for Bearer ya29.a0AfB_secretvalue",
+        updated_at=MONDAY - timedelta(days=2),
+    )
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    reasons = dict(summary.failure_reasons)
+    assert "ya29.a0AfB_secretvalue" not in str(reasons)
+    assert any("[redacted]" in reason for reason in reasons)
+
+
+def test_the_window_is_carried_into_the_summary_for_the_report_header(
+    tmp_path,
+) -> None:
+    settings = _settings(tmp_path)
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=PublishLedger(settings),
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert summary.period_start == date(2026, 8, 3)
+    assert summary.period_end == date(2026, 8, 9)
+
+
+def test_failure_reasons_can_span_both_publishing_routes(tmp_path) -> None:
+    """A TikTok refusal and a YouTube timeout are both this week's failures.
+
+    Summarizing one destination at a time hid the 403 that stopped the whole
+    TikTok route, because the report only ever asked about YouTube.
+    """
+
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings)
+    inside = MONDAY - timedelta(days=2)
+    _record_failure(ledger, index=1, message="quota exceeded", updated_at=inside)
+    _record_failure(
+        ledger,
+        index=2,
+        message="403 unaudited_client",
+        updated_at=inside,
+        destination=Platform.TIKTOK,
+    )
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=ledger,
+        destination_platform=(Platform.YOUTUBE_SHORTS, Platform.TIKTOK),
+        now=MONDAY,
+    )
+
+    assert dict(summary.failure_reasons) == {
+        "quota exceeded": 1,
+        "403 unaudited_client": 1,
+    }
+
+
+def test_a_single_destination_still_works_unwrapped(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings)
+    _record_failure(
+        ledger, index=1, message="quota exceeded", updated_at=MONDAY - timedelta(days=2)
+    )
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert dict(summary.failure_reasons) == {"quota exceeded": 1}

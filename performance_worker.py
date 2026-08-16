@@ -12,7 +12,10 @@ from typing import Sequence
 from config import get_settings
 from scheduler import AlreadyRunningError, single_instance_lock
 from services.telegram import default_scheduler_notifier
-from services.youtube_performance import YouTubePerformanceService
+from services.youtube_performance import (
+    AnalyticsNotEnabledError,
+    YouTubePerformanceService,
+)
 
 
 DEFAULT_LOCK_PATH = Path("runs/youtube_performance_worker.lock")
@@ -54,6 +57,7 @@ async def collect_once() -> dict[str, int]:
         "collected": summary.collected,
         "missing": summary.missing,
         "degraded": summary.degraded,
+        "repaired": summary.repaired,
     }
 
 
@@ -68,6 +72,20 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 try:
                     result = await collect_once()
                     print(json.dumps({"youtube_performance": result}, sort_keys=True))
+                except AnalyticsNotEnabledError as exc:
+                    # A configuration error, not a transient one: every future
+                    # pass fails identically and every snapshot lands with null
+                    # analytics. Say so plainly instead of degrading in silence.
+                    message = (
+                        f"YouTube performance collection is blind: {exc} "
+                        "Enable it at console.cloud.google.com, then the missing "
+                        "history is repaired automatically on the next pass."
+                    )
+                    print(message, file=sys.stderr)
+                    if not args.no_alert:
+                        notifier("error", message)
+                    if args.once:
+                        return 1
                 except Exception as exc:  # noqa: BLE001 - best-effort sidecar
                     message = (
                         "YouTube performance collection failed: "

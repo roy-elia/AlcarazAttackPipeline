@@ -32,6 +32,14 @@ from services.reviewer_feedback import (
     classify_feedback,
     sanitize_feedback_text,
 )
+from services.telegram_format import (
+    NotificationEvent,
+    RenderedMessage,
+    escape_html,
+    event_from_kind,
+    render_event,
+    render_text,
+)
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
@@ -72,6 +80,10 @@ class RetryableTelegramError(RuntimeError):
     def __init__(self, status_code: int | None, message: str) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class TelegramEntityError(RuntimeError):
+    """Telegram refused our markup, so the same text can go out unformatted."""
 
 
 class TelegramAuthError(RuntimeError):
@@ -719,8 +731,9 @@ class HumanApprovalService:
         *,
         reply_markup: dict[str, Any] | None = None,
         reply_to_message_id: int | None = None,
+        parse_mode: str | None = None,
     ) -> dict[str, Any]:
-        """Send a bounded plain-text Telegram message and return its result."""
+        """Send a bounded Telegram message and return its result."""
 
         normalized = text.strip()
         if not normalized or len(normalized) > TELEGRAM_MESSAGE_LIMIT:
@@ -729,6 +742,8 @@ class HumanApprovalService:
             "chat_id": self._require_chat_id(),
             "text": normalized,
         }
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         if reply_to_message_id is not None:
@@ -738,6 +753,12 @@ class HumanApprovalService:
             json=payload,
         )
         _raise_for_retryable_status(response)
+        if (
+            parse_mode is not None
+            and response.status_code == 400
+            and _is_entity_parse_error(response)
+        ):
+            raise TelegramEntityError("Telegram rejected the message entities")
         _raise_for_telegram_status(response)
         result = self._telegram_result(response.json())
         if not isinstance(result, dict):
@@ -774,7 +795,21 @@ class HumanApprovalService:
 
         if self.settings.use_mock_telegram:
             return
-        await self._send_text(message[:TELEGRAM_MESSAGE_LIMIT])
+        await self.send_rendered(render_text(message[:TELEGRAM_MESSAGE_LIMIT]))
+
+    async def send_rendered(self, rendered: RenderedMessage) -> None:
+        """Send a formatted message, degrading to plain text if Telegram refuses it.
+
+        Same reasoning as the operational alert path: our own formatting must
+        never be the reason a status never arrives.
+        """
+
+        if self.settings.use_mock_telegram:
+            return
+        try:
+            await self._send_text(rendered.text, parse_mode="HTML")
+        except TelegramEntityError:
+            await self._send_text(rendered.plain or rendered.text)
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),
@@ -966,15 +1001,69 @@ class HumanApprovalService:
         return payload.get("result")
 
 
+def _is_entity_parse_error(response: httpx.Response) -> bool:
+    """Recognize the one 400 that resending without markup can actually fix."""
+
+    try:
+        description = str(response.json().get("description") or "")
+    except ValueError:
+        return False
+    lowered = description.casefold()
+    return "parse entities" in lowered or "unsupported start tag" in lowered
+
+
+async def send_event_alert(
+    event: NotificationEvent,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> None:
+    """Send a formatted operational alert, degrading to plain text if rejected."""
+
+    rendered = render_event(event)
+    await _send_alert(
+        rendered.text,
+        plain=rendered.plain,
+        settings=settings,
+        client=client,
+    )
+
+
 async def send_operational_alert(
     message: str,
     *,
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> None:
-    """Send a plain-text operational alert to the configured Telegram chat.
+    """Send a bounded operational alert to the configured Telegram chat.
+
+    Callers pass raw prose, so the text is escaped rather than trusted: an exit
+    code written as "<1>" would otherwise be read as a tag and rejected.
 
     No-ops in mock mode so hermetic runs never touch the network.
+    """
+
+    text = message.strip() or "(empty alert)"
+    await _send_alert(
+        escape_html(text)[:TELEGRAM_MESSAGE_LIMIT],
+        plain=text[:TELEGRAM_MESSAGE_LIMIT],
+        settings=settings,
+        client=client,
+    )
+
+
+async def _send_alert(
+    html: str,
+    *,
+    plain: str,
+    settings: Settings | None,
+    client: httpx.AsyncClient | None,
+) -> None:
+    """Post an alert as HTML, falling back to plain text on a formatting fault.
+
+    The fallback exists because this alert is how the operator learns the
+    pipeline broke. A defect in our own formatting must not be able to turn a
+    real failure into silence.
     """
 
     settings = settings or get_settings()
@@ -987,18 +1076,22 @@ async def send_operational_alert(
             "operational alerts require TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
         )
 
-    text = message.strip()[:TELEGRAM_MESSAGE_LIMIT] or "(empty alert)"
     base_url = str(settings.telegram_api_base_url).rstrip("/")
     url = f"{base_url}/bot{bot_token}/sendMessage"
     owns_client = client is None
     client = client or httpx.AsyncClient(timeout=settings.request_timeout_seconds)
     try:
-        try:
-            box = await client.post(url, json={"chat_id": chat_id, "text": text})
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
-            raise RetryableTelegramError(
-                None, f"Telegram transport error: {exc.__class__.__name__}"
-            ) from None
+        box = await _post_alert(
+            client,
+            url,
+            {"chat_id": chat_id, "text": html, "parse_mode": "HTML"},
+        )
+        if box.status_code == 400 and _is_entity_parse_error(box):
+            box = await _post_alert(
+                client,
+                url,
+                {"chat_id": chat_id, "text": plain or "(empty alert)"},
+            )
         _raise_for_telegram_status(box)
         payload = box.json()
         if not payload.get("ok"):
@@ -1006,6 +1099,19 @@ async def send_operational_alert(
     finally:
         if owns_client:
             await client.aclose()
+
+
+async def _post_alert(
+    client: httpx.AsyncClient,
+    url: str,
+    payload: dict[str, Any],
+) -> httpx.Response:
+    try:
+        return await client.post(url, json=payload)
+    except (httpx.TimeoutException, httpx.TransportError) as exc:
+        raise RetryableTelegramError(
+            None, f"Telegram transport error: {exc.__class__.__name__}"
+        ) from None
 
 
 def default_scheduler_notifier(
@@ -1016,6 +1122,8 @@ def default_scheduler_notifier(
     resolved = settings or get_settings()
 
     def notify(kind: str, message: str) -> None:
-        asyncio.run(send_operational_alert(f"[{kind}] {message}", settings=resolved))
+        asyncio.run(
+            send_event_alert(event_from_kind(kind, message), settings=resolved)
+        )
 
     return notify

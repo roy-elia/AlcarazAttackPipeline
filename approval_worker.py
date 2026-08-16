@@ -33,6 +33,12 @@ from services.reviewer_feedback import (
     sanitize_feedback_text,
 )
 from services.telegram import HumanApprovalService
+from services.telegram_format import (
+    NotificationEvent,
+    Severity,
+    render_event,
+    short_render_id,
+)
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 from services.audit import AuditService
 from services.candidate_queue import CandidateQueue, QueuedCandidate
@@ -586,12 +592,13 @@ async def main() -> int:
             if not approved
             else "failed",
         )
-    await _send_status_update(
+    await _send_status_event(
         settings,
-        _completion_status_message(
+        _completion_status_event(
             result,
             approved=approved,
             current_stage=current_stage,
+            render_id=str(interrupt_payload.get("render_id") or ""),
         ),
     )
 
@@ -730,12 +737,13 @@ async def _resume_queued_candidate(
         candidate.review_message_id,
         _review_status_message(approved=True, current_stage=current_stage),
     )
-    await _send_status_update(
+    await _send_status_event(
         settings,
-        _completion_status_message(
+        _completion_status_event(
             result,
             approved=True,
             current_stage=current_stage,
+            render_id=str(interrupt_payload.get("render_id") or ""),
         ),
     )
     print(
@@ -884,6 +892,17 @@ async def _send_status_update(settings: Any, message: str) -> bool:
     return True
 
 
+async def _send_status_event(settings: Any, event: NotificationEvent) -> bool:
+    """Same best-effort contract as above, for an update that has real fields."""
+
+    try:
+        async with HumanApprovalService(settings=settings) as service:
+            await service.send_rendered(render_event(event))
+    except Exception:  # noqa: BLE001 - notification failure is intentionally non-fatal
+        return False
+    return True
+
+
 async def _edit_review_status(
     settings: Any,
     details_message_id: int | None,
@@ -914,32 +933,63 @@ def _review_status_message(*, approved: bool, current_stage: str) -> str:
     return f"Publishing stopped at stage: {current_stage or 'unknown'}."
 
 
-def _completion_status_message(
+def _completion_status_event(
     result: dict[str, Any],
     *,
     approved: bool,
     current_stage: str,
-) -> str:
-    """Build a concise, non-secret Telegram completion update."""
+    render_id: str = "",
+) -> NotificationEvent:
+    """Build the completion update as fields, so it renders labeled and short.
+
+    The video is named wherever a render id exists, because the first thing the
+    operator needs is which video this is about; a failure also carries the
+    command that acts on it.
+    """
+
+    video_id = short_render_id(render_id) if render_id else None
 
     if not approved:
-        return (
-            "Feedback saved. The video was rejected and nothing was published. "
-            "Your quality preferences will be applied to later runs."
+        # A rejection is the reviewer working as intended, not an incident.
+        return NotificationEvent(
+            title="Rejected",
+            severity=Severity.INFO,
+            reason="Feedback saved, nothing was published.",
+            video_id=video_id,
         )
     if current_stage == "published":
         published_urls = result.get("published_urls") or {}
         if isinstance(published_urls, dict) and published_urls:
             endpoints = ", ".join(
-                f"{getattr(platform, 'value', platform)}: "
-                f"{sanitize_feedback_text(str(url), max_length=500)}"
-                for platform, url in published_urls.items()
+                sanitize_feedback_text(str(url), max_length=500)
+                for url in published_urls.values()
             )
-            return f"Pipeline completed and published successfully. {endpoints}"
-        return "Pipeline completed successfully. The destination accepted the post."
+            return NotificationEvent(
+                title="Published",
+                severity=Severity.SUCCESS,
+                reason=endpoints,
+                video_id=video_id,
+            )
+        return NotificationEvent(
+            title="Published",
+            severity=Severity.SUCCESS,
+            reason="The destination accepted the post.",
+            video_id=video_id,
+        )
     if current_stage == "failed":
-        return "The review was approved, but the pipeline failed before publication."
-    return f"Review complete. Pipeline stopped at stage: {current_stage or 'unknown'}."
+        return NotificationEvent(
+            title="Publish failed",
+            severity=Severity.FAILURE,
+            reason="Approved, but the pipeline stopped before publication.",
+            video_id=video_id,
+            hint=f"/status {video_id}" if video_id else None,
+        )
+    return NotificationEvent(
+        title="Review complete",
+        severity=Severity.INFO,
+        reason=f"Stopped at stage: {current_stage or 'unknown'}.",
+        video_id=video_id,
+    )
 
 
 def _will_render(reason: FeedbackCategory | None) -> bool:

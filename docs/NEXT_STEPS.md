@@ -167,28 +167,84 @@ needs calibration against more than the one contaminated example we have, and
 an over-eager rule starves discovery. Collect a handful of known-bad and
 known-good clips first.
 
-### 6. Capture a watermark template for `example_creator_a`
+### 6. ~~Capture a watermark template for `example_creator_a`~~ — measured, no mark to capture
 
-The account is now scraped and licensed (see *Landed*), but it is not in
-`SOURCE_WATERMARK_CLEANUP_ACCOUNTS` and has no stored mark. Its TikTok
-counterpart `example_creator_d` **is** in that list, so the same creator's uploads
-very likely carry the same wordmark.
+The prediction here was reasonable and wrong. `example_creator_d` is in the cleanup
+list, so the same creator's YouTube uploads "very likely carry the same
+wordmark". They do not, and neither does `example_creator_d` itself.
 
-The creator's own branding is only tolerated for the official channels in
-`YOUTUBE_CLEAN_REPLACEMENT_ALLOWED_ACCOUNTS`, so if these clips do carry it,
-vision will read it as a foreign watermark and reject them. Without a template
-there is nothing to repair with, and adding the account to the cleanup list
-before capturing one would leave a repair that cannot succeed.
+Seventeen distinct clips across both accounts, checked with a detector validated
+against a known mark AND against synthetic injected marks, found nothing. That
+bounds the marked fraction at 15% of the catalogue at 95% confidence; a rate
+like `@example_creator_b`'s is excluded at P = 2e-6. Ruling out 5% would need 49 clean
+clips, which is not worth the runtime while every video passes a human gate.
 
-So the order matters:
+What the same pass DID find is that four accounts previously cleared as unmarked
+do carry marks, all transient and easy to miss:
 
-1. Watch whether `example_creator_a` candidates start getting rejected for a creator
-   mark. If they do not, nothing here is needed.
-2. If they do, capture the mark against a real clip and only then add the
-   account to `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`:
-   ```bash
-   python manage_watermark_templates.py capture --account example_creator_a --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
-   ```
+| account | mark | note |
+| --- | --- | --- |
+| `@example_creator_b` | MADE BY example_creator_b | 2 of 4 clips, ~3s at t≈19-21s |
+| `@example_creator_n` | TENNISPULSE | 4 of 4 |
+| `@example_creator_k` | example_creator_k | 4 of 4 |
+| `@example_creator_l` | ACETENNIS | 4 of 4 |
+| `@example_creator_p` | Tennis$G | persistent, the only always-on mark found |
+
+All five templates are installed and all five accounts are in
+`SOURCE_WATERMARK_CLEANUP_ACCOUNTS`.
+
+Three method notes, because each one cost a wrong answer first:
+
+- These marks are semi-transparent, so the pixel under one is never frozen.
+  Freeze-based and median-difference detectors miss them entirely while firing
+  on slow motion. Persistent-edge lift works, because edges survive alpha
+  blending.
+- Validate a detector by **injecting** a synthetic mark, not only against a
+  known one. A gate tuned to thin outlined text silently dropped bold text while
+  the known-mark control still passed.
+- A single-video check cannot establish "no watermark" on these accounts. One
+  three-second mark past the 17s point is invisible to a clip that ends at 13s.
+
+### 6a. The owned-post collector reads history now, and the Analytics API was off
+
+The Analytics API had never been enabled for the Cloud project, so every
+analytics column in every snapshot was null since the first run. 403 sat in the
+optional-status set, which is right for one video and wrong for a project-wide
+outage. `_snapshot_quality_score` weights retention and subscribers gained, so
+both terms had always been zero and the learned instructions were ranking on
+view count alone.
+
+Windowed metrics now come from the Analytics **day series**, which is
+historical, so a window opens once its days settle and never closes. Downtime
+delays a measurement instead of destroying it. The eight windows on the five
+published videos were backfilled, including two the July-August outage had
+"permanently" lost. A project-wide 403 now raises and alerts.
+
+Retention is measured for the first time. At n=4 it is a hint, not a finding,
+but the plainest title - "Medvedev point" - leads on both retention and views.
+
+### 6b. Curate the competitor roster, and mind the credit line
+
+`competitor_worker.py` captures competing channels' titles, descriptions, real
+keyword tags and view counts, and ranks patterns by **within-channel
+outperformance** - a video against the median of its own channel, so channel
+size cancels. `--audition` holds candidates to a production bar measured off
+`example_creator_a` and `example_creator_b` rather than a hardcoded guess. `digest_worker.py`
+turns all of it plus the publish ledger into one weekly Telegram report that
+proposes and never applies.
+
+Two open decisions:
+
+- The roster is one broadcaster (Tennis TV) from a smoke test. It needs real
+  peers before anything it says means much. Auditioned candidates all fail on
+  frame rate - 60fps is the reference accounts' actual differentiator and no
+  discovered peer matches it - but frame rate has little to do with whether a
+  *title* works, so it should filter genre, not gate the roster.
+- `YOUTUBE_CREDIT_LINE` defaults to a fixed `📸: @TennisTV @ATPTour` on every
+  description. That was chosen deliberately, but the source roster is now eleven
+  accounts, so a clip from `@example_creator_l` would carry a credit to a broadcaster
+  with no connection to it. That is the same failure `f567ad2` fixed from the
+  other direction. Either derive it from the source account or leave it empty.
 
 ### 7. Clear the three failed TikTok candidates
 

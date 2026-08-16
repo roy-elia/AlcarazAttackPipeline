@@ -22,6 +22,7 @@ from models import (
     TikTokCreatorOptions,
     TikTokPostConsent,
     YouTubeChannelIdentity,
+    YouTubePlaylist,
 )
 from services.publisher import (
     YOUTUBE_MAX_STALLED_CHUNK_ATTEMPTS,
@@ -966,6 +967,181 @@ async def test_youtube_description_carries_the_grant_attribution(tmp_path) -> No
 
 
 @pytest.mark.asyncio
+async def test_youtube_upload_declares_the_settable_video_details(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 10_000)
+    settings = _live_settings(tmp_path, youtube_access_token="tok")
+    bodies: list[dict] = []
+
+    def content_put(request: httpx.Request, _content_range: str) -> httpx.Response:
+        return httpx.Response(200, json={"id": "vid-details"})
+
+    session_handler = _youtube_session_handler(content_put)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/videos"):
+            bodies.append(json.loads(request.content))
+        return session_handler(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis", "#shorts"],
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    await publisher.publish_short(
+        str(video),
+        metadata,
+        approved_channel_identity=_channel_identity(),
+    )
+    await publisher.aclose()
+
+    assert bodies[0]["snippet"]["categoryId"] == "17"
+    assert bodies[0]["snippet"]["defaultLanguage"] == "en-US"
+    assert bodies[0]["snippet"]["defaultAudioLanguage"] == "en-US"
+    assert bodies[0]["status"] == {
+        "privacyStatus": "private",
+        "selfDeclaredMadeForKids": False,
+        "containsSyntheticMedia": False,
+        "license": "youtube",
+        "embeddable": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_youtube_upload_files_the_video_in_its_playlist(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_playlist_id_next_gen="PLnextgen",
+    )
+    playlist_bodies: list[dict] = []
+
+    def content_put(request: httpx.Request, _content_range: str) -> httpx.Response:
+        return httpx.Response(200, json={"id": "vid-playlist"})
+
+    session_handler = _youtube_session_handler(content_put)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/playlistItems"):
+            playlist_bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"id": "plitem-1"})
+        return session_handler(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis", "#shorts"],
+        playlist=YouTubePlaylist.NEXT_GEN,
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video),
+        metadata,
+        approved_channel_identity=_channel_identity(),
+    )
+    await publisher.aclose()
+
+    assert playlist_bodies[0]["snippet"] == {
+        "playlistId": "PLnextgen",
+        "resourceId": {"kind": "youtube#video", "videoId": "vid-playlist"},
+    }
+    assert result.playlist is YouTubePlaylist.NEXT_GEN
+    assert result.playlist_error is None
+
+
+@pytest.mark.asyncio
+async def test_youtube_upload_survives_a_rejected_playlist_call(tmp_path) -> None:
+    """A published video is not failed, or reported as filed, over a playlist."""
+
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 10_000)
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_playlist_id_next_gen="PLnextgen",
+    )
+
+    def content_put(request: httpx.Request, _content_range: str) -> httpx.Response:
+        return httpx.Response(200, json={"id": "vid-playlist-denied"})
+
+    session_handler = _youtube_session_handler(content_put)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/playlistItems"):
+            return httpx.Response(403, json={"error": {"message": "insufficient scope"}})
+        return session_handler(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis", "#shorts"],
+        playlist=YouTubePlaylist.NEXT_GEN,
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video),
+        metadata,
+        approved_channel_identity=_channel_identity(),
+    )
+    await publisher.aclose()
+
+    assert str(result.share_url) == "https://youtube.com/shorts/vid-playlist-denied"
+    assert result.playlist is None
+    assert "HTTP 403" in result.playlist_error
+
+
+@pytest.mark.asyncio
+async def test_youtube_upload_reports_an_unconfigured_playlist(tmp_path) -> None:
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"A" * 10_000)
+    settings = _live_settings(tmp_path, youtube_access_token="tok")
+    playlist_calls: list[httpx.Request] = []
+
+    def content_put(request: httpx.Request, _content_range: str) -> httpx.Response:
+        return httpx.Response(200, json={"id": "vid-unconfigured"})
+
+    session_handler = _youtube_session_handler(content_put)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/playlistItems"):
+            playlist_calls.append(request)
+        return session_handler(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz",
+        caption="clean return",
+        hashtags=["#tennis", "#shorts"],
+        playlist=YouTubePlaylist.GOAT_MOMENTS,
+    )
+    publisher = YouTubeShortsPublisher(settings=settings, client=client)
+
+    result = await publisher.publish_short(
+        str(video),
+        metadata,
+        approved_channel_identity=_channel_identity(),
+    )
+    await publisher.aclose()
+
+    assert playlist_calls == []
+    assert result.playlist is None
+    assert result.playlist_error == "no playlist ID configured for goat_moments"
+
+
+@pytest.mark.asyncio
 async def test_tiktok_caption_carries_the_grant_attribution(tmp_path) -> None:
     video = tmp_path / "render.mp4"
     video.write_bytes(b"B" * 10_000)
@@ -1018,8 +1194,10 @@ async def test_tiktok_caption_carries_the_grant_attribution(tmp_path) -> None:
     await publisher.aclose()
 
     assert result.publication_id == "pub-1"
+    # The hook owns the one line TikTok shows before the "more" tap; the tags and
+    # the grant credit sit below it.
     assert init_bodies[0]["post_info"]["title"] == (
-        "Great point - timing or movement? #tennis Clip via @example_creator_a"
+        "Great point - timing or movement?\n\n#tennis\nClip via @example_creator_a"
     )
 
 
@@ -1109,7 +1287,7 @@ def _youtube_upload_handler(
 async def test_a_published_short_is_filed_into_the_playlists_its_title_earns(
     tmp_path,
 ) -> None:
-    """Two playlists were configured months before anything read them.
+    """A published Short is filed into the one playlist its subject earns.
 
     A cross-era title joins both, because those head-to-head clips are the
     channel's best performers and filing them under one era hides them.
@@ -1128,6 +1306,7 @@ async def test_a_published_short_is_filed_into_the_playlists_its_title_earns(
     metadata = OptimizedMetadata(
         platform=Platform.YOUTUBE_SHORTS,
         title="Nadal vs Alcaraz: epic rally",
+        playlist=YouTubePlaylist.NEXT_GEN,
         caption="clean return",
         hashtags=["#tennis"],
     )
@@ -1139,7 +1318,9 @@ async def test_a_published_short_is_filed_into_the_playlists_its_title_earns(
     await publisher.aclose()
 
     assert str(result.share_url) == "https://youtube.com/shorts/vid-xyz"
-    assert [c["snippet"]["playlistId"] for c in calls] == ["PL_goat", "PL_nextgen"]
+    # One playlist, not both: Next Gen wins a mixed draw, which is what that
+    # playlist promises. Filing the same video twice was the rejected option.
+    assert [c["snippet"]["playlistId"] for c in calls] == ["PL_nextgen"]
     assert calls[0]["snippet"]["resourceId"] == {
         "kind": "youtube#video",
         "videoId": "vid-xyz",
@@ -1174,6 +1355,7 @@ async def test_a_playlist_refusal_never_fails_a_video_that_published(
         title="Djokovic slices past",
         caption="clean return",
         hashtags=["#tennis"],
+        playlist=YouTubePlaylist.GOAT_MOMENTS,
     )
     publisher = YouTubeShortsPublisher(settings=settings, client=client)
 

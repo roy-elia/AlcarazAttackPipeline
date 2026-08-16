@@ -15,6 +15,7 @@ from feedback_worker import (
     EXIT_RETRYABLE_TELEGRAM,
     EXIT_TELEGRAM_AUTH_FAILED,
     EXIT_TELEGRAM_REQUEST_FAILED,
+    command_reply_for_update,
     feedback_from_update,
     main,
     run_feedback_loop,
@@ -284,3 +285,113 @@ async def test_retry_log_identifies_the_failure_not_just_its_class(capsys) -> No
     )
     assert record["status_code"] == 409
     assert "409" in record["reason"]
+
+
+def _command_settings(tmp_path) -> Settings:
+    return Settings(
+        mock_mode=False,
+        mock_telegram=False,
+        mock_publisher=True,
+        telegram_bot_token="123:secret",
+        telegram_chat_id="555000111",
+        telegram_allowed_user_ids={555000111},
+        telegram_review_registry_path=tmp_path / "telegram-reviews.sqlite",
+        publish_ledger_path=tmp_path / "publish_ledger.sqlite",
+        _env_file=None,
+    )
+
+
+def _command_update(text: str, *, user_id: int = 555000111, reply_to: int | None = None):
+    message = {
+        "chat": {"id": 555000111},
+        "from": {"id": user_id},
+        "text": text,
+    }
+    if reply_to is not None:
+        message["reply_to_message"] = {"message_id": reply_to}
+    return {"update_id": 5, "message": message}
+
+
+def _command_parts(tmp_path):
+    from services.publish_ledger import PublishLedger
+
+    settings = _command_settings(tmp_path)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: None))
+    return (
+        HumanApprovalService(settings=settings, client=client),
+        TelegramReviewRegistry.from_settings(settings),
+        PublishLedger(settings),
+    )
+
+
+def test_an_authorized_command_gets_an_answer(tmp_path) -> None:
+    service, registry, ledger = _command_parts(tmp_path)
+
+    reply = command_reply_for_update(
+        _command_update("/help"),
+        service=service,
+        registry=registry,
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+
+    assert reply is not None
+    assert "/status" in reply.plain
+
+
+def test_a_stranger_cannot_drive_the_pipeline_by_typing_a_command(tmp_path) -> None:
+    """Commands reach the same authorization gate feedback already passes."""
+
+    service, registry, ledger = _command_parts(tmp_path)
+
+    reply = command_reply_for_update(
+        _command_update("/search everything", user_id=999),
+        service=service,
+        registry=registry,
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+
+    assert reply is None
+    assert registry.pending_requests() == []
+
+
+def test_review_prose_is_left_alone_for_the_feedback_store(tmp_path) -> None:
+    service, registry, ledger = _command_parts(tmp_path)
+
+    reply = command_reply_for_update(
+        _command_update("the crop is too tight"),
+        service=service,
+        registry=registry,
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+
+    assert reply is None
+
+
+def test_a_command_replying_to_a_review_targets_that_video(tmp_path) -> None:
+    service, registry, ledger = _command_parts(tmp_path)
+    registry.register(
+        TelegramReviewLink(
+            message_id=152,
+            thread_id="thread-1",
+            render_id="remotion-a1b2c3d4e5f6",
+            content_sha256="a" * 64,
+            approved=True,
+            status="failed",
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+        )
+    )
+
+    reply = command_reply_for_update(
+        _command_update("/retry", reply_to=152),
+        service=service,
+        registry=registry,
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+
+    assert "a1b2c3" in reply.plain
+    assert registry.pending_requests()[0]["video_id"] == "a1b2c3"

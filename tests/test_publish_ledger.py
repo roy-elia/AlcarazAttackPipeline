@@ -518,5 +518,5 @@ def test_the_draft_approval_says_it_is_not_a_post(monkeypatch, tmp_path) -> None
     # One approval has to cover the caption too, because the creator pastes it
     # by hand and TikTok never receives what we generated.
     assert (
-        "Alcaraz turns defence into attack #tennis Clip: @example_creator_d" in summary
+        "Alcaraz turns defence into attack\n\n#tennis\nClip: @example_creator_d" in summary
     )

@@ -923,3 +923,59 @@ def test_the_approval_window_covers_every_revision_round() -> None:
     # A render is the slow part of a round and the pipeline already allows
     # itself half an hour for one, so two rounds add at least an hour.
     assert looped - single * 3 >= 3600
+
+
+def test_competitor_capture_runs_and_never_blocks_the_cycle(tmp_path: Path) -> None:
+    """Niche research is context, not a gate: its failure must not stop publishing."""
+
+    calls: list[tuple[str, ...]] = []
+    alerts: list[tuple[str, str]] = []
+
+    def run(command: object, timeout: float, grace: float) -> int:
+        call = tuple(command)
+        calls.append(call)
+        return 1 if call[1] == str(supervisor.COMPETITOR_WORKER_SCRIPT) else 0
+
+    config = _config(
+        tmp_path,
+        competitor_capture_enabled=True,
+        competitor_max_age_hours=24.0,
+    )
+
+    result = supervisor.run_supervised_cycle(
+        config,
+        run=run,
+        notify=lambda kind, message: alerts.append((kind, message)),
+        thread_id="competitor-thread",
+    )
+
+    scripts = [call[1] for call in calls]
+    assert result == 0
+    assert str(supervisor.COMPETITOR_WORKER_SCRIPT) in scripts
+    assert str(supervisor.SCHEDULER_SCRIPT) in scripts
+    assert alerts == []
+
+
+def test_the_scheduled_capture_carries_its_freshness_guard(tmp_path: Path) -> None:
+    """Without the guard it would refetch every channel every fifteen minutes."""
+
+    commands = supervisor.build_cycle_commands(
+        _config(
+            tmp_path,
+            competitor_capture_enabled=True,
+            competitor_max_age_hours=24.0,
+        ),
+        thread_id="competitor-thread",
+    )
+
+    assert commands.competitor is not None
+    assert "--max-age-hours" in commands.competitor
+    assert "24.0" in commands.competitor
+
+
+def test_competitor_capture_is_off_unless_it_is_turned_on(tmp_path: Path) -> None:
+    commands = supervisor.build_cycle_commands(
+        _config(tmp_path), thread_id="competitor-thread"
+    )
+
+    assert commands.competitor is None
