@@ -18,10 +18,8 @@ from enum import Enum
 
 NOTIFICATION_TARGET_LENGTH = 200
 TELEGRAM_MESSAGE_LIMIT = 4096
-MAX_REPORTED_FAILURE_REASONS = 5
 MISSING_REASON = "[MISSING: reason]"
 _ELLIPSIS = "…"
-_BULLET = " · "
 
 _LABEL_VIDEO = "Video:"
 _LABEL_REASON = "Reason:"
@@ -175,61 +173,6 @@ def event_from_kind(kind: str, message: str) -> NotificationEvent:
         (Severity.INFO, kind.replace("_", " ").strip().capitalize() or "Pipeline"),
     )
     return NotificationEvent(title=title, severity=severity, reason=message)
-
-
-def render_weekly_report(summary: WeeklySummary) -> RenderedMessage:
-    """Render a week of outcomes, explaining the failures rather than counting them.
-
-    Exempt from the single-notification length target: an alert has to be read at
-    a glance, a report is something the operator sits down with.
-    """
-
-    period = f"{summary.period_start.isoformat()} → {summary.period_end.isoformat()}"
-    html_lines = [f"📊 <b>Weekly report</b> {period}"]
-    plain_lines = [f"📊 Weekly report {period}"]
-
-    if summary.total <= 0:
-        body = ["Nothing processed"]
-    else:
-        body = [
-            f"Processed: {summary.total}",
-            f"✅ Published: {summary.successful}",
-        ]
-        if summary.rejected > 0:
-            body.append(f"🚫 Rejected: {summary.rejected}")
-        body.append(f"❌ Failed: {summary.failed}")
-
-    html_lines.extend(body)
-    plain_lines.extend(body)
-    for name, count in _ordered_reasons(summary.failure_reasons):
-        html_lines.append(f"{_BULLET}{escape_html(name)}: {count}")
-        plain_lines.append(f"{_BULLET}{name}: {count}")
-    remaining = len(summary.failure_reasons) - MAX_REPORTED_FAILURE_REASONS
-    if summary.total > 0 and remaining > 0:
-        html_lines.append(f"+{remaining} more")
-        plain_lines.append(f"+{remaining} more")
-
-    plain = "\n".join(plain_lines)
-    return RenderedMessage(
-        text=_safe_slice("\n".join(html_lines), TELEGRAM_MESSAGE_LIMIT),
-        visible_length=len(plain),
-        exceeds_target=False,
-        truncated=False,
-        plain=plain,
-    )
-
-
-def _ordered_reasons(
-    reasons: tuple[tuple[str, int], ...],
-) -> list[tuple[str, int]]:
-    """The worst offenders first, capped so the report stays readable.
-
-    Count descending, then name ascending: two runs over the same week must
-    produce the same message.
-    """
-
-    ordered = sorted(reasons, key=lambda item: (-item[1], item[0]))
-    return ordered[:MAX_REPORTED_FAILURE_REASONS]
 
 
 def _render(

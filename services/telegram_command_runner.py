@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from config import Settings
 from models import Platform
 from services.publish_ledger import PublishLedger
 from services.telegram_commands import (
@@ -23,11 +24,10 @@ from services.telegram_commands import (
 from services.telegram_format import (
     RenderedMessage,
     render_text,
-    render_weekly_report,
     short_render_id,
 )
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
-from services.weekly_report import build_weekly_summary
+from services.weekly_digest import build_digest
 
 
 _READ_ONLY = {
@@ -45,6 +45,7 @@ def respond_to_command(
     destination_platform: Platform,
     reply_to_message_id: int | None = None,
     now: datetime | None = None,
+    settings: Settings | None = None,
 ) -> RenderedMessage | None:
     """Answer a command, or return None when the text is not one.
 
@@ -67,13 +68,16 @@ def respond_to_command(
     if instruction.action is CommandAction.HELP:
         return render_text(HELP_TEXT)
     if instruction.action is CommandAction.WEEKLY_REPORT:
-        return render_weekly_report(
-            build_weekly_summary(
-                registry=registry,
-                ledger=ledger,
-                destination_platform=destination_platform,
+        # One weekly message, not two. The digest already carries throughput,
+        # retention and niche patterns; reliability joins it as a section rather
+        # than arriving as a second report the reader has to reconcile.
+        return render_text(
+            build_digest(
+                settings,
                 now=now,
-            )
+                review_registry=registry,
+                publish_ledger=ledger,
+            ).as_message()
         )
     if instruction.action is CommandAction.PIPELINE_STATUS:
         return _status(registry, instruction)

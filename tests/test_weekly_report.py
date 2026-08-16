@@ -126,18 +126,19 @@ def _record_failure(
     index: int,
     message: str,
     updated_at: datetime,
+    destination: Platform = Platform.YOUTUBE_SHORTS,
 ) -> None:
     ledger.claim(
         thread_id=f"thread-{index}",
         source_platform=Platform.TIKTOK,
         source_key=f"source-{index}",
-        destination_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=destination,
         render_id=f"render{index:04d}",
         content_sha256=f"{index:064x}",
     )
     ledger.mark_needs_reconciliation(
         f"thread-{index}",
-        Platform.YOUTUBE_SHORTS,
+        destination,
         f"render{index:04d}",
         message,
     )
@@ -232,3 +233,52 @@ def test_the_window_is_carried_into_the_summary_for_the_report_header(
 
     assert summary.period_start == date(2026, 8, 3)
     assert summary.period_end == date(2026, 8, 9)
+
+
+def test_failure_reasons_can_span_both_publishing_routes(tmp_path) -> None:
+    """A TikTok refusal and a YouTube timeout are both this week's failures.
+
+    Summarizing one destination at a time hid the 403 that stopped the whole
+    TikTok route, because the report only ever asked about YouTube.
+    """
+
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings)
+    inside = MONDAY - timedelta(days=2)
+    _record_failure(ledger, index=1, message="quota exceeded", updated_at=inside)
+    _record_failure(
+        ledger,
+        index=2,
+        message="403 unaudited_client",
+        updated_at=inside,
+        destination=Platform.TIKTOK,
+    )
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=ledger,
+        destination_platform=(Platform.YOUTUBE_SHORTS, Platform.TIKTOK),
+        now=MONDAY,
+    )
+
+    assert dict(summary.failure_reasons) == {
+        "quota exceeded": 1,
+        "403 unaudited_client": 1,
+    }
+
+
+def test_a_single_destination_still_works_unwrapped(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings)
+    _record_failure(
+        ledger, index=1, message="quota exceeded", updated_at=MONDAY - timedelta(days=2)
+    )
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=ledger,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert dict(summary.failure_reasons) == {"quota exceeded": 1}

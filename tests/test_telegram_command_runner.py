@@ -66,10 +66,14 @@ def test_help_lists_what_can_actually_be_typed(stores) -> None:
     assert "/search" in reply.plain
 
 
-def test_report_answers_with_the_weekly_numbers(stores) -> None:
+def test_report_answers_with_the_one_combined_digest(stores) -> None:
+    """One weekly message, not two: reliability and performance in one reply."""
+
     reply = _respond(stores, "/report")
 
-    assert "Weekly report" in reply.plain
+    assert "Weekly digest" in reply.plain
+    assert "What failed" in reply.plain
+    assert "Published" in reply.plain
 
 
 def test_status_names_the_video_and_where_it_got_to(stores) -> None:

@@ -111,6 +111,7 @@ def command_reply_for_update(
     registry: TelegramReviewRegistry,
     ledger: PublishLedger,
     destination_platform: Platform = COMMAND_DESTINATION,
+    settings: Any = None,
 ) -> RenderedMessage | None:
     """Answer an authorized command, or return None so feedback capture proceeds.
 
@@ -129,6 +130,7 @@ def command_reply_for_update(
         ledger=ledger,
         destination_platform=destination_platform,
         reply_to_message_id=reply_id if isinstance(reply_id, int) else None,
+        settings=settings,
     )
 
 
@@ -159,6 +161,7 @@ async def poll_once(
                 service=service,
                 registry=registry,
                 ledger=resolved_ledger,
+                settings=settings,
             )
             if reply is not None:
                 await service.send_rendered(reply)

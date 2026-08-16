@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
+from typing import Sequence
 
 from models import Platform
 from services.publish_ledger import PublishLedger
@@ -39,21 +40,35 @@ def build_weekly_summary(
     *,
     registry: TelegramReviewRegistry,
     ledger: PublishLedger,
-    destination_platform: Platform,
+    destination_platform: Platform | Sequence[Platform],
     now: datetime | None = None,
 ) -> WeeklySummary:
-    """Count the week's review outcomes and explain its failures."""
+    """Count the week's review outcomes and explain its failures.
+
+    Takes one destination or several. Asking about one at a time is how a TikTok
+    refusal that stopped that whole route stayed invisible in a report that only
+    ever asked about YouTube.
+    """
 
     instant = now or datetime.now(timezone.utc)
     start, end = weekly_window(instant)
     since = datetime.combine(start, time.min, tzinfo=timezone.utc)
     until = datetime.combine(end + timedelta(days=1), time.min, tzinfo=timezone.utc)
 
+    destinations = (
+        (destination_platform,)
+        if isinstance(destination_platform, Platform)
+        else tuple(destination_platform)
+    )
     counts = registry.status_counts(since=since, until=until)
-    reasons = ledger.failure_reasons(
-        destination_platform=destination_platform,
-        since=since,
-        until=until,
+    reasons = tuple(
+        pair
+        for destination in destinations
+        for pair in ledger.failure_reasons(
+            destination_platform=destination,
+            since=since,
+            until=until,
+        )
     )
 
     return WeeklySummary(

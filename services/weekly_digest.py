@@ -31,6 +31,8 @@ from services.competitor_intelligence import (
 )
 from services.publish_ledger import PublishLedger
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
+from services.telegram_review_registry import TelegramReviewRegistry
+from services.weekly_report import build_weekly_summary
 from services.youtube_performance import (
     YouTubePerformanceSnapshot,
     YouTubePerformanceStore,
@@ -45,6 +47,9 @@ MIN_OWNED_POSTS_FOR_CONFIDENCE = 8
 #: Competitor patterns worth showing. More than this and the reader stops
 #: reading, which costs more than the omitted rows are worth.
 MAX_REPORTED_PATTERNS = 6
+#: Failure reasons worth naming. A long tail of one-offs is not a section
+#: anybody reads to the end, so the remainder is counted rather than listed.
+MAX_REPORTED_FAILURE_REASONS = 5
 MAX_PROPOSALS = 3
 
 
@@ -103,6 +108,7 @@ def build_digest(
     performance_store: YouTubePerformanceStore | None = None,
     competitor_store: CompetitorIntelligenceStore | None = None,
     publish_ledger: PublishLedger | None = None,
+    review_registry: TelegramReviewRegistry | None = None,
 ) -> DigestReport:
     """Assemble the weekly digest from the ledgers, without touching a network."""
 
@@ -111,11 +117,13 @@ def build_digest(
     performance = performance_store or YouTubePerformanceStore(settings=settings)
     competitors = competitor_store or CompetitorIntelligenceStore(settings=settings)
     ledger = publish_ledger or PublishLedger(settings=settings)
+    registry = review_registry or TelegramReviewRegistry.from_settings(settings)
 
     snapshots = performance.snapshots(window_hours=24)
     patterns = rank_patterns(competitors.videos(), limit=MAX_REPORTED_PATTERNS)
     sections = [
         _throughput_section(ledger, instant),
+        _reliability_section(registry, ledger, instant),
         _owned_section(snapshots),
         _competitor_section(patterns, competitors.channel_counts()),
     ]
@@ -147,6 +155,47 @@ def _throughput_section(ledger: PublishLedger, now: datetime) -> DigestSection:
             f"{DIGEST_PERIOD_DAYS} days"
         )
     return DigestSection(title="Published", lines=tuple(lines), priority=100)
+
+
+def _reliability_section(
+    registry: TelegramReviewRegistry,
+    ledger: PublishLedger,
+    now: datetime,
+) -> DigestSection:
+    """Report what the pipeline dropped this week, and why it dropped it.
+
+    Sits just under throughput: when work is disappearing, the cause outranks
+    per-video retention. Rejections are counted apart from failures because a
+    reviewer saying no is a decision, not a fault.
+    """
+
+    summary = build_weekly_summary(
+        registry=registry,
+        ledger=ledger,
+        destination_platform=(Platform.YOUTUBE_SHORTS, Platform.TIKTOK),
+        now=now,
+    )
+    if not summary.failed and not summary.failure_reasons:
+        detail = f", {summary.rejected} rejected" if summary.rejected else ""
+        return DigestSection(
+            title="What failed",
+            lines=(f"nothing failed{detail}",),
+            priority=95,
+        )
+
+    lines = [
+        f"{summary.failed} failed, {summary.rejected} rejected, "
+        f"{summary.successful} published"
+    ]
+    # Already ordered worst-first by the summary builder.
+    lines.extend(
+        f"{count}x  {reason}"
+        for reason, count in summary.failure_reasons[:MAX_REPORTED_FAILURE_REASONS]
+    )
+    remaining = len(summary.failure_reasons) - MAX_REPORTED_FAILURE_REASONS
+    if remaining > 0:
+        lines.append(f"+{remaining} more")
+    return DigestSection(title="What failed", lines=tuple(lines), priority=95)
 
 
 def _owned_section(
