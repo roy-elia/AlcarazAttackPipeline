@@ -40,6 +40,23 @@ class UptimePing:
                 # the URL would print the credential.
                 print(f"uptime ping disabled: {exc}", file=sys.stderr)
 
+    @staticmethod
+    def _report_refusal(response: httpx.Response) -> None:
+        """Say when the monitor refused a beat, without saying where it went.
+
+        A wrong ping key answers 400 and a slug with no check behind it answers
+        404, and neither raises. Reporting only the status keeps the credential
+        out of the log while making a misconfigured monitor impossible to
+        mistake for a healthy one.
+        """
+
+        if response.is_success:
+            return
+        print(
+            f"uptime ping refused: HTTP {response.status_code}",
+            file=sys.stderr,
+        )
+
     def beat(self) -> None:
         """Report one live cycle, whatever the monitor is doing."""
 
@@ -47,10 +64,10 @@ class UptimePing:
             return
         try:
             if self._client is not None:
-                self._client.post(self._url)
+                self._report_refusal(self._client.post(self._url))
                 return
             with httpx.Client(timeout=self._timeout_seconds) as client:
-                client.post(self._url)
+                self._report_refusal(client.post(self._url))
         except Exception as exc:  # noqa: BLE001 - a monitor may never stop a cycle
             # The URL is the credential, so only the fault class is reportable.
             print(

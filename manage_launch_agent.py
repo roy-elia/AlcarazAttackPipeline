@@ -565,7 +565,11 @@ def _bootstrap_launch_agent(destination: Path) -> None:
         _launch_domain(),
         str(destination),
     ]
-    retry_delays = (0.25, 0.5, 1.0)
+    # Under two seconds of patience lost this race three times in one evening,
+    # and each loss left the agent booted out with the pipeline silently
+    # stopped. Re-running the same command moments later always worked, so the
+    # answer is to keep waiting rather than to hand the operator the failure.
+    retry_delays = (0.25, 0.5, 1.0, 2.0, 4.0)
     for attempt in range(len(retry_delays) + 1):
         try:
             _run_checked(command)
@@ -576,8 +580,17 @@ def _bootstrap_launch_agent(destination: Path) -> None:
                 and "bootstrap failed: 5: input/output error"
                 in str(exc).casefold()
             )
-            if not is_metadata_race or attempt == len(retry_delays):
+            if not is_metadata_race:
                 raise
+            if attempt == len(retry_delays):
+                # The bootout already happened, so this is not merely a command
+                # that failed: nothing is running now, and saying so is the
+                # difference between a retry and an outage nobody notices.
+                raise LaunchAgentError(
+                    f"{exc}; the LaunchAgent is not running after "
+                    f"{len(retry_delays) + 1} bootstrap attempts. Re-run this "
+                    "command, then confirm with `manage_launch_agent.py status`."
+                ) from exc
             time.sleep(retry_delays[attempt])
             _clear_generated_plist_provenance(destination)
 

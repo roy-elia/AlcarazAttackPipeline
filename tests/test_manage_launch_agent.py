@@ -366,6 +366,69 @@ def test_bootstrap_uses_bounded_backoff_while_launchd_releases_service(
     assert delays == [0.25, 0.5, 1.0]
 
 
+def test_bootstrap_outlasts_a_race_that_runs_past_the_first_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under two seconds of patience lost this race three times in one evening.
+
+    Each failure left the agent booted out and the pipeline silently stopped,
+    and each was fixed by running the same command again moments later.
+    """
+
+    destination = tmp_path / "agent.plist"
+    attempts = 0
+    delays: list[float] = []
+
+    def run_checked(command: list[str]) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 6:
+            raise launch_agent.LaunchAgentError(
+                "Bootstrap failed: 5: Input/output error"
+            )
+
+    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
+    monkeypatch.setattr(launch_agent, "_run_checked", run_checked)
+    monkeypatch.setattr(
+        launch_agent,
+        "_clear_generated_plist_provenance",
+        lambda path: None,
+    )
+    monkeypatch.setattr(launch_agent.time, "sleep", delays.append)
+
+    launch_agent._bootstrap_launch_agent(destination)
+
+    assert attempts == 6
+    assert sum(delays) >= 5.0
+
+
+def test_a_lost_bootstrap_race_says_the_agent_is_not_running(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """"Bootstrap failed: 5" does not tell an operator the pipeline is down."""
+
+    destination = tmp_path / "agent.plist"
+
+    def run_checked(command: list[str]) -> None:
+        raise launch_agent.LaunchAgentError("Bootstrap failed: 5: Input/output error")
+
+    monkeypatch.setattr(launch_agent.sys, "platform", "darwin")
+    monkeypatch.setattr(launch_agent, "_run_checked", run_checked)
+    monkeypatch.setattr(
+        launch_agent,
+        "_clear_generated_plist_provenance",
+        lambda path: None,
+    )
+    monkeypatch.setattr(launch_agent.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(launch_agent.LaunchAgentError) as raised:
+        launch_agent._bootstrap_launch_agent(destination)
+
+    assert "not running" in str(raised.value)
+
+
 def test_launchctl_status_parser_extracts_health_fields() -> None:
     parsed = launch_agent._parse_launchctl_output(
         """
