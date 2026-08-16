@@ -18,6 +18,7 @@ from graph import _approval_payload_sha256, retry_publish_node
 from models import PipelineState
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.publish_ledger import PublishLedger
+from services.source_quality import canonical_source_key
 from config import get_settings
 
 
@@ -55,7 +56,16 @@ def _verify_ledger_record(
 ) -> None:
     """Fail closed unless the ledger row still matches the approved render."""
 
-    if record is None or record.get("status") != "needs_reconciliation":
+    if record is None:
+        # Nothing was ever claimed for this render, and the claim is written
+        # before the provider is called - so this render cannot have reached
+        # the destination. A publish refused at the claim, by a gate some
+        # older row was holding, leaves exactly this state, and refusing it
+        # here strands an approved render behind a full re-render and review.
+        # main() still checks the source key separately, which is what catches
+        # a ledger that lost the row to a purge rather than never writing one.
+        return
+    if record.get("status") != "needs_reconciliation":
         raise RuntimeError(
             "no needs_reconciliation ledger record exists for this exact render"
         )
@@ -69,6 +79,23 @@ def _verify_ledger_record(
         raise RuntimeError(
             "publish options changed since the human approval; re-run the review "
             "before retrying this render"
+        )
+
+
+def _verify_source_unspent(spent_source_keys: set[str], source_key: str) -> None:
+    """Refuse a retry for a source the destination already carries.
+
+    An absent ledger row normally proves the upload never started, because the
+    claim is written first. A purged or rotated ledger breaks that inference: a
+    row describing a real publication can simply be gone. The source key
+    surviving as a success or a draft is the evidence that catches it, and it is
+    the last thing standing between a confirmed retry and a duplicate post.
+    """
+
+    if source_key in spent_source_keys:
+        raise RuntimeError(
+            "this source already has a publication or draft on the destination; "
+            "retrying would post a duplicate"
         )
 
 
@@ -124,6 +151,14 @@ async def main() -> int:
         state.render_output.render_id,
     )
     _verify_ledger_record(record, state)
+    if state.active_brief is not None:
+        _verify_source_unspent(
+            ledger.successful_source_keys(
+                source_platform=state.source_platform,
+                destination_platform=state.destination_platform,
+            ),
+            canonical_source_key(state.active_brief.source),
+        )
 
     result = await _retry_graph().ainvoke(
         state.model_dump(mode="json", exclude_computed_fields=True),
