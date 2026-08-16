@@ -929,7 +929,22 @@ def test_learned_text_complaints_suppress_all_overlays(
     assert props["clips"][0]["overlayText"] is None
 
 
-def test_replay_role_enables_grounded_letterbox_context(tmp_path) -> None:
+def test_replay_role_enables_grounded_letterbox_context(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replay grounds the letterbox text when no clean-footage request exists.
+
+    The precondition is pinned rather than assumed. Unpinned, this read the real
+    reviewer-feedback store: one genuine `text_style` note there is enough for
+    the clean-footage gate to suppress the text and fail a test that has nothing
+    to do with feedback. Its sibling below covers the opposite case.
+    """
+
+    monkeypatch.setattr(
+        "services.renderer.feedback_prefers_clean_footage",
+        lambda _settings=None: False,
+    )
     settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
     brief = _brief().model_copy(
         update={
