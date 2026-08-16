@@ -2592,7 +2592,18 @@ class SourceMediaAnalysisService:
         # like one. Gate on the enlargement the composition will actually apply.
         maximum_upscale = self.settings.source_max_upscale_factor
         if not preview_mode and maximum_upscale > 0:
-            contain_scale = min(VERTICAL_WIDTH / width, VERTICAL_HEIGHT / height)
+            # Judge the dimensions the renderer will actually hand the
+            # composition. With the rescue enabled a narrow source is lifted to
+            # the target width first, so gating on its native size here would
+            # reject the very sources the rescue exists to save.
+            fitted_width, fitted_height = width, height
+            rescue_width = self.settings.source_upscale_target_width
+            if self.settings.source_upscale_rescue_enabled and width < rescue_width:
+                fitted_width = rescue_width
+                fitted_height = round(rescue_width * height / width / 2) * 2
+            contain_scale = min(
+                VERTICAL_WIDTH / fitted_width, VERTICAL_HEIGHT / fitted_height
+            )
             if contain_scale > maximum_upscale:
                 raise ValueError(
                     "the vertical fit would enlarge this source "

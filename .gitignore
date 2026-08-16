@@ -23,5 +23,7 @@ watermark-templates/
 *.wmtemplate.pgm
 *.wmtemplate.preview.png
 third_party/VideoSubtitleRemover/
+# Real-ESRGAN rescue weights, fetched by the operator rather than vendored.
+models/*.pth
 .langgraph_checkpoints.sqlite*
 .alcaraz-attack-pipeline-checkpoints/.app-storage

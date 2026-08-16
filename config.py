@@ -1025,6 +1025,64 @@ class Settings(BaseSettings):
             "@example_creator_d, so raising it trades picture quality for supply."
         ),
     )
+    source_upscale_rescue_enabled: bool = Field(
+        default=False,
+        description=(
+            "Rescue sources narrower than the target width with Real-ESRGAN "
+            "instead of rejecting them, so the vertical fit downscales rather "
+            "than enlarges. Measured at ~1.4 fps (fp16, MPS), roughly 10-12 "
+            "minutes of sustained GPU per 30s source, and it runs before the "
+            "render on the same machine that already loses about one render in "
+            "four to contention. Default off on purpose: turn it on for a few "
+            "runs and watch the render-failure count before leaving it on."
+        ),
+    )
+    source_upscale_target_width: int = Field(
+        default=1080,
+        ge=480,
+        le=2160,
+        description=(
+            "Width a rescued source is lifted to. Matches the 1080-wide "
+            "vertical canvas, so a rescued source is fitted, never enlarged."
+        ),
+    )
+    source_upscale_model_path: Path = Field(
+        default=Path("models/realesr-general-x4v3.pth"),
+        description=(
+            "Real-ESRGAN realesr-general-x4v3 checkpoint. Not vendored: fetch "
+            "it from the Real-ESRGAN releases into models/ before enabling."
+        ),
+    )
+    source_upscale_python_bin: str = Field(
+        default="python",
+        min_length=1,
+        description=(
+            "Interpreter for the isolated torch environment; the pipeline venv "
+            "has no torch. Must be absolute or a bare name, so point this at an "
+            "absolute .venv-vsr/bin/python before enabling the rescue - a "
+            "relative path is rejected, and the default bare name resolves to "
+            "an interpreter without torch."
+        ),
+    )
+    source_upscale_timeout_seconds: float = Field(
+        default=2_400.0,
+        gt=0,
+        description=(
+            "Maximum wall-clock time for one source rescue. A 45s source at "
+            "1.4 fps needs ~16 minutes, so this leaves headroom for contention."
+        ),
+    )
+    source_upscale_fp16: bool = Field(
+        default=True,
+        description=(
+            "Half precision on GPU; measured 1.23x faster with no visible "
+            "quality difference. Ignored on CPU."
+        ),
+    )
+    source_upscale_device: Literal["auto", "cuda", "mps", "cpu"] = Field(
+        default="auto",
+        description="Torch device for the rescue; auto prefers CUDA, then MPS.",
+    )
     source_reject_ambiguous_aspect_ratios: bool = Field(
         default=False,
         description="Reject square and 3:4/4:5 crops instead of containing them on the 9:16 canvas.",

@@ -3308,6 +3308,45 @@ def test_media_gate_rejects_sources_the_composition_would_enlarge() -> None:
     service._validate_hard_media_requirements(37, 1440, 1080, 60)
 
 
+def test_media_gate_admits_rescuable_sources_when_upscaling_is_enabled() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    base = dict(mock_mode=True, source_min_long_edge_pixels=880, _env_file=None)
+
+    # Without the rescue the 720x900 tier is rejected outright...
+    service.settings = Settings(**base)
+    with pytest.raises(ValueError, match="enlarge"):
+        service._validate_hard_media_requirements(37, 720, 900, 30)
+
+    # ...and with it the gate judges the dimensions the renderer will actually
+    # feed the composition, which are 1080 wide and so never enlarged.
+    service.settings = Settings(**base, source_upscale_rescue_enabled=True)
+    service._validate_hard_media_requirements(37, 720, 900, 30)
+
+
+def test_rescue_does_not_excuse_a_source_from_the_other_floors() -> None:
+    service = object.__new__(SourceMediaAnalysisService)
+    base = dict(
+        mock_mode=True,
+        source_min_long_edge_pixels=880,
+        source_upscale_rescue_enabled=True,
+        _env_file=None,
+    )
+
+    # Upscaling a starved source only produces a bigger starved source, so the
+    # bitrate floor still applies to the source of the worst upload.
+    service.settings = Settings(**base, source_min_video_bitrate_bps=600_000)
+    with pytest.raises(ValueError, match="bitrate"):
+        service._validate_hard_media_requirements(
+            37, 720, 900, 30, bitrate_bps=356_279
+        )
+
+    # The pixel floors are what decide whether a source is worth rescuing at
+    # all; the rescue must not reach below them.
+    service.settings = Settings(**base)
+    with pytest.raises(ValueError, match="short edge"):
+        service._validate_hard_media_requirements(37, 320, 400, 30)
+
+
 def test_media_gate_upscale_ceiling_is_configurable_and_disablable() -> None:
     service = object.__new__(SourceMediaAnalysisService)
 
