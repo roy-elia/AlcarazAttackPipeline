@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 from contextlib import asynccontextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -51,6 +52,7 @@ from services.reviewer_feedback import (
     load_feedback_watermark_intervals,
 )
 from services.rights_ledger import RightsGrant, RightsLedger
+from services.source_upscaler import SourceUpscaleService
 from services.subprocess_security import communicate_with_cleanup, spawn_process
 from services.video_inpainting import (
     InpaintingRegion,
@@ -698,6 +700,114 @@ def _watermark_iou_at(
     return intersection / union if union else 0.0
 
 
+"""Samples per second for the motion scan. Fast enough to distinguish a rally
+from a still crowd shot, coarse enough that the scan costs a fraction of a
+render."""
+_MOTION_SAMPLE_RATE = 4
+# The top band must be this much quieter than the bottom before the tag moves
+# off its house position, so it does not wander between videos over noise.
+_MARK_ANCHOR_MOVE_RATIO = 0.6
+_MOTION_YAVG_PATTERN = re.compile(r"lavfi\.signalstats\.YAVG=([0-9.]+)")
+# Mirrors CHANNEL_MARK_SECONDS in watermark/src/editTiming.ts.
+_CHANNEL_MARK_SECONDS = 4
+# Fraction of source height sampled at each edge when choosing which band the
+# tag sits on. Roughly the depth the tag plus its padding occupies.
+_MARK_BAND_FRACTION = 0.08
+# Mirrors ALCARAZ_EDIT_FPS in watermark/src/AlcarazEdit.tsx. Only used to turn
+# a chosen moment into a frame number; the composition remains the authority.
+_RENDER_FPS = 60
+
+
+def output_motion_series(
+    source_motion: Sequence[float],
+    *,
+    source_sample_rate: float,
+    clips: Sequence[Mapping[str, Any]],
+    fps: float,
+) -> list[float]:
+    """Re-express a source motion profile along the edit's own timeline.
+
+    ``source_motion`` is sampled uniformly across the source at
+    ``source_sample_rate`` samples per second. The edit reorders, trims and
+    retimes that source, so a given output frame can show any part of it — and
+    a sped-up clip walks through the source faster than the clock. Walking the
+    clip plan gives one energy value per output frame, which is the space the
+    tag actually has to be placed in.
+    """
+
+    if not source_motion or source_sample_rate <= 0 or fps <= 0:
+        return []
+
+    series: list[float] = []
+    for source_time in output_source_times(clips, fps):
+        index = int(source_time * source_sample_rate)
+        if 0 <= index < len(source_motion):
+            series.append(float(source_motion[index]))
+        else:
+            series.append(float(source_motion[-1]))
+    return series
+
+
+def output_source_times(
+    clips: Sequence[Mapping[str, Any]],
+    fps: float,
+) -> list[float]:
+    """Source timestamp shown at each output frame, following the clip plan."""
+
+    if fps <= 0:
+        return []
+
+    times: list[float] = []
+    for clip in clips:
+        start = float(clip["startInSeconds"])
+        end = float(clip["endInSeconds"])
+        rate = float(clip.get("playbackRate", 1.0)) or 1.0
+        output_frames = max(1, round(((end - start) / rate) * fps))
+        for frame in range(output_frames):
+            times.append(start + (frame / fps) * rate)
+    return times
+
+
+def choose_mark_anchor(*, top_energy: float, bottom_energy: float) -> str:
+    """Pick the edge of the picture the sign-off tag should sit on.
+
+    Bottom is the house position, so the top has to be clearly quieter before
+    the tag moves — a small difference is noise, and a mark that wanders
+    between videos for no visible reason looks like a bug rather than a
+    decision. The threshold is relative, because absolute busyness varies with
+    how bright and contrasty a source is.
+    """
+
+    if bottom_energy <= 0 and top_energy <= 0:
+        return "bottom"
+    return "top" if top_energy < bottom_energy * _MARK_ANCHOR_MOVE_RATIO else "bottom"
+
+
+def quietest_window_start(
+    motion: Sequence[float],
+    window: int,
+) -> int:
+    """First index of the calmest run of ``window`` samples.
+
+    Scored on the mean over the whole window, not on any single sample, so a
+    one-frame lull inside otherwise busy footage cannot win: the tag has to sit
+    somewhere that stays calm for as long as it is on screen.
+    """
+
+    if window <= 0 or len(motion) < window:
+        return 0
+
+    running = sum(motion[:window])
+    best_total = running
+    best_start = 0
+    for start in range(1, len(motion) - window + 1):
+        running += motion[start + window - 1] - motion[start - 1]
+        if running < best_total:
+            best_total = running
+            best_start = start
+    return best_start
+
+
 class VideoRenderService:
     """Render CreativeBrief supercuts into local MP4s via self-hosted Remotion."""
 
@@ -803,6 +913,7 @@ class VideoRenderService:
         source_path = work_dir / "source.mp4"
         inpainted_source_path = work_dir / "source.inpainted.mp4"
         transcoded_source_path = work_dir / "source.h264.mp4"
+        upscaled_source_path = work_dir / "source.upscaled.mp4"
         job_path = work_dir / "job.json"
         render_clips = tuple(brief.clips)
         render_duration_seconds = sum(clip.duration_seconds for clip in render_clips)
@@ -907,6 +1018,46 @@ class VideoRenderService:
                 render_duration_seconds = sum(
                     clip.duration_seconds for clip in render_clips
                 )
+
+            # Last link in the source chain, so it composes with the transcode
+            # and the inpainting rather than being overwritten by them. A source
+            # narrower than the canvas would otherwise be enlarged by the
+            # contain fit; lifting it here means the fit only ever downscales.
+            upscaler = SourceUpscaleService(settings=self.settings)
+            if upscaler.should_rescue(source_media.width):
+                outcome = await upscaler.rescue(
+                    render_source_path,
+                    upscaled_source_path,
+                )
+                if outcome.applied and outcome.output_path is not None:
+                    render_source_path = outcome.output_path
+                    source_media = await probe_media_file(
+                        render_source_path,
+                        self.settings,
+                    )
+                    processing_notes.append(
+                        "Rescued the undersized source with Real-ESRGAN, "
+                        f"{outcome.width}x{outcome.height} from "
+                        f"{outcome.frames} frames, so the vertical fit "
+                        "downscales it instead of enlarging it."
+                    )
+
+            draft_props = self._map_brief_to_props(
+                brief,
+                render_source_path.name,
+                source_width=source_media.width,
+                source_height=source_media.height,
+                clips=render_clips,
+            )
+            # Placed on the calmest stretch of the edit rather than frame 0,
+            # which is the hook — the one moment nothing should sit on top of.
+            # The edge it sits on is measured too, because a fixed corner lands
+            # on burned-in captions on some sources and clean footage on others.
+            mark_start, mark_anchor = await self._choose_mark_placement(
+                render_source_path,
+                draft_props["clips"],
+                source_height=source_media.height,
+            )
             job = {
                 "compositionId": self.settings.remotion_composition_id,
                 "outputPath": str(output_path),
@@ -917,6 +1068,8 @@ class VideoRenderService:
                     source_width=source_media.width,
                     source_height=source_media.height,
                     clips=render_clips,
+                    mark_start_in_frames=mark_start,
+                    mark_anchor=mark_anchor,
                 ),
                 "timeoutMs": int(self.settings.remotion_render_timeout_seconds * 1000),
             }
@@ -932,6 +1085,11 @@ class VideoRenderService:
                 raise ValueError("Remotion bundle cache must be inside the project directory")
             job["bundleCacheDir"] = str(resolved_bundle_cache)
             job["concurrency"] = self.settings.remotion_render_concurrency
+            # Written before the render, not after, so a render that dies still
+            # leaves behind the clip plan that killed it.
+            self.persist_render_job(
+                job, self.render_job_path(work_dir, render_id)
+            )
             async with self._remotion_lock():
                 result = await self._invoke_remotion(job, job_path)
         except Exception as exc:  # noqa: BLE001 - surfaced as a RenderedAsset error
@@ -2117,6 +2275,8 @@ class VideoRenderService:
         source_width: int | None = None,
         source_height: int | None = None,
         clips: tuple[VideoEditClip, ...] | None = None,
+        mark_start_in_frames: int = 0,
+        mark_anchor: str = "bottom",
     ) -> dict[str, Any]:
         """Translate a CreativeBrief into AlcarazEdit composition input props."""
 
@@ -2133,6 +2293,8 @@ class VideoRenderService:
             "hookText": brief.hook_text if burn_hook_text else "",
             "contextText": brief.hook_text if editorial_edit else "",
             "muteSource": False,
+            "markStartInFrames": mark_start_in_frames,
+            "markAnchor": mark_anchor,
             "clips": [
                 {
                     "startInSeconds": clip.start_time,
@@ -2159,6 +2321,181 @@ class VideoRenderService:
         else:
             output_path.write_bytes(b"\x00")
         output_path.chmod(0o600)
+
+    async def _scan_source_motion(self, source_path: Path) -> list[float]:
+        """Sample how much the source is moving, a few times a second.
+
+        Consecutive frames are differenced and averaged, so a locked-off wide
+        shot scores near zero while a whip-pan or a cut scores high. Sampling
+        beats decoding every frame: the tag sits still for seconds, so the
+        resolution that matters is "is this stretch calm", not per-frame detail.
+
+        Best effort. A failure here means the tag falls back to appearing as
+        early as it can, which is worse placement but still a finished video —
+        not a reason to lose the render.
+        """
+
+        command = [
+            self.settings.ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "info",
+            "-i",
+            str(source_path),
+            "-vf",
+            (
+                f"fps={_MOTION_SAMPLE_RATE},scale=160:-1,"
+                "tblend=all_mode=difference,signalstats,metadata=print"
+            ),
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ]
+        try:
+            process = await spawn_process(command)
+            _stdout, stderr = await communicate_with_cleanup(
+                process,
+                timeout_seconds=self.settings.source_analysis_timeout_seconds,
+                timeout_message="source motion analysis timed out",
+            )
+            if process.returncode != 0:
+                return []
+        except Exception:  # noqa: BLE001 - placement is optional, the render is not
+            return []
+        return [
+            float(match)
+            for match in _MOTION_YAVG_PATTERN.findall(stderr.decode("utf-8", "replace"))
+        ]
+
+    async def _scan_band_detail(
+        self,
+        source_path: Path,
+        *,
+        start_seconds: float,
+        duration_seconds: float,
+        band: str,
+    ) -> float:
+        """Average edge energy in one horizontal band of the source.
+
+        Sobel rather than frame differencing, because the things worth avoiding
+        are mostly still: burned-in captions, scorebugs, broadcaster bugs. They
+        register nothing as motion and a great deal as edges.
+        """
+
+        command = [
+            self.settings.ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "info",
+            "-ss",
+            f"{max(0.0, start_seconds):.3f}",
+            "-t",
+            f"{max(0.1, duration_seconds):.3f}",
+            "-i",
+            str(source_path),
+            "-vf",
+            f"fps=2,crop={band},sobel,signalstats,metadata=print",
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ]
+        try:
+            process = await spawn_process(command)
+            _stdout, stderr = await communicate_with_cleanup(
+                process,
+                timeout_seconds=self.settings.source_analysis_timeout_seconds,
+                timeout_message="source band analysis timed out",
+            )
+            if process.returncode != 0:
+                return 0.0
+        except Exception:  # noqa: BLE001 - placement is optional, the render is not
+            return 0.0
+        values = [
+            float(match)
+            for match in _MOTION_YAVG_PATTERN.findall(stderr.decode("utf-8", "replace"))
+        ]
+        return sum(values) / len(values) if values else 0.0
+
+    async def _choose_mark_placement(
+        self,
+        source_path: Path,
+        props_clips: Sequence[Mapping[str, Any]],
+        *,
+        source_height: int | None,
+    ) -> tuple[int, str]:
+        """When the sign-off tag appears, and which edge it sits on."""
+
+        window = round(_CHANNEL_MARK_SECONDS * _RENDER_FPS)
+        motion = await self._scan_source_motion(source_path)
+        if not motion:
+            return 0, "bottom"
+        series = output_motion_series(
+            motion,
+            source_sample_rate=_MOTION_SAMPLE_RATE,
+            clips=props_clips,
+            fps=_RENDER_FPS,
+        )
+        start_frame = quietest_window_start(series, window)
+
+        # Map the chosen output window back onto the source, so the bands are
+        # measured on the footage that will actually be behind the tag.
+        times = output_source_times(props_clips, _RENDER_FPS)
+        if not times or not source_height:
+            return start_frame, "bottom"
+        start_seconds = times[min(start_frame, len(times) - 1)]
+        end_seconds = times[min(start_frame + window - 1, len(times) - 1)]
+        band_height = max(2, int(source_height * _MARK_BAND_FRACTION))
+        top_energy, bottom_energy = await asyncio.gather(
+            self._scan_band_detail(
+                source_path,
+                start_seconds=start_seconds,
+                duration_seconds=max(0.1, end_seconds - start_seconds),
+                band=f"iw:{band_height}:0:0",
+            ),
+            self._scan_band_detail(
+                source_path,
+                start_seconds=start_seconds,
+                duration_seconds=max(0.1, end_seconds - start_seconds),
+                band=f"iw:{band_height}:0:{max(0, source_height - band_height)}",
+            ),
+        )
+        return start_frame, choose_mark_anchor(
+            top_energy=top_energy, bottom_energy=bottom_energy
+        )
+
+    @staticmethod
+    def render_job_path(work_dir: Path, render_id: str) -> Path:
+        """Where the durable copy of a render's job file lives.
+
+        Beside the output and named off the same render id, so ``abc123.mp4``
+        and ``abc123.job.json`` sort together and neither is ambiguous about
+        which render it belongs to.
+        """
+
+        return work_dir / f"{render_id}.job.json"
+
+    @staticmethod
+    def persist_render_job(job: dict[str, Any], path: Path) -> None:
+        """Keep the job that produced a render, for diagnosing it later.
+
+        The transient ``job.json`` is deleted with the downloaded source, which
+        leaves a bad render with no record of the clip ranges, playback rates
+        and roles that built it. This copy survives, and is written 0600 to
+        match the work directory it sits in.
+
+        Failure here is swallowed: the render has already succeeded by this
+        point, and losing diagnostics is not a reason to fail a finished video.
+        """
+
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(job, indent=2, sort_keys=True))
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
     async def _invoke_remotion(
         self,

@@ -3,6 +3,8 @@ import test from "node:test";
 
 import {
   channelMarkFrames,
+  channelMarkFrameScale,
+  channelMarkStartFrame,
   channelMarkTopOffset,
   planSegments,
   totalDurationInFrames,
@@ -24,64 +26,64 @@ const clip = (
 });
 
 /**
- * OffthreadVideo's trim window is measured in SOURCE frames, while a segment's
- * length is measured in OUTPUT frames. Playing `d` output frames at rate `r`
- * consumes `d * r` source frames, so the trim window must be that wide — no
- * wider, or the clip reads past its own end into whatever follows it in the
- * source, and no narrower, or it runs out of footage before the segment ends.
+ * trimBefore/trimAfter also bound OffthreadVideo's internal Sequence, and that
+ * Sequence's length is counted on the TIMELINE, not in source frames. So the
+ * window has to span the segment's own durationInFrames: any shorter and the
+ * video runs out and goes black before its parent Sequence ends. The source
+ * actually consumed is durationInFrames * playbackRate, which is the clip's
+ * own range — the wider window a slowed clip declares is never reached.
  */
-const sourceWindow = (segment: {
+const mediaWindow = (segment: {
   mediaTrimBeforeFrame: number;
   mediaTrimAfterFrame: number;
 }) => segment.mediaTrimAfterFrame - segment.mediaTrimBeforeFrame;
 
-test("consumes exactly the clip's source window at normal speed", () => {
-  const [segment] = planSegments([clip(0, 2, 1)], FPS);
-
-  assert.equal(segment.durationInFrames, 120);
-  assert.equal(sourceWindow(segment), 120);
-  assert.equal(segment.mediaTrimAfterFrame, 120);
-});
-
-test("consumes the whole source window when the clip is sped up", () => {
-  const [segment] = planSegments([clip(0, 2, 2)], FPS);
-
-  // 120 source frames played at 2x occupy 60 output frames.
-  assert.equal(segment.durationInFrames, 60);
-  assert.equal(sourceWindow(segment), 120);
-  assert.equal(segment.mediaTrimAfterFrame, 120);
-});
-
-test("does not read past the clip end when the clip is slowed down", () => {
-  const [segment] = planSegments([clip(0, 2, 0.5)], FPS);
-
-  // 120 source frames played at 0.5x stretch to 240 output frames, but the
-  // window read from the source is still only the clip's own 120 frames.
-  assert.equal(segment.durationInFrames, 240);
-  assert.equal(sourceWindow(segment), 120);
-  assert.equal(segment.mediaTrimAfterFrame, 120);
-});
-
-test("never reads beyond the clip's own end frame at any rate", () => {
+test("the media window spans the segment's whole timeline length", () => {
   for (const rate of [0.5, 0.75, 1, 1.5, 2]) {
     const [segment] = planSegments([clip(3, 7, rate)], FPS);
-    const endFrame = Math.round(7 * FPS);
 
-    assert.ok(
-      segment.mediaTrimAfterFrame <= endFrame,
-      `rate ${rate} reads to frame ${segment.mediaTrimAfterFrame}, past the clip end ${endFrame}`,
-    );
     assert.equal(
-      sourceWindow(segment),
-      Math.round(segment.durationInFrames * rate),
-      `rate ${rate} window does not match the frames the segment will consume`,
+      mediaWindow(segment),
+      segment.durationInFrames,
+      `rate ${rate} leaves the segment without media for its full length`,
     );
   }
 });
 
-test("the channel mark shows for exactly five seconds", () => {
-  assert.equal(channelMarkFrames(1950, FPS), 300);
-  assert.equal(channelMarkFrames(300, FPS), 300);
+test("a slowed segment keeps media for every frame it is on screen", () => {
+  // Regression: deriving the endpoint from the clip's own end frame makes a
+  // 0.5x segment blank out roughly a tenth of a second before it ends.
+  const [segment] = planSegments([clip(3, 5, 0.5)], FPS);
+
+  assert.equal(segment.durationInFrames, 240);
+  assert.equal(mediaWindow(segment), 240);
+  assert.ok(
+    segment.mediaTrimAfterFrame > segment.endFrame,
+    "a slowed segment needs the stretched endpoint, past its own end frame",
+  );
+});
+
+test("consumes exactly the clip's own source range at every rate", () => {
+  for (const rate of [0.5, 0.75, 1, 1.5, 2]) {
+    const [segment] = planSegments([clip(3, 7, rate)], FPS);
+    const sourceFrames = segment.endFrame - segment.startFrame;
+
+    assert.equal(
+      Math.round(segment.durationInFrames * segment.playbackRate),
+      sourceFrames,
+      `rate ${rate} does not play back the clip's own range`,
+    );
+  }
+});
+
+test("clamps playback rate into the supported range", () => {
+  assert.equal(planSegments([clip(0, 2, 4)], FPS)[0].playbackRate, 2);
+  assert.equal(planSegments([clip(0, 2, 0.1)], FPS)[0].playbackRate, 0.5);
+});
+
+test("the channel mark shows for four seconds", () => {
+  assert.equal(channelMarkFrames(1950, FPS), 240);
+  assert.equal(channelMarkFrames(240, FPS), 240);
 });
 
 test("the channel mark never outlives a shorter edit", () => {
@@ -89,13 +91,67 @@ test("the channel mark never outlives a shorter edit", () => {
   assert.equal(channelMarkFrames(1, FPS), 1);
 });
 
-test("the channel mark clears the letterbox bar", () => {
-  // A 1080x1440 source inside 1080x1920 leaves a 240px bar; the mark must sit
-  // below it, inside the picture, never on the black.
-  assert.ok(channelMarkTopOffset(240) > 240);
-  assert.equal(channelMarkTopOffset(240), 280);
-  // No bar at all (a full-frame vertical source) still gets breathing room.
-  assert.ok(channelMarkTopOffset(0) > 0);
+test("the whole animation is fitted into however long the mark runs", () => {
+  // The tag is authored as 195 frames of 30fps timeline: decode, hold, erase.
+  // Whatever window it is given, all 195 have to land inside it, or the erase
+  // is stranded. So the scale is set by the window, not by the frame rate.
+  assert.equal(channelMarkFrameScale(240), 195 / 240);
+  assert.equal(channelMarkFrameScale(390), 0.5);
+  // Degenerate windows must not divide by zero.
+  assert.ok(Number.isFinite(channelMarkFrameScale(0)));
+});
+
+test("the channel mark sits above the bottom letterbox bar", () => {
+  // A 1080x1440 source inside 1080x1920 leaves a 240px bar top and bottom, so
+  // the picture ends at y=1680. A 76px-tall mark padded 40px off the bar has
+  // to start at 1564 and end at 1640 — inside the picture, never on the black.
+  const offset = channelMarkTopOffset(240, 1920, 76, "bottom");
+
+  assert.equal(offset, 1564);
+  assert.ok(offset + 76 <= 1920 - 240, "mark overruns the bottom bar");
+});
+
+test("the channel mark stays on screen when the source fills the frame", () => {
+  const offset = channelMarkTopOffset(0, 1920, 76, "bottom");
+
+  assert.equal(offset, 1804);
+  assert.ok(offset + 76 <= 1920);
+});
+
+test("the channel mark can anchor to the top instead", () => {
+  // Same geometry, other end: below the top bar rather than above the bottom.
+  const offset = channelMarkTopOffset(240, 1920, 76, "top");
+
+  assert.equal(offset, 280);
+  assert.ok(offset >= 240, "mark sits on the top bar");
+});
+
+test("both anchors keep the mark inside the picture at any bar height", () => {
+  for (const bar of [0, 90, 240, 285, 657]) {
+    for (const anchor of ["top", "bottom"] as const) {
+      const offset = channelMarkTopOffset(bar, 1920, 76, anchor);
+
+      assert.ok(offset >= bar, `${anchor} at bar ${bar} starts on the black`);
+      assert.ok(
+        offset + 76 <= 1920 - bar,
+        `${anchor} at bar ${bar} ends on the black`,
+      );
+    }
+  }
+});
+
+test("the channel mark starts at the quiet moment it is given", () => {
+  // 1950-frame edit, 390-frame tag: a start of 900 is left alone.
+  assert.equal(channelMarkStartFrame(900, 390, 1950), 900);
+});
+
+test("the channel mark is pulled back so its animation always completes", () => {
+  // Starting 200 frames from the end would strand the erase, so it is pulled
+  // back to leave the tag its full length.
+  assert.equal(channelMarkStartFrame(1800, 390, 1950), 1560);
+  // An edit shorter than the tag simply starts at zero.
+  assert.equal(channelMarkStartFrame(100, 390, 300), 0);
+  assert.equal(channelMarkStartFrame(-50, 390, 1950), 0);
 });
 
 test("summed segment durations equal the composition duration", () => {

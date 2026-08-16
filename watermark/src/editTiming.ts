@@ -49,15 +49,15 @@ export const planSegments = (
     return {
       startFrame,
       endFrame,
-      // Remotion trims source frames before applying playbackRate, so both
-      // endpoints are SOURCE frames and the window is exactly the clip the
-      // strategist asked for. Deriving the end from durationInFrames instead
-      // mixes output frames into a source measurement: a slowed clip then
-      // reads past its own end into the footage that follows it (the next
-      // scene replays), and a sped-up clip runs out of source partway and
-      // freezes on its last frame.
+      // trimBefore is a source offset, but the pair also bounds OffthreadVideo's
+      // internal Sequence, whose length is measured on the timeline. A slowed
+      // segment therefore needs the stretched endpoint: setting this to the
+      // clip's own endFrame makes the video run out and go black before its
+      // parent Sequence ends (verified by render — a 0.5x segment blanked ~0.1s
+      // early). The source consumed is still durationInFrames * playbackRate,
+      // which is exactly the clip's own window.
       mediaTrimBeforeFrame: startFrame,
-      mediaTrimAfterFrame: endFrame,
+      mediaTrimAfterFrame: startFrame + durationInFrames,
       durationInFrames,
       overlayText: clip.overlayText,
       role: clip.role,
@@ -69,16 +69,37 @@ export const totalDurationInFrames = (segments: Segment[]): number =>
   segments.reduce((sum, segment) => sum + segment.durationInFrames, 0);
 
 /* ----------------------------------------------------------- channel mark */
-/** Seconds the @alcarazattack handle stays on screen. */
-export const CHANNEL_MARK_SECONDS = 5;
-/** Seconds the handle spends fading in, and again fading out. */
-export const CHANNEL_MARK_FADE_SECONDS = 0.4;
-/** Gap between the bottom of the top letterbox bar and the top of the handle. */
+/**
+ * Length of the AlcarazMadeBy sign-off tag, in frames of the 30fps timeline it
+ * is authored against: decode in, hold with the sheen sweep, then erase.
+ */
+export const CHANNEL_MARK_SOURCE_FRAMES = 195;
+/** Seconds the tag is on screen. */
+export const CHANNEL_MARK_SECONDS = 4;
+/** Gap between the letterbox bar and the near edge of the tag. */
 export const CHANNEL_MARK_TOP_PADDING = 40;
 
+/** Which edge of the picture the tag is anchored to. */
+export type ChannelMarkAnchor = "top" | "bottom";
+
 /**
- * Frames the handle is mounted for: five seconds, or the whole edit when the
- * edit is shorter than that.
+ * Multiplier the tag applies to the current frame before reading its own
+ * timings.
+ *
+ * The animation is authored as a fixed 195-frame timeline, so fitting it into
+ * a window means scaling by however many frames that window has — all 195 must
+ * land inside it or the erase never completes. A four-second window at 60fps
+ * runs it a little over 1.6x its authored speed.
+ */
+export const channelMarkFrameScale = (
+  markDurationInFrames: number,
+): number =>
+  markDurationInFrames > 0
+    ? CHANNEL_MARK_SOURCE_FRAMES / markDurationInFrames
+    : 1;
+
+/**
+ * Frames the tag is mounted for, or the whole edit when it is shorter.
  */
 export const channelMarkFrames = (
   compositionDurationInFrames: number,
@@ -93,9 +114,41 @@ export const channelMarkFrames = (
   );
 
 /**
- * Distance from the top of the canvas to the top of the handle. Anchored to the
- * measured bar so the mark lands inside the picture on every source aspect —
- * a hardcoded offset would sit on the black as soon as the bar height changed.
+ * Distance from the top of the canvas to the top of the tag, anchoring it to
+ * the BOTTOM of the picture.
+ *
+ * Derived from the measured bar rather than a fixed y, so the tag lands inside
+ * the picture on every source aspect: a hardcoded offset sits on the black as
+ * soon as the bar height changes.
  */
-export const channelMarkTopOffset = (letterboxHeight: number): number =>
-  Math.max(0, letterboxHeight) + CHANNEL_MARK_TOP_PADDING;
+export const channelMarkTopOffset = (
+  letterboxHeight: number,
+  canvasHeight: number,
+  markHeight: number,
+  anchor: ChannelMarkAnchor,
+): number => {
+  const bar = Math.max(0, letterboxHeight);
+  if (anchor === "top") {
+    return bar + CHANNEL_MARK_TOP_PADDING;
+  }
+  return Math.max(bar, canvasHeight - bar - CHANNEL_MARK_TOP_PADDING - markHeight);
+};
+
+/**
+ * Where the tag starts, given the quiet moment chosen for it.
+ *
+ * Pulled back from the end when it would not otherwise finish, because a tag
+ * cut off mid-erase looks like a glitch rather than a sign-off.
+ */
+export const channelMarkStartFrame = (
+  requestedStartFrame: number,
+  markDurationInFrames: number,
+  compositionDurationInFrames: number,
+): number =>
+  Math.max(
+    0,
+    Math.min(
+      Math.round(requestedStartFrame),
+      compositionDurationInFrames - markDurationInFrames,
+    ),
+  );

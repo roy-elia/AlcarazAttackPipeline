@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -114,6 +115,18 @@ async def test_real_remotion_render_is_valid_vertical_media(tmp_path) -> None:
         output_path=output_path,
         output_timestamp="30.5",
     ) > 0.8
+
+    # The job that produced this render must survive beside it: the transient
+    # copy is deleted with the downloaded source, and without a durable one a
+    # bad render cannot be replayed or compared against its source.
+    kept_job = output_path.parent / f"{output_path.stem}.job.json"
+    assert kept_job.exists()
+    recorded = json.loads(kept_job.read_text(encoding="utf-8"))
+    assert recorded["outputPath"] == str(output_path)
+    assert [
+        (clip["startInSeconds"], clip["endInSeconds"], clip["playbackRate"])
+        for clip in recorded["inputProps"]["clips"]
+    ] == [(0.0, 30.0, 1.0), (28.0, 30.0, 0.8)]
 
 
 def _generate_source(path: Path) -> None:

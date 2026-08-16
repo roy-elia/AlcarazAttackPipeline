@@ -10,18 +10,26 @@ import {
   useCurrentFrame,
 } from "remotion";
 
-import { loadFont } from "@remotion/google-fonts/Montserrat";
-
+import { AlcarazMadeBy } from "./AlcarazMadeBy";
 import {
   channelMarkFrames,
+  channelMarkFrameScale,
+  channelMarkStartFrame,
   channelMarkTopOffset,
-  CHANNEL_MARK_FADE_SECONDS,
   planSegments,
   totalDurationInFrames,
 } from "./editTiming";
-import type { AlcarazEditClip } from "./editTiming";
+import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
 
-const { fontFamily: MARK_FONT } = loadFont("normal", { weights: ["600"] });
+/**
+ * Name size for the sign-off tag on the 1080-wide canvas. The tag is authored
+ * at 96px for a 1920-wide frame; 38px puts the whole lockup at roughly a third
+ * of the vertical canvas's width, which reads as a signature on the footage
+ * rather than a title card over it.
+ */
+const CHANNEL_MARK_FONT_SIZE = 38;
+/** Height of the box the tag is centred in ("MADE BY" overline plus name). */
+const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2;
 
 /**
  * AlcarazEdit — the pipeline's real renderer.
@@ -63,6 +71,19 @@ export type AlcarazEditProps = {
   hookText: string;
   contextText: string;
   muteSource: boolean;
+  /**
+   * Output frame the sign-off tag appears on, chosen upstream as the calmest
+   * stretch of the edit. Clamped so the tag always finishes; 0 means "as early
+   * as possible" and is what a caller that has not measured anything gets.
+   */
+  markStartInFrames: number;
+  /**
+   * Which edge of the picture the tag sits on, chosen upstream by measuring
+   * which band is quieter during the moment it appears. Sources carry burned-in
+   * captions and scorebugs in different places, so a fixed corner lands on top
+   * of them on some videos and not others.
+   */
+  markAnchor: ChannelMarkAnchor;
 };
 
 export const DEFAULT_ALCARAZ_EDIT_PROPS: AlcarazEditProps = {
@@ -72,6 +93,8 @@ export const DEFAULT_ALCARAZ_EDIT_PROPS: AlcarazEditProps = {
   hookText: "",
   contextText: "",
   muteSource: false,
+  markStartInFrames: 0,
+  markAnchor: "bottom",
   clips: [
     {
       startInSeconds: 0,
@@ -108,56 +131,40 @@ export const fitSourceInsideCanvas = (
 };
 
 /**
- * The channel handle, held at the top of the picture for five seconds.
+ * The animated sign-off tag, sitting at the bottom of the picture.
  *
- * Anchored below the measured letterbox bar rather than at a fixed y, so it
- * never lands on the black on a source with a different aspect ratio.
+ * Anchored off the measured letterbox bar rather than a fixed y, so it never
+ * lands on the black on a source with a different aspect ratio, and rendered
+ * with the over-footage contrast treatment because the chrome fill's mid-grey
+ * band would otherwise disappear into bright court surfaces.
  */
-const ChannelMark: React.FC<{
-  durationInFrames: number;
-  topOffset: number;
-}> = ({ durationInFrames, topOffset }) => {
-  const frame = useCurrentFrame();
-  const fade = Math.max(
-    1,
-    Math.min(
-      Math.round(CHANNEL_MARK_FADE_SECONDS * ALCARAZ_EDIT_FPS),
-      Math.floor(durationInFrames / 2),
-    ),
-  );
-  const opacity = interpolate(
-    frame,
-    [0, fade, Math.max(fade + 1, durationInFrames - fade), durationInFrames],
-    [0, 1, 1, 0],
-    { extrapolateLeft: "clamp", extrapolateRight: "clamp" },
-  );
-  return (
-    <AbsoluteFill style={{ alignItems: "center", justifyContent: "flex-start" }}>
-      <div
-        style={{
-          marginTop: topOffset,
-          fontFamily: MARK_FONT,
-          fontWeight: 600,
-          fontSize: 40,
-          letterSpacing: 0.48,
-          color: "#FFFFFF",
-          // Soft shadow so white type stays legible over bright footage
-          // without ever reading as a box.
-          textShadow:
-            "0 1px 2px rgba(0,0,0,0.40), 0 2px 10px rgba(0,0,0,0.28), 0 0 1px rgba(0,0,0,0.35)",
-          // 92% keeps it refined rather than a harsh pure white.
-          opacity: opacity * 0.92,
-          whiteSpace: "pre",
-          lineHeight: 1,
-        }}
-      >
-        {/* the "@" sits back so the name reads first */}
-        <span style={{ opacity: 0.62 }}>@</span>
-        <span>alcarazattack</span>
-      </div>
-    </AbsoluteFill>
-  );
-};
+const ChannelMark: React.FC<{ topOffset: number; frameScale: number }> = ({
+  topOffset,
+  frameScale,
+}) => (
+  <AbsoluteFill>
+    {/* AlcarazMadeBy renders its own AbsoluteFill and centres inside it, so it
+        needs a positioned box of its own to sit in rather than the canvas.
+        No scrim: at this size, over a quiet stretch, the dark contact edge and
+        offset shadow carry the type on their own, and a wash behind it reads
+        as a smudge on the picture. */}
+    <div
+      style={{
+        position: "absolute",
+        top: topOffset,
+        left: 0,
+        right: 0,
+        height: CHANNEL_MARK_HEIGHT,
+      }}
+    >
+      <AlcarazMadeBy
+        fontSize={CHANNEL_MARK_FONT_SIZE}
+        frameScale={frameScale}
+        overFootage
+      />
+    </div>
+  </AbsoluteFill>
+);
 
 export const calculateAlcarazEditMetadata: CalculateMetadataFunction<
   AlcarazEditProps
@@ -313,6 +320,8 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
   hookText,
   contextText,
   muteSource,
+  markStartInFrames,
+  markAnchor,
 }) => {
   const segments = planSegments(clips, ALCARAZ_EDIT_FPS);
   const source = sourceSrc.startsWith("http") ? sourceSrc : staticFile(sourceSrc);
@@ -329,6 +338,11 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
   const markFrames = channelMarkFrames(
     Math.max(1, totalDurationInFrames(segments)),
     ALCARAZ_EDIT_FPS,
+  );
+  const markStart = channelMarkStartFrame(
+    markStartInFrames,
+    markFrames,
+    Math.max(1, totalDurationInFrames(segments)),
   );
   const openingText = contextText || hookText;
 
@@ -415,10 +429,19 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
         </Sequence>
       ) : null}
 
-      <Sequence durationInFrames={markFrames} layout="none">
+      <Sequence
+        from={markStart}
+        durationInFrames={markFrames}
+        layout="none"
+      >
         <ChannelMark
-          durationInFrames={markFrames}
-          topOffset={channelMarkTopOffset(topLetterboxHeight)}
+          frameScale={channelMarkFrameScale(markFrames)}
+          topOffset={channelMarkTopOffset(
+            topLetterboxHeight,
+            ALCARAZ_EDIT_HEIGHT,
+            CHANNEL_MARK_HEIGHT,
+            markAnchor,
+          )}
         />
       </Sequence>
     </AbsoluteFill>

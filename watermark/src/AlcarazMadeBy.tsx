@@ -59,6 +59,21 @@ const CHROME =
   "linear-gradient(180deg, #FFFFFF 0%, #F3F6F9 14%, #C6CED6 36%, #8E97A2 49%," +
   " #6E7681 52%, #B9C1CA 60%, #FFFFFF 78%, #AEB7C1 100%)";
 
+/**
+ * The same chrome, lifted for use over video.
+ *
+ * The horizon band above bottoms out at #6E7681 — luma ~117, which is roughly
+ * the luminance of a sunlit hard court and darker than the blue seating behind
+ * it. Against that, most of the glyph carries no contrast at all and the tag
+ * sinks. Here the ramp keeps its shape and its step at the horizon, so it still
+ * reads as chrome, but its darkest stop is ~#AAB3BE (luma ~178): the type is
+ * bright almost everywhere, and the dark edge below does the separating on the
+ * bright backgrounds where a light fill alone would fail.
+ */
+const CHROME_OVER_FOOTAGE =
+  "linear-gradient(180deg, #FFFFFF 0%, #FFFFFF 18%, #F2F5F8 40%, #DDE3EA 48%," +
+  " #CBD3DC 52%, #EFF3F7 60%, #FFFFFF 80%, #E8EDF2 100%)";
+
 type LetterState = {
   ch: string;
   opacity: number;
@@ -116,11 +131,50 @@ const letterAt = (
   return { ch: realChar, opacity: 0, bright: 1 };
 };
 
-const NameLine: React.FC<{ text: string; frame: number; fontSize: number }> = ({
-  text,
-  frame,
-  fontSize,
-}) => {
+/**
+ * Legibility treatment for the glyphs.
+ *
+ * On black the chrome fill reads fine on its own, but its middle band is a
+ * mid-grey (#8E97A2 → #6E7681) that sinks straight into bright footage — a
+ * sunlit court, a white line, a pale crowd. Over video the type therefore gets
+ * a heavier dark contact edge and a blurred dark halo, which darkens only the
+ * pixels immediately around each letter. That buys contrast against anything
+ * underneath without a plate or box behind the tag, so it still reads as part
+ * of the picture rather than something pasted onto it.
+ */
+const glyphContrast = (
+  fontSize: number,
+  overFootage: boolean,
+): { strokeWidth: number; strokeColor: string; textShadow: string } =>
+  overFootage
+    ? {
+        // A crisp dark edge separates the bright fill from bright footage.
+        // The halo stays tight and light: text-shadow is painted behind a
+        // background-clip:text fill, so wide dense blurs at zero offset flood
+        // the counters and read as dark lettering instead of chrome.
+        strokeWidth: Math.max(1.2, fontSize * 0.018),
+        strokeColor: "rgba(10,14,20,0.86)",
+        // Offset, not centred: an offset shadow lifts the type off the picture
+        // while leaving the counters clear, where a zero-offset blur fills them.
+        textShadow:
+          "0 2px 3px rgba(0,0,0,0.65), 0 4px 12px rgba(0,0,0,0.38)," +
+          " 0 0 18px rgba(200,225,255,0.25)",
+      }
+    : {
+        strokeWidth: Math.max(0.8, fontSize * 0.012),
+        strokeColor: "rgba(18,22,28,0.45)",
+        textShadow:
+          "0 1px 1px rgba(0,0,0,0.45), 0 3px 8px rgba(0,0,0,0.40)," +
+          " 0 0 22px rgba(200,225,255,0.30)",
+      };
+
+const NameLine: React.FC<{
+  text: string;
+  frame: number;
+  fontSize: number;
+  overFootage: boolean;
+}> = ({ text, frame, fontSize, overFootage }) => {
+  const contrast = glyphContrast(fontSize, overFootage);
   const letters = text.split("");
   const n = letters.length;
 
@@ -169,16 +223,14 @@ const NameLine: React.FC<{ text: string; frame: number; fontSize: number }> = ({
                 left: "50%",
                 top: 0,
                 transform: "translateX(-50%)",
-                backgroundImage: CHROME,
+                backgroundImage: overFootage ? CHROME_OVER_FOOTAGE : CHROME,
                 WebkitBackgroundClip: "text",
                 backgroundClip: "text",
                 color: "transparent",
-                WebkitTextStrokeWidth: Math.max(0.8, fontSize * 0.012),
-                WebkitTextStrokeColor: "rgba(18,22,28,0.45)",
+                WebkitTextStrokeWidth: contrast.strokeWidth,
+                WebkitTextStrokeColor: contrast.strokeColor,
                 filter: bright > 1.01 ? `brightness(${bright.toFixed(3)})` : undefined,
-                textShadow:
-                  "0 1px 1px rgba(0,0,0,0.45), 0 3px 8px rgba(0,0,0,0.40)," +
-                  " 0 0 22px rgba(200,225,255,0.30)",
+                textShadow: contrast.textShadow,
               }}
             >
               {st.ch === " " ? " " : st.ch}
@@ -190,12 +242,27 @@ const NameLine: React.FC<{ text: string; frame: number; fontSize: number }> = ({
   );
 };
 
-export const AlcarazMadeBy: React.FC<{ name?: string }> = ({
+export const AlcarazMadeBy: React.FC<{
+  name?: string;
+  /** Name size in px. The whole tag scales off this. */
+  fontSize?: number;
+  /**
+   * Multiplier applied to the current frame before any timing is read. Every
+   * constant above is expressed in 30fps frames, so a 60fps composition passes
+   * 0.5 to play the tag at its designed speed instead of double time.
+   */
+  frameScale?: number;
+  /** Strengthen the dark edge and halo for legibility over video. */
+  overFootage?: boolean;
+}> = ({
   name = "@ALCARAZATTACK",
+  fontSize = 96,
+  frameScale = 1,
+  overFootage = false,
 }) => {
-  const frame = useCurrentFrame();
+  const frame = useCurrentFrame() * frameScale;
 
-  const nameSize = 96;
+  const nameSize = fontSize;
   const cursorH = nameSize * 0.86;
   const cursorW = nameSize * 0.1;
 
@@ -235,7 +302,10 @@ export const AlcarazMadeBy: React.FC<{ name?: string }> = ({
             fontSize: nameSize * 0.3,
             letterSpacing: nameSize * 0.12,
             color: "rgba(255,255,255,0.92)",
-            textShadow: "0 1px 3px rgba(0,0,0,0.5), 0 0 14px rgba(200,225,255,0.25)",
+            textShadow: overFootage
+              ? "0 1px 2px rgba(0,0,0,0.75), 0 0 10px rgba(0,0,0,0.65)," +
+                " 0 0 22px rgba(0,0,0,0.40), 0 0 14px rgba(200,225,255,0.22)"
+              : "0 1px 3px rgba(0,0,0,0.5), 0 0 14px rgba(200,225,255,0.25)",
             marginLeft: cursorW + 22 + nameSize * 0.12,
             marginBottom: nameSize * 0.12,
             opacity: madeByOpacity,
@@ -259,7 +329,12 @@ export const AlcarazMadeBy: React.FC<{ name?: string }> = ({
                 "0 0 14px rgba(220,235,255,0.75), 0 2px 6px rgba(0,0,0,0.45)",
             }}
           />
-          <NameLine text={name} frame={frame} fontSize={nameSize} />
+          <NameLine
+            text={name}
+            frame={frame}
+            fontSize={nameSize}
+            overFootage={overFootage}
+          />
         </div>
       </div>
     </AbsoluteFill>
