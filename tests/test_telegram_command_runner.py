@@ -187,3 +187,33 @@ def test_a_refused_argument_records_nothing(stores) -> None:
 
     assert reply is not None
     assert registry_is_empty(stores)
+
+
+def test_status_shows_requests_still_waiting_on_a_button(stores) -> None:
+    """A recorded /retry that nothing surfaces is a black hole, not a queue."""
+
+    registry, _ledger = stores
+    registry.register(_link(1, "remotion-a1b2c3d4e5f6", status="failed"))
+    _respond(stores, "/retry a1b2c3")
+
+    reply = _respond(stores, "/status")
+
+    assert "retry" in reply.plain.casefold()
+    assert "a1b2c3" in reply.plain
+
+
+def test_status_says_nothing_about_requests_when_there_are_none(stores) -> None:
+    reply = _respond(stores, "/status")
+
+    assert "waiting" not in reply.plain.casefold()
+
+
+def test_a_consumed_request_stops_being_listed(stores) -> None:
+    registry, _ledger = stores
+    registry.register(_link(1, "remotion-a1b2c3d4e5f6", status="failed"))
+    _respond(stores, "/retry a1b2c3")
+    registry.mark_request_consumed(registry.pending_requests()[0]["id"])
+
+    reply = _respond(stores, "/status")
+
+    assert "retry" not in reply.plain.casefold()

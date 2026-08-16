@@ -30,6 +30,10 @@ from services.telegram_review_registry import TelegramReviewLink, TelegramReview
 from services.weekly_digest import build_digest
 
 
+#: Outstanding requests worth naming before the list stops being readable.
+MAX_LISTED_REQUESTS = 5
+_BULLET = " · "
+
 _READ_ONLY = {
     CommandAction.HELP,
     CommandAction.WEEKLY_REPORT,
@@ -114,10 +118,40 @@ def _queue_status(registry: TelegramReviewRegistry) -> RenderedMessage:
         for status, count in sorted(registry.status_counts().items())
         if count
     }
-    if not counts:
-        return render_text("ℹ️ No reviews on record yet.")
-    body = " · ".join(f"{status}: {count}" for status, count in counts.items())
-    return render_text(f"ℹ️ Reviews — {body}")
+    lines = []
+    if counts:
+        body = " · ".join(f"{status}: {count}" for status, count in counts.items())
+        lines.append(f"ℹ️ Reviews — {body}")
+    else:
+        lines.append("ℹ️ No reviews on record yet.")
+    lines.extend(_waiting_lines(registry))
+    return render_text("\n".join(lines))
+
+
+def _waiting_lines(registry: TelegramReviewRegistry) -> list[str]:
+    """Name the requests still waiting on a button.
+
+    A recorded /retry that nothing ever surfaces is a black hole rather than a
+    queue: the operator typed it, got told to confirm, and then had no way to
+    see what was outstanding.
+    """
+
+    pending = [
+        row
+        for row in registry.pending_requests()
+        if str(row.get("action") or "") != "search_videos"
+    ]
+    if not pending:
+        return []
+    lines = ["Waiting on you:"]
+    lines.extend(
+        f"{_BULLET}{str(row['action']).split('_', 1)[0]} {row['video_id'] or ''}".rstrip()
+        for row in pending[:MAX_LISTED_REQUESTS]
+    )
+    remaining = len(pending) - MAX_LISTED_REQUESTS
+    if remaining > 0:
+        lines.append(f"+{remaining} more")
+    return lines
 
 
 def _record(
