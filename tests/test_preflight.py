@@ -872,3 +872,17 @@ def test_an_unaudited_client_with_no_such_failure_is_left_alone(tmp_path) -> Non
     settings = _tiktok_publisher_settings(tmp_path)
 
     PreflightService(settings=settings)._validate_publisher(_state())
+
+
+def test_the_403_stops_blocking_when_the_draft_route_is_on(tmp_path) -> None:
+    """The audit gates Direct Post, not the inbox.
+
+    Verified live 2026-08-14: inbox init returned 200 from this unaudited
+    client while Direct Post still refused with the 403. Keeping the whole
+    route blocked would then be refusing work TikTok is willing to accept.
+    """
+
+    settings = _tiktok_publisher_settings(tmp_path, tiktok_draft_route_enabled=True)
+    _record_tiktok_failure(settings, UNAUDITED_403)
+
+    PreflightService(settings=settings)._validate_publisher(_state())

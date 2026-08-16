@@ -162,6 +162,87 @@ class TikTokDesktopOAuthService:
             code_verifier=request.code_verifier,
         )
 
+    async def authorize_with_redirect_url(
+        self,
+        request: TikTokAuthorizationRequest,
+        redirect_url: str,
+    ) -> TikTokTokenRecord:
+        """Exchange a code copied out of the browser's address bar.
+
+        The redirect target is a Cloudflare quick tunnel, and quick tunnels are
+        assigned a new hostname on every start. The registered URI is therefore
+        dead most of the time, and re-registering it in TikTok's portal before
+        each authorization is the only thing that makes the listening callback
+        in authorize() work.
+
+        None of that is needed. TikTok puts the code in the query string of the
+        redirect, so the browser failing to load the page does not lose it - it
+        is still in the address bar. Pasting that URL here reaches the same
+        exchange with the same PKCE verifier, which is why this has to happen
+        inside the process that issued the request rather than in a later run.
+
+        The checks mirror _handle_callback exactly: same redirect target, same
+        state comparison, same code bounds. A pasted URL is less trustworthy
+        than a callback we received, not more.
+        """
+
+        code = self._authorization_code_from_redirect(
+            redirect_url,
+            expected_state=request.state,
+            expected_redirect=self.settings.tiktok_oauth_redirect_uri,
+        )
+        return await self._manager.exchange_tiktok_authorization_code(
+            self.credentials,
+            code=code,
+            redirect_uri=self.settings.tiktok_oauth_redirect_uri,
+            code_verifier=request.code_verifier,
+        )
+
+    @staticmethod
+    def _authorization_code_from_redirect(
+        redirect_url: str,
+        *,
+        expected_state: str,
+        expected_redirect: str,
+    ) -> str:
+        parsed = urlsplit(redirect_url.strip())
+        expected = urlsplit(expected_redirect)
+        if (parsed.scheme, parsed.hostname, parsed.path) != (
+            expected.scheme,
+            expected.hostname,
+            expected.path,
+        ):
+            raise OAuthTokenError(
+                "the pasted URL is not this app's redirect target "
+                f"({expected_redirect}); paste the address the browser landed on"
+            )
+        try:
+            query = parse_qs(
+                parsed.query,
+                keep_blank_values=True,
+                strict_parsing=True,
+                max_num_fields=8,
+            )
+            returned_state = _single_query_value(query, "state")
+        except ValueError:
+            raise OAuthTokenError(
+                "the pasted redirect URL has no readable state; copy the whole "
+                "address including everything after the '?'"
+            ) from None
+        if not hmac.compare_digest(returned_state, expected_state):
+            raise OAuthTokenError("the OAuth state did not match the issued request")
+        if "error" in query:
+            raise OAuthTokenError("TikTok authorization was declined")
+        try:
+            code = _single_query_value(query, "code")
+        except ValueError:
+            raise OAuthTokenError(
+                "the pasted redirect URL did not carry an authorization code"
+            ) from None
+        if not code or len(code) > _MAX_AUTHORIZATION_CODE_LENGTH:
+            raise OAuthTokenError("the pasted authorization code is empty or too long")
+        return code
+
     @staticmethod
     async def _handle_callback(
         reader: asyncio.StreamReader,

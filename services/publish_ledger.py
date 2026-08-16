@@ -64,13 +64,20 @@ class PublishLedger:
         source_platform: Platform,
         destination_platform: Platform,
     ) -> set[str]:
-        """Return source keys already published to the selected destination."""
+        """Return source keys already spent on the selected destination.
+
+        Drafts count here even though they are not publications. This method
+        answers "has this source already been used", not "has it been posted" -
+        re-rendering a clip that is sitting in the creator's drafts produces a
+        duplicate, which is the same waste a published post would be.
+        """
 
         with self._connection() as connection:
             rows = connection.execute(
                 """
                 SELECT source_key FROM publish_attempts
-                WHERE source_platform = ? AND destination_platform = ? AND status = 'success'
+                WHERE source_platform = ? AND destination_platform = ?
+                  AND status IN ('success', 'drafted')
                 """,
                 (source_platform.value, destination_platform.value),
             ).fetchall()
@@ -315,6 +322,34 @@ class PublishLedger:
             publication_id=None,
         )
 
+    def mark_drafted(
+        self,
+        thread_id: str,
+        platform: Platform,
+        render_id: str,
+        publish_id: str,
+    ) -> None:
+        """Record an upload that reached the creator's drafts, not the feed.
+
+        A draft is terminal for the pipeline and invisible to every count that
+        means "published": the post exists only if the creator finishes it in
+        the app, which nothing here can observe without the video.list scope.
+        It still consumes the source key, because the alternative is rendering
+        the same clip into a fresh duplicate draft on every later cycle.
+        """
+
+        self._mark(
+            thread_id=thread_id,
+            platform=platform,
+            render_id=render_id,
+            status="drafted",
+            url=None,
+            error_message=None,
+            publication_id=self._bounded_optional_text(
+                publish_id, "publish_id", 300
+            ),
+        )
+
     def recover_stale_claims(self, *, now: datetime | None = None) -> int:
         """Age abandoned in-progress claims into operator reconciliation.
 
@@ -408,7 +443,9 @@ class PublishLedger:
                     content_sha256 TEXT NOT NULL,
                     approval_sha256 TEXT,
                     status TEXT NOT NULL CHECK (
-                        status IN ('in_progress', 'success', 'needs_reconciliation')
+                        status IN (
+                            'in_progress', 'success', 'needs_reconciliation', 'drafted'
+                        )
                     ),
                     url TEXT,
                     error_message TEXT,
@@ -425,12 +462,74 @@ class PublishLedger:
                 """
             )
             self._ensure_context_columns(connection)
+            self._ensure_draft_status(connection)
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS publish_attempt_thread_idx
                 ON publish_attempts (thread_id, destination_platform, render_id)
                 """
             )
+
+    @staticmethod
+    def _ensure_draft_status(connection: sqlite3.Connection) -> None:
+        """Widen an older CHECK constraint so it accepts the draft state.
+
+        SQLite cannot alter a CHECK in place, so a ledger created before drafts
+        existed has to be rebuilt. Every live row is copied first and the swap
+        runs inside the caller's transaction, so a failure leaves the original
+        table untouched rather than half-migrated.
+        """
+
+        definition = connection.execute(
+            """
+            SELECT sql FROM sqlite_master
+            WHERE type = 'table' AND name = 'publish_attempts'
+            """
+        ).fetchone()
+        if definition is None or "'drafted'" in str(definition["sql"]):
+            return
+
+        columns = [
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(publish_attempts)")
+        ]
+        column_list = ", ".join(columns)
+        connection.execute("ALTER TABLE publish_attempts RENAME TO publish_attempts_old")
+        connection.execute(
+            """
+            CREATE TABLE publish_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                source_platform TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                destination_platform TEXT NOT NULL,
+                render_id TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                approval_sha256 TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'in_progress', 'success', 'needs_reconciliation', 'drafted'
+                    )
+                ),
+                url TEXT,
+                error_message TEXT,
+                publication_id TEXT,
+                origin_account TEXT,
+                source_id TEXT,
+                hook_text TEXT,
+                metadata_title TEXT,
+                duration_seconds REAL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (source_platform, source_key, destination_platform),
+                UNIQUE (destination_platform, content_sha256)
+            )
+            """
+        )
+        connection.execute(
+            f"INSERT INTO publish_attempts ({column_list}) "  # noqa: S608 - names from PRAGMA
+            f"SELECT {column_list} FROM publish_attempts_old"
+        )
+        connection.execute("DROP TABLE publish_attempts_old")
 
     def successful_publications(
         self,
@@ -501,13 +600,19 @@ class PublishLedger:
         success after it clears the answer. Preflight uses this to avoid
         spending a whole cycle rediscovering a refusal the provider has already
         given.
+
+        Drafts are excluded rather than treated as the newest word. A draft is
+        neither a success at publishing nor a failure, so letting one become
+        the newest row would clear a standing refusal it says nothing about -
+        and the refusal this guards is TikTok's audit 403, which a draft
+        upload does not test.
         """
 
         with self._connection() as connection:
             row = connection.execute(
                 """
                 SELECT status, error_message FROM publish_attempts
-                WHERE destination_platform = ?
+                WHERE destination_platform = ? AND status != 'drafted'
                 ORDER BY updated_at DESC, id DESC
                 LIMIT 1
                 """,

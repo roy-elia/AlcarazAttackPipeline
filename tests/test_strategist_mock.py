@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 import agents.strategist as strategist
+import agents.strategist as strategist_module
 from config import Settings
 from models import (
     CreativeBrief,
@@ -17,6 +18,7 @@ from models import (
     VideoEditRole,
 )
 from services.reviewer_feedback import FeedbackCategory
+from services.source_quality import canonical_source_key
 
 
 @pytest.mark.asyncio
@@ -272,3 +274,144 @@ def test_grounded_hook_rejects_vague_or_overlong_wording() -> None:
         "Alcaraz shows a very long and dramatic rally here",
         source,
     ) == "Alcaraz vs Sinner rally"
+
+
+def _asset(source_id: str, views: int) -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_e",
+        video_url=f"https://cdn.example.com/{source_id}.mp4",
+        source_id=source_id,
+        view_count=views,
+        comment_count=1,
+        save_count=1,
+        audio_id="sound-1",
+        raw_transcript="Alcaraz rips a return winner.",
+    )
+
+
+def test_an_excluded_source_is_never_selected_again() -> None:
+    """A clip the reviewer called boring must not be ranked straight back."""
+
+    best = _asset("best", 1_000_000)
+    runner_up = _asset("runner-up", 10)
+
+    chosen = strategist_module._best_source_video(
+        [best, runner_up],
+        excluded_source_keys=(canonical_source_key(best),),
+    )
+
+    assert chosen.source_id == "runner-up"
+
+
+def test_exhausting_the_pool_is_an_error_rather_than_a_silent_repeat() -> None:
+    """Better to end the run than to hand back the clip that was refused."""
+
+    only = _asset("only", 10)
+
+    with pytest.raises(ValueError):
+        strategist_module._best_source_video(
+            [only], excluded_source_keys=(canonical_source_key(only),)
+        )
+
+
+def _revising_state(reason: FeedbackCategory, brief) -> PipelineState:
+    return PipelineState(
+        destination_platform=Platform.TIKTOK,
+        target_accounts=[],
+        scouted_videos=[_asset("other", 1_000_000), brief.source],
+        active_brief=brief,
+        revision_reason=reason.value,
+        revision_round=1,
+    )
+
+
+def test_a_weak_moment_re_cut_keeps_the_clip_even_if_ranking_moved() -> None:
+    """The rejection itself shifts the ranking, so re-ranking would drift."""
+
+    from models import CreativeBrief, VideoEditClip
+
+    pinned = _asset("pinned", 1)
+    brief = CreativeBrief(
+        source=pinned,
+        hook_text="Alcaraz return winner",
+        clips=[VideoEditClip(start_time=0, end_time=30)],
+        fact_checks=[],
+    )
+
+    chosen = strategist_module._revision_source(
+        _revising_state(FeedbackCategory.WEAK_MOMENT, brief)
+    )
+
+    assert chosen is not None and chosen.source_id == "pinned"
+
+
+def test_a_wrong_clip_does_not_pin_anything() -> None:
+    """Here a different video is the whole point of the round."""
+
+    from models import CreativeBrief, VideoEditClip
+
+    brief = CreativeBrief(
+        source=_asset("rejected", 1),
+        hook_text="Alcaraz return winner",
+        clips=[VideoEditClip(start_time=0, end_time=30)],
+        fact_checks=[],
+    )
+
+    assert (
+        strategist_module._revision_source(
+            _revising_state(FeedbackCategory.BORING_SOURCE, brief)
+        )
+        is None
+    )
+
+
+def test_a_first_pass_pins_nothing() -> None:
+    state = PipelineState(
+        destination_platform=Platform.TIKTOK,
+        target_accounts=[],
+        scouted_videos=[_asset("a", 1)],
+    )
+
+    assert strategist_module._revision_source(state) is None
+
+
+def test_the_mock_strategist_varies_its_hook_by_revision_round() -> None:
+    """Otherwise a mock re-cut returns the same brief and the loop looks alive.
+
+    The no-change guard would catch it, but every mock revision would die there
+    and the loop would appear broken for a reason that is only ever a fixture.
+    """
+
+    video = _asset("same", 10)
+
+    first = strategist_module._mock_hook_text(video, revision_round=0)
+    second = strategist_module._mock_hook_text(video, revision_round=1)
+    third = strategist_module._mock_hook_text(video, revision_round=2)
+
+    assert len({first, second, third}) == 3
+
+
+def test_reviewer_words_become_a_direct_instruction() -> None:
+    """Their words steer this one re-cut; they are not a learned preference."""
+
+    block = strategist_module._revision_instruction_block(
+        FeedbackCategory.WEAK_MOMENT.value, "the rally drags before the winner"
+    )
+
+    assert "the rally drags before the winner" in block
+    assert block.strip().startswith("The reviewer rejected")
+
+
+def test_a_revision_without_words_still_names_the_reason() -> None:
+    """A pressed button with no prose is still a usable instruction."""
+
+    block = strategist_module._revision_instruction_block(
+        FeedbackCategory.WEAK_HOOK.value, None
+    )
+
+    assert "weak_hook" in block
+
+
+def test_a_first_pass_carries_no_revision_instruction() -> None:
+    assert strategist_module._revision_instruction_block(None, None) == ""

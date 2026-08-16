@@ -635,6 +635,140 @@ async def test_source_watermark_scan_is_bounded_to_the_usable_window(
     assert command[command.index("-frames:v") + 1] == "222"
 
 
+def _sixty_four_second_brief():
+    """A source the scan can afford whole, whose edit needs only part of it."""
+
+    analysis = SourceMediaAnalysis(
+        duration_seconds=64,
+        width=1920,
+        height=1080,
+        fps=30,
+        has_audio=True,
+        mean_motion_score=12,
+        peak_motion_score=30,
+        recommended_start_time=20,
+        recommended_end_time=56,
+        technical_quality_score=90,
+    )
+    source = _brief().source.model_copy(
+        update={"duration_seconds": 64, "media_analysis": analysis}
+    )
+    return _brief().model_copy(
+        update={
+            "source": source,
+            "clips": [VideoEditClip(start_time=20, end_time=56)],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_overrunning_scan_narrows_to_the_approved_window(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """An overrun costs the candidate its margin, not its life.
+
+    The window is sized against a measured multiple of realtime, which holds on
+    an idle machine and says nothing about a busy one. Three of eighteen renders
+    between 1 and 13 August 2026 ended as `TimeoutError: source watermark timing
+    analysis timed out`, each discarding a candidate that had already passed
+    discovery, the quality gates, rights and vision. Narrowing to the window the
+    edit draws from keeps the guarantee that matters — footage outside it cannot
+    reach the output — at the cost of a scan that is less thorough about parts
+    of the source nobody will see.
+    """
+
+    _install_watermark_template(tmp_path / "templates")
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_template_dir=tmp_path / "templates",
+        _env_file=None,
+    )
+    commands: list[list[str]] = []
+
+    class _Process:
+        returncode = 0
+
+    async def fake_spawn(command, **_kwargs):
+        commands.append(list(command))
+        return _Process()
+
+    async def fake_communicate(_process, *, timeout_seconds, timeout_message):
+        if len(commands) == 1:
+            raise TimeoutError(timeout_message)
+        return bytes(renderer_module._WATERMARK_MASK_FRAME_BYTES), b""
+
+    monkeypatch.setattr(renderer_module, "spawn_process", fake_spawn)
+    monkeypatch.setattr(renderer_module, "communicate_with_cleanup", fake_communicate)
+
+    regions, note = await VideoRenderService(
+        settings=settings
+    )._scan_source_watermark_regions(
+        tmp_path / "source.mp4",
+        brief=_sixty_four_second_brief(),
+        source_account="example_creator_e",
+        duration_seconds=64.0,
+    )
+
+    assert regions == ()
+    # The first attempt takes the whole 64s source; the retry takes [16.75, 58].
+    assert len(commands) == 2
+    assert commands[0][commands[0].index("-ss") + 1] == "0.000"
+    assert commands[0][commands[0].index("-frames:v") + 1] == "257"
+    assert commands[1][commands[1].index("-ss") + 1] == "16.750"
+    assert commands[1][commands[1].index("-frames:v") + 1] == "166"
+    assert note is not None
+    assert "64.0s" in note and "41.2s" in note
+
+
+@pytest.mark.asyncio
+async def test_an_overrun_on_the_approved_window_still_fails_the_render(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Past the approved window there is nothing left to narrow.
+
+    Retrying the same window would spend the posting slot to arrive at the same
+    answer, and skipping the scan would publish footage nothing has checked for
+    another creator's mark. Failing is the only honest option left.
+    """
+
+    _install_watermark_template(tmp_path / "templates")
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_template_dir=tmp_path / "templates",
+        # Small enough that the first window is already the approved one.
+        source_watermark_max_scan_seconds=30.0,
+        _env_file=None,
+    )
+    attempts: list[list[str]] = []
+
+    class _Process:
+        returncode = 0
+
+    async def fake_spawn(command, **_kwargs):
+        attempts.append(list(command))
+        return _Process()
+
+    async def fake_communicate(_process, *, timeout_seconds, timeout_message):
+        raise TimeoutError(timeout_message)
+
+    monkeypatch.setattr(renderer_module, "spawn_process", fake_spawn)
+    monkeypatch.setattr(renderer_module, "communicate_with_cleanup", fake_communicate)
+
+    with pytest.raises(TimeoutError, match="timing analysis timed out"):
+        await VideoRenderService(settings=settings)._scan_source_watermark_regions(
+            tmp_path / "source.mp4",
+            brief=_sixty_four_second_brief(),
+            source_account="example_creator_e",
+            duration_seconds=64.0,
+        )
+
+    assert len(attempts) == 1
+
+
 @pytest.mark.asyncio
 async def test_bounded_source_scan_reports_absolute_source_times(
     tmp_path,
@@ -913,3 +1047,47 @@ async def test_a_non_h264_source_is_re_encoded_before_rendering(tmp_path) -> Non
 
 def test_only_h264_is_treated_as_directly_renderable() -> None:
     assert renderer_module._RENDERABLE_SOURCE_CODEC == "h264"
+
+
+def test_replay_context_still_respects_a_clean_footage_request(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reviewer asking for no burned text must not be overridden by a replay.
+
+    AlcarazEdit resolves the opening text as `contextText || hookText`, so
+    contextText reaching the composition puts words on screen whatever hookText
+    says. It used to be set for every editorial edit with no reference to the
+    clean-footage feedback, which meant the one instruction a reviewer can give
+    about burned text was silently ignored on exactly the edits most likely to
+    carry it.
+    """
+
+    monkeypatch.setattr(
+        "services.renderer.feedback_prefers_clean_footage",
+        lambda _settings=None: True,
+    )
+    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    brief = _brief().model_copy(
+        update={
+            "clips": [
+                VideoEditClip(start_time=0, end_time=30),
+                VideoEditClip(
+                    start_time=27.5,
+                    end_time=30,
+                    role=VideoEditRole.REPLAY,
+                    playback_rate=0.8,
+                ),
+            ]
+        }
+    )
+
+    props = VideoRenderService(settings=settings)._map_brief_to_props(
+        brief,
+        "source.mp4",
+    )
+
+    assert props["contextText"] == ""
+    assert props["hookText"] == ""
+    # The replay itself is untouched; only the words over it are withheld.
+    assert [clip["role"] for clip in props["clips"]] == ["primary", "replay"]

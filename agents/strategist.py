@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from pydantic import Field
 
@@ -29,8 +29,9 @@ from services.reviewer_feedback import (
     load_feedback_account_scores,
     load_feedback_category_counts,
     load_creative_preference_profile,
+    sanitize_feedback_text,
 )
-from services.source_quality import source_quality_sort_key
+from services.source_quality import canonical_source_key, source_quality_sort_key
 from services.youtube_performance import load_youtube_performance_account_scores
 
 
@@ -87,11 +88,29 @@ class StrategistDirection(StrictSchema):
     )
 
 
-def _best_source_video(videos: list[SourceVideoAsset]) -> SourceVideoAsset:
-    """Return the scouted source asset with the strongest quality score."""
+def _best_source_video(
+    videos: list[SourceVideoAsset],
+    *,
+    excluded_source_keys: Sequence[str] = (),
+) -> SourceVideoAsset:
+    """Return the scouted source asset with the strongest quality score.
+
+    ``excluded_source_keys`` retires clips the reviewer rejected outright this
+    run. Without it the ranking would lead straight back to the video they just
+    turned down, which is the one answer that cannot be right.
+    """
 
     if not videos:
         raise ValueError("run_strategist requires at least one scouted video")
+    if excluded_source_keys:
+        excluded = frozenset(excluded_source_keys)
+        videos = [
+            video for video in videos if canonical_source_key(video) not in excluded
+        ]
+        if not videos:
+            raise ValueError(
+                "every scouted video has been rejected by the reviewer this run"
+            )
     settings = get_settings()
     feedback_counts = load_feedback_category_counts(settings)
     account_scores = load_feedback_account_scores(settings)
@@ -111,26 +130,59 @@ def _best_source_video(videos: list[SourceVideoAsset]) -> SourceVideoAsset:
     )
 
 
+def _revision_source(state: PipelineState) -> SourceVideoAsset | None:
+    """Hold the clip still when the reviewer asked for a different cut of it.
+
+    Re-ranking would not simply be redundant here, it would be wrong: the
+    rejection just recorded moves ``feedback_source_priority``, so the pool can
+    reorder underneath a request that was only ever about the edit. Returns
+    ``None`` when the run is not revising, or when the complaint was about the
+    footage itself and a different clip is the point.
+    """
+
+    if state.active_brief is None or state.revision_reason is None:
+        return None
+    if state.revision_reason in {
+        FeedbackCategory.BORING_SOURCE.value,
+        FeedbackCategory.NO_TENNIS_ACTION.value,
+    }:
+        return None
+    return state.active_brief.source
+
+
 async def run_strategist(state: PipelineState) -> dict:
     """Generate a CreativeBrief from the strongest scouted source video."""
 
     state = PipelineState.model_validate(state)
     settings = get_settings()
-    selected_video = _best_source_video(state.scouted_videos)
+    selected_video = _revision_source(state) or _best_source_video(
+        state.scouted_videos,
+        excluded_source_keys=state.excluded_source_keys,
+    )
     feedback_counts = load_feedback_category_counts(settings)
     preference_profile = load_creative_preference_profile(
         settings,
         destination_platform=state.destination_platform,
     )
-    planned_clips = _planned_clips(
-        selected_video,
-        feedback_counts=feedback_counts,
-        preference_profile=preference_profile,
-    )
+    if (
+        state.revision_reason == FeedbackCategory.WEAK_HOOK.value
+        and state.active_brief is not None
+    ):
+        # Only the hook was wrong. Re-planning the clips would answer a
+        # complaint nobody made, and would make the change impossible to judge.
+        planned_clips = list(state.active_brief.clips)
+    else:
+        planned_clips = _planned_clips(
+            selected_video,
+            feedback_counts=feedback_counts,
+            preference_profile=preference_profile,
+        )
     if settings.use_mock_strategist:
         generated_brief = CreativeBrief(
             source=selected_video,
-            hook_text=_mock_hook_text(selected_video),
+            hook_text=_mock_hook_text(
+                selected_video, revision_round=state.revision_round
+            ),
             clips=planned_clips,
             fact_checks=[],
         )
@@ -158,6 +210,9 @@ async def run_strategist(state: PipelineState) -> dict:
         " Learned operator preferences: " + " ".join(preference_instructions)
         if preference_instructions
         else ""
+    )
+    revision_block = _revision_instruction_block(
+        state.revision_reason, state.revision_feedback
     )
     schema_instructions = (
         "\n\n" + structured_output_instructions(StrategistDirection)
@@ -202,6 +257,9 @@ async def run_strategist(state: PipelineState) -> dict:
                 "scores, tournaments, records, quotes, player statistics, or outcomes "
                 "that are not visible in the supplied evidence."
                 f"{preference_block}"
+                # Last, so this round's rejection is the most recent thing the
+                # model reads before it answers.
+                f"{revision_block}"
                 f"{schema_instructions}",
             ),
             (
@@ -243,15 +301,50 @@ async def run_strategist(state: PipelineState) -> dict:
     }
 
 
-def _mock_hook_text(selected_video: SourceVideoAsset) -> str:
-    """Use source metadata for mock hooks instead of generic placeholder text."""
+def _mock_hook_text(
+    selected_video: SourceVideoAsset,
+    *,
+    revision_round: int = 0,
+) -> str:
+    """Use source metadata for mock hooks instead of generic placeholder text.
+
+    ``revision_round`` shifts the window so a mock re-cut differs from what it
+    replaced. Without that every mock revision returns the brief it started
+    from, trips the no-change guard, and makes the loop look broken for a reason
+    that only exists in the fixture.
+    """
 
     transcript = selected_video.raw_transcript.strip()
     if transcript and transcript != "No transcript available.":
         words = re.sub(r"[^A-Za-z0-9' -]+", " ", transcript).split()
         if words:
-            return " ".join(words[:7])[:56]
-    return "Tennis rally point"
+            start = revision_round % len(words)
+            rotated = words[start:] + words[:start]
+            return " ".join(rotated[:7])[:56]
+    return f"Tennis rally point {revision_round}" if revision_round else "Tennis rally point"
+
+
+def _revision_instruction_block(
+    revision_reason: str | None,
+    revision_feedback: str | None,
+) -> str:
+    """Turn this round's rejection into a direct instruction for the strategist.
+
+    Deliberately separate from the learned-preference block. A learned
+    preference is a standing tendency across many reviews; this is one person
+    saying what is wrong with the video in front of them, and it should carry
+    more weight for exactly one re-cut and none thereafter.
+    """
+
+    if not revision_reason:
+        return ""
+    words = sanitize_feedback_text(revision_feedback) if revision_feedback else ""
+    detail = f' They said: "{words}"' if words else ""
+    return (
+        f" The reviewer rejected the previous cut of this video for"
+        f" {revision_reason}.{detail} Address that specifically; the rest of the"
+        " brief was acceptable."
+    )
 
 
 def _grounded_hook_text(candidate: str, source: SourceVideoAsset) -> str:

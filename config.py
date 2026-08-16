@@ -205,6 +205,15 @@ class Settings(BaseSettings):
         default=10, ge=0,
         description="Hard per-UTC-day publish-attempt ceiling across all runs.",
     )
+    revision_max_rounds: int = Field(
+        default=2, ge=0, le=5,
+        description=(
+            "Revision rounds one review may request before a rejection becomes "
+            "terminal. Each rendering round also consumes one render from the "
+            "daily ceiling. Zero disables the revision loop entirely and "
+            "restores plain terminal rejection."
+        ),
+    )
     scheduler_runs_per_day: int = Field(
         default=1,
         ge=1,
@@ -709,6 +718,48 @@ class Settings(BaseSettings):
         default=Path("runs/.cache/scraper"),
         description="Private local cache for normalized scraper results.",
     )
+    competitor_intelligence_enabled: bool = Field(
+        default=False,
+        description=(
+            "Capture public metadata from competing channels into a private "
+            "ledger. Off by default because it is the one path that fetches "
+            "pages the pipeline has no rights relationship with."
+        ),
+    )
+    competitor_intelligence_channels: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description=(
+            "YouTube handles of competing channels, pipe-separated. Unset means "
+            "the capture has nothing to read and says so."
+        ),
+    )
+    competitor_quality_reference_channels: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("example_creator_a", "example_creator_b_0"),
+        description=(
+            "Handles whose recent uploads define the production bar competing "
+            "channels are held to. The bar is measured from these rather than "
+            "hardcoded, so it moves when the reference does."
+        ),
+    )
+    competitor_intelligence_ledger_path: Path = Field(
+        default=Path("runs/competitor_intelligence.sqlite"),
+        description="Private SQLite store for captured competitor metadata.",
+    )
+    competitor_intelligence_max_videos_per_channel: int = Field(
+        default=30,
+        ge=1,
+        le=200,
+        description=(
+            "Videos read per channel per pass. Full metadata extraction is one "
+            "page fetch per video, so this is the main cost and rate-limit knob."
+        ),
+    )
+    competitor_intelligence_timeout_seconds: float = Field(
+        default=600.0,
+        ge=30.0,
+        le=3_600.0,
+        description="Maximum time one channel's metadata capture may run.",
+    )
     trend_intelligence_enabled: bool = Field(
         default=True,
         description=(
@@ -994,6 +1045,28 @@ class Settings(BaseSettings):
         gt=0,
         description="Minimum probed frame rate accepted by the local media gate.",
     )
+    source_min_video_bitrate_bps: int = Field(
+        default=600_000,
+        ge=0,
+        description=(
+            "Minimum probed source bitrate; below this the footage carries no "
+            "detail a render can preserve. Set to 0 to disable. Sampled TikTok "
+            "sources run 399k-1597k, so this floor drops only the worst tier; "
+            "raise it deliberately and watch candidate supply, because the pool "
+            "is small and the pixel gates already reject a large share."
+        ),
+    )
+    source_max_upscale_factor: float = Field(
+        default=1.0,
+        ge=0,
+        description=(
+            "Largest enlargement the 1080x1920 contain fit may apply to a "
+            "source; above it the render ships blown-up footage. Set to 0 to "
+            "disable. At the default of 1.0 nothing is ever enlarged, which "
+            "drops the 720x900 tier - in the sampled pool that is the whole of "
+            "@example_creator_d, so raising it trades picture quality for supply."
+        ),
+    )
     source_reject_ambiguous_aspect_ratios: bool = Field(
         default=False,
         description="Reject square and 3:4/4:5 crops instead of containing them on the 9:16 canvas.",
@@ -1172,9 +1245,12 @@ class Settings(BaseSettings):
         description="Remotion composition id rendered for the final edit.",
     )
     remotion_render_timeout_seconds: float = Field(
-        default=600.0,
+        default=1200.0,
         gt=0,
-        description="Maximum wall-clock seconds for a single Remotion render invocation.",
+        description=(
+            "Maximum wall-clock seconds for a single Remotion render invocation; "
+            "doubled alongside the move to 60 fps, which doubles the frame count."
+        ),
     )
     remotion_node_bin: str = Field(
         default="node",
@@ -1715,6 +1791,53 @@ class Settings(BaseSettings):
         default="private",
         description="Visibility for a YouTube upload; private is the safe canary default.",
     )
+    youtube_playlist_id_next_gen: str | None = Field(
+        default=None,
+        description=(
+            "Playlist ID for 'Next Gen: Alcaraz, Sinner, Rune'. Unset means the "
+            "pipeline uploads without filing the video."
+        ),
+    )
+    youtube_playlist_id_goat_moments: str | None = Field(
+        default=None,
+        description=(
+            "Playlist ID for 'GOAT Moments: Federer, Nadal, Djokovic'. Unset "
+            "means the pipeline uploads without filing the video."
+        ),
+    )
+    youtube_credit_line: str = Field(
+        default="📸: @TennisTV @ATPTour",
+        max_length=200,
+        description=(
+            "Fixed credit line closing every YouTube description. A rights grant "
+            "that requires its own attribution still adds that line separately, "
+            "because the grant is a licence condition and this is a courtesy."
+        ),
+    )
+    youtube_default_language: str = Field(
+        default="en-US",
+        max_length=10,
+        description=(
+            "BCP-47 tag published as the video's language and its title and "
+            "description language."
+        ),
+    )
+    youtube_license: Literal["youtube", "creativeCommon"] = Field(
+        default="youtube",
+        description="License applied to uploads; 'youtube' is the Standard YouTube License.",
+    )
+    youtube_embeddable: bool = Field(
+        default=True,
+        description="Whether uploads permit embedding on other sites.",
+    )
+    youtube_contains_synthetic_media: bool = Field(
+        default=False,
+        description=(
+            "YouTube's altered-or-synthetic-content disclosure. The pipeline cuts "
+            "and captions real footage rather than generating it, so this is False; "
+            "set it True if a run ever introduces generated video or audio."
+        ),
+    )
     youtube_chunk_size_bytes: int = Field(
         default=8 * 1024 * 1024,
         ge=256 * 1024,
@@ -1772,6 +1895,10 @@ class Settings(BaseSettings):
         default="/v2/post/publish/video/init/",
         description="Endpoint path for TikTok video publish initialization.",
     )
+    tiktok_inbox_publish_path: str = Field(
+        default="/v2/post/publish/inbox/video/init/",
+        description="Endpoint path for uploading to the creator's TikTok drafts.",
+    )
     tiktok_creator_info_path: str = Field(
         default="/v2/post/publish/creator_info/query/",
         description="Endpoint path for current TikTok account publishing permissions.",
@@ -1815,6 +1942,12 @@ class Settings(BaseSettings):
     tiktok_client_audited: bool = Field(
         default=False,
         description="Whether TikTok has approved the client for non-private Direct Post visibility.",
+    )
+    tiktok_draft_route_enabled: bool = Field(
+        default=False,
+        description="Upload to the creator's TikTok drafts instead of publishing directly. "
+        "The inbox endpoint is not audit-gated, because a human finishes the post - "
+        "which also means the caption, privacy and attribution are theirs to set.",
     )
     tiktok_allow_comment: bool = Field(
         default=False,
@@ -1953,6 +2086,47 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return tuple(part.strip() for part in value.split("|") if part.strip())
         return value
+
+    @field_validator(
+        "competitor_intelligence_channels",
+        "competitor_quality_reference_channels",
+        mode="before",
+    )
+    @classmethod
+    def parse_competitor_intelligence_channels(cls, value: object) -> object:
+        """Accept a pipe-separated handle list, with or without the @ prefix."""
+
+        if isinstance(value, str):
+            return tuple(
+                part.strip().lstrip("@") for part in value.split("|") if part.strip()
+            )
+        return value
+
+    @field_validator(
+        "competitor_intelligence_channels",
+        "competitor_quality_reference_channels",
+    )
+    @classmethod
+    def validate_competitor_intelligence_channels(
+        cls,
+        value: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Reject anything that is not a plain YouTube handle.
+
+        These are interpolated into a URL handed to a subprocess, so a handle
+        carrying a slash or a scheme could redirect the fetch somewhere else.
+        """
+
+        if len(value) > 50:
+            raise ValueError("COMPETITOR_INTELLIGENCE_CHANNELS allows at most 50 handles")
+        normalized = tuple(dict.fromkeys(value))
+        for handle in normalized:
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", handle):
+                raise ValueError(
+                    "COMPETITOR_INTELLIGENCE_CHANNELS entries must be plain "
+                    "YouTube handles"
+                )
+        return normalized
 
     @field_validator("trend_intelligence_queries", mode="before")
     @classmethod

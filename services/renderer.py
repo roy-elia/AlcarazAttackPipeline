@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Sequence
 from uuid import uuid4
 
 import httpx
@@ -287,25 +287,6 @@ class _WatermarkTemplate:
         """Lit pixels per row, for the suffix bound in the IoU early exit."""
 
         return tuple(bits.bit_count() for bits in self.row_bits)
-
-
-@dataclass(frozen=True, slots=True)
-class _WatermarkMatchPlan:
-    """Precomputed shifted-template and window bitmaps for one template.
-
-    Each candidate offset contributes two full-crop bitmaps: the template
-    itself, and the solid rectangle it occupies.  Both are built once per scan
-    so the per-frame cost is a pair of big-integer AND/popcount pairs per
-    offset, with no Python-level pixel loop anywhere.
-    """
-
-    offsets: tuple[tuple[int, int], ...]
-    templates: tuple[int, ...]
-    windows: tuple[int, ...]
-    probe: int
-    population: int
-    minimum_intersection: int
-    fade_minimum_intersection: int
 
 
 def _watermark_mask_filter(
@@ -729,6 +710,8 @@ class VideoRenderService:
         self.settings = settings or get_settings()
         self._client = client or httpx.AsyncClient(timeout=self.settings.request_timeout_seconds)
         self._owns_client = client is None
+        # Set per render_video call; empty for every render nobody has reviewed.
+        self._reviewer_watermark_intervals: tuple[tuple[float, float], ...] = ()
         self._gpu_tunnel = (
             GpuTunnelService(self.settings)
             if self.settings.gpu_tunnel_enabled
@@ -773,9 +756,18 @@ class VideoRenderService:
         *,
         run_dir: Path | str | None = None,
         destination_platform: Platform | None = None,
+        reviewer_watermark_intervals: Sequence[tuple[float, float]] = (),
     ) -> RenderedAsset:
-        """Validate a CreativeBrief and render it into a local MP4."""
+        """Validate a CreativeBrief and render it into a local MP4.
 
+        reviewer_watermark_intervals carries rendered-timeline spans a human
+        reviewer reported after watching this exact cut. They override the
+        configured cleanup-account gate: a person who has watched the video and
+        named the seconds is better evidence that a mark is there than an
+        account's presence in a config list.
+        """
+
+        self._reviewer_watermark_intervals = tuple(reviewer_watermark_intervals)
         self._validate_brief_for_render(brief)
         render_id = f"mock-render-{uuid4().hex[:12]}"
         if self.settings.use_mock_renderer:
@@ -853,17 +845,16 @@ class VideoRenderService:
                 )
 
             if self._should_clean_source_watermark(brief):
-                scan_start, scan_end = self._source_scan_window(
-                    brief,
-                    duration_seconds=source_media.duration_seconds,
+                source_regions, narrowed_scan_note = (
+                    await self._scan_source_watermark_regions(
+                        source_path,
+                        brief=brief,
+                        source_account=brief.source.origin_account,
+                        duration_seconds=source_media.duration_seconds,
+                    )
                 )
-                source_regions = await self._detect_source_watermark_regions(
-                    source_path,
-                    source_account=brief.source.origin_account,
-                    duration_seconds=source_media.duration_seconds,
-                    scan_start=scan_start,
-                    scan_end=scan_end,
-                )
+                if narrowed_scan_note is not None:
+                    processing_notes.append(narrowed_scan_note)
                 inpainting_regions = self._source_inpainting_regions(
                     source_regions,
                     source_width=source_media.width,
@@ -1065,6 +1056,10 @@ class VideoRenderService:
     def _should_clean_source_watermark(self, brief: CreativeBrief) -> bool:
         """Require evidence before applying destructive source-mark cleanup.
 
+        A reviewer who watched this cut and named the seconds is evidence in its
+        own right, and stronger than any stored heuristic, so it short-circuits
+        the checks below.
+
         An installed template is the strongest evidence available, so it is
         accepted on its own. The scan then only ever fires on that one creator's
         stored shape, and it returns nothing at all when no template is
@@ -1083,6 +1078,8 @@ class VideoRenderService:
         reviewer-confirmed intervals can drive cleanup on their own.
         """
 
+        if self._reviewer_watermark_intervals:
+            return True
         source_account = brief.source.origin_account.casefold().lstrip("@")
         if source_account not in self.settings.source_watermark_cleanup_accounts:
             return False
@@ -1103,14 +1100,21 @@ class VideoRenderService:
         self,
         brief: CreativeBrief,
     ) -> tuple[tuple[float, float], ...]:
-        """Return bounded rendered-time intervals for explicit cleanup accounts."""
+        """Return bounded rendered-time intervals for cleanup.
 
-        source_account = brief.source.origin_account.casefold().lstrip("@")
-        if source_account not in self.settings.source_watermark_cleanup_accounts:
-            return ()
+        Reviewer-reported spans win over both the account gate and the stored
+        history: they describe the cut in front of the reviewer, not the account
+        in general.
+        """
 
         duration_seconds = sum(clip.duration_seconds for clip in brief.clips)
-        learned = load_feedback_watermark_intervals(brief.source, self.settings)
+        if self._reviewer_watermark_intervals:
+            learned = self._reviewer_watermark_intervals
+        else:
+            source_account = brief.source.origin_account.casefold().lstrip("@")
+            if source_account not in self.settings.source_watermark_cleanup_accounts:
+                return ()
+            learned = load_feedback_watermark_intervals(brief.source, self.settings)
         bounded: list[tuple[float, float]] = []
         for start, end in learned:
             safe_start = max(0.0, min(start, duration_seconds))
@@ -1295,6 +1299,20 @@ class VideoRenderService:
 
         if duration_seconds <= self._affordable_scan_seconds():
             return (0.0, max(0.0, duration_seconds))
+        return self._approved_scan_window(brief, duration_seconds=duration_seconds)
+
+    def _approved_scan_window(
+        self,
+        brief: CreativeBrief,
+        *,
+        duration_seconds: float,
+    ) -> tuple[float, float]:
+        """The narrowest window that still covers every frame the edit can use.
+
+        Kept separate from the choice of window because it is also the floor a
+        scan degrades to when the wide one does not finish: whatever the reason
+        a scan cannot afford the whole source, this much of it is not optional.
+        """
 
         analysis = brief.source.media_analysis
         approved_start = (
@@ -1318,6 +1336,66 @@ class VideoRenderService:
             max(0.0, window_start - _WATERMARK_TAIL_SECONDS),
             min(duration_seconds, window_end + _WATERMARK_LEAD_SECONDS),
         )
+
+    async def _scan_source_watermark_regions(
+        self,
+        source_path: Path,
+        *,
+        brief: CreativeBrief,
+        source_account: str,
+        duration_seconds: float,
+    ) -> tuple[tuple[_WatermarkCleanupRegion, ...], str | None]:
+        """Detect the creator's mark, narrowing the window rather than giving up.
+
+        The window is sized by a fixed multiple of realtime measured on an idle
+        machine, and contention is not in that model: the mask pass costs the
+        same whatever the source is (measured within 13% between a 1080x1920 and
+        a 2160x3840 source, and identical between H.264 and HEVC, because the
+        per-pixel threshold dominates and it runs after the scale), so an
+        overrun says the machine was busy, not that the candidate was expensive.
+        Three of eighteen renders between 1 and 13 August 2026 died that way,
+        each one a candidate that had already passed every gate.
+
+        A timeout is therefore not a reason to discard the post, but it is also
+        not a reason to publish unscanned footage: on overrun the scan retries
+        against the window the edit can actually use, which is the same fallback
+        a source too long to scan whole already takes. Only if that window
+        cannot be scanned either does the render fail, because past that point
+        nothing is left to give up except the guarantee itself.
+        """
+
+        scan_start, scan_end = self._source_scan_window(
+            brief,
+            duration_seconds=duration_seconds,
+        )
+        try:
+            regions = await self._detect_source_watermark_regions(
+                source_path,
+                source_account=source_account,
+                duration_seconds=duration_seconds,
+                scan_start=scan_start,
+                scan_end=scan_end,
+            )
+        except TimeoutError:
+            narrowed_start, narrowed_end = self._approved_scan_window(
+                brief,
+                duration_seconds=duration_seconds,
+            )
+            if (narrowed_end - narrowed_start) >= (scan_end - scan_start):
+                raise
+            regions = await self._detect_source_watermark_regions(
+                source_path,
+                source_account=source_account,
+                duration_seconds=duration_seconds,
+                scan_start=narrowed_start,
+                scan_end=narrowed_end,
+            )
+            return regions, (
+                "Source watermark scan overran its budget over "
+                f"{scan_end - scan_start:.1f}s of source and was narrowed to the "
+                f"{narrowed_end - narrowed_start:.1f}s the edit draws from."
+            )
+        return regions, None
 
     async def _detect_source_watermark_regions(
         self,
@@ -2077,7 +2155,15 @@ class VideoRenderService:
             "sourceWidth": source_width,
             "sourceHeight": source_height,
             "hookText": brief.hook_text if burn_hook_text else "",
-            "contextText": brief.hook_text if editorial_edit else "",
+            # Context on a replay is deliberate - it says what is being replayed
+            # - so it is NOT gated on render_burn_hook_text, which switches a
+            # different feature that happens to reuse the same string.
+            #
+            # It is gated on clean_footage. AlcarazEdit resolves openingText as
+            # `contextText || hookText`, so an ungated contextText burned text
+            # into every replay edit even after a reviewer had explicitly asked
+            # for none. A lock a code path can walk around is not a lock.
+            "contextText": brief.hook_text if editorial_edit and not clean_footage else "",
             "muteSource": False,
             "clips": [
                 {

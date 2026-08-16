@@ -6,6 +6,8 @@ not contain API clients, orchestration nodes, or business workflow execution.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import datetime
 from enum import Enum
@@ -27,7 +29,11 @@ from pydantic import (
 MIN_ACCEPTABLE_SOURCE_SECONDS = 15.0
 MIN_TARGET_RENDER_SECONDS = 30.0
 MAX_TARGET_RENDER_SECONDS = 45.0
-# Frame-rounding across up to 12 clips at 30 fps drifts at most ~0.4s, plus MP4
+# Lives here rather than in services.reviewer_feedback because that module
+# imports this one, and PipelineState needs the same bound. Re-exported there
+# so existing importers are undisturbed.
+MAX_FEEDBACK_TEXT_LENGTH = 2_000
+# Frame-rounding across up to 12 clips at 60 fps drifts at most ~0.2s, plus MP4
 # container/audio padding (~0.2s). The rendered-duration gate widens the exact
 # 30-45s clip-seconds bounds by this tolerance so a valid brief is never
 # rejected after a full render.
@@ -72,6 +78,7 @@ class PipelineStage(str, Enum):
     AWAITING_APPROVAL = "awaiting_approval"
     APPROVED = "approved"
     REJECTED = "rejected"
+    REVISING = "revising"
     PUBLISHED = "published"
     FAILED = "failed"
 
@@ -81,6 +88,19 @@ class Platform(str, Enum):
 
     YOUTUBE_SHORTS = "youtube_shorts"
     TIKTOK = "tiktok"
+
+
+class YouTubePlaylist(str, Enum):
+    """Destination playlists the optimizer is allowed to file a video under.
+
+    Only the two roster playlists are auto-assigned. "Most Viewed Tennis Edits"
+    and "Top 10 Most Insane Tennis Shots" are curated by hand - membership there
+    is a judgement about performance or ranking that nothing in the metadata
+    can decide, so the pipeline leaves them alone.
+    """
+
+    NEXT_GEN = "next_gen"
+    GOAT_MOMENTS = "goat_moments"
 
 
 class PipelineRoute(str, Enum):
@@ -133,6 +153,8 @@ class PublicationState(str, Enum):
     """Terminal state returned after a provider accepts and processes a post."""
 
     COMPLETED = "completed"
+    DRAFTED = "drafted"
+    """Accepted into the creator's drafts; only a human can turn it into a post."""
 
 
 class FactVerificationStatus(str, Enum):
@@ -780,6 +802,14 @@ class OptimizedMetadata(StrictSchema):
             "the permission requires attribution."
         ),
     )
+    playlist: YouTubePlaylist | None = Field(
+        default=None,
+        description=(
+            "YouTube playlist this video is filed under. None means no playlist "
+            "matched and the video is left for manual curation. Always None for "
+            "TikTok, which has no playlist equivalent."
+        ),
+    )
 
     @field_validator("title", "caption")
     @classmethod
@@ -832,6 +862,14 @@ class OptimizedMetadata(StrictSchema):
         if any(len(hashtag) > 50 for hashtag in value):
             raise ValueError("hashtags cannot exceed 50 characters")
         return value
+
+    @model_validator(mode="after")
+    def playlist_belongs_to_youtube(self) -> "OptimizedMetadata":
+        """Reject a playlist on a platform that has no playlists."""
+
+        if self.playlist is not None and self.platform != Platform.YOUTUBE_SHORTS:
+            raise ValueError("playlist is only meaningful for youtube_shorts metadata")
+        return self
 
 
 class TrendMetadataProfile(StrictSchema):
@@ -992,9 +1030,28 @@ class PublicationResult(StrictSchema):
     publication_id: str | None = Field(default=None, min_length=1, max_length=300)
     post_id: str | None = Field(default=None, min_length=1, max_length=300)
     share_url: HttpUrl | None = None
+    playlist: YouTubePlaylist | None = Field(
+        default=None,
+        description="Playlist the video was actually filed under, once confirmed.",
+    )
+    playlist_error: str | None = Field(
+        default=None,
+        max_length=300,
+        description=(
+            "Why playlist filing did not happen. A video that uploaded but could "
+            "not be filed is still published, so this is reported rather than "
+            "raised - but it is never reported as a success."
+        ),
+    )
 
     @model_validator(mode="after")
     def require_public_tiktok_share_url(self) -> "PublicationResult":
+        if self.state is PublicationState.DRAFTED:
+            # A draft has no URL because it is not a post yet, and no privacy
+            # level because the creator chooses one when they publish it.
+            if self.share_url is not None or self.post_id is not None:
+                raise ValueError("a drafted publication cannot carry a post id or URL")
+            return self
         if (
             self.platform == Platform.TIKTOK
             and self.visibility != TikTokPrivacyLevel.SELF_ONLY.value
@@ -1024,6 +1081,16 @@ class PipelineState(StrictSchema):
         validation_alias=AliasChoices("destination_platform", "target_platform"),
         description="Platform where the approved video will be published.",
     )
+    watermark_repair_attempts: int = Field(
+        default=0,
+        ge=0,
+        le=2,
+        description=(
+            "Re-renders already spent repairing a watermark a reviewer reported. "
+            "Bounded so a reviewer who keeps seeing a mark the repair cannot "
+            "remove is told that, rather than looped indefinitely."
+        ),
+    )
     target_accounts: list[str] = Field(
         ...,
         min_length=0,
@@ -1046,6 +1113,46 @@ class PipelineState(StrictSchema):
         default_factory=list,
         max_length=50,
         description="Source assets selected by the Scout agent.",
+    )
+    revision_round: int = Field(
+        default=0,
+        ge=0,
+        description="Revision rounds already spent on the current review.",
+    )
+    # Carried as the FeedbackCategory *value* rather than the enum:
+    # services.reviewer_feedback imports this module, so importing the enum
+    # back would close a cycle. The revision node validates it.
+    revision_reason: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Reviewer-selected rejection reason driving the revision.",
+    )
+    revision_feedback: str | None = Field(
+        default=None,
+        max_length=MAX_FEEDBACK_TEXT_LENGTH,
+        description="Reviewer free text accompanying the selected reason.",
+    )
+    revision_route: str | None = Field(
+        default=None,
+        max_length=32,
+        description="Graph node the planned repair re-enters.",
+    )
+    revision_summary: str | None = Field(
+        default=None,
+        max_length=200,
+        description="One line telling the reviewer what the revision changed.",
+    )
+    excluded_source_keys: list[str] = Field(
+        default_factory=list,
+        max_length=50,
+        description="Source keys the reviewer rejected outright during this run.",
+    )
+    revision_fingerprint: str | None = Field(
+        default=None,
+        description=(
+            "Digest of the brief, metadata and render last shown to the "
+            "reviewer, used to refuse re-sending an unchanged revision."
+        ),
     )
     paid_scrape_started: bool | None = Field(
         default=None,
@@ -1294,3 +1401,30 @@ class PipelineState(StrictSchema):
                 raise ValueError("publication result platform must match its mapping key")
 
         return self
+
+
+def revision_fingerprint(
+    *,
+    brief: dict | None,
+    metadata: dict | None,
+    content_sha256: str,
+) -> str:
+    """Digest what the reviewer was shown, so an unchanged revision is detectable.
+
+    A revision that returns the same brief, the same metadata and the same render
+    is not a revision. Sending it back would spend a round and the reviewer's
+    attention on a video they cannot tell from the one they just rejected, so the
+    loop compares this digest and refuses rather than trusting each repair to
+    police itself.
+
+    Key order is not content, so the payload is serialised sorted; otherwise a
+    reserialisation would read as a change and wave a no-op through.
+    """
+
+    payload = json.dumps(
+        {"brief": brief, "metadata": metadata, "content_sha256": content_sha256},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()

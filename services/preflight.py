@@ -350,6 +350,12 @@ class PreflightService:
 
         if self.settings.tiktok_client_audited:
             return
+        if self.settings.tiktok_draft_route_enabled:
+            # The 403 is Direct Post's answer, and the inbox endpoint is not
+            # gated behind the same audit - confirmed live on 2026-08-14, when
+            # inbox init returned 200 while Direct Post was still refusing.
+            # Blocking the route on this row would refuse work TikTok accepts.
+            return
         try:
             last_error = PublishLedger(
                 settings=self.settings

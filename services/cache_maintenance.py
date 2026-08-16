@@ -109,6 +109,14 @@ class CacheMaintenanceService:
                     continue
                 shutil.rmtree(candidate)
                 removed += 1
+            # Once its last render is gone the thread directory is the sweep's
+            # own leftover. rmdir refuses a directory that still holds
+            # anything, so a thread keeping bytes the sweep may not take
+            # survives without needing a second check.
+            try:
+                thread_dir.rmdir()
+            except OSError:
+                pass
         return removed
 
     def _prune_approval_locks(self, runs_dir: Path | None) -> int:

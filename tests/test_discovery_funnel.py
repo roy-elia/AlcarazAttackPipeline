@@ -7,8 +7,13 @@ from pathlib import Path
 
 import pytest
 
+import graph as pipeline_graph
+import run_pipeline
 from config import Settings
+from models import PipelineStage, PipelineState, Platform
+from scheduler import EXIT_PIPELINE_NO_SUITABLE_VIDEO
 from services.discovery_funnel import DiscoveryFunnelLedger
+from test_graph_mocked import _youtube_candidate, _youtube_fallback_settings
 
 START = datetime(2026, 8, 6, 9, 0, tzinfo=timezone.utc)
 
@@ -298,3 +303,81 @@ def test_a_ledger_written_before_counting_still_opens(tmp_path: Path) -> None:
 
     assert summary.reasons[0].reason_code == "view_floor"
     assert summary.reasons[0].candidates == 1
+
+
+@pytest.mark.asyncio
+async def test_a_real_barren_scout_run_records_what_each_gate_actually_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The whole chain, because every piece of it has been correct while the
+    ledger still filled with ones.
+
+    Both halves were unit-tested and both passed: the scout emits an aggregate
+    "Filtered N ..." line, and the classifier turns that line into a weighted
+    count. Nothing asserted that the scout's logs are what the recorder is
+    handed, so a caller passing bare codes - which is what wrote every row in
+    the live ledger - looked exactly like a working instrument. The count is
+    the assertion that distinguishes them: a gate that reports 1 when it
+    removed 12 cannot be ranked against anything.
+    """
+
+    below_floor = [
+        _youtube_candidate(f"low{index:03d}", account="tennistv").model_copy(
+            update={"view_count": 900 + index, "like_count": 40, "comment_count": 2}
+        )
+        for index in range(12)
+    ]
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(self, accounts, platform):
+            return list(below_floor)
+
+        async def search_youtube_fallback_videos(self, **_kwargs):
+            return []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "source_rights_confirmed": True,
+            "source_analysis_enabled": False,
+            "youtube_search_fallback_enabled": False,
+            "min_source_view_count": 15_000,
+            "discovery_funnel_path": tmp_path / "runs" / "discovery_funnel.sqlite",
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["tennistv"],
+        )
+    )
+    assert update["current_stage"] == PipelineStage.FAILED.value
+
+    run_pipeline._record_discovery_funnel(
+        settings,
+        tmp_path / "runs",
+        "youtube_to_tiktok",
+        EXIT_PIPELINE_NO_SUITABLE_VIDEO,
+        update,
+    )
+
+    summary = DiscoveryFunnelLedger(settings, runs_dir=tmp_path / "runs").summary(days=1)
+
+    assert summary.barren_runs == 1
+    assert summary.binding_reason == "view_floor"
+    # The point of the whole exercise: what it cost, not that it fired.
+    assert summary.reasons[0].candidates == 12

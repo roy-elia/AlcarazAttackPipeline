@@ -43,7 +43,16 @@ async def test_publishing_service_mock_mode_returns_platform_urls() -> None:
 
 
 @pytest.mark.asyncio
-async def test_youtube_publisher_adds_shorts_marker_in_mock_mode() -> None:
+async def test_no_shorts_marker_is_added_to_the_title() -> None:
+    """Since 15 Oct 2024 a Short is classified by aspect ratio and duration.
+
+    This replaces a test that asserted a #Shorts marker was added. It could not
+    actually see the branch it covered: it built metadata with no hashtags and
+    asserted on the title and description joined together, so a marker landing
+    in either satisfied it. In production every YouTube hashtag list already
+    ended with #shorts, so the title branch was unreachable.
+    """
+
     metadata = OptimizedMetadata(
         platform=Platform.YOUTUBE_SHORTS,
         title="Alcaraz return winner",
@@ -54,7 +63,8 @@ async def test_youtube_publisher_adds_shorts_marker_in_mock_mode() -> None:
     title, description = publisher._ensure_shorts_marker(metadata)
     await publisher.aclose()
 
-    assert "#shorts" in f"{title} {description}".lower()
+    assert title == "Alcaraz return winner"
+    assert "#shorts" not in description.lower()
 
 
 @pytest.mark.asyncio
@@ -74,6 +84,72 @@ async def test_tiktok_publisher_rejects_caption_over_limit() -> None:
         )
 
     await publisher.aclose()
+
+
+@pytest.mark.asyncio
+async def test_youtube_description_separates_copy_hashtags_and_credit() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="When Alcaraz ended the Nadal era",
+        caption=(
+            "Alcaraz beats Nadal at the Madrid Open.\n"
+            "From three games in 2021 to dethroning him in 2022."
+        ),
+        hashtags=["#Alcaraz", "#Nadal", "#tennis", "#MadridOpen", "#shorts"],
+    )
+    publisher = YouTubeShortsPublisher(settings=Settings(mock_mode=True, _env_file=None))
+
+    _title, description = publisher._ensure_shorts_marker(metadata)
+    await publisher.aclose()
+
+    assert description == (
+        "Alcaraz beats Nadal at the Madrid Open.\n"
+        "From three games in 2021 to dethroning him in 2022.\n"
+        "\n"
+        "#Alcaraz #Nadal #tennis #MadridOpen #shorts\n"
+        "\U0001f4f8: @TennisTV @ATPTour"
+    )
+
+
+@pytest.mark.asyncio
+async def test_youtube_description_keeps_a_grant_credit_beside_the_fixed_one() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz return winner #shorts",
+        caption="Clean baseline timing.",
+        hashtags=["#tennis"],
+        attribution="Clip via @example_creator_a",
+    )
+    publisher = YouTubeShortsPublisher(settings=Settings(mock_mode=True, _env_file=None))
+
+    _title, description = publisher._ensure_shorts_marker(metadata)
+    await publisher.aclose()
+
+    # The grant credit is a licence condition; the channel line is a courtesy.
+    # Neither replaces the other.
+    assert description.endswith(
+        "#tennis\n\U0001f4f8: @TennisTV @ATPTour\nClip via @example_creator_a"
+    )
+
+
+@pytest.mark.asyncio
+async def test_tiktok_caption_puts_hashtags_below_the_hook() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.TIKTOK,
+        title="Alcaraz return winner",
+        caption="Timing or movement - which won this point?",
+        hashtags=["#alcaraz", "#tennis", "#tennistok", "#fyp", "#foryou"],
+    )
+    publisher = TikTokPublisher(settings=Settings(mock_mode=True, _env_file=None))
+
+    caption = publisher._build_caption(metadata)
+    await publisher.aclose()
+
+    assert caption == (
+        "Timing or movement - which won this point?\n"
+        "\n"
+        "#alcaraz #tennis #tennistok #fyp #foryou"
+    )
 
 
 @pytest.mark.asyncio

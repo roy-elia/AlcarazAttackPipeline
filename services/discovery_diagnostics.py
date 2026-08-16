@@ -38,6 +38,18 @@ _REASON_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        # A pool suppressed by earlier verdicts is a stale-source problem, not a
+        # threshold problem, so it cannot share a code with the live gates. It
+        # runs on every repeat cycle and can remove most of the pool; uncounted,
+        # it let whichever small gate survived look like the binding one.
+        "previously_rejected",
+        ("rejected by an unexpired local analysis verdict",),
+    ),
+    (
+        "reviewer_rejected",
+        ("rejected in telegram earlier today",),
+    ),
+    (
         "rights_excluded",
         (
             "approved reuse-rights account list",
@@ -86,6 +98,7 @@ _REASON_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "candidates older than",
             "younger than",
             "weighted engagement threshold",
+            "during local media validation",
         ),
     ),
     (

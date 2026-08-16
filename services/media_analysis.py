@@ -24,6 +24,8 @@ from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
     SOURCE_END_TOLERANCE_SECONDS,
+    VERTICAL_HEIGHT,
+    VERTICAL_WIDTH,
     SourceMediaAnalysis,
     SourceVideoAsset,
     SourceVisualAssessment,
@@ -800,6 +802,7 @@ class SourceMediaAnalysisService:
             width,
             height,
             fps,
+            bitrate_bps=probe["bitrate_bps"],
             preview_mode=preview_mode,
         )
 
@@ -2543,6 +2546,7 @@ class SourceMediaAnalysisService:
         height: int,
         fps: float,
         *,
+        bitrate_bps: int | None = None,
         preview_mode: bool = False,
     ) -> None:
         maximum_duration = (
@@ -2569,6 +2573,31 @@ class SourceMediaAnalysisService:
             raise ValueError("source resolution is too low on its long edge")
         if fps < self.settings.source_min_fps:
             raise ValueError("source frame rate is too low")
+        # Resolution alone does not bound quality: the source pool is full of
+        # 1080-tall re-uploads carrying under 1 Mbps, which clear every pixel
+        # gate and still render as mush. Previews are fetched at 360p on
+        # purpose, and ffprobe reports 0 when no bitrate is advertised, so
+        # neither case is held to the floor.
+        minimum_bitrate = self.settings.source_min_video_bitrate_bps
+        if (
+            not preview_mode
+            and minimum_bitrate > 0
+            and bitrate_bps
+            and bitrate_bps < minimum_bitrate
+        ):
+            raise ValueError("source bitrate is too low to preserve detail")
+        # Clearing the pixel floors is not the same as being big enough to fill
+        # the frame. A 720x900 source passes them and is then enlarged 1.5x by
+        # the contain fit, which is how a 356 kbps clip reached YouTube looking
+        # like one. Gate on the enlargement the composition will actually apply.
+        maximum_upscale = self.settings.source_max_upscale_factor
+        if not preview_mode and maximum_upscale > 0:
+            contain_scale = min(VERTICAL_WIDTH / width, VERTICAL_HEIGHT / height)
+            if contain_scale > maximum_upscale:
+                raise ValueError(
+                    "the vertical fit would enlarge this source "
+                    f"{contain_scale:.2f}x beyond its native resolution"
+                )
         aspect_ratio = width / height
         if (
             self.settings.source_reject_ambiguous_aspect_ratios

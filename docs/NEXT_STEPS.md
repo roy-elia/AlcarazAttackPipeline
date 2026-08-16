@@ -1,12 +1,18 @@
 # Open work
 
-Ordered by impact on visible output. Written 2026-08-06, revised 2026-08-11
-after working the code items; what changed and why is recorded under *Landed*.
+Ordered by impact on visible output. Written 2026-08-06, revised 2026-08-11 and
+2026-08-13 after working the code items; what changed and why is recorded under
+*Landed*.
 
-The headline number to keep in view: **17 publish attempts have produced 5
+The headline number to keep in view: **19 publish attempts have produced 7
 visible posts.** Nine went up private (TikTok, see item 1) and three were
 refused outright. Every visible post is YouTube; TikTok has produced nothing
 since 24 July. Everything below is ordered by how much it moves that.
+
+Two of those posts are new since the last revision, both via `tiktok_to_youtube`:
+`example_creator_b_0` on 12 August and `example_creator_d` on 13 August. The route works. What it
+now loses candidates to is the renderer, not discovery — item 10a, which was not
+in this document before and is the largest measured loss in it.
 
 ## Blocked on the operator — nothing in the codebase can fix these
 
@@ -83,6 +89,18 @@ Testing-mode refresh tokens expire every 7 days. When it lapses, all YouTube
 publishing stops — and YouTube is currently the only channel producing visible
 posts.
 
+**This is no longer hypothetical. It has already fired at least once:** the
+`tiktok_to_youtube` run at 2026-08-12T12:59Z ended at preflight with
+
+```
+Preflight failed: youtube OAuth refresh was rejected (HTTP 400)
+```
+
+It recovered by itself — the health row read `ready` again at 2026-08-13T20:06Z
+and the route published that afternoon — so the cost was one cycle rather than
+an outage. That is luck, not design: the 7-day clock is still running and the
+next lapse is as likely to land on a run of cycles as on one.
+
 **Impact: prevents a total outage of the only working channel.**
 
 ### 3. Decide the 25 August timezone transition
@@ -104,8 +122,10 @@ This was filed as a config change — the account is in `APPROVED_SOURCE_ACCOUNT
 and `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, has an active rights grant and a
 watermark template, and appears in neither LaunchAgent's `--accounts`. Adding it
 would have done nothing. The source registry has it as `unavailable`,
-`profile_restricted` ("the profile cannot be inspected anonymously"), **53
-consecutive failures and zero candidates ever**, last checked 2026-08-11.
+`profile_restricted` ("the profile cannot be inspected anonymously"), **81
+consecutive failures and zero candidates ever**, last checked 2026-08-13. It was
+53 failures on 2026-08-11, so the health worker is still retrying it every few
+hours and it is still answering the same way.
 
 Putting a handle that always fails into the plists is exactly the dead-handle
 mistake the gotcha below warns about. On TikTok the creator moved from
@@ -147,28 +167,84 @@ needs calibration against more than the one contaminated example we have, and
 an over-eager rule starves discovery. Collect a handful of known-bad and
 known-good clips first.
 
-### 6. Capture a watermark template for `example_creator_a`
+### 6. ~~Capture a watermark template for `example_creator_a`~~ — measured, no mark to capture
 
-The account is now scraped and licensed (see *Landed*), but it is not in
-`SOURCE_WATERMARK_CLEANUP_ACCOUNTS` and has no stored mark. Its TikTok
-counterpart `example_creator_d` **is** in that list, so the same creator's uploads
-very likely carry the same wordmark.
+The prediction here was reasonable and wrong. `example_creator_d` is in the cleanup
+list, so the same creator's YouTube uploads "very likely carry the same
+wordmark". They do not, and neither does `example_creator_d` itself.
 
-The creator's own branding is only tolerated for the official channels in
-`YOUTUBE_CLEAN_REPLACEMENT_ALLOWED_ACCOUNTS`, so if these clips do carry it,
-vision will read it as a foreign watermark and reject them. Without a template
-there is nothing to repair with, and adding the account to the cleanup list
-before capturing one would leave a repair that cannot succeed.
+Seventeen distinct clips across both accounts, checked with a detector validated
+against a known mark AND against synthetic injected marks, found nothing. That
+bounds the marked fraction at 15% of the catalogue at 95% confidence; a rate
+like `@example_creator_b`'s is excluded at P = 2e-6. Ruling out 5% would need 49 clean
+clips, which is not worth the runtime while every video passes a human gate.
 
-So the order matters:
+What the same pass DID find is that four accounts previously cleared as unmarked
+do carry marks, all transient and easy to miss:
 
-1. Watch whether `example_creator_a` candidates start getting rejected for a creator
-   mark. If they do not, nothing here is needed.
-2. If they do, capture the mark against a real clip and only then add the
-   account to `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`:
-   ```bash
-   python manage_watermark_templates.py capture --account example_creator_a --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
-   ```
+| account | mark | note |
+| --- | --- | --- |
+| `@example_creator_b` | MADE BY example_creator_b | 2 of 4 clips, ~3s at t≈19-21s |
+| `@example_creator_n` | TENNISPULSE | 4 of 4 |
+| `@example_creator_k` | example_creator_k | 4 of 4 |
+| `@example_creator_l` | ACETENNIS | 4 of 4 |
+| `@example_creator_p` | Tennis$G | persistent, the only always-on mark found |
+
+All five templates are installed and all five accounts are in
+`SOURCE_WATERMARK_CLEANUP_ACCOUNTS`.
+
+Three method notes, because each one cost a wrong answer first:
+
+- These marks are semi-transparent, so the pixel under one is never frozen.
+  Freeze-based and median-difference detectors miss them entirely while firing
+  on slow motion. Persistent-edge lift works, because edges survive alpha
+  blending.
+- Validate a detector by **injecting** a synthetic mark, not only against a
+  known one. A gate tuned to thin outlined text silently dropped bold text while
+  the known-mark control still passed.
+- A single-video check cannot establish "no watermark" on these accounts. One
+  three-second mark past the 17s point is invisible to a clip that ends at 13s.
+
+### 6a. The owned-post collector reads history now, and the Analytics API was off
+
+The Analytics API had never been enabled for the Cloud project, so every
+analytics column in every snapshot was null since the first run. 403 sat in the
+optional-status set, which is right for one video and wrong for a project-wide
+outage. `_snapshot_quality_score` weights retention and subscribers gained, so
+both terms had always been zero and the learned instructions were ranking on
+view count alone.
+
+Windowed metrics now come from the Analytics **day series**, which is
+historical, so a window opens once its days settle and never closes. Downtime
+delays a measurement instead of destroying it. The eight windows on the five
+published videos were backfilled, including two the July-August outage had
+"permanently" lost. A project-wide 403 now raises and alerts.
+
+Retention is measured for the first time. At n=4 it is a hint, not a finding,
+but the plainest title - "Medvedev point" - leads on both retention and views.
+
+### 6b. Curate the competitor roster, and mind the credit line
+
+`competitor_worker.py` captures competing channels' titles, descriptions, real
+keyword tags and view counts, and ranks patterns by **within-channel
+outperformance** - a video against the median of its own channel, so channel
+size cancels. `--audition` holds candidates to a production bar measured off
+`example_creator_a` and `example_creator_b` rather than a hardcoded guess. `digest_worker.py`
+turns all of it plus the publish ledger into one weekly Telegram report that
+proposes and never applies.
+
+Two open decisions:
+
+- The roster is one broadcaster (Tennis TV) from a smoke test. It needs real
+  peers before anything it says means much. Auditioned candidates all fail on
+  frame rate - 60fps is the reference accounts' actual differentiator and no
+  discovered peer matches it - but frame rate has little to do with whether a
+  *title* works, so it should filter genre, not gate the roster.
+- `YOUTUBE_CREDIT_LINE` defaults to a fixed `📸: @TennisTV @ATPTour` on every
+  description. That was chosen deliberately, but the source roster is now eleven
+  accounts, so a clip from `@example_creator_l` would carry a credit to a broadcaster
+  with no connection to it. That is the same failure `f567ad2` fixed from the
+  other direction. Either derive it from the source account or leave it empty.
 
 ### 7. Clear the three failed TikTok candidates
 
@@ -206,57 +282,211 @@ installed template" across eight clean negatives. It rests on seven.
 ### 9. Decide the publishing cadence
 
 Configured for 1/day/platform. Measured: W28 one post, W29 nine (all TikTok, all
-forced private), W30 zero — the sleep outage — W31 three YouTube, W32 zero so
-far.
+forced private), W30 zero — the sleep outage — W31 three YouTube, **W32 three
+YouTube** (11, 12 and 13 August).
 
-The recommendation is to change nothing. The one healthy week already landed
-three YouTube posts, which is inside the optimizer skill's 3-5/week guidance, on
-the current setting. Cadence is not the binding constraint; supply and uptime
-are. Lowering the target would make the configuration describe the shortfall
-rather than fix it. Worth revisiting once item 10 has real data.
+The recommendation is to change nothing, and it is now on two weeks of evidence
+rather than one. Both healthy weeks landed three YouTube posts, inside the
+optimizer skill's 3-5/week guidance, on the current setting. Cadence is not the
+binding constraint; supply and uptime are. Lowering the target would make the
+configuration describe the shortfall rather than fix it.
+
+Note what the repeat tells you: two consecutive weeks at exactly three, against
+a configured target of seven, is not noise. Roughly one cycle in four that
+reaches the renderer is being lost there (item 10a), which is the same order as
+the gap.
 
 ## Code work
 
 ### 10. Read the funnel and relax the binding gate
 
-**The instrument was lying and has been fixed; it now needs a day of data.**
+**The instrument is verified working and the ledger is now empty of junk. What
+is left is waiting for barren runs — and as of 2026-08-13 none can arrive.**
 
-Reason codes were substring-matched over the entire run log, so ordinary
-progress lines registered as rejections — `"...top clip has 412000 views."`
-produced `view_floor`, `"Source duration 42.0s is within limits."` produced
-`technical_quality`, and a line reporting a candidate *selected* from the rights
-list produced `rights_excluded`. Every barren run therefore recorded the same
-three codes, which reads like a ranking and was a list of phrases that happened
-to appear. The rows written before 2026-08-11 should not be read as one.
+Reasons are only written on a barren run (`exit 20`), and barren runs came
+almost entirely from `youtube_to_tiktok`. Since the audit-refusal guard landed
+in `services/preflight.py`, that route stops at preflight, never reaches
+discovery, and records no reason. `tiktok_to_youtube` keeps finding candidates,
+so it writes none either. **Zero barren runs since the recorder fix**, and the
+reasons table is still empty as of 2026-08-13.
 
-The ledger also only held 9 runs over 6 days, not the ~96/day assumed here: the
-supervisor cycles every 15 minutes but the pipeline only runs inside the posting
-window, and 39 hours of that span were lost to the sleep outage below.
+The funnel is therefore correct and idle, not broken. It starts filling again
+when TikTok is unblocked (item 1), or whenever `tiktok_to_youtube` has a
+genuinely barren cycle. Do not remove the guard to collect data — it exists to
+stop rendering posts TikTok will refuse, which is the more expensive mistake.
 
-Classification now runs per line, only over lines that record an outcome, with
-patterns anchored to what the filters actually write. Each reason carries how
-many candidates it removed, so a gate appearing in fewer runs correctly binds
-harder if it drops more — presence alone cannot rank gates that legitimately
-fire together.
+**Correction to the paragraph above, which said the guard produces `exit 21`.**
+It does, but so does everything else that fails: 21 is `EXIT_PIPELINE_ERROR`,
+the fallback in `_terminal_exit_code` (`run_pipeline.py`) for any run that ends
+`FAILED` without `SCOUT_NO_CANDIDATES_LOG` in its logs. It is not a preflight
+code and cannot be read as one.
+
+The ledger holds **nine** `exit 21` runs since 8 August, and six of them are
+`tiktok_to_youtube`, which the TikTok guard cannot refuse. Reconstructed from
+the per-thread audit, one code covers four unrelated conditions:
+
+| cause | runs |
+| --- | --- |
+| render failed (item 10a) | 4 |
+| TikTok unaudited preflight refusal — working as intended (item 1) | 2 |
+| YouTube OAuth refresh rejected, HTTP 400 (item 2) | 1 |
+| scout crashed with `RuntimeError`; preflight failed with an empty reason | 2 |
+
+Three of those four are conditions somebody would want alerting on, and none of
+them is distinguishable from the exit code, from the funnel row, or from the
+scheduler's view. This is how a one-in-four render loss stayed invisible for
+five days, and it is worth fixing before the next instrument is built: **a
+generic error bucket is not a diagnosis, and the funnel inherits whatever the
+exit code got wrong**, because `_record_discovery_funnel` derives
+`found_candidate` from it.
+
+Worth being precise about the limit this exposes: **the funnel instruments
+discovery, and the binding constraint is downstream of discovery.** A full
+reasons table would still not have shown item 10a. Do not expect this
+instrument to answer "why is output low" — it answers "why did discovery come
+back empty", which is a narrower question than the one being asked.
+
+The entry that stood here said the instrument had been fixed and needed a day of
+data. Both halves were right and the conclusion drawn from them was still wrong,
+so it is worth recording what actually happened.
+
+Reason codes had been substring-matched over the entire run log, so ordinary
+progress lines registered as rejections and every barren run recorded the same
+three codes. That was corrected on 2026-08-11. But reading the ledger afterwards
+still showed the identical `view_floor` / `technical_quality` / `rights_excluded`
+triple at one apiece, which looked like the fix had not taken.
+
+It had. On 2026-08-12 the real `scout_node` was driven end to end with twelve
+below-floor candidates and the ledger recorded `view_floor: 12`. Two things had
+misled the reading:
+
+- `runs/last_discovery_reasons.json` is **not** evidence about the funnel. Its
+  filter keeps only lines containing `"ejected"` or `"no "`, so it drops every
+  `Filtered N ...` line by construction and can never show them.
+- The corrected recorder only reached the live tree at `13:02:38 UTC` on
+  2026-08-12, and the newest reason row was `11:56:54 UTC`. Every row in the
+  ledger predated the fix. Compare file mtimes against `observed_at` before
+  concluding anything from this table.
+
+All 32 pre-fix reason rows have been deleted (backup beside the ledger as
+`discovery_funnel.sqlite.bak-prefix-rows-20260812`). The 24 `discovery_runs`
+rows were kept, so barren-share history stays honest and those runs simply read
+as reason-unknown.
+
+What *was* broken, and is now fixed: three lines the filters actually write
+matched no pattern and were discarded before any count — the negative-verdict
+cache (now `previously_rejected`), the Telegram same-day rejection
+(`reviewer_rejected`), and local media validation (folded into
+`technical_quality`). The first is the one that matters. It runs on every repeat
+cycle and can remove most of the pool, so while it went uncounted whichever
+small live gate survived read as the binding one. It has its own code rather
+than joining `already_used` because a pool suppressed by stale verdicts is a
+supply problem and a pool cut by a threshold is a configuration problem.
+
+An end-to-end guard now covers the chain from a real scout run to the ledger.
+Both halves had been unit-tested and both passed while the live ledger filled
+with ones, because nothing asserted that the scout's logs are what the recorder
+is handed.
 
 ```bash
 sqlite3 -column runs/.alcaraz-attack-pipeline-ledgers/discovery_funnel.sqlite "select reason_code, count(distinct run_id) runs, sum(candidate_count) candidates from discovery_run_reasons where observed_at >= datetime('now','-1 day') group by 1 order by candidates desc;"
 ```
 
-That query needs the `candidate_count` column, which is added the first time the
-new code opens the ledger — until this branch is running, it fails with
-`no such column`. Rows written before it existed migrate to one apiece, which is
-the honest reading: the gate fired, and what it cost is unknown.
+Reasons are only written on a *barren* run, so this fills slowly and returns
+nothing until one happens. Also in the operations snapshot as
+`discovery.funnel_1d` / `funnel_7d`. `MIN_SOURCE_VIEW_COUNT=15000` remains the
+likely candidate, and there is still no evidence for it — that was the whole
+point. Tune it per route: it rejects all 12 of `example_creator_b_0`'s YouTube uploads and
+costs nothing on `example_creator_a`. **Impact: the gap between ~0.3 and 1 post/day is
+roughly 3x.**
 
-Also in the operations snapshot as `discovery.funnel_1d` / `funnel_7d`, now with
-a `candidates` field per reason. `MIN_SOURCE_VIEW_COUNT=15000` remains the
-likely candidate, but there is still no evidence for it — that was the whole
-point. **Impact: the gap between ~0.3 and 1 post/day is roughly 3x.**
+### 10a. Renders are failing about one time in four
+
+Found on 2026-08-13 while checking item 10's premises, and it is the largest
+measured loss in this document that nothing was watching.
+
+**4 of the 18 renders since 1 August failed outright** (13 of 62 all time). Each
+failure is a candidate that had already passed preflight, discovery, the quality
+gates, rights, vision and the strategist — the whole expensive part of a cycle —
+and was thrown away at the last step. Since 8 August, three of the four are the
+same error:
+
+```
+TimeoutError: source watermark timing analysis timed out
+```
+
+on 8, 11 and 13 August. The fourth is `TimeoutError: Remotion render timed out`
+on 11 August.
+
+The obvious explanation is wrong, so it is recorded here before someone spends a
+day on it. Two of the three failing sources were HEVC and logged the re-encode,
+which makes "HEVC decodes too slowly for the budget" the natural reading. It is
+not true. Measured on this machine:
+
+| | 24s of footage | mask pass |
+| --- | --- | --- |
+| 1080x1920 decode only | 0.5s | |
+| 2160x3840 decode only | 1.7s | |
+| 1080x1920 full pass | | 9.6s |
+| 2160x3840 full pass | | 10.9s |
+
+and over a full 72-second window, H.264 took 31.6s against HEVC's 31.6s.
+**Decode is about 5% of the cost.** The per-pixel `geq` threshold dominates, and
+it runs *after* the `scale` to 1080x1920, so neither the source codec nor its
+resolution meaningfully changes the bill. `_WATERMARK_SCAN_REALTIME_FACTOR = 2.4`
+is a good constant.
+
+Which leaves contention as the only candidate. The window is capped at
+`30s budget × 2.4 = 72s` of footage, costing ~31s on an idle machine against a
+120s `SOURCE_ANALYSIS_TIMEOUT_SECONDS` — nearly 4x of headroom. Overrunning that
+means the machine was busy, and it plainly is: two LaunchAgent routes, the
+supervisor's workers, and ollama in the same logs failing with `timed out
+waiting for llama-server to start`.
+
+No constant survives that, which is why the fix is not a bigger number. On
+overrun the scan now narrows to the window the edit actually draws from and
+tries once more, failing the render only if that window cannot be scanned
+either (see *Landed*). The guarantee is intact — footage outside that window
+cannot reach the output — and the cost of a busy machine is a less thorough scan
+of frames nobody will see, instead of a lost post.
+
+**Impact: recovers the watermark-timeout half — 3 of the 4 August failures, so
+about one render in six.** Not the 3x item 10 hopes for, and it should not be
+sold as that. What makes it worth doing first is that the number is measured
+rather than assumed, it needs no operator action, and it does not wait on data
+that cannot arrive until item 1 clears.
+
+Still open here, and deliberately not done:
+
+- The `Remotion render timed out` half is unfixed in the committed tree. The
+  uncommitted work in the main worktree raises `remotion_render_timeout_seconds`
+  from 600 to 1200 alongside a move to 60 fps, which doubles the frame count;
+  that is the right shape and it needs committing.
+- Nothing alerts on a failed render. The funnel counts discovery, the ledger
+  counts publishes, and a candidate that dies between them is recorded only in
+  the per-thread audit. A render-failure count in the operations snapshot would
+  have surfaced this on 8 August rather than 13 August.
 
 ## Landed since 2026-08-06
 
 Working the list turned up three premises that were wrong, so the fixes are not
-what the entries described.
+what the entries described. A fourth turned up on 2026-08-13.
+
+- **A watermark scan that overruns no longer costs the whole post.**
+  `_scan_source_watermark_regions` in `services/renderer.py` catches the timeout
+  and retries against the approved window — the one `_source_scan_window`
+  already falls back to for a source too long to scan whole — failing the render
+  only when that window cannot be scanned either, because past that point the
+  only thing left to give up is the guarantee that no other creator's mark
+  reaches the output. The narrowing is recorded as a processing note, so a
+  degraded scan is visible on the render rather than silent. Item 10a has the
+  measurements behind it.
+
+  What this does *not* do is make the scan faster, and it should not be read as
+  making the machine's load acceptable. It converts a lost post into a scan that
+  covers less of a source the viewer never sees. If the narrowed window starts
+  timing out too, the answer is fewer things running at once, not another
+  fallback.
 
 - **A refused TikTok post no longer costs a cycle to rediscover.** Preflight
   reads the last terminal failure for the destination and refuses the route

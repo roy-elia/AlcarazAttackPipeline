@@ -79,6 +79,39 @@ def test_an_uncounted_failure_still_registers_once() -> None:
     ) == (("provider_unavailable", 1),)
 
 
+def test_the_unexpired_verdict_cache_is_counted_as_its_own_gate() -> None:
+    """A pool suppressed by past verdicts is a different problem from a pool
+    rejected by a live gate, and the fix is different too: one says the sources
+    are stale, the other says a threshold is wrong. The cache filter runs on
+    every repeat cycle and can remove most of the pool, so leaving it uncounted
+    lets a small live gate look like the binding one purely by surviving.
+    """
+
+    assert count_discovery_failure_reasons(
+        ["Filtered 9 sources rejected by an unexpired local analysis verdict."]
+    ) == (("previously_rejected", 9),)
+
+
+def test_a_reviewer_rejection_earlier_today_is_counted() -> None:
+    """A human saying no is not a quality gate, and reads as exhaustion when it
+    goes uncounted. It has to be separable from the automated filters.
+    """
+
+    assert count_discovery_failure_reasons(
+        ["Filtered 2 sources rejected in Telegram earlier today."]
+    ) == (("reviewer_rejected", 2),)
+
+
+def test_local_media_validation_counts_as_technical_quality() -> None:
+    """The download-time media gate rejects real candidates and shares the
+    taxonomy slot with the other media thresholds; uncounted it simply vanished.
+    """
+
+    assert count_discovery_failure_reasons(
+        ["Filtered 7 candidates during local media validation."]
+    ) == (("technical_quality", 7),)
+
+
 def test_the_view_floor_needs_a_view_count_not_the_word_views() -> None:
     """"views." as a bare substring matched any line ending in a view count,
     which is why the floor looked like the binding gate on every single run.

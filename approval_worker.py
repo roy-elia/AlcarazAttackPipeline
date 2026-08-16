@@ -11,6 +11,7 @@ import os
 import sqlite3
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -22,7 +23,7 @@ from langgraph.types import Command
 
 from graph import _describe_publish_failure, build_graph
 from config import get_settings
-from models import Platform
+from models import Platform, revision_fingerprint
 from services.reviewer_feedback import (
     FeedbackCategory,
     FeedbackStore,
@@ -128,6 +129,307 @@ def _set_run_artifact_environment(runs_dir: Path) -> None:
     )
 
 
+@dataclass(frozen=True)
+class _ReviewRoundOutcome:
+    """What one review round settled, and whether the worker is finished.
+
+    ``exit_code`` is set only when the round is terminal by itself - a timed-out
+    review, a queued candidate, an exhausted budget, a failed resume. Otherwise
+    the graph has been resumed and the caller decides whether another round is
+    owed.
+    """
+
+    exit_code: int | None
+    approved: bool = False
+    review_message_id: int | None = None
+    result: dict[str, Any] | None = None
+    reason: str | None = None
+    budget_blocked: bool = False
+
+
+async def _run_review_round(
+    *,
+    settings: Any,
+    args: Any,
+    audit: Any,
+    app: Any,
+    config: dict[str, Any],
+    interrupt_payload: dict[str, Any],
+    output_path: str,
+    content_sha256: str,
+    approval_sha256: str,
+    brief_summary: str,
+    publish_target: Platform,
+    rounds_remaining: int = 0,
+    round_index: int = 1,
+) -> "_ReviewRoundOutcome":
+    """Send one review, record the decision, and resume the graph with it."""
+
+    try:
+        async with HumanApprovalService(settings=settings) as approval_service:
+            review_session = await approval_service.send_for_publish_review(
+                video_path=output_path,
+                brief_summary=brief_summary,
+                expected_sha256=content_sha256,
+                publish_target=publish_target,
+                rounds_remaining=rounds_remaining,
+            )
+    except TimeoutError:
+        audit.record_event(
+            thread_id=args.thread_id,
+            event_type="approval_worker_timeout",
+            stage="awaiting_approval",
+            payload={"interrupt": interrupt_payload},
+        )
+        print(
+            json.dumps(
+                {
+                    "thread_id": args.thread_id,
+                    "pending_approval": True,
+                    "timed_out": True,
+                },
+                indent=2,
+            )
+        )
+        return _ReviewRoundOutcome(exit_code=EXIT_APPROVAL_TIMEOUT)
+    review_message_id = review_session.details_message_id
+    review = review_session.outcome
+    requested_approval = review.approved
+    review = _reject_blocking_feedback(review)
+    approved = review.approved
+    feedback_record_id = _record_review_feedback(
+        settings=settings,
+        thread_id=args.thread_id,
+        interrupt_payload=interrupt_payload,
+        review=review,
+    )
+    if isinstance(review_message_id, int):
+        TelegramReviewRegistry.from_settings(settings).register(
+            TelegramReviewLink(
+                message_id=review_message_id,
+                thread_id=args.thread_id,
+                render_id=str(interrupt_payload["render_id"]),
+                content_sha256=content_sha256,
+                approved=approved,
+                source_platform=Platform(str(interrupt_payload["source_platform"])),
+                destination_platform=Platform(
+                    str(interrupt_payload["destination_platform"])
+                ),
+                origin_account=(
+                    str(interrupt_payload["origin_account"])
+                    if interrupt_payload.get("origin_account")
+                    else None
+                ),
+                source_id=(
+                    str(interrupt_payload["source_id"])
+                    if interrupt_payload.get("source_id")
+                    else None
+                ),
+            )
+        )
+
+    audit.record_event(
+        thread_id=args.thread_id,
+        event_type="approval_worker_decision",
+        stage="approved" if approved else "rejected",
+        payload={
+            "approved": approved,
+            "requested_approval": requested_approval,
+            "blocking_feedback_override": requested_approval and not approved,
+            "feedback_record_id": feedback_record_id,
+            "feedback_categories": [
+                category.value for category in review.categories
+            ],
+            "feedback_length": len(review.feedback_text or ""),
+            "interrupt": interrupt_payload,
+        },
+    )
+    if approved and settings.candidate_queue_enabled:
+        candidate = CandidateQueue(
+            settings,
+            runs_dir=Path(args.runs_dir),
+        ).enqueue(
+            thread_id=args.thread_id,
+            source_platform=Platform(
+                str(interrupt_payload["source_platform"])
+            ),
+            source_key=str(interrupt_payload["source_key"]),
+            destination_platform=publish_target,
+            render_id=str(interrupt_payload["render_id"]),
+            content_sha256=content_sha256,
+            approval_sha256=approval_sha256,
+            checkpoint_db=Path(args.checkpoint_db),
+            runs_dir=Path(args.runs_dir),
+            review_message_id=(
+                review_message_id
+                if isinstance(review_message_id, int)
+                else None
+            ),
+        )
+        queued_message = (
+            "Approved and queued. Publication is scheduled for "
+            f"{settings.scheduler_posting_window_start.strftime('%H:%M')}-"
+            f"{settings.scheduler_posting_window_end.strftime('%H:%M')} "
+            f"{settings.scheduler_timezone_at(datetime.now(timezone.utc))}."
+        )
+        await _edit_review_status(
+            settings,
+            review_message_id,
+            queued_message,
+        )
+        if isinstance(review_message_id, int):
+            TelegramReviewRegistry.from_settings(settings).update_status(
+                review_message_id,
+                "queued",
+            )
+        audit.record_event(
+            thread_id=args.thread_id,
+            event_type="approved_candidate_queued",
+            stage="approved",
+            payload={
+                "candidate_id": candidate.candidate_id,
+                "destination_platform": publish_target.value,
+            },
+        )
+        print(
+            json.dumps(
+                {
+                    "thread_id": args.thread_id,
+                    "approved": True,
+                    "current_stage": "queued",
+                    "candidate_id": candidate.candidate_id,
+                    "destination_platform": publish_target.value,
+                },
+                indent=2,
+            )
+        )
+        return _ReviewRoundOutcome(exit_code=0)
+    try:
+        _reserve_publish_attempt(
+            thread_id=args.thread_id,
+            content_sha256=content_sha256,
+            approved=approved,
+        )
+    except BudgetExceeded as exc:
+        audit.record_event(
+            thread_id=args.thread_id,
+            event_type="publish_budget_exhausted",
+            stage="approved",
+            payload={"resource": exc.resource},
+        )
+        print(
+            json.dumps(
+                {
+                    "thread_id": args.thread_id,
+                    "approved": approved,
+                    "publish_budget_exhausted": True,
+                },
+                indent=2,
+            )
+        )
+        await _send_status_update(
+            settings,
+            "Review recorded. Publishing is paused because the daily "
+            "publication-attempt budget has been reached.",
+        )
+        await _edit_review_status(
+            settings,
+            review_message_id,
+            "Publishing paused: daily publication limit reached.",
+        )
+        return _ReviewRoundOutcome(exit_code=EXIT_BUDGET_EXHAUSTED)
+
+    # Charged before the resume, because resuming runs the repair and the render
+    # with it. Reserving afterwards would bill a GPU that had already spent.
+    # A day that cannot afford the render drops the reason instead, which makes
+    # this an ordinary terminal rejection rather than a failure.
+    effective_reason = review.reason
+    budget_blocked = False
+    if (
+        not approved
+        and _will_render(effective_reason)
+        and not _reserve_revision_render(
+            thread_id=args.thread_id, round_index=round_index
+        )
+    ):
+        budget_blocked = True
+        effective_reason = None
+        audit.record_event(
+            thread_id=args.thread_id,
+            event_type="revision_render_budget_exhausted",
+            stage="rejected",
+            payload={"round": round_index},
+        )
+
+    await _edit_review_status(
+        settings,
+        review_message_id,
+        "Publishing..."
+        if approved
+        else ("Revising ♻️" if effective_reason is not None else "Rejected ❌"),
+    )
+    try:
+        result = await app.ainvoke(
+            Command(
+                resume={
+                    "approved": approved,
+                    "content_sha256": content_sha256,
+                    "approval_sha256": approval_sha256,
+                    # The reason is what decides which repair the graph spends
+                    # a render on, so it travels with the decision itself.
+                    "reason": (
+                        effective_reason.value
+                        if effective_reason is not None
+                        else None
+                    ),
+                    "feedback_text": review.feedback_text,
+                }
+            ),
+            config=config,
+        )
+    except Exception as exc:  # noqa: BLE001 - preserve phone status on failure
+        audit.record_event(
+            thread_id=args.thread_id,
+            event_type="approval_worker_resume_failed",
+            stage="publishing" if approved else "rejected",
+            payload={
+                "approved": approved,
+                "error_type": type(exc).__name__,
+            },
+        )
+        await _edit_review_status(
+            settings,
+            review_message_id,
+            (
+                "Publishing status is uncertain. No automatic retry was "
+                "started; check the publish ledger before retrying."
+                if approved
+                else "Rejected ❌"
+            ),
+        )
+        print(
+            json.dumps(
+                {
+                    "thread_id": args.thread_id,
+                    "approved": approved,
+                    "current_stage": "failed",
+                    "error_type": type(exc).__name__,
+                },
+                indent=2,
+            )
+        )
+        return _ReviewRoundOutcome(exit_code=EXIT_PIPELINE_ERROR)
+
+    return _ReviewRoundOutcome(
+        exit_code=None,
+        approved=approved,
+        review_message_id=review_message_id,
+        result=result,
+        reason=effective_reason.value if effective_reason is not None else None,
+        budget_blocked=budget_blocked,
+    )
+
+
 async def main() -> int:
     """Read the pending interrupt, request approval, and resume the graph."""
 
@@ -182,227 +484,91 @@ async def main() -> int:
                     runs_dir=Path(args.runs_dir),
                 )
 
-            try:
-                async with HumanApprovalService(settings=settings) as approval_service:
-                    review_session = await approval_service.send_for_publish_review(
-                        video_path=output_path,
-                        brief_summary=brief_summary,
-                        expected_sha256=content_sha256,
-                        publish_target=publish_target,
-                    )
-            except TimeoutError:
-                audit.record_event(
-                    thread_id=args.thread_id,
-                    event_type="approval_worker_timeout",
-                    stage="awaiting_approval",
-                    payload={"interrupt": interrupt_payload},
-                )
-                print(
-                    json.dumps(
-                        {
-                            "thread_id": args.thread_id,
-                            "pending_approval": True,
-                            "timed_out": True,
-                        },
-                        indent=2,
-                    )
-                )
-                return EXIT_APPROVAL_TIMEOUT
-            review_message_id = review_session.details_message_id
-            review = review_session.outcome
-            requested_approval = review.approved
-            review = _reject_blocking_feedback(review)
-            approved = review.approved
-            feedback_record_id = _record_review_feedback(
-                settings=settings,
-                thread_id=args.thread_id,
-                interrupt_payload=interrupt_payload,
-                review=review,
+            # What the reviewer was shown this round. A revision that comes back
+            # matching this is not a revision, and is never sent back out.
+            previous_fingerprint = revision_fingerprint(
+                brief=interrupt_payload.get("brief"),
+                metadata=interrupt_payload.get("metadata"),
+                content_sha256=content_sha256,
             )
-            if isinstance(review_message_id, int):
-                TelegramReviewRegistry.from_settings(settings).register(
-                    TelegramReviewLink(
-                        message_id=review_message_id,
-                        thread_id=args.thread_id,
-                        render_id=str(interrupt_payload["render_id"]),
-                        content_sha256=content_sha256,
-                        approved=approved,
-                        source_platform=Platform(str(interrupt_payload["source_platform"])),
-                        destination_platform=Platform(
-                            str(interrupt_payload["destination_platform"])
-                        ),
-                        origin_account=(
-                            str(interrupt_payload["origin_account"])
-                            if interrupt_payload.get("origin_account")
-                            else None
-                        ),
-                        source_id=(
-                            str(interrupt_payload["source_id"])
-                            if interrupt_payload.get("source_id")
-                            else None
-                        ),
-                    )
-                )
-
-            audit.record_event(
-                thread_id=args.thread_id,
-                event_type="approval_worker_decision",
-                stage="approved" if approved else "rejected",
-                payload={
-                    "approved": approved,
-                    "requested_approval": requested_approval,
-                    "blocking_feedback_override": requested_approval and not approved,
-                    "feedback_record_id": feedback_record_id,
-                    "feedback_categories": [
-                        category.value for category in review.categories
-                    ],
-                    "feedback_length": len(review.feedback_text or ""),
-                    "interrupt": interrupt_payload,
-                },
-            )
-            if approved and settings.candidate_queue_enabled:
-                candidate = CandidateQueue(
-                    settings,
-                    runs_dir=Path(args.runs_dir),
-                ).enqueue(
-                    thread_id=args.thread_id,
-                    source_platform=Platform(
-                        str(interrupt_payload["source_platform"])
-                    ),
-                    source_key=str(interrupt_payload["source_key"]),
-                    destination_platform=publish_target,
-                    render_id=str(interrupt_payload["render_id"]),
+            for round_index in range(settings.revision_max_rounds + 1):
+                round_outcome = await _run_review_round(
+                    settings=settings,
+                    args=args,
+                    audit=audit,
+                    app=app,
+                    config=config,
+                    interrupt_payload=interrupt_payload,
+                    output_path=output_path,
                     content_sha256=content_sha256,
                     approval_sha256=approval_sha256,
-                    checkpoint_db=Path(args.checkpoint_db),
-                    runs_dir=Path(args.runs_dir),
-                    review_message_id=(
-                        review_message_id
-                        if isinstance(review_message_id, int)
-                        else None
-                    ),
+                    brief_summary=brief_summary,
+                    publish_target=publish_target,
+                    rounds_remaining=settings.revision_max_rounds - round_index,
+                    round_index=round_index + 1,
                 )
-                queued_message = (
-                    "Approved and queued. Publication is scheduled for "
-                    f"{settings.scheduler_posting_window_start.strftime('%H:%M')}-"
-                    f"{settings.scheduler_posting_window_end.strftime('%H:%M')} "
-                    f"{settings.scheduler_timezone_at(datetime.now(timezone.utc))}."
-                )
-                await _edit_review_status(
-                    settings,
-                    review_message_id,
-                    queued_message,
-                )
-                if isinstance(review_message_id, int):
-                    TelegramReviewRegistry.from_settings(settings).update_status(
-                        review_message_id,
-                        "queued",
-                    )
-                audit.record_event(
-                    thread_id=args.thread_id,
-                    event_type="approved_candidate_queued",
-                    stage="approved",
-                    payload={
-                        "candidate_id": candidate.candidate_id,
-                        "destination_platform": publish_target.value,
-                    },
-                )
-                print(
-                    json.dumps(
-                        {
-                            "thread_id": args.thread_id,
-                            "approved": True,
-                            "current_stage": "queued",
-                            "candidate_id": candidate.candidate_id,
-                            "destination_platform": publish_target.value,
-                        },
-                        indent=2,
-                    )
-                )
-                return 0
-            try:
-                _reserve_publish_attempt(
-                    thread_id=args.thread_id,
-                    content_sha256=content_sha256,
-                    approved=approved,
-                )
-            except BudgetExceeded as exc:
-                audit.record_event(
-                    thread_id=args.thread_id,
-                    event_type="publish_budget_exhausted",
-                    stage="approved",
-                    payload={"resource": exc.resource},
-                )
-                print(
-                    json.dumps(
-                        {
-                            "thread_id": args.thread_id,
-                            "approved": approved,
-                            "publish_budget_exhausted": True,
-                        },
-                        indent=2,
-                    )
-                )
-                await _send_status_update(
-                    settings,
-                    "Review recorded. Publishing is paused because the daily "
-                    "publication-attempt budget has been reached.",
-                )
-                await _edit_review_status(
-                    settings,
-                    review_message_id,
-                    "Publishing paused: daily publication limit reached.",
-                )
-                return EXIT_BUDGET_EXHAUSTED
+                if round_outcome.exit_code is not None:
+                    return round_outcome.exit_code
+                approved = round_outcome.approved
+                review_message_id = round_outcome.review_message_id
+                result = round_outcome.result
+                if approved:
+                    break
 
-            await _edit_review_status(
-                settings,
-                review_message_id,
-                "Publishing..." if approved else "Rejected ❌",
-            )
-            try:
-                result = await app.ainvoke(
-                    Command(
-                        resume={
-                            "approved": approved,
-                            "content_sha256": content_sha256,
-                            "approval_sha256": approval_sha256,
-                        }
-                    ),
-                    config=config,
-                )
-            except Exception as exc:  # noqa: BLE001 - preserve phone status on failure
-                audit.record_event(
-                    thread_id=args.thread_id,
-                    event_type="approval_worker_resume_failed",
-                    stage="publishing" if approved else "rejected",
-                    payload={
-                        "approved": approved,
-                        "error_type": type(exc).__name__,
-                    },
-                )
-                await _edit_review_status(
-                    settings,
-                    review_message_id,
-                    (
-                        "Publishing status is uncertain. No automatic retry was "
-                        "started; check the publish ledger before retrying."
-                        if approved
-                        else "Rejected ❌"
-                    ),
-                )
-                print(
-                    json.dumps(
-                        {
-                            "thread_id": args.thread_id,
-                            "approved": approved,
-                            "current_stage": "failed",
-                            "error_type": type(exc).__name__,
-                        },
-                        indent=2,
+                if round_outcome.budget_blocked:
+                    await _send_status_update(
+                        settings,
+                        "The daily render ceiling is reached, so the rejection "
+                        "was recorded without a revision.",
                     )
+                    break
+
+                try:
+                    interrupt_payload = await _pending_interrupt_payload(app, config)
+                except NoPendingApprovalError:
+                    # The graph ran to the end: this rejection was terminal.
+                    break
+
+                content_sha256 = str(interrupt_payload["content_sha256"])
+                approval_sha256 = str(interrupt_payload["approval_sha256"])
+                fingerprint = revision_fingerprint(
+                    brief=interrupt_payload.get("brief"),
+                    metadata=interrupt_payload.get("metadata"),
+                    content_sha256=content_sha256,
                 )
-                return EXIT_PIPELINE_ERROR
+                if fingerprint == previous_fingerprint:
+                    # Nothing the reviewer could tell apart from what they just
+                    # rejected. Resume terminally so the thread is not left
+                    # waiting on a review that will never be worth sending.
+                    result = await app.ainvoke(
+                        Command(
+                            resume={
+                                "approved": False,
+                                "content_sha256": content_sha256,
+                                "approval_sha256": approval_sha256,
+                                "reason": None,
+                                "feedback_text": None,
+                            }
+                        ),
+                        config=config,
+                    )
+                    audit.record_event(
+                        thread_id=args.thread_id,
+                        event_type="revision_produced_no_change",
+                        stage="rejected",
+                        payload={"round": round_index + 1},
+                    )
+                    await _send_status_update(
+                        settings,
+                        "That note could not be applied - the revision came back "
+                        "unchanged, so nothing was sent and the run ended.",
+                    )
+                    break
+
+                previous_fingerprint = fingerprint
+                output_path = str(interrupt_payload["output_path"])
+                brief_summary = str(interrupt_payload.get("brief_summary") or "")
+            result = round_outcome.result
 
     current_stage = _stage_value(result.get("current_stage"))
     audit.record_event(
@@ -824,6 +990,56 @@ def _completion_status_event(
         reason=f"Stopped at stage: {current_stage or 'unknown'}.",
         video_id=video_id,
     )
+
+
+def _will_render(reason: FeedbackCategory | None) -> bool:
+    """Whether a reason's repair rebuilds the video, and so costs a render.
+
+    Bad metadata regenerates text against the render that already exists, so it
+    never touches the GPU. Charging it a render would misreport the day.
+    """
+
+    return reason in {FeedbackCategory.TOO_LONG, FeedbackCategory.SOURCE_WATERMARK}
+
+
+def _reserve_revision_render(*, thread_id: str, round_index: int) -> bool:
+    """Consume one render from the daily ceiling for a revision round.
+
+    A run reserves a single render before it starts. Revisions add more inside
+    that same run, so without this they would render off the books and the
+    ceiling would stop meaning anything. Returns False when the day is spent,
+    which the caller turns into a plain terminal rejection rather than a fault.
+
+    The reservation id is derived from the thread and the round, so a retried
+    round settles onto the same reservation instead of buying a second render.
+    """
+
+    settings = get_settings()
+    if not settings.run_budget_enabled:
+        return True
+    budget = RunBudget(
+        settings.run_budget_path,
+        DailyCeilings(
+            scraper_usd=Decimal(str(settings.run_budget_max_daily_scraper_usd)),
+            scraper_runs=settings.run_budget_max_daily_scraper_runs,
+            renders=settings.run_budget_max_daily_renders,
+            publish_attempts=settings.run_budget_max_daily_publish_attempts,
+        ),
+    )
+    reservation_id = "revision-" + hashlib.sha256(
+        f"{thread_id}:{round_index}".encode("utf-8")
+    ).hexdigest()
+    existing = budget.reservation(reservation_id)
+    if existing is not None:
+        return existing.state != "released"
+    try:
+        reservation = budget.reserve(
+            BudgetAmounts(renders=1), reservation_id=reservation_id
+        )
+    except BudgetExceeded:
+        return False
+    budget.commit(reservation.reservation_id)
+    return True
 
 
 def _reserve_publish_attempt(
