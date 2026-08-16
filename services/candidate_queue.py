@@ -329,6 +329,45 @@ class CandidateQueue:
             raise ValueError("candidate failure requires an error type")
         self._finish(candidate_id, "failed", normalized, now=now)
 
+    def requeue_failed(
+        self,
+        candidate_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> QueuedCandidate:
+        """Return one failed candidate to the queue once its cause is fixed.
+
+        'failed' was terminal, so a candidate that died on a cause outside the
+        clip - a blocked publish gate, an expired token - stranded an approved
+        render. Recovering it meant discovering, rendering and reviewing the
+        whole video again, which is the expense the queue exists to protect.
+
+        Only 'failed' is retryable. 'queued' is already waiting, 'publishing' is
+        owned by a live worker, and 'published' would post a second copy.
+        """
+
+        timestamp = self._utc(now).isoformat()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE approved_candidates
+                SET state = 'queued', lease_expires_at = NULL,
+                    last_error_type = NULL, updated_at = ?
+                WHERE candidate_id = ? AND state = 'failed'
+                """,
+                (timestamp, candidate_id),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise RuntimeError("no failed candidate matches this identifier")
+            row = connection.execute(
+                "SELECT * FROM approved_candidates WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            connection.commit()
+        return self._candidate(row)
+
     def prune_expired(
         self,
         *,

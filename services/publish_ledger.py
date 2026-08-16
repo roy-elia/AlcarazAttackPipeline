@@ -476,6 +476,55 @@ class PublishLedger:
             connection.commit()
         return recovered
 
+    def release_unspent_source(
+        self,
+        *,
+        thread_id: str,
+        platform: Platform,
+        render_id: str,
+        confirmed_not_published: bool = False,
+    ) -> None:
+        """Retire a reservation the operator has confirmed nothing ever spent.
+
+        retry_publish.py answers the other half of an uncertain attempt - the
+        asset may exist, so publish it and record the outcome. Nothing answered
+        "I checked the destination account and it is not there", so the row sat
+        on the source key permanently and the only way past it was to publish a
+        clip the operator did not want.
+
+        Deleting is deliberate. The ledger is the dedup gate, and it answers one
+        question: has this source been spent on this destination? Once the
+        operator confirms nothing was created, the honest answer is no. The
+        attempt itself stays in the run audit log, which is the historical
+        record.
+
+        Only an uncertain attempt is releasable. A success, a draft, or a live
+        in-progress claim describes something real, and dropping one of those
+        would let the pipeline post a duplicate.
+        """
+
+        if not confirmed_not_published:
+            raise ValueError(
+                "release_unspent_source requires confirmed_not_published=True; "
+                "check the destination account before retiring the claim"
+            )
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                DELETE FROM publish_attempts
+                WHERE thread_id = ? AND destination_platform = ? AND render_id = ?
+                  AND status = 'needs_reconciliation'
+                """,
+                (thread_id, platform.value, render_id),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise RuntimeError(
+                    "no needs_reconciliation publish attempt matches this render"
+                )
+            connection.commit()
+
     def _mark(
         self,
         *,

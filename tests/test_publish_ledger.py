@@ -331,6 +331,90 @@ def test_draft_route_does_not_reclaim_an_unexplained_reconciliation(tmp_path) ->
     assert _reclaim_same_source(ledger)["claimed"] is False
 
 
+def test_operator_release_frees_a_source_no_provider_ever_spent(tmp_path) -> None:
+    """The operator can retire a reservation after confirming nothing was created.
+
+    retry_publish.py covers the other answer - the attempt is uncertain, so
+    publish it - but until now there was no way to record "I checked the account
+    and nothing is there". The row sat on the source key forever, and the only
+    way past it was to publish a clip the operator did not want.
+    """
+
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    assert _claim(ledger, thread_id="one", digest="e" * 64)["claimed"] is True
+    ledger.mark_needs_reconciliation(
+        thread_id="one",
+        platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        error_message="HTTPStatusError",
+    )
+    assert _claim(ledger, thread_id="two", digest="f" * 64)["claimed"] is False
+
+    ledger.release_unspent_source(
+        thread_id="one",
+        platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        confirmed_not_published=True,
+    )
+
+    assert _claim(ledger, thread_id="two", digest="f" * 64)["claimed"] is True
+
+
+def test_operator_release_refuses_without_explicit_confirmation(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    _claim(ledger, thread_id="one", digest="e" * 64)
+    ledger.mark_needs_reconciliation(
+        thread_id="one",
+        platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-one",
+        error_message="HTTPStatusError",
+    )
+
+    with pytest.raises(ValueError, match="confirmed_not_published"):
+        ledger.release_unspent_source(
+            thread_id="one",
+            platform=Platform.YOUTUBE_SHORTS,
+            render_id="render-one",
+            confirmed_not_published=False,
+        )
+
+    assert _claim(ledger, thread_id="two", digest="f" * 64)["claimed"] is False
+
+
+@pytest.mark.parametrize("status", ["success", "drafted", "in_progress"])
+def test_operator_release_never_drops_a_live_or_real_publication(
+    tmp_path, status: str
+) -> None:
+    """Only an uncertain attempt is releasable; anything real stays on the gate."""
+
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    assert _claim(ledger, thread_id="one", digest="e" * 64)["claimed"] is True
+    if status == "success":
+        ledger.mark_success(
+            thread_id="one",
+            platform=Platform.YOUTUBE_SHORTS,
+            render_id="render-one",
+            url="https://youtube.com/shorts/real",
+        )
+    elif status == "drafted":
+        ledger.mark_drafted(
+            thread_id="one",
+            platform=Platform.YOUTUBE_SHORTS,
+            render_id="render-one",
+            publish_id="publish-1",
+        )
+
+    with pytest.raises(RuntimeError, match="needs_reconciliation"):
+        ledger.release_unspent_source(
+            thread_id="one",
+            platform=Platform.YOUTUBE_SHORTS,
+            render_id="render-one",
+            confirmed_not_published=True,
+        )
+
+    assert _claim(ledger, thread_id="two", digest="f" * 64)["claimed"] is False
+
+
 def test_reconciliation_retry_requires_the_approved_publish_options(tmp_path) -> None:
     ledger = PublishLedger(settings=_settings(tmp_path))
 

@@ -285,3 +285,44 @@ def test_active_thread_ids_cover_only_unfinished_publications(tmp_path: Path) ->
     assert queue.active_thread_ids() == {"thread-ab", "thread-cd"} - {
         claimed.thread_id
     }
+
+
+def test_failed_candidate_can_be_requeued_by_the_operator(tmp_path: Path) -> None:
+    """A candidate whose stage failed for a fixed cause is retryable in place.
+
+    Nothing else can move a candidate out of 'failed', so a run that died on a
+    blocked publish stranded an approved render: the only way to publish it was
+    to discover, render and review the whole clip again.
+    """
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    claimed = queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW)
+    assert claimed is not None
+    queue.mark_failed(candidate_id, "stage_failed", now=NOW)
+    assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is None
+
+    requeued = queue.requeue_failed(candidate_id, now=NOW)
+
+    assert requeued.state == "queued"
+    again = queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW)
+    assert again is not None
+    assert again.candidate_id == candidate_id
+    assert again.render_id == "render-ab"
+
+
+@pytest.mark.parametrize("state", ["queued", "publishing", "published"])
+def test_requeue_only_applies_to_a_failed_candidate(
+    tmp_path: Path, state: str
+) -> None:
+    """Requeuing anything else would double-publish or race a live worker."""
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    if state in {"publishing", "published"}:
+        assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is not None
+    if state == "published":
+        queue.mark_published(candidate_id, now=NOW)
+
+    with pytest.raises(RuntimeError, match="failed"):
+        queue.requeue_failed(candidate_id, now=NOW)
