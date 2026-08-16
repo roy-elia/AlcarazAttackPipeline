@@ -119,3 +119,36 @@ def test_a_failed_beat_reports_the_fault_without_the_token(capsys) -> None:
     captured = capsys.readouterr()
     assert "1f3c0a5e" not in captured.err + captured.out
     assert "ConnectError" in captured.err
+
+
+def _answering_client(status_code: int) -> httpx.Client:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, text="not found")
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_a_refused_beat_is_reported_by_its_status(capsys) -> None:
+    """A wrong key or a slug with no check answers 404 and raises nothing.
+
+    Both supervisors spent an evening beating into 400 and then 404 while
+    reporting success, which is the exact silence this feature exists to end.
+    """
+
+    ping = UptimePing(BASE_URL, "youtube-to-tiktok", client=_answering_client(404))
+
+    ping.beat()
+
+    captured = capsys.readouterr()
+    assert "404" in captured.err
+    assert "1f3c0a5e" not in captured.err + captured.out
+
+
+def test_an_accepted_beat_says_nothing(capsys) -> None:
+    """A healthy cycle every 15 minutes must not write a line every 15 minutes."""
+
+    ping = UptimePing(BASE_URL, "youtube-to-tiktok", client=_answering_client(200))
+
+    ping.beat()
+
+    assert capsys.readouterr().err == ""
