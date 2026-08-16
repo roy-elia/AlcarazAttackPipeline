@@ -45,6 +45,10 @@ The ping URL carries a token, so it belongs in the `0600` `.env` as
 
 What reaches the LaunchAgent plist is only the per-route slug, passed as
 `--ping-slug youtube-to-tiktok` next to the existing `--lock-path` arguments.
+`manage_launch_agent.py` derives that slug from the last component of the
+label, exactly as it already derives the two lock paths, rather than taking a
+new install flag: a reinstall then keeps two routes on two checks without the
+operator having to remember anything.
 `GO_LIVE.md` states that the plist holds only fixed executable paths and route
 arguments while credentials stay in `.env`; writing a tokenised URL into the
 plist would silently break that. Joining base and slug at runtime also matches
@@ -59,11 +63,12 @@ one agent unloaded or wedged while the other keeps cycling.
 
 ### Validation
 
-At construction: HTTPS only, no credentials in the URL, and the host must not
-resolve to a loopback, private, or link-local address — the boundary
-`services/url_security.py` already enforces for source URLs. A URL that fails
-validation disables pinging instead of raising, and prints one line naming the
-reason without the URL.
+At construction: HTTPS only, no credentials in the URL, and no loopback,
+private, or link-local host — the boundary `services/url_security.py` already
+enforces for source URLs, minus its DNS resolution. This URL comes from the
+operator's own `.env` rather than from a scraper, and a blocking lookup would
+sit in supervisor startup. A URL that fails validation disables pinging instead
+of raising, and prints one line naming the reason without the URL.
 
 ### Failure behaviour
 

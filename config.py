@@ -1568,6 +1568,15 @@ class Settings(BaseSettings):
         description="Target loudness range used by the local FFmpeg pass.",
     )
 
+    uptime_ping_base_url: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Base URL of an external dead-man's-switch monitor. The supervisor "
+            "appends its route slug and posts one beat per cycle, so the "
+            "monitor can alert on the silence a stopped Mac cannot report."
+        ),
+    )
+
     telegram_bot_token: SecretStr | None = Field(
         default=None,
         description="Telegram bot token used by the human approval service.",

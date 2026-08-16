@@ -106,6 +106,18 @@ class LaunchAgentSpec:
         return RUNS_DIR / f"{self.label}.scheduler.lock"
 
     @property
+    def ping_slug(self) -> str:
+        """Name this agent's own check on the external uptime monitor.
+
+        Derived from the label, like the lock paths, so a reinstall keeps two
+        routes on two checks without the operator remembering a flag. The
+        tokenised base URL stays in `.env`; a slug is not a credential and is
+        safe in a plist.
+        """
+
+        return self.label.rsplit(".", 1)[-1]
+
+    @property
     def stdout_log_path(self) -> Path:
         return RUNS_DIR / f"{self.label}.stdout.log"
 
@@ -213,6 +225,8 @@ def build_program_arguments(spec: LaunchAgentSpec) -> list[str]:
         str(spec.supervisor_lock_path),
         "--scheduler-lock-path",
         str(spec.scheduler_lock_path),
+        "--ping-slug",
+        spec.ping_slug,
     ]
     if not spec.manage_sidecars:
         arguments.extend(

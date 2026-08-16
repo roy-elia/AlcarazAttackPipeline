@@ -99,6 +99,26 @@ def test_each_launch_agent_uses_an_independent_scheduler_lock() -> None:
     assert second.scheduler_lock_path.name.endswith(".scheduler.lock")
 
 
+def test_each_launch_agent_beats_to_its_own_uptime_check() -> None:
+    """One shared check stays green while the other route is dead."""
+
+    first = launch_agent.build_program_arguments(
+        _spec(label="com.example.pipeline.youtube-to-tiktok")
+    )
+    second = launch_agent.build_program_arguments(
+        _spec(label="com.example.pipeline.tiktok-to-youtube", route="tiktok_to_youtube")
+    )
+
+    assert (
+        first[first.index("--ping-slug") + 1] == "youtube-to-tiktok"
+    )
+    assert (
+        second[second.index("--ping-slug") + 1] == "tiktok-to-youtube"
+    )
+    # Supervisor flags only; the pipeline never sees it.
+    assert first.index("--ping-slug") < first.index("--")
+
+
 def test_secondary_route_can_disable_shared_sidecars() -> None:
     spec = _spec(
         label="com.example.pipeline.youtube-to-tiktok",

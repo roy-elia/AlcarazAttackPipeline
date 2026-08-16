@@ -24,6 +24,7 @@ from typing import Any, Callable, Sequence
 from uuid import uuid4
 
 from services.uptime_heartbeat import SupervisorHeartbeat
+from services.uptime_ping import UptimePing
 from scheduler import (
     AlreadyRunningError,
     DEFAULT_PIPELINE_ARGS,
@@ -50,6 +51,9 @@ YOUTUBE_OAUTH_HEALTH_WORKER_SCRIPT = PROJECT_DIR / "youtube_oauth_health_worker.
 OPERATIONS_SCRIPT = PROJECT_DIR / "operations.py"
 DEFAULT_SUPERVISOR_LOCK = PROJECT_DIR / "runs" / "supervisor.lock"
 DEFAULT_SCHEDULER_LOCK = PROJECT_DIR / "runs" / "scheduler.lock"
+#: Used when an agent was installed without --ping-slug. One unnamed check is
+#: still better than none; naming the route is what tells two agents apart.
+DEFAULT_PING_SLUG = "supervisor"
 DEFAULT_FEEDBACK_LOG = PROJECT_DIR / "runs" / "telegram_feedback_worker.log"
 DEFAULT_FEEDBACK_LOCK = PROJECT_DIR / "runs" / "feedback_worker.lock"
 DEFAULT_OPERATIONS_LOG = PROJECT_DIR / "runs" / "operations_dashboard.log"
@@ -188,6 +192,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lock-path", type=Path, default=DEFAULT_SUPERVISOR_LOCK)
     parser.add_argument(
         "--scheduler-lock-path", type=Path, default=DEFAULT_SCHEDULER_LOCK
+    )
+    parser.add_argument(
+        "--ping-slug",
+        default=None,
+        metavar="SLUG",
+        help=(
+            "Check name this agent beats to on the external uptime monitor. "
+            "The tokenised base URL stays in .env; only this slug is safe to "
+            "write into a LaunchAgent plist."
+        ),
     )
     parser.add_argument(
         "--no-feedback-worker",
@@ -673,6 +687,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         DEFAULT_SUPERVISOR_LOCK.parent,
         interval_seconds=config.interval_seconds,
     )
+    # The heartbeat reports an outage once cycling resumes; this reports life
+    # while it is still happening, so a machine that never comes back is noticed
+    # by someone other than this machine.
+    uptime_ping = UptimePing(
+        (
+            settings.uptime_ping_base_url.get_secret_value()
+            if settings.uptime_ping_base_url is not None
+            else None
+        ),
+        args.ping_slug or DEFAULT_PING_SLUG,
+    )
     sleep_assertion = hold_sleep_assertion()
     try:
         with single_instance_lock(config.lock_path):
@@ -702,6 +727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # one since the last cycle started, and a long cycle must not
                 # be able to disguise itself as an outage.
                 _report_heartbeat(heartbeat, notify=notify)
+                _beat_uptime(uptime_ping)
                 result = run_supervised_cycle(config, notify=notify)
                 if config.once or config.dry_run:
                     return result
@@ -912,6 +938,15 @@ def _report_heartbeat(heartbeat: SupervisorHeartbeat, *, notify: NotifyHook) -> 
     message = outcome.message
     if message:
         _notify(notify, outcome.level, message)
+
+
+def _beat_uptime(ping: Any) -> None:
+    """Report life outward. Nothing about the monitor may stop a cycle."""
+
+    try:
+        ping.beat()
+    except Exception:  # noqa: BLE001 - liveness reporting never stops a cycle
+        return
 
 
 def hold_sleep_assertion() -> subprocess.Popen[Any] | None:
