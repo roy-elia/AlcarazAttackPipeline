@@ -31,7 +31,7 @@ import sys
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
@@ -288,6 +288,40 @@ class CompetitorIntelligenceStore:
         with self._connection() as connection:
             rows = connection.execute("SELECT * FROM competitor_videos").fetchall()
         return [_video_from_row(dict(row)) for row in rows]
+
+    def last_captured_at(self) -> datetime | None:
+        """When this ledger last saw anything, or None if it never has."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT MAX(last_seen_at) AS newest FROM competitor_videos"
+            ).fetchone()
+        newest = row["newest"] if row is not None else None
+        if not newest:
+            return None
+        return datetime.fromisoformat(str(newest)).astimezone(timezone.utc)
+
+    def is_capture_due(
+        self,
+        *,
+        max_age_hours: float | None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Whether a scheduled capture should actually spend a fetch.
+
+        The supervisor cycles every fifteen minutes and the niche does not, so a
+        scheduled caller passes an age and gets skipped while the ledger is
+        fresh. ``None`` means no guard, which is what a human typing the command
+        wants: run it now, whatever the ledger says.
+        """
+
+        if max_age_hours is None:
+            return True
+        captured = self.last_captured_at()
+        if captured is None:
+            return True
+        instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        return instant - captured >= timedelta(hours=max_age_hours)
 
     def channel_counts(self) -> dict[str, int]:
         with self._connection() as connection:

@@ -22,8 +22,8 @@ def settings(tmp_path) -> Settings:
     return Settings(
         telegram_review_registry_path=tmp_path / "telegram-reviews.sqlite",
         publish_ledger_path=tmp_path / "publish_ledger.sqlite",
-        competitor_intelligence_path=tmp_path / "competitor.sqlite",
-        youtube_performance_path=tmp_path / "performance.sqlite",
+        competitor_intelligence_ledger_path=tmp_path / "competitor.sqlite",
+        youtube_performance_ledger_path=tmp_path / "performance.sqlite",
         mock_mode=True,
         _env_file=None,
     )
