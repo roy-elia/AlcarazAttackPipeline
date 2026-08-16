@@ -126,7 +126,16 @@ route arguments. Standard output, standard error, and feedback-listener logs
 remain under the ignored `runs/` directory with private permissions.
 
 The service starts when this user logs in, not before login. Keep Ollama
-available at login when local text or vision agents are live. Restart or remove
+available at login when local text or vision agents are live.
+
+That login requirement is also the outage this cannot report: a Mac that
+reboots into the FileVault unlock screen runs nothing and says nothing. Set
+`UPTIME_PING_BASE_URL` to an external monitor and each agent beats to its own
+check once per cycle, named after the last component of its label, so the
+monitor alerts when the beats stop. Give each check about an hour of grace: a
+cycle may legitimately run 20 minutes against `REMOTION_RENDER_TIMEOUT_SECONDS`
+before the next beat lands. Only the slug reaches the plist; the tokenised URL
+stays in the `0600` `.env`. Restart or remove
 the service without deleting run history:
 
 ```bash

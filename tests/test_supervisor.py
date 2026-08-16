@@ -856,6 +856,51 @@ def test_the_gap_after_an_outage_is_reported_to_the_operator(
     assert "39.0 hours" in message
 
 
+def test_a_broken_uptime_monitor_never_stops_a_cycle() -> None:
+    class _Broken:
+        def beat(self) -> None:
+            raise RuntimeError("the monitor is unreachable in a novel way")
+
+    supervisor._beat_uptime(_Broken())
+
+
+def test_every_loop_iteration_reports_life_to_the_external_monitor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Telegram heartbeat cannot report a Mac stuck at the unlock screen.
+
+    Only a beat sent outward while things are fine lets a third party notice
+    the silence that follows.
+    """
+
+    from contextlib import contextmanager
+
+    beats: list[str] = []
+
+    class _Recorder:
+        def __init__(self, base_url: object, slug: str, **_kwargs: object) -> None:
+            self.slug = slug
+
+        def beat(self) -> None:
+            beats.append(self.slug)
+
+    @contextmanager
+    def fake_lock(_path: Path):
+        yield
+
+    monkeypatch.setattr(supervisor.signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(supervisor, "single_instance_lock", fake_lock)
+    monkeypatch.setattr(supervisor, "default_notifier", lambda _s: lambda *_a: None)
+    monkeypatch.setattr(supervisor, "run_supervised_cycle", lambda *_a, **_k: 0)
+    monkeypatch.setattr(supervisor, "UptimePing", _Recorder)
+
+    supervisor.main(
+        ["--once", "--ping-slug", "youtube-to-tiktok", "--", "--accounts", "example_creator_a"]
+    )
+
+    assert beats == ["youtube-to-tiktok"]
+
+
 def test_the_approval_window_covers_every_revision_round() -> None:
     """One decision's worth of patience is not enough once revisions exist.
 
