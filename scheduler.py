@@ -377,8 +377,17 @@ def evaluate_cycle(
     posts_today: Callable[[Platform, datetime], int],
     now: datetime,
     queued_candidates: Callable[[Platform], int] | None = None,
+    search_requested: bool = False,
 ) -> CycleDecision:
-    """Decide, using only free local state, whether a paid discovery cycle may run."""
+    """Decide, using only free local state, whether a paid discovery cycle may run.
+
+    ``search_requested`` is an operator asking for a run through Telegram. It
+    lifts the daily cadence, because "now rather than tomorrow" is precisely
+    what was asked for. It lifts nothing else: the budget ceiling, the posting
+    window and the per-destination cap bound what an unattended pipeline may
+    spend and when it may post, and a chat message is not authorization to
+    cross any of them.
+    """
 
     posting_timezone = _effective_posting_timezone(config, now)
     local_now = now.astimezone(ZoneInfo(posting_timezone))
@@ -422,6 +431,7 @@ def evaluate_cycle(
         per_run_scrapes > 0
         and not config.retry_until_post
         and not queue_needs_refill
+        and not search_requested
     ):
         if snapshot.allocated.scraper_runs >= config.runs_per_day * per_run_scrapes:
             return CycleDecision(
@@ -510,8 +520,15 @@ def run_scheduled_cycle(
     now: datetime,
     run: Callable[[SchedulerConfig, RunBudget], int] = run_cycle,
     queued_candidates: Callable[[Platform], int] | None = None,
+    request_store: Any | None = None,
 ) -> int:
-    """Gate, run (or skip), and notify for exactly one cycle. Pure of timers/locks."""
+    """Gate, run (or skip), and notify for exactly one cycle. Pure of timers/locks.
+
+    ``request_store`` is where an operator's Telegram commands are recorded. A
+    pending search lifts the daily cadence and is consumed only once the cycle
+    is actually authorized, so a run blocked on budget leaves the ask standing
+    for the next one rather than swallowing it.
+    """
 
     if config.dry_run:
         try:
@@ -522,12 +539,14 @@ def run_scheduled_cycle(
             print(str(exc), file=sys.stderr)
             return EXIT_BUDGET_EXHAUSTED
 
+    pending_searches = _pending_search_request_ids(request_store)
     decision = evaluate_cycle(
         config,
         budget,
         posts_today=posts_today,
         now=now,
         queued_candidates=queued_candidates,
+        search_requested=bool(pending_searches),
     )
     if not decision.should_run:
         print(
@@ -539,6 +558,10 @@ def run_scheduled_cycle(
         if decision.alert:
             _emit_notification(notify, decision.reason, decision.message)
         return decision.exit_code
+
+    # Consumed here and not earlier: a cycle the request could not unblock must
+    # leave it standing, or an ask made during a budget freeze is lost silently.
+    _consume_requests(request_store, pending_searches)
 
     try:
         return_code = run(config, budget)
@@ -603,6 +626,67 @@ def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
     _emit_notification(
         notify, "error", f"The discovery run failed with exit code {return_code}."
     )
+
+
+def _default_request_store(settings: object | None = None) -> Any | None:
+    """The Telegram command-request store, or None if it cannot be opened.
+
+    Imported here rather than at module scope: the scheduler runs in
+    environments where Telegram is not configured at all, and being unable to
+    read an operator's requests is not a reason to stop discovering.
+    """
+
+    try:
+        from services.telegram_review_registry import TelegramReviewRegistry
+
+        return TelegramReviewRegistry.from_settings(settings)
+    except Exception as exc:  # noqa: BLE001 - discovery outranks command intake
+        print(
+            f"scheduler could not open the command request store: "
+            f"{exc.__class__.__name__}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _pending_search_request_ids(request_store: Any | None) -> list[int]:
+    """Ids of operator search requests waiting to be honoured.
+
+    Only ``search_videos`` counts. A pending /retry or /approve must never start
+    a paid discovery run as a side effect of being recorded.
+    """
+
+    if request_store is None:
+        return []
+    try:
+        pending = request_store.pending_requests()
+    except Exception as exc:  # noqa: BLE001 - a broken store must not stop cycling
+        print(
+            f"scheduler could not read command requests: {exc.__class__.__name__}",
+            file=sys.stderr,
+        )
+        return []
+    return [
+        int(row["id"])
+        for row in pending
+        if str(row.get("action") or "") == "search_videos"
+    ]
+
+
+def _consume_requests(request_store: Any | None, request_ids: list[int]) -> None:
+    """Close out honoured requests; failing to is not worth ending a cycle over."""
+
+    if request_store is None:
+        return
+    for request_id in request_ids:
+        try:
+            request_store.mark_request_consumed(request_id)
+        except Exception as exc:  # noqa: BLE001 - the cycle is already authorized
+            print(
+                f"scheduler could not close request {request_id}: "
+                f"{exc.__class__.__name__}",
+                file=sys.stderr,
+            )
 
 
 def _emit_notification(notify: NotifyHook, kind: str, message: str) -> None:
@@ -1056,6 +1140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if config.candidate_queue_enabled
         else None
     )
+    request_store = _default_request_store(settings)
 
     try:
         with single_instance_lock(config.lock_path):
@@ -1067,6 +1152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     posts_today=posts_today,
                     now=clock(),
                     queued_candidates=queued_candidates,
+                    request_store=request_store,
                 )
                 if config.once or config.dry_run:
                     return return_code

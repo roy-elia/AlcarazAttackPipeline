@@ -51,8 +51,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "COMPETITOR_QUALITY_REFERENCE_CHANNELS, and capture nothing."
         ),
     )
+    parser.add_argument(
+        "--max-age-hours",
+        type=float,
+        default=None,
+        help=(
+            "Skip the capture when the ledger was refreshed more recently than "
+            "this. For scheduled callers; omitting it always captures, because "
+            "a human running the command means it now."
+        ),
+    )
     parser.add_argument("--lock-path", type=Path, default=DEFAULT_LOCK_PATH)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.max_age_hours is not None and args.max_age_hours <= 0:
+        parser.error("--max-age-hours must be positive")
+    return args
 
 
 async def audition(service, handles: Sequence[str]) -> int:
@@ -91,6 +104,20 @@ async def run(args: argparse.Namespace) -> int:
     if args.audition:
         return await audition(service, args.audition)
     if not args.report_only:
+        store = CompetitorIntelligenceStore(settings=settings)
+        if not store.is_capture_due(max_age_hours=args.max_age_hours):
+            captured = store.last_captured_at()
+            print(
+                json.dumps(
+                    {
+                        "competitor_capture": "skipped_fresh",
+                        "last_captured_at": captured.isoformat() if captured else None,
+                        "max_age_hours": args.max_age_hours,
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 0
         channels = args.channels if args.channels else None
         if not (channels or settings.competitor_intelligence_channels):
             print(

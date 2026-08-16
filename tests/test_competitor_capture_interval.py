@@ -79,3 +79,54 @@ def test_no_max_age_means_always_due_so_manual_runs_are_unaffected(store) -> Non
     store.record(_video("a"), observed_at=NOW)
 
     assert store.is_capture_due(max_age_hours=None, now=NOW) is True
+
+
+def test_the_worker_accepts_a_max_age_and_defaults_to_none() -> None:
+    """No flag means a manual run, which must never be skipped."""
+
+    import competitor_worker
+
+    assert competitor_worker.parse_args([]).max_age_hours is None
+    assert competitor_worker.parse_args(["--max-age-hours", "24"]).max_age_hours == 24.0
+
+
+def test_a_negative_max_age_is_rejected() -> None:
+    import competitor_worker
+
+    with pytest.raises(SystemExit):
+        competitor_worker.parse_args(["--max-age-hours", "-1"])
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_skips_a_fresh_ledger_without_fetching(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """This is what makes it safe to call every supervisor cycle."""
+
+    import competitor_worker
+
+    settings = Settings(
+        competitor_intelligence_ledger_path=tmp_path / "competitor.sqlite",
+        competitor_intelligence_enabled=True,
+        competitor_intelligence_channels="@peer",
+        mock_mode=True,
+        _env_file=None,
+    )
+    monkeypatch.setattr(competitor_worker, "get_settings", lambda: settings)
+    CompetitorIntelligenceStore(settings=settings).record(
+        _video("a"), observed_at=datetime.now(timezone.utc)
+    )
+
+    def explode(*_args, **_kwargs):
+        raise AssertionError("a fresh ledger must not trigger a fetch")
+
+    monkeypatch.setattr(
+        competitor_worker.CompetitorIntelligenceService, "capture", explode
+    )
+
+    exit_code = await competitor_worker.run(
+        competitor_worker.parse_args(["--max-age-hours", "24"])
+    )
+
+    assert exit_code == 0
+    assert "skip" in capsys.readouterr().out.casefold()

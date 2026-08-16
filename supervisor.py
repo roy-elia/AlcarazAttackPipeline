@@ -46,6 +46,7 @@ PERFORMANCE_WORKER_SCRIPT = PROJECT_DIR / "performance_worker.py"
 PUBLISH_QUEUE_WORKER_SCRIPT = PROJECT_DIR / "publish_queue_worker.py"
 SOURCE_HEALTH_WORKER_SCRIPT = PROJECT_DIR / "source_health_worker.py"
 SOURCE_PROSPECT_WORKER_SCRIPT = PROJECT_DIR / "source_prospect_worker.py"
+COMPETITOR_WORKER_SCRIPT = PROJECT_DIR / "competitor_worker.py"
 YOUTUBE_OAUTH_HEALTH_WORKER_SCRIPT = PROJECT_DIR / "youtube_oauth_health_worker.py"
 OPERATIONS_SCRIPT = PROJECT_DIR / "operations.py"
 DEFAULT_SUPERVISOR_LOCK = PROJECT_DIR / "runs" / "supervisor.lock"
@@ -114,6 +115,11 @@ class SupervisorConfig:
     youtube_oauth_health_timeout_seconds: float = 120.0
     operations_dashboard_enabled: bool = False
     operations_dashboard_port: int = 8787
+    competitor_capture_enabled: bool = False
+    competitor_timeout_seconds: float = 900.0
+    #: The supervisor cycles every fifteen minutes and the niche does not, so
+    #: the capture is handed a freshness guard rather than a schedule of its own.
+    competitor_max_age_hours: float = 24.0
     no_candidate_backoff_enabled: bool = True
     no_candidate_max_backoff_seconds: float = 2 * 60 * 60
 
@@ -155,6 +161,7 @@ class CycleCommands:
     source_health: tuple[str, ...] | None = None
     source_prospects: tuple[str, ...] | None = None
     oauth_health: tuple[str, ...] | None = None
+    competitor: tuple[str, ...] | None = None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -346,6 +353,16 @@ def build_cycle_commands(
         )
         else None
     )
+    competitor_command = (
+        (
+            sys.executable,
+            str(COMPETITOR_WORKER_SCRIPT),
+            "--max-age-hours",
+            str(config.competitor_max_age_hours),
+        )
+        if config.competitor_capture_enabled
+        else None
+    )
     return CycleCommands(
         thread_id=cycle_thread_id,
         scheduler=scheduler_command,
@@ -355,6 +372,7 @@ def build_cycle_commands(
         source_health=source_health_command,
         source_prospects=source_prospect_command,
         oauth_health=oauth_health_command,
+        competitor=competitor_command,
     )
 
 
@@ -499,6 +517,26 @@ def run_supervised_cycle(
                 "error",
                 "YouTube performance collection failed; the publishing cycle "
                 "will continue without learned metrics.",
+            )
+    if commands.competitor is not None:
+        # Cheap on most cycles: the worker's own freshness guard turns this into
+        # a no-op until the ledger ages out. Placed here rather than after
+        # approval because the common path returns early when nothing is pending.
+        competitor_result = runner(
+            commands.competitor,
+            config.competitor_timeout_seconds,
+            config.terminate_grace_seconds,
+        )
+        if competitor_result != 0:
+            # Deliberately not an alert. Niche research is context for a weekly
+            # read, not a gate on publishing, and paging for it would train the
+            # operator to ignore the channel that also carries real failures.
+            print(
+                json.dumps(
+                    {"competitor_capture": "failed", "exit_code": competitor_result},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
             )
     scheduler_result = runner(
         commands.scheduler,
@@ -651,6 +689,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         no_candidate_max_backoff_seconds=(
             settings.supervisor_no_candidate_max_backoff_seconds
+        ),
+        # Both halves are required: the capture with no channels configured is a
+        # worker that starts, finds nothing to read, and exits non-zero once a
+        # cycle forever.
+        competitor_capture_enabled=(
+            settings.competitor_intelligence_enabled
+            and bool(settings.competitor_intelligence_channels)
+        ),
+        competitor_timeout_seconds=float(
+            settings.competitor_intelligence_timeout_seconds
         ),
     )
     notify = default_notifier(settings)
