@@ -109,7 +109,7 @@ def test_creative_brief_rejects_clip_outside_analyzed_window() -> None:
         )
 
 
-def test_editorial_feedback_appends_bounded_payoff_replay() -> None:
+def test_editorial_feedback_shapes_the_window_without_a_replay() -> None:
     source = SourceVideoAsset(
         platform=Platform.YOUTUBE_SHORTS,
         origin_account="example_creator_a",
@@ -139,19 +139,17 @@ def test_editorial_feedback_appends_bounded_payoff_replay() -> None:
         feedback_counts={FeedbackCategory.NEEDS_MEANINGFUL_EDIT: 1},
     )
 
-    assert [clip.role for clip in clips] == [
-        VideoEditRole.PRIMARY,
-        VideoEditRole.REPLAY,
-    ]
-    assert [(clip.start_time, clip.end_time) for clip in clips] == [
-        (0, 36),
-        (34, 36),
-    ]
-    assert sum(clip.duration_seconds for clip in clips) == 38.5
-    assert clips[1].playback_rate == 0.8
+    # This used to append a replay of (34, 36) onto a primary that already ran
+    # to 36, so the last two seconds played twice and the edit ended on the
+    # slowed repeat. Editorial feedback still shapes the window; it no longer
+    # buys a second pass over footage the viewer just watched.
+    assert [clip.role for clip in clips] == [VideoEditRole.PRIMARY]
+    assert [(clip.start_time, clip.end_time) for clip in clips] == [(0, 36)]
+    assert sum(clip.duration_seconds for clip in clips) == 36
+    assert clips[0].playback_rate == 1.0
 
 
-def test_aep_style_feedback_activates_editorial_timeline() -> None:
+def test_aep_style_feedback_does_not_reactivate_the_replay() -> None:
     source = SourceVideoAsset(
         platform=Platform.YOUTUBE_SHORTS,
         origin_account="example_creator_g",
@@ -169,11 +167,8 @@ def test_aep_style_feedback_activates_editorial_timeline() -> None:
         feedback_counts={FeedbackCategory.AEP_STYLE_MISMATCH: 1},
     )
 
-    assert [clip.role for clip in clips] == [
-        VideoEditRole.PRIMARY,
-        VideoEditRole.REPLAY,
-    ]
-    assert clips[1].duration_seconds == 2.5
+    assert [clip.role for clip in clips] == [VideoEditRole.PRIMARY]
+    assert clips[0].playback_rate == 1.0
 
 
 def test_grounded_hook_replaces_hype_and_unsupported_outcome() -> None:
@@ -415,3 +410,68 @@ def test_a_revision_without_words_still_names_the_reason() -> None:
 
 def test_a_first_pass_carries_no_revision_instruction() -> None:
     assert strategist_module._revision_instruction_block(None, None) == ""
+
+
+def _replay_trigger_source() -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_g",
+        video_url="https://www.youtube.com/watch?v=no-replay",
+        duration_seconds=36,
+        view_count=500_000,
+        comment_count=100,
+        save_count=20,
+        audio_id="no-replay",
+        raw_transcript="Sinner and Alcaraz complete a long rally",
+    )
+
+
+@pytest.mark.parametrize(
+    "feedback_counts",
+    [
+        {},
+        {FeedbackCategory.NEEDS_MEANINGFUL_EDIT: 1},
+        {FeedbackCategory.AEP_STYLE_MISMATCH: 1},
+        {FeedbackCategory.NEEDS_MEANINGFUL_EDIT: 3, FeedbackCategory.AEP_STYLE_MISMATCH: 2},
+    ],
+)
+def test_no_plan_shows_the_same_footage_twice(feedback_counts) -> None:
+    """No clip may cover source another clip in the same plan already covered.
+
+    The payoff replay used to append the primary's own last two seconds back
+    onto the end of it, so every render played that footage twice and then
+    finished on the slowed repeat rather than on the point. Recovered plans
+    showed it in 64 of 65 runs. Whatever the feedback history says, a plan that
+    replays itself is not one we ship.
+    """
+
+    clips = strategist._planned_clips(
+        _replay_trigger_source(), feedback_counts=feedback_counts
+    )
+
+    spans = [(clip.start_time, clip.end_time) for clip in clips]
+    for index, (start, end) in enumerate(spans):
+        for other_start, other_end in spans[index + 1 :]:
+            overlap = min(end, other_end) - max(start, other_start)
+            assert overlap <= 0, (
+                f"{feedback_counts}: ({start}, {end}) and "
+                f"({other_start}, {other_end}) overlap by {overlap}s"
+            )
+
+
+@pytest.mark.parametrize(
+    "feedback_counts",
+    [
+        {FeedbackCategory.NEEDS_MEANINGFUL_EDIT: 1},
+        {FeedbackCategory.AEP_STYLE_MISMATCH: 1},
+    ],
+)
+def test_editorial_feedback_no_longer_appends_a_replay(feedback_counts) -> None:
+    """Feedback steers the edit, but it can no longer switch the replay back on."""
+
+    clips = strategist._planned_clips(
+        _replay_trigger_source(), feedback_counts=feedback_counts
+    )
+
+    assert [clip.role for clip in clips] == [VideoEditRole.PRIMARY]
+    assert all(clip.playback_rate == 1.0 for clip in clips)

@@ -73,8 +73,6 @@ _VISIBLE_ACTION_TERMS = (
     "sprint",
     "defense",
 )
-_EDITORIAL_REPLAY_SOURCE_SECONDS = 2.0
-_EDITORIAL_REPLAY_RATE = 0.8
 
 
 class StrategistDirection(StrictSchema):
@@ -514,43 +512,10 @@ def _planned_clips(
         overlay_text=None,
         role=VideoEditRole.PRIMARY,
     )
-    if (
-        preference_profile is not None
-        and preference_profile.payoff_replay_preferred
-    ) or any(
-        counts.get(category, 0) > 0
-        for category in (
-            FeedbackCategory.NEEDS_MEANINGFUL_EDIT,
-            FeedbackCategory.AEP_STYLE_MISMATCH,
-        )
-    ):
-        return _with_payoff_replay(primary)
+    # One continuous window, played once. The payoff replay that used to be
+    # appended here took the primary's own final two seconds and played them
+    # again at 0.8x, so every edit showed that footage twice and then ended on
+    # the slowed repeat instead of on the point. On these sources the last two
+    # seconds is the original creator's outro card rather than the winning
+    # shot, which is why it read as a video that stuttered and got cut off.
     return [primary]
-
-
-def _with_payoff_replay(primary: VideoEditClip) -> list[VideoEditClip]:
-    """Append one slow payoff replay while keeping output inside 30-45 seconds."""
-
-    replay_source_duration = min(
-        _EDITORIAL_REPLAY_SOURCE_SECONDS,
-        primary.end_time - primary.start_time,
-    )
-    replay_output_duration = replay_source_duration / _EDITORIAL_REPLAY_RATE
-    trim_for_headroom = max(
-        0.0,
-        primary.duration_seconds + replay_output_duration - MAX_TARGET_RENDER_SECONDS,
-    )
-    adjusted_primary = VideoEditClip(
-        start_time=round(primary.start_time + trim_for_headroom, 3),
-        end_time=primary.end_time,
-        overlay_text=primary.overlay_text,
-        role=VideoEditRole.PRIMARY,
-    )
-    replay = VideoEditClip(
-        start_time=round(primary.end_time - replay_source_duration, 3),
-        end_time=primary.end_time,
-        overlay_text=None,
-        role=VideoEditRole.REPLAY,
-        playback_rate=_EDITORIAL_REPLAY_RATE,
-    )
-    return [adjusted_primary, replay]
