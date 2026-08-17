@@ -88,8 +88,9 @@ export type ChannelMarkAnchor = "top" | "bottom";
  *
  * The animation is authored as a fixed 195-frame timeline, so fitting it into
  * a window means scaling by however many frames that window has — all 195 must
- * land inside it or the erase never completes. A four-second window at 60fps
- * runs it a little over 1.6x its authored speed.
+ * land inside it or the erase never completes. A four-second window at 30fps
+ * runs it a little over 1.6x its authored speed; at 60fps it runs a little
+ * under 0.82x. The scale is derived, so the tag stays intact either way.
  */
 export const channelMarkFrameScale = (
   markDurationInFrames: number,

@@ -715,7 +715,11 @@ _CHANNEL_MARK_SECONDS = 4
 _MARK_BAND_FRACTION = 0.08
 # Mirrors ALCARAZ_EDIT_FPS in watermark/src/AlcarazEdit.tsx. Only used to turn
 # a chosen moment into a frame number; the composition remains the authority.
-_RENDER_FPS = 60
+# The two must move together - this one decides which frame the sign-off starts
+# on and that one decides how long a frame is, so a mismatch places the tag at
+# the wrong moment on every video without failing anything. Pinned by
+# tests/test_render_fps_coupling.py.
+_RENDER_FPS = 30
 
 
 def output_motion_series(
