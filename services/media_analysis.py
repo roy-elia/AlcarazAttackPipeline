@@ -30,6 +30,7 @@ from models import (
     SourceVideoAsset,
     SourceVisualAssessment,
     StrictSchema,
+    widened_render_window,
 )
 from services.downloader import SourceDownloadService
 from services.highlight_miner import HighlightSegmentMiner, HighlightWindow, TimedSample
@@ -2624,6 +2625,21 @@ class SourceMediaAnalysisService:
     def _rejection_reason(self, analysis: SourceMediaAnalysis) -> str | None:
         if analysis.quality_score < self.settings.source_analysis_min_score:
             return "combined media quality score is too low"
+        # The strategist widens a short approved window using the same helper,
+        # so admitting a source here promises it can build a brief. Without this
+        # the promise was broken quietly: the brief raised in strategy_node and
+        # took the cycle with it.
+        if (
+            widened_render_window(
+                analysis.recommended_start_time,
+                analysis.recommended_end_time,
+                source_duration=analysis.duration_seconds,
+            )
+            is None
+        ):
+            return (
+                f"source cannot supply a {MIN_TARGET_RENDER_SECONDS:.0f} second edit"
+            )
         assessment = analysis.visual_assessment
         visual_reason = None
         if assessment is not None:

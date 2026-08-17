@@ -149,6 +149,82 @@ def test_editorial_feedback_shapes_the_window_without_a_replay() -> None:
     assert clips[0].playback_rate == 1.0
 
 
+def _short_window_source(
+    *,
+    source_duration: float,
+    approved_start: float,
+    approved_end: float,
+) -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_a",
+        video_url="https://www.youtube.com/watch?v=shortwindow",
+        duration_seconds=source_duration,
+        view_count=500_000,
+        comment_count=100,
+        save_count=20,
+        audio_id="shortwindow",
+        raw_transcript="Alcaraz and Sinner exchange shots in a live rally",
+        media_analysis=SourceMediaAnalysis(
+            duration_seconds=source_duration,
+            width=1920,
+            height=1080,
+            fps=30,
+            has_audio=True,
+            mean_motion_score=12,
+            peak_motion_score=30,
+            recommended_start_time=approved_start,
+            recommended_end_time=approved_end,
+            technical_quality_score=90,
+        ),
+    )
+
+
+def test_a_short_approved_window_is_widened_earlier_not_later() -> None:
+    """The real 2026-08-17 failure: a 27.05s approved window crashed the graph.
+
+    Widening at the end would pull in the creator's outro card, which is the
+    footage the payoff replay was removed for showing twice.
+    """
+
+    source = _short_window_source(
+        source_duration=60.0, approved_start=5.0, approved_end=32.05
+    )
+
+    clips = strategist._planned_clips(source, feedback_counts={})
+
+    assert sum(clip.duration_seconds for clip in clips) >= 30.0
+    assert clips[0].end_time == 32.05
+    assert clips[0].start_time == 2.05
+
+
+def test_a_window_already_at_the_source_start_is_widened_at_the_end() -> None:
+    """The other real one: 0.0-24.61, with no earlier footage to borrow."""
+
+    source = _short_window_source(
+        source_duration=60.0, approved_start=0.0, approved_end=24.613
+    )
+
+    clips = strategist._planned_clips(source, feedback_counts={})
+
+    assert sum(clip.duration_seconds for clip in clips) >= 30.0
+    assert clips[0].start_time == 0.0
+
+
+def test_a_source_too_short_to_reach_the_floor_never_builds_a_brief() -> None:
+    """A source that cannot make 30s must be refused, not raised over.
+
+    Reaching CreativeBrief with a 25s clip is what paged the operator every
+    seven minutes; an unusable source is a candidate to reject.
+    """
+
+    source = _short_window_source(
+        source_duration=25.0, approved_start=0.0, approved_end=25.0
+    )
+
+    assert strategist._planned_clips(source, feedback_counts={}) == []
+
+
 def test_aep_style_feedback_does_not_reactivate_the_replay() -> None:
     source = SourceVideoAsset(
         platform=Platform.YOUTUBE_SHORTS,

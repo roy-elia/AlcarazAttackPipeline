@@ -39,6 +39,57 @@ MAX_FEEDBACK_TEXT_LENGTH = 2_000
 # rejected after a full render.
 RENDER_DURATION_TOLERANCE_SECONDS = 0.6
 SOURCE_END_TOLERANCE_SECONDS = 0.1
+
+
+def widened_render_window(
+    approved_start: float,
+    approved_end: float,
+    *,
+    source_duration: float | None,
+) -> tuple[float, float] | None:
+    """Return a window of at least the render floor, or None if the source cannot.
+
+    A local analysis may approve an action window shorter than
+    MIN_TARGET_RENDER_SECONDS: windows of 27.05s and 24.61s were both observed
+    on 2026-08-17, and each one reached CreativeBrief and raised there, failing
+    the cycle and paging the operator every few minutes. A source that has the
+    footage to spare should be widened; one that does not is a candidate to
+    refuse, not a brief to build.
+
+    Footage is borrowed from *before* the approved window first. Extending the
+    end pulls in whatever the creator put after the action, which on these
+    sources is the outro card - the same footage the payoff replay was removed
+    for showing twice.
+
+    The caller owns the MAX_TARGET_RENDER_SECONDS ceiling; widening never
+    reaches it, because it stops at the floor.
+    """
+
+    limit = (
+        source_duration
+        if source_duration is not None and source_duration > 0
+        else approved_end
+    )
+    start = max(0.0, approved_start)
+    end = min(approved_end, limit)
+    shortfall = MIN_TARGET_RENDER_SECONDS - (end - start)
+    if shortfall <= 0:
+        return round(start, 3), round(end, 3)
+
+    borrowed_before = min(shortfall, start)
+    start -= borrowed_before
+    shortfall -= borrowed_before
+    if shortfall > 0:
+        borrowed_after = min(shortfall, max(0.0, limit - end))
+        end += borrowed_after
+        shortfall -= borrowed_after
+    if shortfall > SOURCE_END_TOLERANCE_SECONDS:
+        return None
+    # What remains is sub-frame rounding the container absorbs: the same
+    # long-standing tolerance that lets a 29.91s source render as 30s.
+    return round(start, 3), round(end + shortfall, 3)
+
+
 MIN_PACING_SECONDS = 1.5
 MAX_PACING_SECONDS = 2.0
 VERTICAL_ASPECT_RATIO = "9:16"
