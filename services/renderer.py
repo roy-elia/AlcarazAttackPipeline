@@ -53,6 +53,7 @@ from services.reviewer_feedback import (
 )
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.source_upscaler import SourceUpscaleService
+from services.watermark_avoidance import clean_window_offset
 from services.subprocess_security import communicate_with_cleanup, spawn_process
 from services.video_inpainting import (
     InpaintingRegion,
@@ -1170,6 +1171,36 @@ class VideoRenderService:
                     )
                 if narrowed_scan_note is not None:
                     processing_notes.append(narrowed_scan_note)
+
+                # Prefer moving the edit off the mark to painting over it. The
+                # mask is a bounding rectangle, so a repair erases whatever
+                # shares the box - a scoreboard, measurably - and fills it with
+                # invented pixels. A shifted window carries no such cost: those
+                # frames never had the mark on them.
+                if source_regions:
+                    shift = self._clean_window_shift(
+                        render_clips,
+                        source_regions,
+                        brief=brief,
+                        duration_seconds=source_media.duration_seconds,
+                    )
+                    if shift:
+                        render_clips = tuple(
+                            clip.model_copy(
+                                update={
+                                    "start_time": clip.start_time + shift,
+                                    "end_time": clip.end_time + shift,
+                                }
+                            )
+                            for clip in render_clips
+                        )
+                        source_regions = ()
+                        processing_notes.append(
+                            f"Moved the edit {abs(shift):.2f}s "
+                            f"{'later' if shift > 0 else 'earlier'} onto footage the "
+                            "source mark never covered, instead of repairing it."
+                        )
+
                 inpainting_regions = self._source_inpainting_regions(
                     source_regions,
                     source_width=source_media.width,
@@ -1632,6 +1663,43 @@ class VideoRenderService:
         return cls._merge_watermark_cleanup_regions(
             regions,
             duration_seconds=duration_seconds,
+        )
+
+    def _clean_window_shift(
+        self,
+        clips: Sequence[VideoEditClip],
+        regions: Sequence[_WatermarkCleanupRegion],
+        *,
+        brief: CreativeBrief,
+        duration_seconds: float,
+    ) -> float | None:
+        """How far to move the edit so it clears every detected mark.
+
+        Bounded by two things, and both matter. The scanned window, because
+        footage nobody looked at is unknown rather than clean and may carry the
+        same mark. And the analysis-approved window, because footage outside it
+        failed the media and vision gates - a shift onto it would trade a
+        repaired mark for a clip that should never have been eligible.
+        """
+
+        scan_start, scan_end = self._source_scan_window(
+            brief, duration_seconds=duration_seconds
+        )
+        analysis = brief.source.media_analysis
+        approved_start = (
+            analysis.recommended_start_time if analysis is not None else 0.0
+        )
+        approved_end = (
+            analysis.recommended_end_time if analysis is not None else duration_seconds
+        )
+        allowed = (
+            max(scan_start, approved_start or 0.0),
+            min(scan_end, approved_end or duration_seconds),
+        )
+        return clean_window_offset(
+            clips=[(clip.start_time, clip.end_time) for clip in clips],
+            marked=[(region.start, region.end) for region in regions],
+            scanned=allowed,
         )
 
     def _affordable_scan_seconds(self) -> float:
