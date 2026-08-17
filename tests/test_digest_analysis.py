@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from services.competitor_intelligence import CompetitorVideo
-from services.digest_analysis import within_channel_ratios
+from services.digest_analysis import duration_finding, within_channel_ratios
 
 
 def _video(video_id: str, channel: str, views: int, **kwargs) -> CompetitorVideo:
@@ -45,3 +45,42 @@ def test_a_channel_with_no_views_is_excluded_rather_than_dividing_by_zero() -> N
     videos = [_video(f"v{i}", "zero", 0) for i in range(5)]
 
     assert within_channel_ratios(videos) == {}
+
+
+def _band_videos() -> list[CompetitorVideo]:
+    """Five short videos that beat their channel, five long ones that lose."""
+
+    videos: list[CompetitorVideo] = []
+    for index in range(5):
+        videos.append(
+            _video(f"short{index}", "c1", 300, duration_seconds=12.0)
+        )
+        videos.append(
+            _video(f"long{index}", "c1", 50, duration_seconds=45.0)
+        )
+    return videos
+
+
+def test_the_winning_duration_band_is_the_one_with_the_best_median_ratio() -> None:
+    finding = duration_finding(_band_videos(), our_median_duration=45.0)
+
+    assert finding is not None
+    assert "0-15s" in finding.headline
+    assert "45" in finding.evidence
+    assert finding.samples == 5
+    assert finding.thin is False
+
+
+def test_no_duration_band_is_claimed_without_enough_videos() -> None:
+    """Four videos in a bucket is noise; naming it invites acting on noise."""
+
+    videos = [_video(f"v{i}", "c1", 300, duration_seconds=12.0) for i in range(4)]
+    videos.extend(_video(f"w{i}", "c1", 50, duration_seconds=45.0) for i in range(4))
+
+    assert duration_finding(videos, our_median_duration=45.0) is None
+
+
+def test_no_finding_when_we_already_sit_in_the_winning_band() -> None:
+    """Advice to keep doing what you do is noise dressed as advice."""
+
+    assert duration_finding(_band_videos(), our_median_duration=12.0) is None

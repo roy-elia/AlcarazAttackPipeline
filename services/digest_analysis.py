@@ -78,3 +78,59 @@ def within_channel_ratios(
         for video in channel_videos:
             ratios[video.video_id] = video.view_count / median_views
     return ratios
+
+
+def _bucket_for(duration: float) -> tuple[int, int | None] | None:
+    for low, high in DURATION_BUCKETS:
+        if duration >= low and (high is None or duration < high):
+            return (low, high)
+    return None
+
+
+def _band_label(bucket: tuple[int, int | None]) -> str:
+    low, high = bucket
+    return f"{low}s+" if high is None else f"{low}-{high}s"
+
+
+def duration_finding(
+    videos: Sequence[CompetitorVideo],
+    *,
+    our_median_duration: float | None,
+) -> Finding | None:
+    """Name the duration band that wins in the niche, when ours is not it."""
+
+    if our_median_duration is None:
+        return None
+    ratios = within_channel_ratios(videos)
+    buckets: dict[tuple[int, int | None], list[float]] = defaultdict(list)
+    for video in videos:
+        ratio = ratios.get(video.video_id)
+        if ratio is None or video.duration_seconds is None:
+            continue
+        bucket = _bucket_for(video.duration_seconds)
+        if bucket is not None:
+            buckets[bucket].append(ratio)
+
+    eligible = {
+        bucket: statistics.median(values)
+        for bucket, values in buckets.items()
+        if len(values) >= MIN_BUCKET_VIDEOS
+    }
+    if not eligible:
+        return None
+
+    best = max(eligible, key=lambda bucket: eligible[bucket])
+    if _bucket_for(our_median_duration) == best:
+        return None
+
+    return Finding(
+        lever="duration",
+        headline=f"The {_band_label(best)} band wins in your niche",
+        evidence=(
+            f"{_band_label(best)} videos run {eligible[best]:.2f}x their own "
+            f"channel median across {len(buckets[best])} videos; your posts "
+            f"median {our_median_duration:.0f}s"
+        ),
+        action=f"Cut the next edit into the {_band_label(best)} band",
+        samples=len(buckets[best]),
+    )
