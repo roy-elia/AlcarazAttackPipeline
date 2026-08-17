@@ -33,7 +33,7 @@ MAX_TARGET_RENDER_SECONDS = 45.0
 # imports this one, and PipelineState needs the same bound. Re-exported there
 # so existing importers are undisturbed.
 MAX_FEEDBACK_TEXT_LENGTH = 2_000
-# Frame-rounding across up to 12 clips at 60 fps drifts at most ~0.2s, plus MP4
+# Frame-rounding across up to 12 clips at 30 fps drifts at most ~0.4s, plus MP4
 # container/audio padding (~0.2s). The rendered-duration gate widens the exact
 # 30-45s clip-seconds bounds by this tolerance so a valid brief is never
 # rejected after a full render.

@@ -47,11 +47,22 @@ const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2;
  */
 
 /* ---------------------------------------------------------------- config */
-// The sources are 60 fps and the subject is fast enough that halving the frame
-// rate is the most visible loss in the whole chain. Every overlay timing below
-// derives from this constant, so raising it retimes the composition intact; a
-// 30 fps source simply renders duplicate frames.
-export const ALCARAZ_EDIT_FPS = 60;
+// 60 was tried and reverted on 2026-08-17. The argument for it stands on the
+// picture: the sources are 60 fps and the subject is fast enough that halving
+// the frame rate is the most visible loss in the whole chain. It lost on the
+// machine. Doubling the frames took the median successful render from 3.3 to
+// 23.0 minutes against a 1200s timeout, so the median render no longer fit
+// inside its own budget and the failure rate went 23% to 53% - and a failed
+// render discards a candidate that already cost discovery, the quality gates,
+// rights, vision and the strategist. Half the output was buying smoothness on
+// the half that survived.
+//
+// Raise this again when renders are not the constraint - a quieter box, or the
+// upscale rescue off - and not before. Every overlay timing below derives from
+// this constant, so changing it retimes the composition intact; a 60 fps source
+// simply drops to every other frame. `_RENDER_FPS` in services/renderer.py must
+// change with it, and tests/test_render_fps_coupling.py enforces that.
+export const ALCARAZ_EDIT_FPS = 30;
 export const ALCARAZ_EDIT_WIDTH = 1080;
 export const ALCARAZ_EDIT_HEIGHT = 1920;
 

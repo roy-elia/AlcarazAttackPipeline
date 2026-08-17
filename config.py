@@ -1319,8 +1319,14 @@ class Settings(BaseSettings):
         default=1200.0,
         gt=0,
         description=(
-            "Maximum wall-clock seconds for a single Remotion render invocation; "
-            "doubled alongside the move to 60 fps, which doubles the frame count."
+            "Maximum wall-clock seconds for a single Remotion render invocation. "
+            "Doubled for the move to 60 fps and deliberately left here when that "
+            "was reverted: at 30 fps the median successful render was 3.3 minutes, "
+            "so this is roughly six times the median rather than three. The extra "
+            "headroom costs nothing on a render that would have finished and "
+            "converts the slow tail into successes instead of discarded "
+            "candidates. Lower it only to detect a genuine hang sooner, and weigh "
+            "that against render_max_attempts spending the budget twice."
         ),
     )
     remotion_node_bin: str = Field(
