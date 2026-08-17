@@ -11,6 +11,7 @@ import {
 } from "remotion";
 
 import { AlcarazMadeBy } from "./AlcarazMadeBy";
+import { AlcarazSubscribe } from "./AlcarazSubscribe";
 import {
   channelMarkFrames,
   channelMarkFrameScale,
@@ -20,6 +21,7 @@ import {
   totalDurationInFrames,
 } from "./editTiming";
 import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
+import { subscribeCueFrames, subscribeCueStartFrame } from "./subscribeCue";
 
 /**
  * Name size for the sign-off tag on the 1080-wide canvas. The tag is authored
@@ -27,6 +29,8 @@ import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
  * of the vertical canvas's width, which reads as a signature on the footage
  * rather than a title card over it.
  */
+/** Band the subscribe cue lays out inside, matched to the sign-off's. */
+const SUBSCRIBE_CUE_HEIGHT = 76;
 const CHANNEL_MARK_FONT_SIZE = 38;
 /** Height of the box the tag is centred in ("MADE BY" overline plus name). */
 const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2;
@@ -339,10 +343,20 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
     Math.max(1, totalDurationInFrames(segments)),
     ALCARAZ_EDIT_FPS,
   );
+  const cueFrames = subscribeCueFrames(
+    Math.max(1, totalDurationInFrames(segments)),
+    ALCARAZ_EDIT_FPS,
+  );
   const markStart = channelMarkStartFrame(
     markStartInFrames,
     markFrames,
     Math.max(1, totalDurationInFrames(segments)),
+  );
+  const cueStart = subscribeCueStartFrame(
+    Math.max(1, totalDurationInFrames(segments)),
+    cueFrames,
+    markStart,
+    markFrames,
   );
   const openingText = contextText || hookText;
 
@@ -441,6 +455,23 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
             ALCARAZ_EDIT_HEIGHT,
             CHANNEL_MARK_HEIGHT,
             markAnchor,
+          )}
+        />
+      </Sequence>
+
+      {/* The ask. Placed against the sign-off's window rather than beside it,
+          so the two never share seconds; see subscribeCue for the rule. It is
+          anchored to the opposite edge from the tag as a second guard, because
+          a short edit can still force them together in time. */}
+      <Sequence from={cueStart} durationInFrames={cueFrames} layout="none">
+        <AlcarazSubscribe
+          durationInFrames={cueFrames}
+          height={SUBSCRIBE_CUE_HEIGHT}
+          topOffset={channelMarkTopOffset(
+            topLetterboxHeight,
+            ALCARAZ_EDIT_HEIGHT,
+            SUBSCRIBE_CUE_HEIGHT,
+            markAnchor === "bottom" ? "top" : "bottom",
           )}
         />
       </Sequence>

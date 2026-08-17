@@ -1,0 +1,181 @@
+"""A render that produced no file must be visible, and must be retried once.
+
+Thirty percent of render attempts have failed - sixteen of twenty to timeout -
+and every one of them discarded a candidate that had already passed preflight,
+discovery, the quality gates, rights, vision and the strategist. None of it was
+visible: the audit event was named `render_completed` and fired on failure too,
+carrying `output_path: None`, and the graph then exited cleanly. The name said
+success, the exit looked clean, and the most expensive artifact in the pipeline
+was gone with no retry.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import graph as pipeline_graph
+from config import Settings
+from models import (
+    CreativeBrief,
+    PipelineStage,
+    PipelineState,
+    Platform,
+    RenderProvider,
+    RenderedAsset,
+    SourceVideoAsset,
+    VideoEditClip,
+)
+
+
+def _brief() -> CreativeBrief:
+    source = SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_a",
+        video_url="https://www.youtube.com/shorts/example123",
+        source_id="example123",
+        view_count=100,
+        comment_count=10,
+        save_count=5,
+        audio_id="audio-1",
+        raw_transcript="A complete tennis rally ends with a passing shot winner.",
+    )
+    return CreativeBrief(
+        source=source,
+        hook_text="A complete rally ends in a passing shot winner",
+        clips=[VideoEditClip(start_time=0, end_time=30, overlay_text=None)],
+        fact_checks=[],
+    )
+
+
+def _timed_out() -> RenderedAsset:
+    return RenderedAsset(
+        provider=RenderProvider.REMOTION,
+        render_id="render-timeout",
+        output_path=None,
+        error_message="TimeoutError: remotion render exceeded 1200s",
+    )
+
+
+def _rendered(tmp_path) -> RenderedAsset:
+    return RenderedAsset(
+        provider=RenderProvider.REMOTION,
+        render_id="render-ok",
+        output_path=str(tmp_path / "render.mp4"),
+        content_sha256="a" * 64,
+    )
+
+
+def _state(brief: CreativeBrief) -> PipelineState:
+    return PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_a"],
+        scouted_videos=[brief.source],
+        active_brief=brief,
+    )
+
+
+def _install(monkeypatch, tmp_path, results: list[RenderedAsset]) -> list[int]:
+    """Wire a renderer that returns `results` in order; report attempt count."""
+
+    attempts: list[int] = []
+
+    class FakeVideoRenderService:
+        def __init__(self, *, settings: Settings) -> None:
+            self.settings = settings
+
+        async def __aenter__(self) -> "FakeVideoRenderService":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def render_video(self, brief: CreativeBrief, **_kwargs: object):
+            attempts.append(1)
+            return results[min(len(attempts) - 1, len(results) - 1)]
+
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        audit_enabled=False,
+        _env_file=None,
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+    monkeypatch.setattr(pipeline_graph, "VideoRenderService", FakeVideoRenderService)
+    return attempts
+
+
+def _capture_events(monkeypatch) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+
+    def _record(event_type, state, update, payload=None):
+        events.append((event_type, payload or {}))
+
+    monkeypatch.setattr(pipeline_graph, "_audit_transition", _record)
+    return events
+
+
+@pytest.mark.asyncio
+async def test_a_render_that_produced_no_file_is_not_recorded_as_completed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """`render_completed` on a failure is why a 30% loss stayed invisible."""
+
+    _install(monkeypatch, tmp_path, [_timed_out()])
+    events = _capture_events(monkeypatch)
+
+    update = await pipeline_graph.render_node(_state(_brief()))
+
+    assert [name for name, _ in events] == ["render_failed"]
+    assert update["current_stage"] == PipelineStage.FAILED.value
+
+
+@pytest.mark.asyncio
+async def test_a_failed_render_is_retried_before_the_candidate_is_discarded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """The timeouts are machine contention, so the second attempt often lands.
+
+    Discarding on the first failure throws away everything the run already
+    spent - discovery, gates, rights, vision and the strategist - to save one
+    retry of the only step that failed.
+    """
+
+    attempts = _install(monkeypatch, tmp_path, [_timed_out(), _rendered(tmp_path)])
+    events = _capture_events(monkeypatch)
+
+    update = await pipeline_graph.render_node(_state(_brief()))
+
+    assert len(attempts) == 2
+    assert update["current_stage"] == PipelineStage.RENDERING.value
+    assert [name for name, _ in events] == ["render_completed"]
+
+
+@pytest.mark.asyncio
+async def test_a_render_that_worked_is_never_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Renders are the scarcest resource on this machine; never spend two."""
+
+    attempts = _install(monkeypatch, tmp_path, [_rendered(tmp_path)])
+
+    await pipeline_graph.render_node(_state(_brief()))
+
+    assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+async def test_exhausting_the_attempts_reports_every_one_of_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A run that burned two renders and published nothing has to say so."""
+
+    attempts = _install(monkeypatch, tmp_path, [_timed_out(), _timed_out()])
+    events = _capture_events(monkeypatch)
+
+    update = await pipeline_graph.render_node(_state(_brief()))
+
+    assert len(attempts) == 2
+    assert [name for name, _ in events] == ["render_failed"]
+    assert events[0][1]["attempts"] == 2
+    assert update["current_stage"] == PipelineStage.FAILED.value
