@@ -35,6 +35,13 @@ DURATION_BUCKETS: tuple[tuple[int, int | None], ...] = (
     (35, 60),
     (60, None),
 )
+#: Length is not a feature a title can add, it is what the title already is, so
+#: it needs its own phrasing. The bands mirror title_features' own thresholds.
+_LENGTH_PHRASES = {
+    "length_short": "short, 4 words or fewer",
+    "length_medium": "medium, 5 to 8 words",
+    "length_long": "long, 9 words or more",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,8 +155,15 @@ def title_pattern_findings(
     Only `kind == "title"` is considered. Hashtag patterns are reported to the
     reader elsewhere as recommendations, because neither the publish ledger nor
     the performance store keeps the hashtags we actually posted - so a coverage
-    claim about them would be invented rather than measured.
+    claim about them would be invented rather than measured. Findings preserve
+    the order `patterns` arrives in, so callers must pass patterns already
+    ranked strongest first - `rank_patterns` does this today.
     """
+
+    if not our_titles:
+        # "Never use X" is vacuously true with nothing published; it would read
+        # as a list of habits to break when there are no habits.
+        return ()
 
     ours: set[str] = set()
     for title in our_titles:
@@ -159,17 +173,24 @@ def title_pattern_findings(
     for pattern in patterns:
         if pattern.kind != "title" or pattern.pattern in ours:
             continue
+        phrase = _LENGTH_PHRASES.get(pattern.pattern)
+        if phrase is None:
+            headline = f"Your titles never use '{pattern.pattern}'"
+            action = f"Write the next title with '{pattern.pattern}'"
+        else:
+            headline = f"The titles that win in your niche are {phrase}"
+            action = f"Write the next title {phrase.split(',')[0]}"
         findings.append(
             Finding(
                 lever="titles",
-                headline=f"Your titles never use '{pattern.pattern}'",
+                headline=headline,
                 evidence=(
                     f"titles with '{pattern.pattern}' run "
                     f"{pattern.median_outperformance:.2f}x their own channel "
                     f"median across {pattern.samples} videos in "
                     f"{pattern.channels} channels"
                 ),
-                action=f"Write the next title with '{pattern.pattern}'",
+                action=action,
                 samples=pattern.samples,
             )
         )

@@ -141,3 +141,23 @@ def test_hashtag_patterns_are_not_treated_as_title_coverage() -> None:
     )
 
     assert title_pattern_findings([hashtag], our_titles=["a title"]) == ()
+
+
+def test_a_winning_length_feature_reads_as_a_length_not_a_missing_feature() -> None:
+    """You rewrite a title shorter; you do not add 'length_short' to it."""
+
+    findings = title_pattern_findings(
+        [_pattern("length_short", 2.1)],
+        our_titles=["A medium length title of about seven words"],
+    )
+
+    assert len(findings) == 1
+    assert "length_short" not in findings[0].headline
+    assert "length_short" not in findings[0].action
+    assert "4 words or fewer" in findings[0].headline
+
+
+def test_no_title_advice_when_we_have_published_no_titles() -> None:
+    """With nothing published there is no habit to report, only missing data."""
+
+    assert title_pattern_findings([_pattern("question", 2.4)], our_titles=[]) == ()
