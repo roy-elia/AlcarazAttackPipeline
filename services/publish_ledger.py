@@ -145,6 +145,35 @@ class PublishLedger:
             ).fetchone()
         return int(row["total"]) if row is not None else 0
 
+    def drafted_count(
+        self,
+        *,
+        destination_platform: Platform,
+        since: datetime,
+    ) -> int:
+        """Count drafts delivered to a destination at or after a UTC instant.
+
+        Kept apart from successful_publish_count because a draft is finished
+        work that nobody can see yet: only the creator can turn it into a post,
+        so it belongs in a nudge rather than in any total of what went out.
+        """
+
+        if since.tzinfo is None:
+            raise ValueError("since must be timezone-aware")
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS total FROM publish_attempts
+                WHERE destination_platform = ? AND status = 'drafted'
+                  AND updated_at >= ?
+                """,
+                (
+                    destination_platform.value,
+                    since.astimezone(timezone.utc).isoformat(),
+                ),
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
     def has_successful_post(self, *, destination_platform: Platform) -> bool:
         """Return whether any prior post to this destination already succeeded."""
 

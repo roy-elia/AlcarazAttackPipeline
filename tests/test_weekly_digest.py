@@ -227,3 +227,42 @@ def test_digest_reads_no_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     report = build_digest(_settings(tmp_path), now=NOW)
 
     assert report.sections
+
+
+def test_digest_surfaces_drafts_waiting_on_the_creator(tmp_path: Path) -> None:
+    """A draft is finished work that only the creator can turn into a post.
+
+    Throughput counts publications, so a draft shows up nowhere: the line reads
+    "0 of 7 published" and nothing says a finished video is sitting in the app
+    waiting for one tap. That is the whole reason the drafted state exists.
+    """
+
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    ledger.claim(
+        thread_id="thread-draft",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:key-draft",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-draft",
+        content_sha256="d" * 64,
+    )
+    ledger.mark_drafted(
+        thread_id="thread-draft",
+        platform=Platform.TIKTOK,
+        render_id="render-draft",
+        publish_id="v_inbox_file~v2.1",
+    )
+
+    message = build_digest(settings, now=NOW).as_message()
+
+    assert "tiktok: 0 of 7 published in 7 days" in message
+    assert "1 waiting in your TikTok drafts" in message
+
+
+def test_digest_stays_quiet_about_drafts_when_there_are_none(tmp_path: Path) -> None:
+    """The nudge only earns its line when there is something to act on."""
+
+    message = build_digest(_settings(tmp_path), now=NOW).as_message()
+
+    assert "waiting in your" not in message

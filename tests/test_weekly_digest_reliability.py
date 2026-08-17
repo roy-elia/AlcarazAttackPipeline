@@ -174,3 +174,23 @@ def test_a_long_tail_of_reasons_is_capped_and_the_remainder_counted(settings) ->
 
     assert len(reason_lines) == MAX_REPORTED_FAILURE_REASONS
     assert any("+4 more" in line for line in lines)
+
+
+def test_the_counts_line_accounts_for_drafts(settings: Settings) -> None:
+    """Drafts left the counts line not adding up to the reviews behind it.
+
+    A draft is neither a failure nor a publication, so without its own term the
+    line silently drops it and the reader cannot reconcile the numbers.
+    """
+
+    registry = TelegramReviewRegistry.from_settings(settings)
+    ledger = PublishLedger(settings=settings)
+    _register(registry, 1, "published")
+    _register(registry, 2, "drafted")
+    _register(registry, 3, "rejected")
+    _fail(ledger, 4, "HTTP 500 Server Error")
+    _register(registry, 4, "failed")
+
+    message = build_digest(settings, now=MONDAY).as_message()
+
+    assert "1 failed, 1 rejected, 1 drafted, 1 published" in message
