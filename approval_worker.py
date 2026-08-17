@@ -578,15 +578,20 @@ async def main() -> int:
         payload={"approved": approved},
         state=result,
     )
+    drafted = _delivered_only_to_drafts(result)
     await _edit_review_status(
         settings,
         review_message_id,
-        _review_status_message(approved=approved, current_stage=current_stage),
+        _review_status_message(
+            approved=approved, current_stage=current_stage, drafted=drafted
+        ),
     )
     if isinstance(review_message_id, int):
         TelegramReviewRegistry.from_settings(settings).update_status(
             review_message_id,
-            "published"
+            "drafted"
+            if current_stage == "published" and drafted
+            else "published"
             if current_stage == "published"
             else "rejected"
             if not approved
@@ -713,14 +718,22 @@ async def _resume_queued_candidate(
         return EXIT_PIPELINE_ERROR
 
     current_stage = _stage_value(result.get("current_stage"))
+    drafted = current_stage == "published" and _delivered_only_to_drafts(result)
     if current_stage == "published":
-        queue.mark_published(candidate.candidate_id)
+        if drafted:
+            queue.mark_drafted(candidate.candidate_id)
+        else:
+            queue.mark_published(candidate.candidate_id)
     else:
         queue.mark_failed(candidate.candidate_id, f"stage_{current_stage or 'unknown'}")
     if isinstance(candidate.review_message_id, int):
         TelegramReviewRegistry.from_settings(settings).update_status(
             candidate.review_message_id,
-            "published" if current_stage == "published" else "failed",
+            "drafted"
+            if drafted
+            else "published"
+            if current_stage == "published"
+            else "failed",
         )
     audit.record_event(
         thread_id=thread_id,
@@ -735,7 +748,9 @@ async def _resume_queued_candidate(
     await _edit_review_status(
         settings,
         candidate.review_message_id,
-        _review_status_message(approved=True, current_stage=current_stage),
+        _review_status_message(
+            approved=True, current_stage=current_stage, drafted=drafted
+        ),
     )
     await _send_status_event(
         settings,
@@ -918,12 +933,38 @@ async def _edit_review_status(
     return True
 
 
-def _review_status_message(*, approved: bool, current_stage: str) -> str:
+def _delivered_only_to_drafts(result: dict[str, Any]) -> bool:
+    """Whether every destination this run reached took the video as a draft.
+
+    A draft finishes at stage 'published' exactly like a post does, so the
+    stage cannot distinguish them and the publication result has to be read.
+    Requiring *every* destination to be a draft keeps a mixed run - one real
+    post, one draft - reported as the publication it partly is.
+    """
+
+    results = result.get("publication_results") or {}
+    if not isinstance(results, dict) or not results:
+        return False
+    states = [
+        (entry or {}).get("state") if isinstance(entry, dict) else None
+        for entry in results.values()
+    ]
+    return all(state == "drafted" for state in states)
+
+
+def _review_status_message(
+    *,
+    approved: bool,
+    current_stage: str,
+    drafted: bool = False,
+) -> str:
     """Return the final compact status shown on the review message."""
 
     if not approved:
         return "Rejected ❌"
     if current_stage == "published":
+        if drafted:
+            return "Uploaded to your TikTok drafts 📥 Finish it in the app to post it."
         return "Successfully Published ✅"
     if current_stage == "failed":
         return (

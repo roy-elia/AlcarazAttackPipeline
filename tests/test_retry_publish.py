@@ -181,33 +181,17 @@ def test_retry_reconciliation_is_safe_when_there_is_nothing_to_catch_up(
 
 
 def test_a_retried_draft_is_recorded_as_drafted_not_published(tmp_path) -> None:
-    """A draft reached the creator's drafts, so the queue must not claim a post.
+    """A draft reached the creator's drafts, so neither surface may claim a post.
 
-    retry_publish delivers drafts as readily as publications, and only the
-    ledger knows which one happened.
+    A draft finishes at the same stage as a real publication, so the caller
+    reads it off the publication result and passes it down.
     """
 
-    from services.publish_ledger import PublishLedger
-
     settings, runs_dir, queue, registry = _reconcile_fixture(tmp_path)
-    ledger = PublishLedger(settings=settings)
-    ledger.claim(
-        thread_id="thread-one",
-        source_platform=Platform.YOUTUBE_SHORTS,
-        source_key="youtube_shorts:source-one",
-        destination_platform=Platform.TIKTOK,
-        render_id="render-one",
-        content_sha256="a" * 64,
-    )
-    ledger.mark_drafted(
-        thread_id="thread-one",
-        platform=Platform.TIKTOK,
-        render_id="render-one",
-        publish_id="v_inbox_file~v2.1",
-    )
 
     retry_publish._reconcile_queue_and_registry(
-        settings, thread_id="thread-one", runs_dir=runs_dir
+        settings, thread_id="thread-one", runs_dir=runs_dir, drafted=True
     )
 
     assert queue.get_for_thread("thread-one").state == "drafted"
+    assert registry.get(428).status == "drafted"

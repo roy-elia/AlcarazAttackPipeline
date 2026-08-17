@@ -87,6 +87,10 @@ class WeeklySummary:
     # A rejection is a decision the reviewer made, not something that broke, so
     # it is counted apart from failures rather than folded into them.
     rejected: int = 0
+    # A draft reached the creator's drafts and nobody else can see it. Counting
+    # it as successful would report an audience the video does not have, and
+    # leaving it out would make the total larger than the parts it lists.
+    drafted: int = 0
 
 
 def escape_html(text: str) -> str:

@@ -106,6 +106,7 @@ def _reconcile_queue_and_registry(
     *,
     thread_id: str,
     runs_dir: Path,
+    drafted: bool = False,
 ) -> int | None:
     """Catch the reporting surfaces up to a publish that bypassed the queue.
 
@@ -114,6 +115,9 @@ def _reconcile_queue_and_registry(
     usually 'failed', because a stranded publish is what brings anyone here. The
     publish ledger is the truth about what went out, but the queue record and
     the Telegram card are what a human reads.
+
+    `drafted` says the upload only reached the creator's drafts, which finishes
+    at the same stage as a real post and must not be reported as one.
 
     Returns the review message whose card still needs editing, or None when the
     thread has no queue record, which is the normal case for a retry that never
@@ -125,16 +129,7 @@ def _reconcile_queue_and_registry(
     if candidate is None:
         return None
     if candidate.state == "failed":
-        # Which of the two happened is the ledger's answer, not this command's:
-        # a TikTok draft reached the creator's drafts and nobody else can see
-        # it, so recording it as a publication would credit a run with an
-        # audience the video does not have.
-        record = PublishLedger(settings=settings).record_for(
-            candidate.thread_id,
-            candidate.destination_platform,
-            candidate.render_id,
-        )
-        if record is not None and str(record.get("status")) == "drafted":
+        if drafted:
             queue.reconcile_drafted(candidate.candidate_id)
         else:
             queue.reconcile_published(candidate.candidate_id)
@@ -144,7 +139,7 @@ def _reconcile_queue_and_registry(
     registry = TelegramReviewRegistry.from_settings(settings)
     if registry.get(message_id) is None:
         return None
-    registry.update_status(message_id, "published")
+    registry.update_status(message_id, "drafted" if drafted else "published")
     return message_id
 
 
@@ -217,16 +212,25 @@ async def main() -> int:
     if isinstance(current_stage, PipelineStage):
         current_stage = current_stage.value
     if current_stage == PipelineStage.PUBLISHED.value:
+        from approval_worker import (
+            _delivered_only_to_drafts,
+            _edit_review_status,
+            _review_status_message,
+        )
+
+        drafted = _delivered_only_to_drafts(result)
         message_id = _reconcile_queue_and_registry(
-            settings, thread_id=thread_id, runs_dir=runs_dir
+            settings, thread_id=thread_id, runs_dir=runs_dir, drafted=drafted
         )
         if message_id is not None:
-            # Best effort by design: the video is already published, so a
+            # Best effort by design: the video is already delivered, so a
             # Telegram outage must not turn a success into a failure here.
-            from approval_worker import _edit_review_status
-
             await _edit_review_status(
-                settings, message_id, "Successfully Published ✅"
+                settings,
+                message_id,
+                _review_status_message(
+                    approved=True, current_stage=current_stage, drafted=drafted
+                ),
             )
     print(json.dumps(result, indent=2, default=str))
     return 0

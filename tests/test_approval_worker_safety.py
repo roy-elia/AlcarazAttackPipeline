@@ -555,3 +555,43 @@ def test_worker_environment_addresses_the_parent_run_scoped_stores(
     assert child["TELEGRAM_REVIEW_REGISTRY_PATH"] == str(
         runs_dir / "telegram_reviews.sqlite"
     )
+
+
+def test_a_draft_reads_as_a_draft_on_the_review_card() -> None:
+    """The card is where the human learns whether anything is public yet.
+
+    A TikTok draft reaches stage 'published' like any post does, so the stage
+    alone cannot tell them apart - and telling the reviewer their video is
+    published when it is sitting in their drafts is the one thing this message
+    must never do.
+    """
+
+    assert approval_worker._review_status_message(
+        approved=True,
+        current_stage="published",
+        drafted=True,
+    ) == "Uploaded to your TikTok drafts 📥 Finish it in the app to post it."
+    # The default is unchanged for a real publication.
+    assert approval_worker._review_status_message(
+        approved=True,
+        current_stage="published",
+    ) == "Successfully Published ✅"
+
+
+def test_only_a_drafted_publication_result_counts_as_a_draft() -> None:
+    assert approval_worker._delivered_only_to_drafts(
+        {"publication_results": {"tiktok": {"state": "drafted"}}}
+    ) is True
+    assert approval_worker._delivered_only_to_drafts(
+        {"publication_results": {"youtube_shorts": {"state": "published"}}}
+    ) is False
+    # A run that published one destination and drafted another is not a draft.
+    assert approval_worker._delivered_only_to_drafts(
+        {
+            "publication_results": {
+                "tiktok": {"state": "drafted"},
+                "youtube_shorts": {"state": "published"},
+            }
+        }
+    ) is False
+    assert approval_worker._delivered_only_to_drafts({}) is False

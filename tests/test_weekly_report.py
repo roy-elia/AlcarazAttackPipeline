@@ -282,3 +282,33 @@ def test_a_single_destination_still_works_unwrapped(tmp_path) -> None:
     )
 
     assert dict(summary.failure_reasons) == {"quota exceeded": 1}
+
+
+def test_drafts_are_counted_apart_from_publications(tmp_path) -> None:
+    """A draft is not a visible post, so the digest must not bank it as one.
+
+    Counting it under 'successful' would report an audience the video does not
+    have; dropping it entirely would leave the total larger than its own parts.
+    """
+
+    settings = _settings(tmp_path)
+    registry = TelegramReviewRegistry.from_settings(settings)
+    inside = MONDAY - timedelta(days=3)
+    for message_id, status in (
+        (1, "published"),
+        (2, "drafted"),
+        (3, "failed"),
+    ):
+        registry.register(_link(message_id, status, inside))
+
+    summary = build_weekly_summary(
+        registry=registry,
+        ledger=PublishLedger(settings),
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=MONDAY,
+    )
+
+    assert summary.successful == 1
+    assert summary.drafted == 1
+    assert summary.failed == 1
+    assert summary.total == summary.successful + summary.drafted + summary.failed
