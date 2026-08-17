@@ -37,6 +37,15 @@ MIN_OWNED_POSTS_FOR_CONFIDENCE = 8
 #: concerned. Below this gap the ranking is noise, and a directive built on
 #: noise costs more than saying nothing.
 MIN_RETENTION_GAP_POINTS = 10.0
+#: How much a pattern's multiplier must move between cohorts before the change
+#: is called a direction. Below this it is the same performance measured twice,
+#: and "losing ground" is a claim the data does not make.
+MIN_TREND_CHANGE = 0.20
+#: A candidate pool, not a display cap. Both cohorts are ranked before they are
+#: intersected, so a pattern cut from one side's ranking disappears from the
+#: comparison entirely. Set high enough that only rank_patterns' own sample and
+#: coverage filters decide what survives; trimming for display happens later.
+TREND_CANDIDATE_LIMIT = 500
 MAX_TIPS_PER_VIDEO = 3
 MAX_SUMMARY_ACTIONS = 3
 DURATION_BUCKETS: tuple[tuple[int, int | None], ...] = (
@@ -345,10 +354,12 @@ def trend_findings(
         (recent if published >= cutoff else older).append(video)
 
     recent_scores = {
-        (score.kind, score.pattern): score for score in rank_patterns(recent, limit=50)
+        (score.kind, score.pattern): score
+        for score in rank_patterns(recent, limit=TREND_CANDIDATE_LIMIT)
     }
     older_scores = {
-        (score.kind, score.pattern): score for score in rank_patterns(older, limit=50)
+        (score.kind, score.pattern): score
+        for score in rank_patterns(older, limit=TREND_CANDIDATE_LIMIT)
     }
 
     rising: list[Finding] = []
@@ -359,24 +370,38 @@ def trend_findings(
             continue
         if new_score.samples < MIN_PATTERN_SAMPLES or old_score.samples < MIN_PATTERN_SAMPLES:
             continue
-        direction = rising if new_score.median_outperformance > old_score.median_outperformance else fading
-        verb = "gaining" if direction is rising else "losing"
-        direction.append(
-            Finding(
-                lever="trend",
-                headline=f"'{key[1]}' is {verb} ground in recent uploads",
-                evidence=(
-                    f"{new_score.median_outperformance:.2f}x across "
-                    f"{new_score.samples} uploads in the last "
-                    f"{TREND_RECENT_DAYS} days, against "
-                    f"{old_score.median_outperformance:.2f}x across "
-                    f"{old_score.samples} older ones"
-                ),
-                action=(
-                    f"Lean into '{key[1]}'" if direction is rising
-                    else f"Stop relying on '{key[1]}'"
-                ),
-                samples=new_score.samples + old_score.samples,
+        delta = new_score.median_outperformance - old_score.median_outperformance
+        if abs(delta) < MIN_TREND_CHANGE:
+            # Same performance measured twice - a tie or near-tie is not a
+            # direction, and reporting one invents movement the data lacks.
+            continue
+        is_rising = delta > 0
+
+        kind, pattern = key
+        phrase = _LENGTH_PHRASES.get(pattern) if kind == "title" else None
+        if phrase is None:
+            headline = f"'{pattern}' is {'gaining' if is_rising else 'losing'} ground in recent uploads"
+            action = f"Lean into '{pattern}'" if is_rising else f"Stop relying on '{pattern}'"
+        else:
+            verb = "gaining" if is_rising else "losing"
+            headline = f"Titles that are {phrase[0]} are {verb} ground"
+            action = (
+                f"Aim for {phrase[1]} in the next title" if is_rising
+                else f"Move away from {phrase[1]}"
             )
+
+        finding = Finding(
+            lever="trend",
+            headline=headline,
+            evidence=(
+                f"{new_score.median_outperformance:.2f}x across "
+                f"{new_score.samples} uploads in the last "
+                f"{TREND_RECENT_DAYS} days, against "
+                f"{old_score.median_outperformance:.2f}x across "
+                f"{old_score.samples} older ones"
+            ),
+            action=action,
+            samples=new_score.samples + old_score.samples,
         )
+        (rising if is_rising else fading).append(finding)
     return tuple(rising), tuple(fading)

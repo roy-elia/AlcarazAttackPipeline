@@ -350,3 +350,14 @@ def test_an_unparseable_publish_date_is_skipped_not_fatal() -> None:
     rising, fading = trend_findings(videos, now=NOW)
 
     assert isinstance(rising, tuple)
+
+
+def test_a_trending_length_pattern_reads_as_a_length_not_a_raw_token() -> None:
+    """QUESTION is also short, so length_short scores the same 1.50x/0.40x split."""
+
+    rising, fading = trend_findings(_cohort_videos(), now=NOW)
+
+    for finding in rising + fading:
+        assert "length_short" not in finding.headline
+        assert "length_short" not in finding.action
+    assert any("4 words or fewer" in finding.headline for finding in rising)
