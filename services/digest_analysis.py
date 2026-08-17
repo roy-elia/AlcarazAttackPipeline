@@ -18,6 +18,7 @@ from services.competitor_intelligence import (
     PatternScore,
     title_features,
 )
+from services.youtube_performance import YouTubePerformanceSnapshot
 
 
 #: How recent a competitor upload must be to count as the current cohort.
@@ -26,6 +27,9 @@ TREND_RECENT_DAYS = 30
 MIN_BUCKET_VIDEOS = 5
 #: An origin account needs this many of our posts before it is ranked.
 MIN_ACCOUNT_POSTS = 2
+#: Below this many mature owned posts, every owned-page number is labelled
+#: provisional. Four videos cannot separate a title effect from luck.
+MIN_OWNED_POSTS_FOR_CONFIDENCE = 8
 MAX_TIPS_PER_VIDEO = 3
 MAX_SUMMARY_ACTIONS = 3
 DURATION_BUCKETS: tuple[tuple[int, int | None], ...] = (
@@ -195,3 +199,82 @@ def title_pattern_findings(
             )
         )
     return tuple(findings)
+
+
+def hook_findings(
+    snapshots: Sequence[YouTubePerformanceSnapshot],
+) -> tuple[Finding, ...]:
+    """Raise hooks on posts that retained below our own median.
+
+    Association only. The store holds `average_view_percentage` for the whole
+    video and no per-second curve, so nothing here can show that the hook is
+    where a viewer left.
+    """
+
+    measured = [
+        snapshot
+        for snapshot in snapshots
+        if snapshot.average_view_percentage is not None and snapshot.hook_text
+    ]
+    if not measured:
+        return ()
+    median = statistics.median(
+        snapshot.average_view_percentage for snapshot in measured
+    )
+    thin = len(snapshots) < MIN_OWNED_POSTS_FOR_CONFIDENCE
+    findings = [
+        Finding(
+            lever="hook",
+            headline="This hook sits with below-median retention",
+            evidence=(
+                f'"{snapshot.hook_text}" held '
+                f"{snapshot.average_view_percentage:.0f}% against your median "
+                f"{median:.0f}%"
+            ),
+            action="Try a sharper opening line on the next edit from this angle",
+            samples=len(measured),
+            thin=thin,
+        )
+        for snapshot in measured
+        if snapshot.average_view_percentage < median
+    ]
+    return tuple(findings)
+
+
+def source_findings(
+    snapshots: Sequence[YouTubePerformanceSnapshot],
+) -> tuple[Finding, ...]:
+    """Rank origin accounts by the median retention of what they produced."""
+
+    by_account: dict[str, list[float]] = defaultdict(list)
+    for snapshot in snapshots:
+        if snapshot.origin_account and snapshot.average_view_percentage is not None:
+            by_account[snapshot.origin_account].append(
+                snapshot.average_view_percentage
+            )
+
+    ranked = {
+        account: statistics.median(values)
+        for account, values in by_account.items()
+        if len(values) >= MIN_ACCOUNT_POSTS
+    }
+    if len(ranked) < 2:
+        return ()
+
+    best = max(ranked, key=lambda account: ranked[account])
+    worst = min(ranked, key=lambda account: ranked[account])
+    total = sum(len(by_account[account]) for account in ranked)
+    return (
+        Finding(
+            lever="sources",
+            headline=f"Sources from {best} retain best",
+            evidence=(
+                f"{best} median {ranked[best]:.0f}% over "
+                f"{len(by_account[best])} posts; {worst} median "
+                f"{ranked[worst]:.0f}% over {len(by_account[worst])} posts"
+            ),
+            action=f"Favour {best} in the scout's account list",
+            samples=total,
+            thin=len(snapshots) < MIN_OWNED_POSTS_FOR_CONFIDENCE,
+        ),
+    )

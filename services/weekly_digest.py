@@ -29,6 +29,7 @@ from services.competitor_intelligence import (
     PatternScore,
     rank_patterns,
 )
+from services.digest_analysis import MIN_OWNED_POSTS_FOR_CONFIDENCE
 from services.publish_ledger import PublishLedger
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
 from services.telegram_review_registry import TelegramReviewRegistry
@@ -40,10 +41,6 @@ from services.youtube_performance import (
 
 
 DIGEST_PERIOD_DAYS = 7
-#: Below this many mature owned posts, every owned-post number is labelled
-#: provisional. Four videos cannot separate a title effect from luck, and a
-#: report that hides that is worse than one that says so.
-MIN_OWNED_POSTS_FOR_CONFIDENCE = 8
 #: Competitor patterns worth showing. More than this and the reader stops
 #: reading, which costs more than the omitted rows are worth.
 MAX_REPORTED_PATTERNS = 6

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
+from models import Platform
 from services.competitor_intelligence import CompetitorVideo, PatternScore
 from services.digest_analysis import (
     duration_finding,
+    hook_findings,
+    source_findings,
     title_pattern_findings,
     within_channel_ratios,
 )
+from services.youtube_performance import YouTubePerformanceSnapshot
 
 
 def _video(video_id: str, channel: str, views: int, **kwargs) -> CompetitorVideo:
@@ -162,3 +168,75 @@ def test_no_title_advice_when_we_have_published_no_titles() -> None:
     """With nothing published there is no habit to report, only missing data."""
 
     assert title_pattern_findings([_pattern("question", 2.4)], our_titles=[]) == ()
+
+
+def _snapshot(
+    video_id: str,
+    retention: float | None,
+    *,
+    hook: str | None = "a hook",
+    account: str = "example_creator_a",
+    views: int = 1000,
+) -> YouTubePerformanceSnapshot:
+    moment = datetime(2026, 8, 10, tzinfo=timezone.utc)
+    return YouTubePerformanceSnapshot(
+        # video_id requires >= 6 chars; pad the test's short label rather than
+        # relaxing the model to fit the test.
+        video_id=f"video-{video_id}",
+        thread_id=f"thread-{video_id}",
+        source_platform=Platform.TIKTOK,
+        source_key=f"tiktok:{video_id}",
+        origin_account=account,
+        hook_text=hook,
+        metadata_title=f"title {video_id}",
+        duration_seconds=30.0,
+        window_hours=24,
+        published_at=moment,
+        fetched_at=moment,
+        views=views,
+        average_view_percentage=retention,
+    )
+
+
+def test_a_hook_below_our_median_retention_is_raised_for_review() -> None:
+    snapshots = [
+        _snapshot("a", 80.0),
+        _snapshot("b", 60.0),
+        _snapshot("c", 30.0, hook="Bro forgot he was in a real match"),
+    ]
+
+    findings = hook_findings(snapshots)
+
+    assert len(findings) == 1
+    assert "Bro forgot" in findings[0].evidence
+    # Association, never causation: no per-second retention curve exists.
+    assert "caused" not in findings[0].headline.lower()
+
+
+def test_hook_findings_are_marked_thin_below_the_confidence_floor() -> None:
+    snapshots = [_snapshot("a", 80.0), _snapshot("b", 20.0)]
+
+    findings = hook_findings(snapshots)
+
+    assert findings and all(finding.thin for finding in findings)
+
+
+def test_source_accounts_are_ranked_by_median_retention() -> None:
+    snapshots = [
+        _snapshot("a", 80.0, account="good"),
+        _snapshot("b", 78.0, account="good"),
+        _snapshot("c", 20.0, account="weak"),
+        _snapshot("d", 22.0, account="weak"),
+    ]
+
+    findings = source_findings(snapshots)
+
+    assert len(findings) == 1
+    assert "good" in findings[0].action
+    assert "weak" in findings[0].evidence
+
+
+def test_an_account_with_one_post_is_not_ranked() -> None:
+    snapshots = [_snapshot("a", 80.0, account="only"), _snapshot("b", 20.0, account="other")]
+
+    assert source_findings(snapshots) == ()
