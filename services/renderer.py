@@ -960,14 +960,23 @@ class VideoRenderService:
                 )
 
             if self._should_clean_source_watermark(brief):
-                source_regions, narrowed_scan_note = (
-                    await self._scan_source_watermark_regions(
-                        source_path,
-                        brief=brief,
-                        source_account=brief.source.origin_account,
-                        duration_seconds=source_media.duration_seconds,
+                # The heaviest step in the whole chain and the first one: an
+                # ffmpeg per-pixel mask pass over every frame, on a 120s budget.
+                # It ran before the lock was taken at all, so two routes
+                # reaching it together each blew the budget and both lost their
+                # candidate - 11 of the first 24 render failures were this scan
+                # timing out, against 8 for the Remotion render it was mistaken
+                # for. Held around the spawn as well as the wait, so the budget
+                # measures the scan rather than the queue in front of it.
+                async with self._remotion_lock():
+                    source_regions, narrowed_scan_note = (
+                        await self._scan_source_watermark_regions(
+                            source_path,
+                            brief=brief,
+                            source_account=brief.source.origin_account,
+                            duration_seconds=source_media.duration_seconds,
+                        )
                     )
-                )
                 if narrowed_scan_note is not None:
                     processing_notes.append(narrowed_scan_note)
                 inpainting_regions = self._source_inpainting_regions(

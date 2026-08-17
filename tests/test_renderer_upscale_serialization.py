@@ -52,16 +52,45 @@ def _lock_line_ranges(function: ast.AST) -> list[range]:
     return ranges
 
 
+def _call_lines(function: ast.AST, attr: str) -> list[int]:
+    return [
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == attr
+    ]
+
+
 def _rescue_call_lines(function: ast.AST) -> list[int]:
-    lines: list[int] = []
-    for node in ast.walk(function):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "rescue"
-        ):
-            lines.append(node.lineno)
-    return lines
+    return _call_lines(function, "rescue")
+
+
+def test_the_watermark_scan_runs_inside_the_render_lock() -> None:
+    """The largest single cause of lost renders, and it ran unserialized.
+
+    `_scan_source_watermark_regions` is an ffmpeg per-pixel mask pass over the
+    whole frame on a 120s budget, and it is the *first* expensive step - it ran
+    before the lock was taken at all. Two routes reaching it together each blew
+    the budget: 11 of 24 render failures to date are this scan timing out,
+    against 8 for the Remotion render everyone assumed was the problem.
+
+    Measured on 2026-08-17: two threads overlapping 10:30-10:42, both scanning
+    at once, both timing out, twice each.
+    """
+
+    function = _render_video()
+    scan_lines = _call_lines(function, "_scan_source_watermark_regions")
+    assert scan_lines, "no watermark scan call found inside render_video"
+
+    lock_ranges = _lock_line_ranges(function)
+    assert lock_ranges, "render_video takes no _remotion_lock at all"
+
+    for line in scan_lines:
+        assert any(line in span for span in lock_ranges), (
+            f"the watermark scan at services/renderer.py:{line} runs outside "
+            "_remotion_lock, so two routes can blow its budget at each other"
+        )
 
 
 def test_the_upscale_runs_inside_the_render_lock() -> None:
