@@ -831,6 +831,14 @@ def _terminal_exit_code(interrupted: bool, result: dict[str, Any]) -> int:
     logs = result.get("logs") or []
     if any(SCOUT_NO_CANDIDATES_LOG in str(entry) for entry in logs):
         return EXIT_PIPELINE_NO_SUITABLE_VIDEO
+    # The scout logs its exhaustion line only when discovery returned nothing at
+    # all. Candidates that arrive and are then filtered by every gate are the
+    # same outcome for the operator - nothing to review - but used to fall
+    # through to EXIT_PIPELINE_ERROR and page as a failure. The brief is what
+    # separates the two: without one, nothing was ever selected, so no later
+    # stage can be the thing that broke.
+    if result.get("active_brief") is None and count_discovery_failure_reasons(logs):
+        return EXIT_PIPELINE_NO_SUITABLE_VIDEO
     return EXIT_PIPELINE_ERROR
 
 
