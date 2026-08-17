@@ -472,6 +472,64 @@ def test_evaluate_cycle_skips_before_local_audience_window_without_cost(
     assert budget.usage(datetime(2026, 7, 12).date()).allocated == BudgetAmounts()
 
 
+def test_a_saturated_machine_defers_before_spending_the_expensive_part(
+    tmp_path,
+) -> None:
+    """Three renders died 20 minutes in on 2026-08-17 with the box saturated.
+
+    The pre-gate is where that is cheap to notice: no scraper, no LLM, no
+    renderer, and no budget allocated.
+    """
+
+    from services.resource_preflight import MachineResources
+
+    budget = _budget(tmp_path)
+
+    decision = scheduler.evaluate_cycle(
+        _config(tmp_path),
+        budget,
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+        resources=lambda: MachineResources(free_disk_gb=0.9, load_per_core=0.4),
+    )
+
+    assert decision.should_run is False
+    assert decision.reason == "machine_saturated"
+    assert "disk" in decision.message
+    assert decision.exit_code == 0
+    # Skipping is not an incident; the operator is not paged for a busy laptop.
+    assert decision.alert is False
+    assert budget.usage(NOW.date()).allocated == BudgetAmounts()
+
+
+def test_a_healthy_machine_is_allowed_to_run(tmp_path) -> None:
+    from services.resource_preflight import MachineResources
+
+    decision = scheduler.evaluate_cycle(
+        _config(tmp_path),
+        _budget(tmp_path),
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+        resources=lambda: MachineResources(free_disk_gb=80.0, load_per_core=0.6),
+    )
+
+    assert decision.should_run is True
+
+
+def test_an_unmeasurable_machine_still_runs(tmp_path) -> None:
+    """A failed probe must not be able to stop the pipeline indefinitely."""
+
+    decision = scheduler.evaluate_cycle(
+        _config(tmp_path),
+        _budget(tmp_path),
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+        resources=lambda: None,
+    )
+
+    assert decision.should_run is True
+
+
 def test_audience_window_uses_timezone_dst_rules(tmp_path) -> None:
     config = _config(
         tmp_path,
