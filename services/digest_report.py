@@ -131,11 +131,7 @@ def build_deep_report(
         for snapshot in reviewed
     )
 
-    actions = tuple(
-        finding
-        for finding in (*title_tips, length_tip, *sources)
-        if finding is not None
-    )[:MAX_SUMMARY_ACTIONS]
+    actions = _summary_actions(title_tips, length_tip, sources)
 
     return DeepReport(
         period_start=period_start,
@@ -169,14 +165,49 @@ def _tips_for(
     return tuple(tips[:MAX_TIPS_PER_VIDEO])
 
 
+def _summary_actions(
+    title_tips: Sequence[Finding],
+    length_tip: Finding | None,
+    sources: Sequence[Finding],
+) -> tuple[Finding, ...]:
+    """Give each lever a slot before any lever takes a second one.
+
+    Ordering the levers by concatenation let the most prolific one - titles,
+    which can produce six findings - fill every slot and hide the other two
+    entirely. A reader cannot tell a lever that had nothing to say from one
+    that was crowded out, so each gets its strongest finding first.
+    """
+
+    lanes = [list(title_tips), [length_tip] if length_tip is not None else [], list(sources)]
+    actions: list[Finding] = []
+    for lane in lanes:
+        if lane and len(actions) < MAX_SUMMARY_ACTIONS:
+            actions.append(lane.pop(0))
+    for lane in lanes:
+        for finding in lane:
+            if len(actions) >= MAX_SUMMARY_ACTIONS:
+                return tuple(actions)
+            actions.append(finding)
+    return tuple(actions)
+
+
 def _channels(videos: Sequence[CompetitorVideo]) -> tuple[ChannelProfile, ...]:
+    # Keyed on channel_id, like rank_patterns and within_channel_ratios do -
+    # two channels can legitimately share a display title, and folding them
+    # together would blend their subscriber counts and view medians into one
+    # profile that describes neither.
     by_channel: dict[str, list[CompetitorVideo]] = {}
     for video in videos:
-        by_channel.setdefault(video.channel_title or video.channel_id, []).append(video)
+        by_channel.setdefault(video.channel_id, []).append(video)
     profiles = [
         profile
-        for handle, channel_videos in by_channel.items()
-        if (profile := build_profile(handle, channel_videos)) is not None
+        for channel_id, channel_videos in by_channel.items()
+        if (
+            profile := build_profile(
+                channel_videos[0].channel_title or channel_id, channel_videos
+            )
+        )
+        is not None
     ]
     profiles.sort(key=lambda profile: -profile.median_views)
     return tuple(profiles)

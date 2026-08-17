@@ -7,6 +7,9 @@ from pathlib import Path
 
 from config import Settings
 from models import Platform
+from services import digest_report
+from services.competitor_intelligence import CompetitorIntelligenceStore, CompetitorVideo
+from services.digest_analysis import Finding
 from services.digest_report import build_deep_report
 from services.youtube_performance import (
     YouTubePerformanceSnapshot,
@@ -76,3 +79,75 @@ def test_only_posts_inside_the_period_are_reviewed_but_baseline_uses_all_of_them
         recent_two.video_id,
     }
     assert report.baseline_posts == 3
+
+
+def test_every_lever_gets_an_action_before_any_lever_gets_two() -> None:
+    """A crowded-out lever is indistinguishable from one that had nothing."""
+
+    title = [
+        Finding(lever="titles", headline=f"t{i}", evidence="e", action="a", samples=6)
+        for i in range(4)
+    ]
+    length = Finding(lever="duration", headline="d", evidence="e", action="a", samples=5)
+    source = Finding(lever="sources", headline="s", evidence="e", action="a", samples=4)
+
+    actions = digest_report._summary_actions(title, length, [source])
+
+    assert [finding.lever for finding in actions] == ["titles", "duration", "sources"]
+
+
+def test_unused_slots_are_backfilled_from_the_levers_that_have_more() -> None:
+    title = [
+        Finding(lever="titles", headline=f"t{i}", evidence="e", action="a", samples=6)
+        for i in range(4)
+    ]
+
+    actions = digest_report._summary_actions(title, None, [])
+
+    assert [finding.lever for finding in actions] == ["titles"] * 3
+
+
+def _competitor_video(
+    video_id: str,
+    *,
+    channel_id: str,
+    channel_title: str,
+    views: int = 1000,
+) -> CompetitorVideo:
+    return CompetitorVideo(
+        video_id=video_id,
+        channel_id=channel_id,
+        channel_title=channel_title,
+        channel_followers=1000,
+        title="a title",
+        description="",
+        tags=(),
+        duration_seconds=20.0,
+        view_count=views,
+        like_count=10,
+        comment_count=1,
+        published_on="20260801",
+    )
+
+
+def test_two_channels_sharing_a_title_stay_separate_in_the_report(
+    tmp_path: Path,
+) -> None:
+    """build_profile only requires a non-empty video list, no channel minimum -
+    so two videos per channel_id is enough to get a profile back for each."""
+
+    settings = _settings(tmp_path)
+    store = CompetitorIntelligenceStore(settings=settings)
+    videos = [
+        _competitor_video("va1", channel_id="chan-a", channel_title="Tennis Clips"),
+        _competitor_video("va2", channel_id="chan-a", channel_title="Tennis Clips"),
+        _competitor_video("vb1", channel_id="chan-b", channel_title="Tennis Clips"),
+        _competitor_video("vb2", channel_id="chan-b", channel_title="Tennis Clips"),
+    ]
+    for video in videos:
+        store.record(video, observed_at=NOW)
+
+    report = build_deep_report(settings, now=NOW, competitor_store=store)
+
+    assert len(report.channels) == 2
+    assert {profile.videos for profile in report.channels} == {2, 2}
