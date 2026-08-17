@@ -214,6 +214,21 @@ def test_a_hook_below_our_median_retention_is_raised_for_review() -> None:
     assert "caused" not in findings[0].headline.lower()
 
 
+def test_a_hook_finding_carries_the_video_id_it_is_about() -> None:
+    """A report attaches a tip to its own video, not by matching evidence text."""
+
+    snapshots = [
+        _snapshot("a", 80.0),
+        _snapshot("b", 60.0),
+        _snapshot("c", 30.0, hook="Bro forgot he was in a real match"),
+    ]
+
+    findings = hook_findings(snapshots)
+
+    assert len(findings) == 1
+    assert findings[0].subject == "video-c"
+
+
 def test_hook_findings_are_marked_thin_below_the_confidence_floor() -> None:
     snapshots = [_snapshot("a", 80.0), _snapshot("b", 20.0)]
 

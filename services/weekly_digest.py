@@ -29,7 +29,11 @@ from services.competitor_intelligence import (
     PatternScore,
     rank_patterns,
 )
-from services.digest_analysis import MIN_OWNED_POSTS_FOR_CONFIDENCE
+from services.digest_analysis import (
+    DIGEST_PERIOD_DAYS,
+    MAX_REPORTED_PATTERNS,
+    MIN_OWNED_POSTS_FOR_CONFIDENCE,
+)
 from services.publish_ledger import PublishLedger
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
 from services.telegram_review_registry import TelegramReviewRegistry
@@ -40,10 +44,6 @@ from services.youtube_performance import (
 )
 
 
-DIGEST_PERIOD_DAYS = 7
-#: Competitor patterns worth showing. More than this and the reader stops
-#: reading, which costs more than the omitted rows are worth.
-MAX_REPORTED_PATTERNS = 6
 #: Failure reasons worth naming. A long tail of one-offs is not a section
 #: anybody reads to the end, so the remainder is counted rather than listed.
 MAX_REPORTED_FAILURE_REASONS = 5

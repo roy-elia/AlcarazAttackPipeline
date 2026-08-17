@@ -48,6 +48,10 @@ MIN_TREND_CHANGE = 0.20
 TREND_CANDIDATE_LIMIT = 500
 MAX_TIPS_PER_VIDEO = 3
 MAX_SUMMARY_ACTIONS = 3
+DIGEST_PERIOD_DAYS = 7
+#: Competitor patterns worth showing. More than this and the reader stops
+#: reading, which costs more than the omitted rows are worth.
+MAX_REPORTED_PATTERNS = 6
 DURATION_BUCKETS: tuple[tuple[int, int | None], ...] = (
     (0, 15),
     (15, 25),
@@ -79,6 +83,10 @@ class Finding:
     action: str
     samples: int
     thin: bool = False
+    #: The video a finding is about, when it concerns one specific post rather
+    #: than a pattern across many. Lets a report attach a tip to its own video
+    #: without matching on rendered text.
+    subject: str | None = None
 
 
 def within_channel_ratios(
@@ -262,6 +270,7 @@ def hook_findings(
                     # about the population the median was drawn from.
                     samples=1,
                     thin=thin,
+                    subject=snapshot.video_id,
                 ),
             )
         )
