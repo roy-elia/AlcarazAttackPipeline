@@ -350,10 +350,18 @@ def test_the_window_grows_over_the_marks_fade_instead_of_a_fixed_pad() -> None:
     )
 
 
-def test_growth_stops_at_the_first_frame_below_the_fade_threshold() -> None:
+def test_growth_stops_at_the_first_frame_the_mark_has_left() -> None:
+    """Growth ends where the mark does: no shape agreement and nothing lit.
+
+    Frame 18 is empty rather than merely faint. A faint frame still has lit
+    pixels in the repair box and is now covered by the presence rule below,
+    which is the whole point of that rule - so an empty frame is what actually
+    demonstrates growth stopping.
+    """
+
     frames = [_blank() for _ in range(40)]
     frames[17] = _partial_wordmark(4)
-    frames[18] = _partial_wordmark(2)  # too faint - growth stops before this
+    frames[18] = _blank()  # the mark is gone - growth stops before this
     frames[19] = _partial_wordmark(4)
     for index in range(20, 24):
         frames[index] = _wordmark()
@@ -363,6 +371,36 @@ def test_growth_stops_at_the_first_frame_below_the_fade_threshold() -> None:
     assert len(regions) == 1
     # Growth reaches frame 19 and stops at 18, so frame 17 is never included.
     assert regions[0].start == pytest.approx(19 / SCAN_FPS - 0.5)
+
+
+def test_growth_covers_an_animated_tail_the_template_cannot_match() -> None:
+    """The defect this rule exists for.
+
+    An animated mark's last frames are a different graphic - a cursor bar left
+    where the text was - so they score 0.0 against the stored shape and no fade
+    threshold can ever reach them. Measured on a real source, the mark stayed
+    visible for 0.75s after the repaired window ended. Growth therefore also
+    accepts a frame that is still lit inside the box it is about to repair.
+    """
+
+    frames = [_blank() for _ in range(40)]
+    for index in range(20, 24):
+        frames[index] = _wordmark()
+    # The erase-out: no longer the wordmark, but still lit in the same place.
+    tail = _blank()
+    _fill(tail, x=100, y=100, width=6, height=30)
+    frames[24] = tail
+    frames[25] = tail
+
+    assert _score(tail) < renderer_module._WATERMARK_TEMPLATE_FADE_IOU, (
+        "the tail must be unmatchable by shape, or this proves nothing"
+    )
+
+    regions = _regions(frames)
+
+    assert len(regions) == 1
+    # Frames 24 and 25 are inside the repaired window despite scoring zero.
+    assert regions[0].end >= 25 / SCAN_FPS
 
 
 def test_growth_is_capped_so_a_faint_match_cannot_swallow_the_clip() -> None:
@@ -496,7 +534,8 @@ def test_a_mark_far_from_where_it_was_captured_is_still_found() -> None:
     # The box tracks the mark's real position, not the template's stored one.
     expected_x = renderer_module._WATERMARK_SCAN_X + 40
     expected_y = renderer_module._WATERMARK_SCAN_Y + 200
-    assert abs(regions[0].x_position - expected_x) <= 25
+    side_padding = renderer_module._WATERMARK_CLEANUP_SIDE_PADDING
+    assert abs(regions[0].x_position - (expected_x - side_padding)) <= 5
     assert abs(regions[0].y_position - (expected_y - 35)) <= 5
 
 
@@ -1122,6 +1161,7 @@ def _run_regions(scores: list[float]):
 
     return VideoRenderService._watermark_regions_from_scores(
         scores,
+        presence=[0] * len(scores),
         duration_seconds=len(scores) / renderer_module._WATERMARK_SCAN_FPS,
         x_position=400,
         y_position=1400,
@@ -1173,3 +1213,64 @@ def test_the_solo_bar_sits_above_what_clean_footage_reaches() -> None:
 
     assert renderer_module._WATERMARK_TEMPLATE_SOLO_IOU >= 0.80
     assert renderer_module._WATERMARK_TEMPLATE_SOLO_IOU < 1.0
+
+
+def test_a_window_offset_keeps_the_detected_geometry() -> None:
+    """Shifting a region back to source time must not resize it.
+
+    The scan runs against a narrowed window on long sources and on the
+    timeout retry, then adds the window offset back. That rebuild used to
+    carry only the timing, so x/width/height silently fell back to the
+    dataclass defaults - the legacy fixed crop - and the repair box jumped
+    to wherever that crop happens to be instead of where the mark is.
+    """
+
+    detected = renderer_module._WatermarkCleanupRegion(
+        start=1.0,
+        end=4.0,
+        y_position=1453,
+        x_position=422,
+        width=233,
+        height=113,
+    )
+
+    shifted = renderer_module.VideoRenderService._shift_watermark_regions(
+        (detected,),
+        window_start=10.0,
+    )
+
+    assert len(shifted) == 1
+    moved = shifted[0]
+    assert (moved.start, moved.end) == (11.0, 14.0)
+    assert moved.x_position == detected.x_position
+    assert moved.width == detected.width
+    assert moved.height == detected.height
+    assert moved.y_position == detected.y_position
+
+
+def test_learned_intervals_widen_the_timing_without_moving_the_box() -> None:
+    """A reviewer-reported span extends when a region is repaired, not where."""
+
+    detected = renderer_module._WatermarkCleanupRegion(
+        start=12.25,
+        end=15.25,
+        y_position=1453,
+        x_position=422,
+        width=233,
+        height=113,
+    )
+
+    extended = (
+        renderer_module.VideoRenderService._extend_detected_regions_with_learned_intervals(
+            (detected,),
+            ((12.0, 16.5),),
+            duration_seconds=30.0,
+        )
+    )
+
+    assert len(extended) == 1
+    widened = extended[0]
+    assert widened.start <= 12.25 and widened.end >= 16.5
+    assert widened.x_position == detected.x_position
+    assert widened.width == detected.width
+    assert widened.height == detected.height

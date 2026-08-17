@@ -15,8 +15,8 @@ import os
 import re
 import shutil
 from contextlib import asynccontextmanager
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -95,7 +95,19 @@ _WATERMARK_CLEANUP_HEIGHT = 160
 # mark's soft edges and any drop shadow the mask threshold discarded.
 _WATERMARK_CLEANUP_TOP_PADDING = 35
 # Horizontal slack around the matched mark, mirroring the vertical padding.
-_WATERMARK_CLEANUP_SIDE_PADDING = 20
+_WATERMARK_CLEANUP_SIDE_PADDING = 48
+# Slack around the template's own strokes when the glyph footprint is built.
+# Two pixels absorb the seed wobble the tracker already allows; the rest covers
+# the anti-aliased fringe that the luma threshold discards on either side of a
+# stroke. Repairing only supra-threshold pixels would leave that fringe behind
+# as a faint outline, and the post-render verifier uses the same threshold, so
+# it could never catch it. Deliberately far below _WATERMARK_CLEANUP_TOP_PADDING,
+# which is box slack rather than evidence of a 35px glow.
+_WATERMARK_GLYPH_ENVELOPE_PIXELS = 6
+# A footprint covering most of its own box is not a shape any more, and
+# repairing it would be indistinguishable from the box it replaced. Above this
+# share the region falls back to repairing the whole box.
+_WATERMARK_GLYPH_MAX_BOX_SHARE = 0.60
 
 # --- Mask prefilter -------------------------------------------------------
 # ffmpeg reduces each scan frame to one byte per pixel before Python ever sees
@@ -233,6 +245,16 @@ _WATERMARK_TEMPLATE_MAX_FADE_SECONDS = 2.0
 # Slack added outside the grown window for the mark's soft edges and for the
 # sub-frame boundary the 4fps scan cannot resolve.  Two scan periods.
 _WATERMARK_TEMPLATE_BOUNDARY_PAD_SECONDS = 2 / _WATERMARK_SCAN_FPS
+# Presence growth. Template agreement is the wrong question at the ends of an
+# ANIMATED mark: its glyphs change, so IoU does not decay gently toward the fade
+# bar, it collapses. Measured on the cached example_creator_b_0 source, the frames after
+# the core run score exactly 0.000 while the mark's cursor bar is still lit on
+# screen, so no positive fade threshold can ever reach them. Growth therefore
+# also accepts a frame whose repair box still carries this many lit mask pixels.
+#
+# Like the fade bar, this can only widen a window a full-strength core already
+# justified; it can never create one, which is what keeps the weaker bar safe.
+_WATERMARK_TAIL_MIN_PIXELS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +270,11 @@ class _WatermarkCleanupRegion:
     x_position: int = _WATERMARK_SCAN_X
     width: int = _WATERMARK_CLEANUP_WIDTH
     height: int = _WATERMARK_CLEANUP_HEIGHT
+    # The mark's own pixels inside the box, in fit space: ``height`` rows of
+    # ``width`` bytes, each 0 or 1, with the origin at (x_position, y_position).
+    # A box repairs everything it covers, which is only correct when the mark is
+    # the only thing in it. None keeps the whole-box behaviour.
+    footprint: tuple[bytes, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -698,6 +725,170 @@ def _watermark_iou_at(
             return 0.0
     union = population + lit - intersection
     return intersection / union if union else 0.0
+
+
+def _watermark_glyph_footprint(
+    template: _WatermarkTemplate,
+    *,
+    seed_x: int,
+    seed_y: int,
+    box_x: int,
+    box_y: int,
+    box_width: int,
+    box_height: int,
+    rows_for: Callable[[int], list[int]] | None = None,
+    first_index: int = 0,
+    last_index: int = -1,
+) -> tuple[bytes, ...] | None:
+    """The mark's own strokes inside the repair box, with a fringe allowance.
+
+    The box is slack around the mark, so repairing all of it also repairs
+    whatever else happens to share it - a broadcast scoreboard clears the same
+    luma threshold the scan uses, and gets painted out with the mark. The
+    template is the only thing that knows which pixels belong to the mark, so
+    the footprint is the template placed where it actually matched, grown by
+    ``_WATERMARK_GLYPH_ENVELOPE_PIXELS``.
+
+    Returns None whenever the result would not be a usable shape, and the
+    caller then repairs the whole box exactly as before.
+    """
+
+    if box_width <= 0 or box_height <= 0:
+        return None
+
+    offset_x = seed_x - box_x
+    offset_y = seed_y - box_y
+
+    # Seeds first, dilation once at the end. Growing the template before adding
+    # anything else would let the envelope decide what counts as the mark; the
+    # fringe allowance has to apply to the finished shape, or sub-threshold
+    # pixels around every stroke go unrepaired and read as a faint outline.
+    seeds = [bytearray(box_width) for _ in range(box_height)]
+    for row_index, template_row in enumerate(template.rows):
+        y = offset_y + row_index
+        if y < 0 or y >= box_height:
+            continue
+        row = seeds[y]
+        for column, value in enumerate(template_row):
+            x = offset_x + column
+            if value and 0 <= x < box_width:
+                row[x] = 1
+
+    # The mark's trailing element - a cursor bar on this creator's tag - sits
+    # beyond the stored wordmark and is not in a template captured from a
+    # fully-drawn frame, so the shape alone leaves it behind. It cannot be
+    # templated either: alone it falls under the template population floor, and
+    # widened enough to clear it, it is a solid block the density guard refuses.
+    # Its position is a fact about the tag's layout, so the zone past the
+    # wordmark is searched for pixels that were actually lit during the window.
+    # Only lit pixels join the shape, so an empty zone adds nothing.
+    if rows_for is not None and last_index >= first_index:
+        zone_left = max(0, offset_x + template.width)
+        if zone_left < box_width:
+            for index in range(first_index, last_index + 1):
+                frame_rows = rows_for(index)
+                for row_index in range(box_height):
+                    source_y = box_y + row_index
+                    if source_y < 0 or source_y >= len(frame_rows):
+                        continue
+                    packed = frame_rows[source_y]
+                    row = seeds[row_index]
+                    for column in range(zone_left, box_width):
+                        shift = VERTICAL_WIDTH - 1 - (box_x + column)
+                        if shift < 0:
+                            continue
+                        if (packed >> shift) & 1:
+                            row[column] = 1
+
+    radius = _WATERMARK_GLYPH_ENVELOPE_PIXELS
+    rows = [bytearray(box_width) for _ in range(box_height)]
+    for seed_row_index, seed_row in enumerate(seeds):
+        for column, value in enumerate(seed_row):
+            if not value:
+                continue
+            for dy in range(-radius, radius + 1):
+                y = seed_row_index + dy
+                if y < 0 or y >= box_height:
+                    continue
+                span = radius - abs(dy)
+                low = max(0, column - span)
+                high = min(box_width - 1, column + span)
+                if low > high:
+                    continue
+                target = rows[y]
+                for x in range(low, high + 1):
+                    target[x] = 1
+
+    population = sum(sum(row) for row in rows)
+    if not population:
+        return None
+    if population > _WATERMARK_GLYPH_MAX_BOX_SHARE * box_width * box_height:
+        # Effectively the whole box; a footprint would buy nothing and the
+        # rectangle is the better-understood behaviour.
+        return None
+    return tuple(bytes(row) for row in rows)
+
+
+def _merge_watermark_footprints(
+    first: "_WatermarkCleanupRegion",
+    second: "_WatermarkCleanupRegion",
+    *,
+    left: int,
+    top: int,
+    width: int,
+    height: int,
+) -> tuple[bytes, ...] | None:
+    """Blit both regions' shapes into the merged box and OR them.
+
+    A region without a shape means "repair everything here", so it has to win:
+    keeping the other region's shape would leave the shapeless one's mark
+    behind.
+    """
+
+    if first.footprint is None or second.footprint is None:
+        return None
+    rows = [bytearray(width) for _ in range(height)]
+    for region in (first, second):
+        assert region.footprint is not None
+        offset_x = region.x_position - left
+        offset_y = region.y_position - top
+        for row_index, source_row in enumerate(region.footprint):
+            y = offset_y + row_index
+            if y < 0 or y >= height:
+                continue
+            target = rows[y]
+            for column, value in enumerate(source_row):
+                x = offset_x + column
+                if value and 0 <= x < width:
+                    target[x] = 1
+    if not any(any(row) for row in rows):
+        return None
+    return tuple(bytes(row) for row in rows)
+
+
+def _watermark_box_population(
+    rows: list[int],
+    *,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+) -> int:
+    """Lit mask pixels inside a half-open box of one scan frame.
+
+    Growth's second question. The template answers "is the mark drawn here";
+    this answers "is anything still lit where the mark was", which is the only
+    signal that survives an animation phase the stored shape cannot describe.
+    """
+
+    width = x1 - x0
+    if width <= 0 or y1 <= y0:
+        return 0
+    shift = VERTICAL_WIDTH - x1
+    if shift < 0:
+        return 0
+    mask = (1 << width) - 1
+    return sum(((rows[y] >> shift) & mask).bit_count() for y in range(y0, y1))
 
 
 """Samples per second for the motion scan. Fast enough to distinguish a rally
@@ -1641,13 +1832,9 @@ class VideoRenderService:
         )
         if not window_start:
             return regions
-        return tuple(
-            _WatermarkCleanupRegion(
-                start=region.start + window_start,
-                end=region.end + window_start,
-                y_position=region.y_position,
-            )
-            for region in regions
+        return VideoRenderService._shift_watermark_regions(
+            regions,
+            window_start=window_start,
         )
 
     def _source_inpainting_grant(
@@ -1755,6 +1942,16 @@ class VideoRenderService:
                     y=y_start,
                     width=x_end - x_start,
                     height=y_end - y_start,
+                    footprint=VideoRenderService._resample_footprint(
+                        region,
+                        x_start=x_start,
+                        y_start=y_start,
+                        width=x_end - x_start,
+                        height=y_end - y_start,
+                        scale=scale,
+                        pad_x=pad_x,
+                        pad_y=pad_y,
+                    ),
                 )
             )
         return tuple(mapped)
@@ -1903,7 +2100,22 @@ class VideoRenderService:
             -_WATERMARK_SEED_WOBBLE_PIXELS, _WATERMARK_SEED_WOBBLE_PIXELS + 1
         )
         for seed_x, seed_y in seeds:
+            # The box this placement will repair. Presence is measured in
+            # exactly that box, because the question growth has to answer is
+            # "is any of the mark still inside what we are about to repair",
+            # not "does this frame still look like the template".
+            box_x = max(0, seed_x - _WATERMARK_CLEANUP_SIDE_PADDING)
+            box_y = max(0, seed_y - _WATERMARK_CLEANUP_TOP_PADDING)
+            box_right = min(
+                VERTICAL_WIDTH,
+                seed_x + template.width + _WATERMARK_CLEANUP_SIDE_PADDING,
+            )
+            box_bottom = min(
+                VERTICAL_HEIGHT,
+                seed_y + template.height + _WATERMARK_CLEANUP_TOP_PADDING,
+            )
             scores: list[float] = []
+            presence: list[int] = []
             for index in range(frame_count):
                 rows = rows_for(index)
                 best = 0.0
@@ -1919,13 +2131,24 @@ class VideoRenderService:
                         if score > best:
                             best = score
                 scores.append(best)
+                presence.append(
+                    _watermark_box_population(
+                        rows,
+                        x0=box_x,
+                        y0=box_y,
+                        x1=box_right,
+                        y1=box_bottom,
+                    )
+                )
             regions.extend(
                 VideoRenderService._watermark_regions_from_scores(
                     scores,
+                    presence=presence,
                     duration_seconds=duration_seconds,
                     x_position=seed_x,
                     y_position=seed_y,
                     template=template,
+                    rows_for=rows_for,
                 )
             )
         return VideoRenderService._merge_watermark_cleanup_regions(
@@ -1937,12 +2160,18 @@ class VideoRenderService:
     def _watermark_regions_from_scores(
         scores: list[float],
         *,
+        presence: list[int],
         duration_seconds: float,
         x_position: int,
         y_position: int,
         template: _WatermarkTemplate,
+        rows_for: Callable[[int], list[int]] | None = None,
     ) -> list[_WatermarkCleanupRegion]:
-        """Apply the unchanged temporal rules to one placement's score series."""
+        """Apply the temporal rules to one placement's score series.
+
+        ``presence`` is the lit-pixel count inside the repair box for the same
+        frames, and only widens a window a full-strength core already justified.
+        """
 
         hits = [
             index
@@ -1960,6 +2189,20 @@ class VideoRenderService:
         fade_limit = int(
             _WATERMARK_TEMPLATE_MAX_FADE_SECONDS * _WATERMARK_SCAN_FPS
         )
+        def still_on_screen(index: int) -> bool:
+            """Either the shape still partly agrees, or the box is still lit.
+
+            An animated mark's last frames are not a faint version of the
+            template, they are a different graphic - a cursor bar sitting where
+            the erased text used to be. Those frames score 0.000, so shape
+            agreement alone ends the window a second early.
+            """
+
+            return (
+                scores[index] >= _WATERMARK_TEMPLATE_FADE_IOU
+                or presence[index] >= _WATERMARK_TAIL_MIN_PIXELS
+            )
+
         for run in runs:
             if len(run) < _WATERMARK_TEMPLATE_MIN_RUN_FRAMES and not any(
                 scores[index] >= _WATERMARK_TEMPLATE_SOLO_IOU for index in run
@@ -1973,16 +2216,13 @@ class VideoRenderService:
             grown_first = first
             for step in range(1, fade_limit + 1):
                 candidate = first - step
-                if candidate < 0 or scores[candidate] < _WATERMARK_TEMPLATE_FADE_IOU:
+                if candidate < 0 or not still_on_screen(candidate):
                     break
                 grown_first = candidate
             grown_last = last
             for step in range(1, fade_limit + 1):
                 candidate = last + step
-                if (
-                    candidate >= len(scores)
-                    or scores[candidate] < _WATERMARK_TEMPLATE_FADE_IOU
-                ):
+                if candidate >= len(scores) or not still_on_screen(candidate):
                     break
                 grown_last = candidate
             start = max(
@@ -1997,21 +2237,35 @@ class VideoRenderService:
             )
             if end - start < 0.25:
                 continue
+            box_x = max(0, x_position - _WATERMARK_CLEANUP_SIDE_PADDING)
+            box_y = max(0, y_position - _WATERMARK_CLEANUP_TOP_PADDING)
+            box_width = min(
+                VERTICAL_WIDTH,
+                template.width + 2 * _WATERMARK_CLEANUP_SIDE_PADDING,
+            )
+            box_height = min(
+                VERTICAL_HEIGHT,
+                template.height + 2 * _WATERMARK_CLEANUP_TOP_PADDING,
+            )
             regions.append(
                 _WatermarkCleanupRegion(
                     start=start,
                     end=end,
-                    y_position=max(
-                        0, y_position - _WATERMARK_CLEANUP_TOP_PADDING
-                    ),
-                    x_position=max(0, x_position - _WATERMARK_CLEANUP_SIDE_PADDING),
-                    width=min(
-                        VERTICAL_WIDTH,
-                        template.width + 2 * _WATERMARK_CLEANUP_SIDE_PADDING,
-                    ),
-                    height=min(
-                        VERTICAL_HEIGHT,
-                        template.height + 2 * _WATERMARK_CLEANUP_TOP_PADDING,
+                    y_position=box_y,
+                    x_position=box_x,
+                    width=box_width,
+                    height=box_height,
+                    footprint=_watermark_glyph_footprint(
+                        template,
+                        seed_x=x_position,
+                        seed_y=y_position,
+                        box_x=box_x,
+                        box_y=box_y,
+                        box_width=box_width,
+                        box_height=box_height,
+                        rows_for=rows_for,
+                        first_index=grown_first,
+                        last_index=grown_last,
                     ),
                 )
             )
@@ -2028,13 +2282,10 @@ class VideoRenderService:
 
         bounded = sorted(
             (
-                _WatermarkCleanupRegion(
+                replace(
+                    region,
                     start=max(0.0, min(region.start, duration_seconds)),
                     end=max(0.0, min(region.end, duration_seconds)),
-                    y_position=region.y_position,
-                    x_position=region.x_position,
-                    width=region.width,
-                    height=region.height,
                 )
                 for region in regions
                 if region.end - region.start >= 0.25
@@ -2070,10 +2321,82 @@ class VideoRenderService:
                     x_position=left,
                     width=right - left,
                     height=bottom - top,
+                    # Two placements merged into one box: their shapes no longer
+                    # describe it, and a wrong shape would leave part of a mark
+                    # unrepaired. Repairing the whole union box is the safe
+                    # reading of "we found the mark in both of these".
+                    footprint=_merge_watermark_footprints(
+                        previous,
+                        region,
+                        left=left,
+                        top=top,
+                        width=right - left,
+                        height=bottom - top,
+                    ),
                 )
             else:
                 merged.append(region)
         return tuple(merged[:8])
+
+    @staticmethod
+    def _resample_footprint(
+        region: _WatermarkCleanupRegion,
+        *,
+        x_start: int,
+        y_start: int,
+        width: int,
+        height: int,
+        scale: float,
+        pad_x: float,
+        pad_y: float,
+    ) -> tuple[bytes, ...] | None:
+        """Carry a fit-space footprint into source pixels by nearest neighbour.
+
+        Detection works on the normalised vertical fit; the repair works on the
+        source's own pixels. Anything that cannot be mapped cleanly returns
+        None, which repairs the whole rectangle exactly as before.
+        """
+
+        if region.footprint is None or width <= 0 or height <= 0 or scale <= 0:
+            return None
+        rows: list[bytearray] = []
+        for source_y in range(y_start, y_start + height):
+            fit_row = int((source_y + 0.5) * scale + pad_y) - region.y_position
+            row = bytearray(width)
+            if 0 <= fit_row < region.height:
+                source_row = region.footprint[fit_row]
+                for index, source_x in enumerate(range(x_start, x_start + width)):
+                    fit_col = int((source_x + 0.5) * scale + pad_x) - region.x_position
+                    if 0 <= fit_col < region.width and source_row[fit_col]:
+                        row[index] = 1
+            rows.append(row)
+        if not any(any(row) for row in rows):
+            return None
+        return tuple(bytes(row) for row in rows)
+
+    @staticmethod
+    def _shift_watermark_regions(
+        regions: tuple[_WatermarkCleanupRegion, ...],
+        *,
+        window_start: float,
+    ) -> tuple[_WatermarkCleanupRegion, ...]:
+        """Move regions back to source time, carrying their detected geometry.
+
+        The scan reports window-relative timing, so a narrowed scan has to add
+        its offset back. Only the timing moves: a region's box is where the
+        mark actually matched, and rebuilding without it silently reinstates
+        the dataclass defaults - the legacy fixed crop - which would repair a
+        box unrelated to the mark.
+        """
+
+        return tuple(
+            replace(
+                region,
+                start=region.start + window_start,
+                end=region.end + window_start,
+            )
+            for region in regions
+        )
 
     @staticmethod
     def _extend_detected_regions_with_learned_intervals(
@@ -2093,10 +2416,10 @@ class VideoRenderService:
                     start = min(start, learned_start)
                     end = max(end, learned_end)
             extended.append(
-                _WatermarkCleanupRegion(
+                replace(
+                    region,
                     start=max(0.0, start),
                     end=min(duration_seconds, end),
-                    y_position=region.y_position,
                 )
             )
         return VideoRenderService._merge_watermark_cleanup_regions(
