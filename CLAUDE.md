@@ -18,6 +18,13 @@ duplicated commit doing the same thing twice, one session committing another's
 half-finished files, and a merge conflict on a file both had edited. Nothing was
 lost, but only because someone was watching.
 
+A `PreToolUse` hook enforces this: Edit/Write/NotebookEdit against a path inside
+the main checkout is denied, while anything under `.claude/worktrees/` passes.
+If you are the session deliberately merging or deploying, set
+`ALCARAZ_ALLOW_MAIN_EDIT=1` in the environment. The hook lives at
+`.claude/hooks/block-main-checkout-edits.sh` and fails open — a malformed
+payload or a missing path never blocks.
+
 ## `main` is empty. Branch from `claude/review-fixes`
 
 `origin/main` is a single "Initial commit" holding one README. A worktree cut

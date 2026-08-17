@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/AlcarazAttackPipeline/.claude/hooks/block-main-checkout-edits.sh",
+            "timeout": 10,
+            "statusMessage": "Checking worktree isolation"
+          }
+        ]
+      }
+    ]
+  }
+}
