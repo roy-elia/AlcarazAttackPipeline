@@ -1274,3 +1274,205 @@ def test_learned_intervals_widen_the_timing_without_moving_the_box() -> None:
     assert widened.x_position == detected.x_position
     assert widened.width == detected.width
     assert widened.height == detected.height
+
+
+# --- the footprint over time ------------------------------------------------
+
+
+def _area(rows) -> int:
+    return sum(sum(row) for row in rows)
+
+
+def _timeline_frames() -> list[bytearray]:
+    """An animated mark: typed in, held, then gone but for a trailing bar.
+
+    The tail deliberately sits past the wordmark and scores nothing against the
+    stored shape, so a footprint that follows the template alone would repair
+    the wordmark's whole former extent on frames where only the bar is lit.
+    """
+
+    frames = [_blank() for _ in range(40)]
+    frames[18] = _partial_wordmark(3)
+    frames[19] = _partial_wordmark(6)
+    for index in range(20, 26):
+        frames[index] = _wordmark()
+    tail = _blank()
+    _fill(tail, x=100 + _WORDMARK_WIDTH + 6, y=100, width=6, height=30)
+    frames[26] = tail
+    frames[27] = tail
+    return frames
+
+
+def test_the_footprint_shrinks_on_the_frames_the_mark_has_left() -> None:
+    """The defect this exists for.
+
+    The union of a mark's whole window applied to every frame of it inpaints
+    the mark's entire former extent long after it has gone, and inpainting a
+    region with nothing in it still visibly alters the footage. Each slice
+    therefore carries what the mark covered during that slice.
+    """
+
+    regions = _regions(_timeline_frames())
+
+    assert len(regions) == 1
+    region = regions[0]
+    assert region.footprint is not None
+    assert region.footprint_timeline is not None
+
+    union = _area(region.footprint)
+    drawn = [
+        span for span in region.footprint_timeline
+        if span.start <= 21 / SCAN_FPS < span.end
+    ]
+    tail = [
+        span for span in region.footprint_timeline
+        if span.start <= 27 / SCAN_FPS < span.end
+    ]
+    assert len(drawn) == 1 and len(tail) == 1
+
+    # While the mark is fully drawn the slice is nearly the whole union - it
+    # lacks only the trailing bar, which is not lit yet. Once the wordmark has
+    # gone and only that bar is left, the slice is a small fraction of it.
+    assert _area(drawn[0].rows) > 0.85 * union
+    assert _area(tail[0].rows) < union / 3
+
+
+def test_no_slice_repairs_more_than_the_union_it_came_from() -> None:
+    """The union is the bound, so the timeline can only ever repair less.
+
+    This is what makes the change safe to reason about: whatever the slicing
+    does, it cannot paint a pixel the previous behaviour would have left alone.
+    """
+
+    region = _regions(_timeline_frames())[0]
+    assert region.footprint is not None and region.footprint_timeline is not None
+
+    for span in region.footprint_timeline:
+        for row_index, row in enumerate(span.rows):
+            for column, value in enumerate(row):
+                assert not value or region.footprint[row_index][column], (
+                    "a slice covered a pixel outside the union"
+                )
+
+
+def test_the_union_is_exactly_what_the_slices_cover() -> None:
+    """No pixel is repaired at some moment and yet missing from the bound."""
+
+    region = _regions(_timeline_frames())[0]
+    assert region.footprint is not None and region.footprint_timeline is not None
+
+    covered = [
+        bytearray(region.width) for _ in range(region.height)
+    ]
+    for span in region.footprint_timeline:
+        for row_index, row in enumerate(span.rows):
+            for column, value in enumerate(row):
+                if value:
+                    covered[row_index][column] = 1
+    assert tuple(bytes(row) for row in covered) == region.footprint
+
+
+def test_the_timeline_tiles_its_window_without_gaps() -> None:
+    """A gap would leave frames with no instruction at all.
+
+    The slices are the only thing telling VSR what to repair once the crop has
+    been cleared, so a moment falling between two of them would be a hole
+    rather than a decision.
+    """
+
+    region = _regions(_timeline_frames())[0]
+    assert region.footprint_timeline is not None
+
+    assert region.footprint_timeline[0].start == pytest.approx(region.start)
+    assert region.footprint_timeline[-1].end == pytest.approx(region.end)
+    for previous, following in zip(
+        region.footprint_timeline, region.footprint_timeline[1:]
+    ):
+        assert following.start == pytest.approx(previous.end)
+        assert previous.end > previous.start
+
+
+def test_a_window_offset_moves_the_timeline_with_it() -> None:
+    """Shifting a region to source time has to shift what happens when.
+
+    The scan reports window-relative timing, so a narrowed scan adds its offset
+    back. A timeline left behind would describe the right shapes at the wrong
+    moments, which is worse than no timeline at all.
+    """
+
+    rows = (bytes([1, 1]), bytes([1, 1]))
+    detected = renderer_module._WatermarkCleanupRegion(
+        start=1.0,
+        end=3.0,
+        y_position=1453,
+        x_position=422,
+        width=2,
+        height=2,
+        footprint=rows,
+        footprint_timeline=(
+            renderer_module.FootprintSpan(start=1.0, end=2.0, rows=rows),
+            renderer_module.FootprintSpan(start=2.0, end=3.0, rows=rows),
+        ),
+    )
+
+    moved = renderer_module.VideoRenderService._shift_watermark_regions(
+        (detected,), window_start=10.0
+    )[0]
+
+    assert (moved.start, moved.end) == (11.0, 13.0)
+    assert moved.footprint_timeline is not None
+    assert [(span.start, span.end) for span in moved.footprint_timeline] == [
+        (11.0, 12.0),
+        (12.0, 13.0),
+    ]
+
+
+def test_a_learned_interval_stretches_the_timeline_over_the_new_window() -> None:
+    """A widened window must stay tiled, so its edge slices reach the new edges.
+
+    Holding the outermost shape over the added time is the same reading the
+    boundary pad already takes: a mark just outside the window looks like it
+    does at the edge of it.
+    """
+
+    rows = (bytes([1, 1]), bytes([1, 1]))
+    detected = renderer_module._WatermarkCleanupRegion(
+        start=12.25,
+        end=15.25,
+        y_position=1453,
+        x_position=422,
+        width=2,
+        height=2,
+        footprint=rows,
+        footprint_timeline=(
+            renderer_module.FootprintSpan(start=12.25, end=13.75, rows=rows),
+            renderer_module.FootprintSpan(start=13.75, end=15.25, rows=rows),
+        ),
+    )
+
+    widened = (
+        renderer_module.VideoRenderService._extend_detected_regions_with_learned_intervals(
+            (detected,), ((12.0, 16.5),), duration_seconds=30.0
+        )
+    )[0]
+
+    assert widened.footprint_timeline is not None
+    assert widened.footprint_timeline[0].start == pytest.approx(widened.start)
+    assert widened.footprint_timeline[-1].end == pytest.approx(widened.end)
+
+
+def test_a_region_that_falls_back_to_its_box_carries_no_timeline() -> None:
+    """No shape means "repair everything here", and a timeline would deny it.
+
+    The fallback exists for every uncertain case, and it has to stay a single
+    decision: a region with no footprint must not acquire one through slices.
+    """
+
+    flooded = [_blank() for _ in range(30)]
+    for index in range(30):
+        _fill(flooded[index], x=0, y=0, width=SCAN_WIDTH, height=SCAN_HEIGHT)
+    for index in range(20, 24):
+        flooded[index] = _wordmark()
+
+    for region in _regions(flooded):
+        assert (region.footprint is None) == (region.footprint_timeline is None)

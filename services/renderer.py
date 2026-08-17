@@ -55,6 +55,7 @@ from services.rights_ledger import RightsGrant, RightsLedger
 from services.source_upscaler import SourceUpscaleService
 from services.subprocess_security import communicate_with_cleanup, spawn_process
 from services.video_inpainting import (
+    FootprintSpan,
     InpaintingRegion,
     ProPainterAdapter,
     VsrLocalAdapter,
@@ -275,6 +276,11 @@ class _WatermarkCleanupRegion:
     # A box repairs everything it covers, which is only correct when the mark is
     # the only thing in it. None keeps the whole-box behaviour.
     footprint: tuple[bytes, ...] | None = None
+    # The same shape resolved over time, tiling ``start``..``end`` in order.
+    # An animated mark is a different shape at each moment of its window, and
+    # ``footprint`` is only their union - repairing that on every frame paints
+    # over the mark's whole former extent long after it has left.
+    footprint_timeline: tuple[FootprintSpan, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -727,7 +733,7 @@ def _watermark_iou_at(
     return intersection / union if union else 0.0
 
 
-def _watermark_glyph_footprint(
+def _watermark_glyph_seeds(
     template: _WatermarkTemplate,
     *,
     seed_x: int,
@@ -736,33 +742,39 @@ def _watermark_glyph_footprint(
     box_y: int,
     box_width: int,
     box_height: int,
-    rows_for: Callable[[int], list[int]] | None = None,
-    first_index: int = 0,
-    last_index: int = -1,
-) -> tuple[bytes, ...] | None:
-    """The mark's own strokes inside the repair box, with a fringe allowance.
+    frame_rows: list[int] | None,
+    fully_drawn: bool,
+) -> list[bytearray]:
+    """The mark's own strokes inside the repair box on ONE scan frame.
 
     The box is slack around the mark, so repairing all of it also repairs
     whatever else happens to share it - a broadcast scoreboard clears the same
     luma threshold the scan uses, and gets painted out with the mark. The
     template is the only thing that knows which pixels belong to the mark, so
-    the footprint is the template placed where it actually matched, grown by
-    ``_WATERMARK_GLYPH_ENVELOPE_PIXELS``.
+    the shape starts as the template placed where it actually matched.
 
-    Returns None whenever the result would not be a usable shape, and the
-    caller then repairs the whole box exactly as before.
+    ``fully_drawn`` is the frame's own verdict from the core IoU bar. On a frame
+    that cleared it the whole stored shape IS the mark and is taken whole, which
+    is the shape the detection asserted and leaves no room to erode it. On a
+    weaker frame the mark is mid-animation and only part of the stored shape is
+    actually on screen, so the template is intersected with what the scan found
+    lit: a glyph not yet typed, or already erased, is not there to repair.
     """
-
-    if box_width <= 0 or box_height <= 0:
-        return None
 
     offset_x = seed_x - box_x
     offset_y = seed_y - box_y
 
-    # Seeds first, dilation once at the end. Growing the template before adding
-    # anything else would let the envelope decide what counts as the mark; the
-    # fringe allowance has to apply to the finished shape, or sub-threshold
-    # pixels around every stroke go unrepaired and read as a faint outline.
+    def lit(column: int, row_index: int) -> bool:
+        if frame_rows is None:
+            return False
+        source_y = box_y + row_index
+        if source_y < 0 or source_y >= len(frame_rows):
+            return False
+        shift = VERTICAL_WIDTH - 1 - (box_x + column)
+        if shift < 0:
+            return False
+        return bool((frame_rows[source_y] >> shift) & 1)
+
     seeds = [bytearray(box_width) for _ in range(box_height)]
     for row_index, template_row in enumerate(template.rows):
         y = offset_y + row_index
@@ -771,7 +783,9 @@ def _watermark_glyph_footprint(
         row = seeds[y]
         for column, value in enumerate(template_row):
             x = offset_x + column
-            if value and 0 <= x < box_width:
+            if not value or not 0 <= x < box_width:
+                continue
+            if fully_drawn or lit(x, y):
                 row[x] = 1
 
     # The mark's trailing element - a cursor bar on this creator's tag - sits
@@ -780,25 +794,33 @@ def _watermark_glyph_footprint(
     # templated either: alone it falls under the template population floor, and
     # widened enough to clear it, it is a solid block the density guard refuses.
     # Its position is a fact about the tag's layout, so the zone past the
-    # wordmark is searched for pixels that were actually lit during the window.
-    # Only lit pixels join the shape, so an empty zone adds nothing.
-    if rows_for is not None and last_index >= first_index:
-        zone_left = max(0, offset_x + template.width)
-        if zone_left < box_width:
-            for index in range(first_index, last_index + 1):
-                frame_rows = rows_for(index)
-                for row_index in range(box_height):
-                    source_y = box_y + row_index
-                    if source_y < 0 or source_y >= len(frame_rows):
-                        continue
-                    packed = frame_rows[source_y]
-                    row = seeds[row_index]
-                    for column in range(zone_left, box_width):
-                        shift = VERTICAL_WIDTH - 1 - (box_x + column)
-                        if shift < 0:
-                            continue
-                        if (packed >> shift) & 1:
-                            row[column] = 1
+    # wordmark contributes whatever this frame actually had lit there. Only lit
+    # pixels join the shape, so an empty zone adds nothing.
+    zone_left = max(0, offset_x + template.width)
+    if frame_rows is not None and zone_left < box_width:
+        for row_index in range(box_height):
+            row = seeds[row_index]
+            for column in range(zone_left, box_width):
+                if lit(column, row_index):
+                    row[column] = 1
+    return seeds
+
+
+def _dilate_watermark_seeds(
+    seeds: list[bytearray],
+    *,
+    box_width: int,
+    box_height: int,
+) -> tuple[tuple[bytes, ...], int]:
+    """Grow a finished shape by ``_WATERMARK_GLYPH_ENVELOPE_PIXELS``.
+
+    Dilation is the last operation, never applied to the template up front:
+    growing the template before anything else is added would let the envelope
+    decide what counts as the mark, and the fringe allowance has to apply to the
+    finished shape or sub-threshold pixels around every stroke go unrepaired and
+    read as a faint outline the verifier could never catch - it shares the
+    threshold.
+    """
 
     radius = _WATERMARK_GLYPH_ENVELOPE_PIXELS
     rows = [bytearray(box_width) for _ in range(box_height)]
@@ -818,15 +840,157 @@ def _watermark_glyph_footprint(
                 target = rows[y]
                 for x in range(low, high + 1):
                     target[x] = 1
-
     population = sum(sum(row) for row in rows)
+    return tuple(bytes(row) for row in rows), population
+
+
+def _watermark_glyph_footprint(
+    template: _WatermarkTemplate,
+    *,
+    seed_x: int,
+    seed_y: int,
+    box_x: int,
+    box_y: int,
+    box_width: int,
+    box_height: int,
+    rows_for: Callable[[int], list[int]] | None = None,
+    first_index: int = 0,
+    last_index: int = -1,
+    scores: list[float] | None = None,
+    start: float = 0.0,
+    end: float = 0.0,
+    frame_count: int = 0,
+) -> tuple[tuple[bytes, ...] | None, tuple[FootprintSpan, ...] | None]:
+    """The mark's own strokes inside the repair box, as a union and over time.
+
+    The union is the bound: it is what a caller that cannot vary a mask per
+    frame must repair, and no slice of the timeline may exceed it. The timeline
+    tiles ``start``..``end`` and says what the mark actually covered in each
+    slice, which on an animated mark is a small fraction of the union for most
+    of the window.
+
+    Each slice unions the scan frames whose sample instants bracket it. A 4fps
+    scan cannot resolve what the mark does between two samples, but a typing or
+    erasing animation only ever moves between the two states it is sampled in,
+    so the pair covers every intermediate one. The slack at the two ends reaches
+    a frame further out, which is exactly the boundary the pad exists for.
+
+    Returns ``(None, None)`` whenever the union would not be a usable shape, and
+    the caller then repairs the whole box exactly as before.
+    """
+
+    if box_width <= 0 or box_height <= 0:
+        return None, None
+
+    cache: dict[int, list[bytearray]] = {}
+
+    def seeds_at(index: int) -> list[bytearray]:
+        found = cache.get(index)
+        if found is None:
+            found = _watermark_glyph_seeds(
+                template,
+                seed_x=seed_x,
+                seed_y=seed_y,
+                box_x=box_x,
+                box_y=box_y,
+                box_width=box_width,
+                box_height=box_height,
+                frame_rows=None if rows_for is None else rows_for(index),
+                # No scores means no per-frame verdict is available, so every
+                # frame is read as fully drawn and the shape is the union the
+                # whole window used to get.
+                fully_drawn=(
+                    scores is None
+                    or index >= len(scores)
+                    or scores[index] >= _WATERMARK_TEMPLATE_MIN_IOU
+                ),
+            )
+            cache[index] = found
+        return found
+
+    def union_over(low: int, high: int) -> list[bytearray]:
+        merged = [bytearray(box_width) for _ in range(box_height)]
+        for index in range(low, high + 1):
+            for row_index, row in enumerate(seeds_at(index)):
+                target = merged[row_index]
+                for column, value in enumerate(row):
+                    if value:
+                        target[column] = 1
+        return merged
+
+    if rows_for is None or last_index < first_index:
+        # Nothing to consult, so the stored shape is the whole answer. This is
+        # the caller that scans no frames at all, not a frame that is dark.
+        rows, population = _dilate_watermark_seeds(
+            _watermark_glyph_seeds(
+                template,
+                seed_x=seed_x,
+                seed_y=seed_y,
+                box_x=box_x,
+                box_y=box_y,
+                box_width=box_width,
+                box_height=box_height,
+                frame_rows=None,
+                fully_drawn=True,
+            ),
+            box_width=box_width,
+            box_height=box_height,
+        )
+        return (rows, None) if _watermark_footprint_is_a_shape(
+            population, box_width=box_width, box_height=box_height
+        ) else (None, None)
+
+    rows, population = _dilate_watermark_seeds(
+        union_over(first_index, last_index),
+        box_width=box_width,
+        box_height=box_height,
+    )
+    if not _watermark_footprint_is_a_shape(
+        population, box_width=box_width, box_height=box_height
+    ):
+        return None, None
+
+    if end <= start:
+        return rows, None
+    # One slice per scan frame in the window, with the pad folded into the two
+    # outermost slices so the timeline tiles the region exactly. Interior edges
+    # that fall outside the region are dropped rather than clamped, so the
+    # slices stay strictly increasing whatever the pad and the clamps did.
+    edges = [start]
+    for index in range(first_index + 1, last_index + 1):
+        edge = index / _WATERMARK_SCAN_FPS
+        if edges[-1] < edge < end:
+            edges.append(edge)
+    edges.append(end)
+    spans: list[FootprintSpan] = []
+    limit = max(0, frame_count - 1)
+    for slice_start, slice_end in zip(edges, edges[1:]):
+        low = min(limit, max(0, math.floor(slice_start * _WATERMARK_SCAN_FPS)))
+        high = min(limit, max(low, math.ceil(slice_end * _WATERMARK_SCAN_FPS)))
+        sliced, _population = _dilate_watermark_seeds(
+            union_over(low, high),
+            box_width=box_width,
+            box_height=box_height,
+        )
+        spans.append(
+            FootprintSpan(start=slice_start, end=slice_end, rows=sliced)
+        )
+    return rows, tuple(spans) or None
+
+
+def _watermark_footprint_is_a_shape(
+    population: int,
+    *,
+    box_width: int,
+    box_height: int,
+) -> bool:
+    """Reject a footprint that is empty or effectively the box it replaces."""
+
     if not population:
-        return None
-    if population > _WATERMARK_GLYPH_MAX_BOX_SHARE * box_width * box_height:
-        # Effectively the whole box; a footprint would buy nothing and the
-        # rectangle is the better-understood behaviour.
-        return None
-    return tuple(bytes(row) for row in rows)
+        return False
+    # Effectively the whole box; a footprint would buy nothing and the rectangle
+    # is the better-understood behaviour.
+    return population <= _WATERMARK_GLYPH_MAX_BOX_SHARE * box_width * box_height
 
 
 def _merge_watermark_footprints(
@@ -864,6 +1028,117 @@ def _merge_watermark_footprints(
     if not any(any(row) for row in rows):
         return None
     return tuple(bytes(row) for row in rows)
+
+
+def _blit_footprint(
+    target: list[bytearray],
+    source: tuple[bytes, ...],
+    *,
+    offset_x: int,
+    offset_y: int,
+    width: int,
+    height: int,
+) -> None:
+    """OR one shape into another at a pixel offset, clipping to the target."""
+
+    for row_index, source_row in enumerate(source):
+        y = offset_y + row_index
+        if y < 0 or y >= height:
+            continue
+        row = target[y]
+        for column, value in enumerate(source_row):
+            x = offset_x + column
+            if value and 0 <= x < width:
+                row[x] = 1
+
+
+def _clip_footprint_timeline(
+    timeline: tuple[FootprintSpan, ...] | None,
+    *,
+    start: float,
+    end: float,
+) -> tuple[FootprintSpan, ...] | None:
+    """Re-tile a timeline onto a window that moved or was clamped.
+
+    Slices outside the new window go; the two that survive at its edges stretch
+    to reach it. Holding the outermost shape over the trimmed edge is the same
+    reading the boundary pad already takes - a mark a fraction of a scan period
+    outside the window looks like it does at the edge of it.
+    """
+
+    if timeline is None or end <= start:
+        return None
+    clipped = [
+        FootprintSpan(
+            start=max(start, span.start),
+            end=min(end, span.end),
+            rows=span.rows,
+        )
+        for span in timeline
+        if span.end > start and span.start < end
+    ]
+    if not clipped:
+        return None
+    clipped[0] = replace(clipped[0], start=start)
+    clipped[-1] = replace(clipped[-1], end=end)
+    return tuple(span for span in clipped if span.end > span.start) or None
+
+
+def _merge_watermark_footprint_timelines(
+    first: "_WatermarkCleanupRegion",
+    second: "_WatermarkCleanupRegion",
+    *,
+    left: int,
+    top: int,
+    width: int,
+    height: int,
+    start: float,
+    end: float,
+) -> tuple[FootprintSpan, ...] | None:
+    """Re-slice two timelines onto the merged box and window.
+
+    A region contributes nothing outside its own window, which is what makes
+    the merge honest: where only one of the two placements was on screen, only
+    that one's shape is repaired.
+    """
+
+    if first.footprint_timeline is None or second.footprint_timeline is None:
+        return None
+    edges = {start, end}
+    for region in (first, second):
+        for span in region.footprint_timeline or ():
+            edges.update((span.start, span.end))
+    ordered = sorted(edge for edge in edges if start <= edge <= end)
+    spans: list[FootprintSpan] = []
+    for slice_start, slice_end in zip(ordered, ordered[1:]):
+        if slice_end <= slice_start:
+            continue
+        middle = (slice_start + slice_end) / 2
+        rows = [bytearray(width) for _ in range(height)]
+        for region in (first, second):
+            for span in region.footprint_timeline or ():
+                if span.start <= middle < span.end:
+                    _blit_footprint(
+                        rows,
+                        span.rows,
+                        offset_x=region.x_position - left,
+                        offset_y=region.y_position - top,
+                        width=width,
+                        height=height,
+                    )
+                    break
+        spans.append(
+            FootprintSpan(
+                start=slice_start,
+                end=slice_end,
+                rows=tuple(bytes(row) for row in rows),
+            )
+        )
+    if not spans or not any(
+        any(any(row) for row in span.rows) for span in spans
+    ):
+        return None
+    return tuple(spans)
 
 
 def _watermark_box_population(
@@ -1934,6 +2209,17 @@ class VideoRenderService:
             )
             if x_end <= x_start or y_end <= y_start:
                 continue
+            footprint = VideoRenderService._resample_footprint(
+                region,
+                region.footprint,
+                x_start=x_start,
+                y_start=y_start,
+                width=x_end - x_start,
+                height=y_end - y_start,
+                scale=scale,
+                pad_x=pad_x,
+                pad_y=pad_y,
+            )
             mapped.append(
                 InpaintingRegion(
                     start_time=region.start,
@@ -1942,15 +2228,20 @@ class VideoRenderService:
                     y=y_start,
                     width=x_end - x_start,
                     height=y_end - y_start,
-                    footprint=VideoRenderService._resample_footprint(
-                        region,
-                        x_start=x_start,
-                        y_start=y_start,
-                        width=x_end - x_start,
-                        height=y_end - y_start,
-                        scale=scale,
-                        pad_x=pad_x,
-                        pad_y=pad_y,
+                    footprint=footprint,
+                    footprint_timeline=(
+                        None
+                        if footprint is None
+                        else VideoRenderService._resample_footprint_timeline(
+                            region,
+                            x_start=x_start,
+                            y_start=y_start,
+                            width=x_end - x_start,
+                            height=y_end - y_start,
+                            scale=scale,
+                            pad_x=pad_x,
+                            pad_y=pad_y,
+                        )
                     ),
                 )
             )
@@ -2247,6 +2538,22 @@ class VideoRenderService:
                 VERTICAL_HEIGHT,
                 template.height + 2 * _WATERMARK_CLEANUP_TOP_PADDING,
             )
+            footprint, timeline = _watermark_glyph_footprint(
+                template,
+                seed_x=x_position,
+                seed_y=y_position,
+                box_x=box_x,
+                box_y=box_y,
+                box_width=box_width,
+                box_height=box_height,
+                rows_for=rows_for,
+                first_index=grown_first,
+                last_index=grown_last,
+                scores=scores,
+                start=start,
+                end=end,
+                frame_count=len(scores),
+            )
             regions.append(
                 _WatermarkCleanupRegion(
                     start=start,
@@ -2255,18 +2562,8 @@ class VideoRenderService:
                     x_position=box_x,
                     width=box_width,
                     height=box_height,
-                    footprint=_watermark_glyph_footprint(
-                        template,
-                        seed_x=x_position,
-                        seed_y=y_position,
-                        box_x=box_x,
-                        box_y=box_y,
-                        box_width=box_width,
-                        box_height=box_height,
-                        rows_for=rows_for,
-                        first_index=grown_first,
-                        last_index=grown_last,
-                    ),
+                    footprint=footprint,
+                    footprint_timeline=timeline,
                 )
             )
         return regions
@@ -2282,7 +2579,7 @@ class VideoRenderService:
 
         bounded = sorted(
             (
-                replace(
+                VideoRenderService._retimed_region(
                     region,
                     start=max(0.0, min(region.start, duration_seconds)),
                     end=max(0.0, min(region.end, duration_seconds)),
@@ -2333,14 +2630,45 @@ class VideoRenderService:
                         width=right - left,
                         height=bottom - top,
                     ),
+                    footprint_timeline=_merge_watermark_footprint_timelines(
+                        previous,
+                        region,
+                        left=left,
+                        top=top,
+                        width=right - left,
+                        height=bottom - top,
+                        start=previous.start,
+                        end=max(previous.end, region.end),
+                    ),
                 )
             else:
                 merged.append(region)
         return tuple(merged[:8])
 
     @staticmethod
+    def _retimed_region(
+        region: _WatermarkCleanupRegion,
+        *,
+        start: float,
+        end: float,
+    ) -> _WatermarkCleanupRegion:
+        """Move a region's window, re-tiling its footprint timeline onto it."""
+
+        return replace(
+            region,
+            start=start,
+            end=end,
+            footprint_timeline=_clip_footprint_timeline(
+                region.footprint_timeline,
+                start=start,
+                end=end,
+            ),
+        )
+
+    @staticmethod
     def _resample_footprint(
         region: _WatermarkCleanupRegion,
+        source: tuple[bytes, ...] | None,
         *,
         x_start: int,
         y_start: int,
@@ -2350,21 +2678,21 @@ class VideoRenderService:
         pad_x: float,
         pad_y: float,
     ) -> tuple[bytes, ...] | None:
-        """Carry a fit-space footprint into source pixels by nearest neighbour.
+        """Carry a fit-space shape into source pixels by nearest neighbour.
 
         Detection works on the normalised vertical fit; the repair works on the
         source's own pixels. Anything that cannot be mapped cleanly returns
         None, which repairs the whole rectangle exactly as before.
         """
 
-        if region.footprint is None or width <= 0 or height <= 0 or scale <= 0:
+        if source is None or width <= 0 or height <= 0 or scale <= 0:
             return None
         rows: list[bytearray] = []
         for source_y in range(y_start, y_start + height):
             fit_row = int((source_y + 0.5) * scale + pad_y) - region.y_position
             row = bytearray(width)
             if 0 <= fit_row < region.height:
-                source_row = region.footprint[fit_row]
+                source_row = source[fit_row]
                 for index, source_x in enumerate(range(x_start, x_start + width)):
                     fit_col = int((source_x + 0.5) * scale + pad_x) - region.x_position
                     if 0 <= fit_col < region.width and source_row[fit_col]:
@@ -2373,6 +2701,50 @@ class VideoRenderService:
         if not any(any(row) for row in rows):
             return None
         return tuple(bytes(row) for row in rows)
+
+    @staticmethod
+    def _resample_footprint_timeline(
+        region: _WatermarkCleanupRegion,
+        *,
+        x_start: int,
+        y_start: int,
+        width: int,
+        height: int,
+        scale: float,
+        pad_x: float,
+        pad_y: float,
+    ) -> tuple[FootprintSpan, ...] | None:
+        """Carry each slice of a timeline into source pixels.
+
+        A slice that resamples to nothing keeps its place with an empty shape
+        rather than being dropped: it says the mark is not on screen then, and
+        the timeline has to stay gapless for that to be an instruction rather
+        than a hole.
+        """
+
+        if region.footprint_timeline is None:
+            return None
+        spans = tuple(
+            replace(
+                span,
+                rows=VideoRenderService._resample_footprint(
+                    region,
+                    span.rows,
+                    x_start=x_start,
+                    y_start=y_start,
+                    width=width,
+                    height=height,
+                    scale=scale,
+                    pad_x=pad_x,
+                    pad_y=pad_y,
+                )
+                or tuple(bytes(width) for _ in range(height)),
+            )
+            for span in region.footprint_timeline
+        )
+        if not any(any(any(row) for row in span.rows) for span in spans):
+            return None
+        return spans
 
     @staticmethod
     def _shift_watermark_regions(
@@ -2386,7 +2758,8 @@ class VideoRenderService:
         its offset back. Only the timing moves: a region's box is where the
         mark actually matched, and rebuilding without it silently reinstates
         the dataclass defaults - the legacy fixed crop - which would repair a
-        box unrelated to the mark.
+        box unrelated to the mark. The footprint timeline is timing too, so it
+        moves with the window or its slices would describe the wrong moments.
         """
 
         return tuple(
@@ -2394,6 +2767,18 @@ class VideoRenderService:
                 region,
                 start=region.start + window_start,
                 end=region.end + window_start,
+                footprint_timeline=(
+                    None
+                    if region.footprint_timeline is None
+                    else tuple(
+                        replace(
+                            span,
+                            start=span.start + window_start,
+                            end=span.end + window_start,
+                        )
+                        for span in region.footprint_timeline
+                    )
+                ),
             )
             for region in regions
         )
@@ -2416,7 +2801,7 @@ class VideoRenderService:
                     start = min(start, learned_start)
                     end = max(end, learned_end)
             extended.append(
-                replace(
+                VideoRenderService._retimed_region(
                     region,
                     start=max(0.0, start),
                     end=min(duration_seconds, end),
