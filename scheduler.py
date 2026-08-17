@@ -522,7 +522,11 @@ def evaluate_cycle(
             False,
             "budget_exhausted",
             True,
-            f"Daily budget ceiling blocks discovery: {exc}",
+            budget_ceiling_message(
+                exc,
+                **_ceiling_counts(budget, exc, day=day),
+                posts_today=_safe_posts_today(posts_today, config, now),
+            ),
             EXIT_BUDGET_EXHAUSTED,
         )
 
@@ -600,7 +604,9 @@ def run_scheduled_cycle(
         return_code = run(config, budget)
     except BudgetExceeded as exc:
         _emit_notification(
-            notify, "budget_exhausted", f"Daily budget ceiling blocks discovery: {exc}"
+            notify,
+            "budget_exhausted",
+            budget_ceiling_message(exc, **_ceiling_counts(budget, exc)),
         )
         return EXIT_BUDGET_EXHAUSTED
 
@@ -638,7 +644,8 @@ def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
         _emit_notification(
             notify,
             "budget_exhausted",
-            "The child rejected discovery because the daily budget was exhausted.",
+            "Discovery stopped: a daily ceiling is already used up. "
+            "Nothing was charged; it resets at 00:00 UTC.",
         )
         return
     if return_code == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
@@ -720,6 +727,71 @@ def _consume_requests(request_store: Any | None, request_ids: list[int]) -> None
                 f"{exc.__class__.__name__}",
                 file=sys.stderr,
             )
+
+
+def _ceiling_counts(
+    budget: RunBudget,
+    exc: BudgetExceeded,
+    *,
+    day: object = None,
+) -> dict[str, object]:
+    """How much of the hit ceiling is used, and what the ceiling is.
+
+    Every resource name BudgetExceeded raises maps onto its BudgetAmounts field
+    by lowercasing and underscoring: "scraper USD", "GPU seconds" and
+    "YouTube quota units" all round-trip. Falls back to the numbers the
+    exception already carries if that ever stops being true.
+    """
+
+    field = str(exc.resource).replace(" ", "_").casefold()
+    try:
+        snapshot = budget.usage(day) if day is not None else budget.usage()
+        used = getattr(snapshot.allocated, field)
+        available = getattr(snapshot.available, field)
+        return {"used": used, "limit": used + available}
+    except Exception:  # noqa: BLE001 - a message must never block the decision
+        return {"used": exc.requested, "limit": exc.available}
+
+
+def _safe_posts_today(
+    posts_today: Callable[[Platform, datetime], int],
+    config: SchedulerConfig,
+    now: datetime,
+) -> int | None:
+    """Posts published today, or None rather than a guess."""
+
+    try:
+        since = datetime.combine(
+            now.astimezone(timezone.utc).date(),
+            datetime_time.min,
+            tzinfo=timezone.utc,
+        )
+        return posts_today(config.post_destination, since)
+    except Exception:  # noqa: BLE001 - the count is context, not the decision
+        return None
+
+
+def budget_ceiling_message(
+    exc: BudgetExceeded,
+    *,
+    used: object,
+    limit: object,
+    posts_today: int | None = None,
+) -> str:
+    """Say which daily ceiling stopped the cycle, and what it bought.
+
+    Deliberately avoids the words budget, spend and cost. Nothing here is
+    billed - the LLM is local and the scraper is free - and the old wording sent
+    the operator hunting for an invoice while the real story, renders being
+    consumed by failures, stayed invisible. The counts are the story: ten
+    renders and nothing posted says it in one line.
+    """
+
+    resource = str(exc.resource).strip() or "daily"
+    detail = f"{used}/{limit} {resource} used today"
+    if posts_today is not None:
+        detail += f", {posts_today} posted"
+    return f"{detail}. Resets 00:00 UTC."
 
 
 def _emit_notification(notify: NotifyHook, kind: str, message: str) -> None:
