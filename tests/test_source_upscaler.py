@@ -187,3 +187,67 @@ async def test_rescue_rejects_unparseable_worker_output(
 
     with pytest.raises(SourceUpscaleError, match="invalid JSON"):
         await service.rescue(tmp_path / "in.mp4", tmp_path / "out.mp4")
+
+
+@pytest.mark.asyncio
+async def test_a_completed_rescue_is_reused_instead_of_spent_again(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Twelve minutes of GPU time is not worth paying twice for one file.
+
+    The render retry calls render_video again on failure, and the destination
+    is a stable per-thread path, so without this the second attempt redoes the
+    whole pass on a box whose contention caused the first failure.
+    """
+
+    settings = _settings(tmp_path)
+    service = SourceUpscaleService(settings=settings)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source bytes")
+    destination = tmp_path / "source.upscaled.mp4"
+    # Stands in for the bytes the worker writes; the stub cannot.
+    destination.write_bytes(b"rendered")
+
+    payload = {
+        "status": "success",
+        "width": 1080,
+        "height": 1350,
+        "frames": 900,
+        "elapsedSeconds": 712.4,
+        "device": "mps",
+    }
+    commands = _stub_run(monkeypatch, json.dumps(payload).encode("utf-8"))
+
+    first = await service.rescue(source, destination)
+    assert first.applied is True
+    assert len(commands) == 1
+
+    second = await service.rescue(source, destination)
+
+    assert len(commands) == 1, "the worker was spawned a second time"
+    assert second.applied is True
+    assert second.output_path == destination
+    # The disclosure shown at approval quotes these, so a reuse cannot lose them.
+    assert (second.width, second.height, second.frames) == (1080, 1350, 900)
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_rescue_is_not_mistaken_for_a_finished_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A killed upscale leaves bytes behind; only a receipt proves completion."""
+
+    settings = _settings(tmp_path)
+    service = SourceUpscaleService(settings=settings)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source bytes")
+    destination = tmp_path / "source.upscaled.mp4"
+    destination.write_bytes(b"half a video, the worker died here")
+
+    payload = {"status": "success", "width": 1080, "height": 1350, "frames": 900}
+    commands = _stub_run(monkeypatch, json.dumps(payload).encode("utf-8"))
+
+    outcome = await service.rescue(source, destination)
+
+    assert len(commands) == 1, "a partial file was reused as if it were finished"
+    assert outcome.applied is True
