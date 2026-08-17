@@ -15,6 +15,8 @@ from typing import Sequence
 from services.competitor_intelligence import (
     MIN_CHANNEL_VIDEOS,
     CompetitorVideo,
+    PatternScore,
+    title_features,
 )
 
 
@@ -134,3 +136,41 @@ def duration_finding(
         action=f"Cut the next edit into the {_band_label(best)} band",
         samples=len(buckets[best]),
     )
+
+
+def title_pattern_findings(
+    patterns: Sequence[PatternScore],
+    *,
+    our_titles: Sequence[str],
+) -> tuple[Finding, ...]:
+    """Name ranked title features our own titles do not use.
+
+    Only `kind == "title"` is considered. Hashtag patterns are reported to the
+    reader elsewhere as recommendations, because neither the publish ledger nor
+    the performance store keeps the hashtags we actually posted - so a coverage
+    claim about them would be invented rather than measured.
+    """
+
+    ours: set[str] = set()
+    for title in our_titles:
+        ours.update(title_features(title))
+
+    findings: list[Finding] = []
+    for pattern in patterns:
+        if pattern.kind != "title" or pattern.pattern in ours:
+            continue
+        findings.append(
+            Finding(
+                lever="titles",
+                headline=f"Your titles never use '{pattern.pattern}'",
+                evidence=(
+                    f"titles with '{pattern.pattern}' run "
+                    f"{pattern.median_outperformance:.2f}x their own channel "
+                    f"median across {pattern.samples} videos in "
+                    f"{pattern.channels} channels"
+                ),
+                action=f"Write the next title with '{pattern.pattern}'",
+                samples=pattern.samples,
+            )
+        )
+    return tuple(findings)

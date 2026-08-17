@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from services.competitor_intelligence import CompetitorVideo
-from services.digest_analysis import duration_finding, within_channel_ratios
+from services.competitor_intelligence import CompetitorVideo, PatternScore
+from services.digest_analysis import (
+    duration_finding,
+    title_pattern_findings,
+    within_channel_ratios,
+)
 
 
 def _video(video_id: str, channel: str, views: int, **kwargs) -> CompetitorVideo:
@@ -90,3 +94,50 @@ def test_no_duration_advice_when_we_have_no_median_of_our_own() -> None:
     """With no measured posts there is nothing to compare the niche against."""
 
     assert duration_finding(_band_videos(), our_median_duration=None) is None
+
+
+def _pattern(name: str, multiplier: float, samples: int = 6) -> PatternScore:
+    return PatternScore(
+        kind="title",
+        pattern=name,
+        samples=samples,
+        channels=2,
+        median_outperformance=multiplier,
+    )
+
+
+def test_it_names_the_winning_title_features_our_titles_lack() -> None:
+    patterns = [_pattern("question", 2.4), _pattern("emoji", 1.8)]
+
+    findings = title_pattern_findings(
+        patterns,
+        our_titles=["Alcaraz breaks serve 6-5 \U0001f92f"],
+    )
+
+    assert len(findings) == 1
+    assert "question" in findings[0].headline
+    assert "2.40x" in findings[0].evidence
+    assert findings[0].samples == 6
+
+
+def test_a_feature_our_titles_already_use_is_not_advice() -> None:
+    findings = title_pattern_findings(
+        [_pattern("question", 2.4)],
+        our_titles=["Was this the best point ever?"],
+    )
+
+    assert findings == ()
+
+
+def test_hashtag_patterns_are_not_treated_as_title_coverage() -> None:
+    """We do not store our own hashtags, so we cannot claim to know them."""
+
+    hashtag = PatternScore(
+        kind="hashtag",
+        pattern="tennis",
+        samples=9,
+        channels=3,
+        median_outperformance=3.0,
+    )
+
+    assert title_pattern_findings([hashtag], our_titles=["a title"]) == ()
