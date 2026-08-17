@@ -30,6 +30,10 @@ MIN_ACCOUNT_POSTS = 2
 #: Below this many mature owned posts, every owned-page number is labelled
 #: provisional. Four videos cannot separate a title effect from luck.
 MIN_OWNED_POSTS_FOR_CONFIDENCE = 8
+#: Two accounts a point apart are the same account as far as this report is
+#: concerned. Below this gap the ranking is noise, and a directive built on
+#: noise costs more than saying nothing.
+MIN_RETENTION_GAP_POINTS = 10.0
 MAX_TIPS_PER_VIDEO = 3
 MAX_SUMMARY_ACTIONS = 3
 DURATION_BUCKETS: tuple[tuple[int, int | None], ...] = (
@@ -221,24 +225,38 @@ def hook_findings(
     median = statistics.median(
         snapshot.average_view_percentage for snapshot in measured
     )
-    thin = len(snapshots) < MIN_OWNED_POSTS_FOR_CONFIDENCE
-    findings = [
-        Finding(
-            lever="hook",
-            headline="This hook sits with below-median retention",
-            evidence=(
-                f'"{snapshot.hook_text}" held '
-                f"{snapshot.average_view_percentage:.0f}% against your median "
-                f"{median:.0f}%"
-            ),
-            action="Try a sharper opening line on the next edit from this angle",
-            samples=len(measured),
-            thin=thin,
+    thin = len(measured) < MIN_OWNED_POSTS_FOR_CONFIDENCE
+    scored: list[tuple[float, Finding]] = []
+    for snapshot in measured:
+        gap = median - snapshot.average_view_percentage
+        if gap < MIN_RETENTION_GAP_POINTS:
+            continue
+        scored.append(
+            (
+                gap,
+                Finding(
+                    lever="hook",
+                    headline="This hook sits with below-median retention",
+                    evidence=(
+                        f'"{snapshot.hook_text}" held '
+                        f"{snapshot.average_view_percentage:.0f}% against your "
+                        f"median {median:.0f}%"
+                    ),
+                    action=(
+                        "Try a sharper opening line on the next edit from this "
+                        "angle"
+                    ),
+                    # Each finding is a claim about this one post's hook, not
+                    # about the population the median was drawn from.
+                    samples=1,
+                    thin=thin,
+                ),
+            )
         )
-        for snapshot in measured
-        if snapshot.average_view_percentage < median
-    ]
-    return tuple(findings)
+    # Worst gap first: a caller that truncates keeps the strongest signal
+    # instead of whichever snapshot happened to come first.
+    scored.sort(key=lambda item: -item[0])
+    return tuple(finding for _gap, finding in scored)
 
 
 def source_findings(
@@ -263,6 +281,11 @@ def source_findings(
 
     best = max(ranked, key=lambda account: ranked[account])
     worst = min(ranked, key=lambda account: ranked[account])
+    if ranked[best] - ranked[worst] < MIN_RETENTION_GAP_POINTS:
+        # A gap this small is noise, not a signal - and at a gap of zero
+        # `best` and `worst` can be the same account, which would read as a
+        # self-contradictory finding.
+        return ()
     total = sum(len(by_account[account]) for account in ranked)
     return (
         Finding(
@@ -275,6 +298,6 @@ def source_findings(
             ),
             action=f"Favour {best} in the scout's account list",
             samples=total,
-            thin=len(snapshots) < MIN_OWNED_POSTS_FOR_CONFIDENCE,
+            thin=total < MIN_OWNED_POSTS_FOR_CONFIDENCE,
         ),
     )

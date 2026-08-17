@@ -240,3 +240,47 @@ def test_an_account_with_one_post_is_not_ranked() -> None:
     snapshots = [_snapshot("a", 80.0, account="only"), _snapshot("b", 20.0, account="other")]
 
     assert source_findings(snapshots) == ()
+
+
+def test_a_post_only_just_below_the_median_is_not_flagged() -> None:
+    """Half of any set sits below its median; that alone is not a finding."""
+
+    snapshots = [
+        _snapshot("aa", 62.0),
+        _snapshot("bb", 60.0),
+        _snapshot("cc", 58.0),
+    ]
+
+    assert hook_findings(snapshots) == ()
+
+
+def test_the_worst_hooks_come_first_so_truncation_keeps_them() -> None:
+    # The plan's original values (median 70 against 90/70/20) leave only the
+    # 20.0 post clearing the gap threshold, which would make this a
+    # single-finding test that cannot exercise sort order. Rebalanced so two
+    # findings genuinely survive the gap floor, with the worse one first.
+    snapshots = [
+        _snapshot("aa", 95.0),
+        _snapshot("bb", 94.0),
+        _snapshot("cc", 70.0, hook="mildly weak"),
+        _snapshot("dd", 20.0, hook="much worse"),
+    ]
+
+    findings = hook_findings(snapshots)
+
+    assert len(findings) == 2
+    assert "much worse" in findings[0].evidence
+    assert "mildly weak" in findings[1].evidence
+
+
+def test_two_accounts_too_close_together_are_not_ranked() -> None:
+    """A one-point gap is not a reason to change where clips come from."""
+
+    snapshots = [
+        _snapshot("aa", 61.0, account="one"),
+        _snapshot("bb", 61.0, account="one"),
+        _snapshot("cc", 60.0, account="two"),
+        _snapshot("dd", 60.0, account="two"),
+    ]
+
+    assert source_findings(snapshots) == ()
