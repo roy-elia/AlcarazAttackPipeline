@@ -10,12 +10,15 @@ from __future__ import annotations
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
 from services.competitor_intelligence import (
     MIN_CHANNEL_VIDEOS,
+    MIN_PATTERN_SAMPLES,
     CompetitorVideo,
     PatternScore,
+    rank_patterns,
     title_features,
 )
 from services.youtube_performance import YouTubePerformanceSnapshot
@@ -301,3 +304,79 @@ def source_findings(
             thin=total < MIN_OWNED_POSTS_FOR_CONFIDENCE,
         ),
     )
+
+
+def _published_date(video: CompetitorVideo) -> datetime | None:
+    """Parse the store's YYYYMMDD string, skipping anything unreadable.
+
+    A malformed date is one bad row from a third-party scrape, and losing the
+    whole weekly digest to it would be a poor trade.
+    """
+
+    raw = (video.published_on or "").strip()
+    if len(raw) != 8 or not raw.isdigit():
+        return None
+    try:
+        return datetime.strptime(raw, "%Y%m%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def trend_findings(
+    videos: Sequence[CompetitorVideo],
+    *,
+    now: datetime,
+) -> tuple[tuple[Finding, ...], tuple[Finding, ...]]:
+    """Compare pattern strength in recent uploads against older ones.
+
+    Recency cohorts, not velocity. The store keeps one row per video and
+    overwrites `view_count` each capture, so no view history exists to measure
+    growth from. A verdict needs MIN_PATTERN_SAMPLES videos in *both* cohorts,
+    because a direction cannot be read off a single side.
+    """
+
+    cutoff = now - timedelta(days=TREND_RECENT_DAYS)
+    recent: list[CompetitorVideo] = []
+    older: list[CompetitorVideo] = []
+    for video in videos:
+        published = _published_date(video)
+        if published is None:
+            continue
+        (recent if published >= cutoff else older).append(video)
+
+    recent_scores = {
+        (score.kind, score.pattern): score for score in rank_patterns(recent, limit=50)
+    }
+    older_scores = {
+        (score.kind, score.pattern): score for score in rank_patterns(older, limit=50)
+    }
+
+    rising: list[Finding] = []
+    fading: list[Finding] = []
+    for key, new_score in recent_scores.items():
+        old_score = older_scores.get(key)
+        if old_score is None:
+            continue
+        if new_score.samples < MIN_PATTERN_SAMPLES or old_score.samples < MIN_PATTERN_SAMPLES:
+            continue
+        direction = rising if new_score.median_outperformance > old_score.median_outperformance else fading
+        verb = "gaining" if direction is rising else "losing"
+        direction.append(
+            Finding(
+                lever="trend",
+                headline=f"'{key[1]}' is {verb} ground in recent uploads",
+                evidence=(
+                    f"{new_score.median_outperformance:.2f}x across "
+                    f"{new_score.samples} uploads in the last "
+                    f"{TREND_RECENT_DAYS} days, against "
+                    f"{old_score.median_outperformance:.2f}x across "
+                    f"{old_score.samples} older ones"
+                ),
+                action=(
+                    f"Lean into '{key[1]}'" if direction is rising
+                    else f"Stop relying on '{key[1]}'"
+                ),
+                samples=new_score.samples + old_score.samples,
+            )
+        )
+    return tuple(rising), tuple(fading)

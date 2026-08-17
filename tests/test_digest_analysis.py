@@ -11,6 +11,7 @@ from services.digest_analysis import (
     hook_findings,
     source_findings,
     title_pattern_findings,
+    trend_findings,
     within_channel_ratios,
 )
 from services.youtube_performance import YouTubePerformanceSnapshot
@@ -284,3 +285,68 @@ def test_two_accounts_too_close_together_are_not_ranked() -> None:
     ]
 
     assert source_findings(snapshots) == ()
+
+
+NOW = datetime(2026, 8, 18, tzinfo=timezone.utc)
+QUESTION = "Best point ever?"      # title_features -> question, length_short
+PLAIN = "A plain rally clip here"  # title_features -> length_medium
+
+
+def _cohort_videos() -> list[CompetitorVideo]:
+    """'question' wins recently and lost before, with both cohorts judgeable.
+
+    Each cohort needs at least MIN_CHANNEL_VIDEOS (5) videos in the channel or
+    rank_patterns drops it, and 'question' must sit on at most
+    MAX_CHANNEL_PATTERN_COVERAGE (0.8) of each cohort or it is treated as that
+    channel's boilerplate. Four of eight satisfies both.
+    """
+
+    videos: list[CompetitorVideo] = []
+    for index in range(4):
+        # Recent: median of the eight is 200, so question runs 1.50x.
+        videos.append(_video(f"newq{index}", "c1", 300, title=QUESTION, published_on="20260815"))
+        videos.append(_video(f"newp{index}", "c1", 100, title=PLAIN, published_on="20260815"))
+        # Older: median of the eight is 125, so question runs 0.40x.
+        videos.append(_video(f"oldq{index}", "c1", 50, title=QUESTION, published_on="20260501"))
+        videos.append(_video(f"oldp{index}", "c1", 200, title=PLAIN, published_on="20260501"))
+    return videos
+
+
+def test_a_pattern_stronger_in_recent_uploads_is_reported_as_rising() -> None:
+    rising, fading = trend_findings(_cohort_videos(), now=NOW)
+
+    assert any("question" in finding.headline for finding in rising)
+    # Recency, never velocity: no view history exists to claim growth from.
+    assert all("growing" not in finding.evidence for finding in rising)
+    assert all("faster" not in finding.evidence for finding in rising)
+
+
+def test_a_pattern_present_in_only_one_cohort_earns_no_verdict() -> None:
+    """One cohort shows a level, not a direction."""
+
+    videos = [
+        _video(f"newq{i}", "c1", 300, title=QUESTION, published_on="20260815")
+        for i in range(4)
+    ]
+    videos.extend(
+        _video(f"newp{i}", "c1", 100, title=PLAIN, published_on="20260815")
+        for i in range(4)
+    )
+    videos.extend(
+        _video(f"oldp{i}", "c1", 150, title=PLAIN, published_on="20260501")
+        for i in range(8)
+    )
+
+    rising, fading = trend_findings(videos, now=NOW)
+
+    assert not any("question" in finding.headline for finding in rising + fading)
+
+
+def test_an_unparseable_publish_date_is_skipped_not_fatal() -> None:
+    videos = _cohort_videos()
+    videos.append(_video("broken", "c1", 100, published_on="not-a-date"))
+    videos.append(_video("missing", "c1", 100, published_on=None))
+
+    rising, fading = trend_findings(videos, now=NOW)
+
+    assert isinstance(rising, tuple)
