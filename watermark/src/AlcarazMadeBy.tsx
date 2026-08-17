@@ -30,17 +30,14 @@ import { loadFont as loadInter } from "@remotion/google-fonts/Inter";
 const saira = loadSaira("italic", { weights: ["900"] });
 const inter = loadInter("normal", { weights: ["600"] });
 
-export const MADEBY_DURATION = 195;
+import {
+  ERASE_START,
+  MADEBY_DURATION,
+  TYPE_START,
+  letterAt,
+} from "./madeByDecode.ts";
 
-/* --------------------------------------------------------------- timeline */
-const TYPE_START = 10;
-const TYPE_STEP = 2.6;
-const SCRAMBLE_IN = 11;
-const ERASE_START = 132;
-const ERASE_STEP = 2.2;
-const SCRAMBLE_OUT = 8;
-
-const SCRAMBLE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#%&*<>/".split("");
+export { CHANNEL_HANDLE, MADEBY_DURATION, letterAt } from "./madeByDecode.ts";
 
 const cmap = (
   input: number,
@@ -74,62 +71,6 @@ const CHROME_OVER_FOOTAGE =
   "linear-gradient(180deg, #FFFFFF 0%, #FFFFFF 18%, #F2F5F8 40%, #DDE3EA 48%," +
   " #CBD3DC 52%, #EFF3F7 60%, #FFFFFF 80%, #E8EDF2 100%)";
 
-type LetterState = {
-  ch: string;
-  opacity: number;
-  bright: number;
-};
-
-/** Resolve what a single slot shows at the current frame. */
-const letterAt = (
-  realChar: string,
-  i: number,
-  n: number,
-  frame: number,
-): LetterState => {
-  const inRev = TYPE_START + i * TYPE_STEP;
-  const inLock = inRev + SCRAMBLE_IN;
-  // erase right→left: the last letter (highest i) goes first
-  const outRev = ERASE_START + (n - 1 - i) * ERASE_STEP;
-  const outGone = outRev + SCRAMBLE_OUT;
-
-  // not yet typed
-  if (frame < inRev) return { ch: realChar, opacity: 0, bright: 1 };
-
-  // decoding in
-  if (frame < inLock) {
-    const bucket = Math.floor(frame / 2);
-    const ch =
-      SCRAMBLE_CHARS[
-        Math.floor(random(`in-${i}-${bucket}`) * SCRAMBLE_CHARS.length)
-      ];
-    return { ch, opacity: cmap(frame, [inRev, inRev + 3], [0, 1]), bright: 1 };
-  }
-
-  // locked & holding
-  if (frame < outRev) {
-    // small brightness pop right as it locks
-    const bright = cmap(frame, [inLock, inLock + 5], [1.9, 1]);
-    return { ch: realChar, opacity: 1, bright };
-  }
-
-  // scrambling out
-  if (frame < outGone) {
-    const bucket = Math.floor(frame / 2);
-    const ch =
-      SCRAMBLE_CHARS[
-        Math.floor(random(`out-${i}-${bucket}`) * SCRAMBLE_CHARS.length)
-      ];
-    return {
-      ch,
-      opacity: cmap(frame, [outGone - 4, outGone], [1, 0]),
-      bright: 1.3,
-    };
-  }
-
-  // erased
-  return { ch: realChar, opacity: 0, bright: 1 };
-};
 
 /**
  * Legibility treatment for the glyphs.
@@ -201,7 +142,7 @@ const NameLine: React.FC<{
       }}
     >
       {letters.map((real, i) => {
-        const st = letterAt(real, i, n, frame);
+        const st = letterAt(real, i, n, frame, random);
         const sheen =
           sheenPos < -50 ? 0 : Math.exp(-((i - sheenPos) ** 2) / 1.6);
         const bright = st.bright + sheen * 0.7;
