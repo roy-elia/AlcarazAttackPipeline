@@ -196,6 +196,7 @@ MIN_BUCKET_VIDEOS = 5
 MIN_ACCOUNT_POSTS = 2
 MAX_TIPS_PER_VIDEO = 3
 MAX_SUMMARY_ACTIONS = 3
+MAX_SUMMARY_VIDEOS = 5   # replaces the literal [:5] in _owned_section
 DURATION_BUCKETS = ((0, 15), (15, 25), (25, 35), (35, 60), (60, None))
 ```
 
@@ -225,10 +226,19 @@ HTML parse mode. Structure, in order:
 2. **Do this week** — up to `MAX_SUMMARY_ACTIONS` action lines from
    `DeepReport.actions`, each one line.
 3. **Published** — the existing throughput lines plus the drafts-waiting line.
-4. **Your posts** — post count and median day-1 retention. The current
-   per-video lines move out of the message and into the report; this is a
-   deliberate reduction, since the message is now an index to the attachment
-   rather than the whole digest.
+4. **Your posts** — median day-1 retention, then one line per post exactly as
+   today: views, retention, truncated title, for the `MAX_SUMMARY_VIDEOS` (5)
+   most recent by `published_at`. The existing provisional note below
+   `MIN_OWNED_POSTS_FOR_CONFIDENCE` stays. When the period holds more posts
+   than the cap, a final line names the remainder and points at the report.
+
+   These lines stay in the message rather than moving into the attachment: the
+   message has to be readable on its own, because a file you have not opened
+   yet is not a digest. The report repeats them with the tips attached.
+
+   The cap is currently the literal `[:5]` in `_owned_section`; it becomes a
+   named constant as part of this work, since the summary now has to reason
+   about what it dropped.
 5. **What failed** — the existing reliability line.
 6. A closing line naming the attached report.
 
@@ -269,6 +279,10 @@ has already been delivered and the report is a convenience on top of it.
 - R5 specifically: a pattern qualifying in only one cohort is omitted.
 - The summary stays under 4,096 characters against a dataset large enough to
   overflow it, and "Do this week" survives the drop.
+- The summary still carries per-video lines, capped at `MAX_SUMMARY_VIDEOS`,
+  and names the remainder when the period holds more. This is asserted rather
+  than assumed, because the message being readable without opening the
+  attachment is the reason the lines are there.
 - The HTML contains no `http://` or `https://` asset reference and escapes a
   competitor title containing `<script>`.
 - `build_digest` still reads no network, extending the existing test to the new
