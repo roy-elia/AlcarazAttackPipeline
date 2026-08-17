@@ -15,10 +15,12 @@ os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
 from langgraph.graph import END, START, StateGraph
 
 from graph import _approval_payload_sha256, retry_publish_node
-from models import PipelineState
+from models import PipelineStage, PipelineState
 from services.checkpoint_security import private_sqlite_checkpointer
+from services.candidate_queue import CandidateQueue
 from services.publish_ledger import PublishLedger
 from services.source_quality import canonical_source_key
+from services.telegram_review_registry import TelegramReviewRegistry
 from config import get_settings
 
 
@@ -99,6 +101,42 @@ def _verify_source_unspent(spent_source_keys: set[str], source_key: str) -> None
         )
 
 
+def _reconcile_queue_and_registry(
+    settings: Any,
+    *,
+    thread_id: str,
+    runs_dir: Path,
+) -> int | None:
+    """Catch the reporting surfaces up to a publish that bypassed the queue.
+
+    This command publishes straight from the checkpoint, so the dispatcher never
+    sees the outcome and both records it owns keep whatever they last said -
+    usually 'failed', because a stranded publish is what brings anyone here. The
+    publish ledger is the truth about what went out, but the queue record and
+    the Telegram card are what a human reads.
+
+    Returns the review message whose card still needs editing, or None when the
+    thread has no queue record, which is the normal case for a retry that never
+    went through the dispatcher at all.
+    """
+
+    candidate = CandidateQueue(settings, runs_dir=runs_dir).get_for_thread(thread_id)
+    if candidate is None:
+        return None
+    if candidate.state == "failed":
+        CandidateQueue(settings, runs_dir=runs_dir).reconcile_published(
+            candidate.candidate_id
+        )
+    message_id = candidate.review_message_id
+    if not isinstance(message_id, int):
+        return None
+    registry = TelegramReviewRegistry.from_settings(settings)
+    if registry.get(message_id) is None:
+        return None
+    registry.update_status(message_id, "published")
+    return message_id
+
+
 def _retry_graph() -> Any:
     workflow = StateGraph(PipelineState)
     workflow.add_node("retry_publish", retry_publish_node)
@@ -164,6 +202,21 @@ async def main() -> int:
         state.model_dump(mode="json", exclude_computed_fields=True),
         config=config,
     )
+    current_stage = result.get("current_stage")
+    if isinstance(current_stage, PipelineStage):
+        current_stage = current_stage.value
+    if current_stage == PipelineStage.PUBLISHED.value:
+        message_id = _reconcile_queue_and_registry(
+            settings, thread_id=thread_id, runs_dir=runs_dir
+        )
+        if message_id is not None:
+            # Best effort by design: the video is already published, so a
+            # Telegram outage must not turn a success into a failure here.
+            from approval_worker import _edit_review_status
+
+            await _edit_review_status(
+                settings, message_id, "Successfully Published ✅"
+            )
     print(json.dumps(result, indent=2, default=str))
     return 0
 

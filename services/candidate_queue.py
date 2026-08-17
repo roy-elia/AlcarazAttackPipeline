@@ -346,17 +346,47 @@ class CandidateQueue:
         owned by a live worker, and 'published' would post a second copy.
         """
 
+        return self._transition_from_failed(candidate_id, "queued", now=now)
+
+    def reconcile_published(
+        self,
+        candidate_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> QueuedCandidate:
+        """Record that a failed candidate's render did reach the destination.
+
+        retry_publish.py publishes straight from the checkpoint, outside the
+        queue, so a candidate can be sitting at 'failed' while its video is live.
+        Every later report reads this record, so leaving it stale makes the queue
+        contradict the publish ledger.
+
+        Only 'failed' can be reconciled. 'queued' and 'publishing' are still
+        owned by the dispatcher, and 'published' is already correct.
+        """
+
+        return self._transition_from_failed(candidate_id, "published", now=now)
+
+    def _transition_from_failed(
+        self,
+        candidate_id: str,
+        state: str,
+        *,
+        now: datetime | None = None,
+    ) -> QueuedCandidate:
+        """Move a terminal 'failed' candidate to another state, or refuse."""
+
         timestamp = self._utc(now).isoformat()
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 """
                 UPDATE approved_candidates
-                SET state = 'queued', lease_expires_at = NULL,
+                SET state = ?, lease_expires_at = NULL,
                     last_error_type = NULL, updated_at = ?
                 WHERE candidate_id = ? AND state = 'failed'
                 """,
-                (timestamp, candidate_id),
+                (state, timestamp, candidate_id),
             )
             if cursor.rowcount != 1:
                 connection.rollback()

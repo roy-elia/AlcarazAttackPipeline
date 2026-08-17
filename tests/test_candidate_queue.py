@@ -326,3 +326,40 @@ def test_requeue_only_applies_to_a_failed_candidate(
 
     with pytest.raises(RuntimeError, match="failed"):
         queue.requeue_failed(candidate_id, now=NOW)
+
+
+def test_failed_candidate_reconciles_to_published_after_an_out_of_band_retry(
+    tmp_path: Path,
+) -> None:
+    """retry_publish.py publishes outside the queue, so the record must catch up.
+
+    Without this the queue keeps saying 'failed' for a render that is live on
+    the destination, which is the state every later report and dashboard reads.
+    """
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is not None
+    queue.mark_failed(candidate_id, "stage_failed", now=NOW)
+
+    reconciled = queue.reconcile_published(candidate_id, now=NOW)
+
+    assert reconciled.state == "published"
+    assert queue.get_for_thread("thread-ab").state == "published"
+
+
+@pytest.mark.parametrize("state", ["queued", "publishing", "published"])
+def test_reconcile_published_only_applies_to_a_failed_candidate(
+    tmp_path: Path, state: str
+) -> None:
+    """Anything else is either owned by a live worker or already correct."""
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    if state in {"publishing", "published"}:
+        assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is not None
+    if state == "published":
+        queue.mark_published(candidate_id, now=NOW)
+
+    with pytest.raises(RuntimeError, match="failed"):
+        queue.reconcile_published(candidate_id, now=NOW)
