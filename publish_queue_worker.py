@@ -20,12 +20,8 @@ from services.publish_ledger import PublishLedger
 def _reached_the_creator_drafts(candidate: object, destination: Platform) -> bool:
     """Whether the ledger recorded a draft for this exact attempt.
 
-    STOPGAP. The queue has no state for a draft, so a successful draft upload is
-    reported here as 'published' - which it is not. The honest fix is a 'drafted'
-    state on approved_candidates, and that needs the CHECK-constraint rebuild
-    this file cannot do safely on its own. Until then, mislabelling a real
-    success is less damaging than recording a failure that blocks the source
-    behind reconciliation and invites a duplicate upload.
+    The queue records this as its own 'drafted' state, so the outcome is no
+    longer rounded to a publication it is not.
     """
 
     try:
@@ -191,7 +187,7 @@ def main(
         )
         if current is not None and current.state == "publishing" and not retryable:
             if drafted:
-                queue.mark_published(candidate.candidate_id)
+                queue.mark_drafted(candidate.candidate_id)
             else:
                 queue.mark_failed(candidate.candidate_id, f"worker_exit_{result}")
         print(

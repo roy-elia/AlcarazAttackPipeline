@@ -120,13 +120,24 @@ def _reconcile_queue_and_registry(
     went through the dispatcher at all.
     """
 
-    candidate = CandidateQueue(settings, runs_dir=runs_dir).get_for_thread(thread_id)
+    queue = CandidateQueue(settings, runs_dir=runs_dir)
+    candidate = queue.get_for_thread(thread_id)
     if candidate is None:
         return None
     if candidate.state == "failed":
-        CandidateQueue(settings, runs_dir=runs_dir).reconcile_published(
-            candidate.candidate_id
+        # Which of the two happened is the ledger's answer, not this command's:
+        # a TikTok draft reached the creator's drafts and nobody else can see
+        # it, so recording it as a publication would credit a run with an
+        # audience the video does not have.
+        record = PublishLedger(settings=settings).record_for(
+            candidate.thread_id,
+            candidate.destination_platform,
+            candidate.render_id,
         )
+        if record is not None and str(record.get("status")) == "drafted":
+            queue.reconcile_drafted(candidate.candidate_id)
+        else:
+            queue.reconcile_published(candidate.candidate_id)
     message_id = candidate.review_message_id
     if not isinstance(message_id, int):
         return None
