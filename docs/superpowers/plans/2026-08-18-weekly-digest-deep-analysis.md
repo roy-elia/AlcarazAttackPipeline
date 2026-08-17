@@ -335,6 +335,21 @@ git commit -m "Name the clip length that wins, and only when ours is not it"
 
 Note: `title_features` returns bare feature names (`emoji`, `question`, `length_short`). `PatternScore.pattern` for `kind == "title"` holds the same bare name. Compare on that, not on a prefixed string.
 
+**Correction applied during execution.** The implementation below was wrong in
+two ways and was fixed in a follow-up commit; a future reader should take the
+corrected behaviour as the specification.
+
+- Every title carries exactly one of `length_short` / `length_medium` /
+  `length_long`, so a length pattern reaches the loop routinely and produced
+  "Your titles never use 'length_short'" — advice nobody can act on, because
+  length is not a feature a title can add. `services/weekly_digest.py` already
+  special-cased length in `_proposals`; this must too, via a `_LENGTH_PHRASES`
+  map keyed on the bare name.
+- With `our_titles` empty, every ranked pattern became a finding, telling a
+  reader they never use six features when they have published nothing. Guard
+  with an early `return ()`, matching `duration_finding`'s treatment of a
+  missing median.
+
 - [ ] **Step 1: Write the failing test**
 
 Append to `tests/test_digest_analysis.py`:
