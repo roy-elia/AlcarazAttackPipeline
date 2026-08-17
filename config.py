@@ -342,6 +342,33 @@ class Settings(BaseSettings):
             "and newly promoted rights-cleared sources."
         ),
     )
+    resource_preflight_enabled: bool = Field(
+        default=True,
+        description=(
+            "Skip a cycle when the machine cannot finish one. The expensive "
+            "stages die at the last step under load - three renders were lost "
+            "that way on 2026-08-17, each about twenty minutes in - and this "
+            "notices before anything is spent."
+        ),
+    )
+    resource_min_free_disk_gb: float = Field(
+        default=4.0,
+        ge=0.0,
+        description=(
+            "Free space a render needs for ffmpeg and Remotion scratch files "
+            "before a cycle may start."
+        ),
+    )
+    resource_max_load_per_core: float = Field(
+        default=4.0,
+        gt=0.0,
+        description=(
+            "One-minute load average per core above which a cycle is skipped. A "
+            "floor, not a scheduler: set where a cycle is hopeless rather than "
+            "merely slow, because a stricter gate on a shared desktop would stop "
+            "the pipeline for most of the working day."
+        ),
+    )
     scheduler_posting_window_enabled: bool = Field(
         default=False,
         description=(

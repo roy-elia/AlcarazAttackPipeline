@@ -29,6 +29,11 @@ from services.run_budget import (
     DailyCeilings,
     RunBudget,
 )
+from services.resource_preflight import (
+    MachineResources,
+    read_machine_resources,
+    saturation_reason,
+)
 from services.subprocess_security import sanitized_path
 
 
@@ -127,6 +132,12 @@ class SchedulerConfig:
     candidate_queue_enabled: bool = False
     candidate_queue_target_depth: int = 2
     candidate_preparation_window_start: datetime_time = datetime_time(hour=9)
+    resource_preflight_enabled: bool = True
+    #: A floor, not a scheduler. Both defaults are set where a cycle is hopeless
+    #: rather than merely slow: a stricter gate on a 16 GB desktop would stop the
+    #: pipeline for most of the operator's working day.
+    resource_min_free_disk_gb: float = 4.0
+    resource_max_load_per_core: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -378,6 +389,7 @@ def evaluate_cycle(
     now: datetime,
     queued_candidates: Callable[[Platform], int] | None = None,
     search_requested: bool = False,
+    resources: Callable[[], MachineResources | None] | None = None,
 ) -> CycleDecision:
     """Decide, using only free local state, whether a paid discovery cycle may run.
 
@@ -388,6 +400,27 @@ def evaluate_cycle(
     spend and when it may post, and a chat message is not authorization to
     cross any of them.
     """
+
+    if config.resource_preflight_enabled:
+        read = resources or (
+            lambda: read_machine_resources(config.runs_dir)
+        )
+        saturated = saturation_reason(
+            read(),
+            min_free_disk_gb=config.resource_min_free_disk_gb,
+            max_load_per_core=config.resource_max_load_per_core,
+        )
+        if saturated is not None:
+            # First, so a saturated box costs nothing: the expensive stages die
+            # at the last step under load, twenty minutes after this point.
+            return CycleDecision(
+                False,
+                "machine_saturated",
+                False,
+                f"Skipped the cycle because {saturated}. Nothing was discovered, "
+                "rendered, or charged.",
+                0,
+            )
 
     posting_timezone = _effective_posting_timezone(config, now)
     local_now = now.astimezone(ZoneInfo(posting_timezone))
@@ -1114,6 +1147,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         post_destination=invocation.destination,
         budget_db_path=invocation.budget_db_path,
         runs_dir=invocation.runs_dir,
+        resource_preflight_enabled=settings.resource_preflight_enabled,
+        resource_min_free_disk_gb=settings.resource_min_free_disk_gb,
+        resource_max_load_per_core=settings.resource_max_load_per_core,
         posting_window_enabled=settings.scheduler_posting_window_enabled,
         posting_timezone=settings.scheduler_timezone,
         posting_timezone_after_transition=(
