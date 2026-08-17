@@ -937,6 +937,71 @@ def test_terminal_exit_code_classifies_child_outcome() -> None:
     )
 
 
+def test_a_cycle_where_every_candidate_was_filtered_is_not_an_error() -> None:
+    """Observed 2026-08-17 13:38: candidates found, all filtered, exit 21.
+
+    The scout only logs its exhaustion line when discovery itself returned
+    nothing. When candidates arrive and every gate rejects them, the run used to
+    fall through to EXIT_PIPELINE_ERROR, so an ordinary empty cycle paged the
+    operator as a failure - on a candidate-starved pipeline, most cycles.
+    """
+
+    from run_pipeline import _terminal_exit_code
+
+    assert (
+        _terminal_exit_code(
+            False,
+            {
+                "current_stage": PipelineStage.FAILED.value,
+                "logs": ["Filtered 4 candidates below 50,000 views"],
+                "active_brief": None,
+            },
+        )
+        == scheduler.EXIT_PIPELINE_NO_SUITABLE_VIDEO
+    )
+
+
+def test_a_failure_after_a_brief_was_built_is_still_an_error() -> None:
+    """Filtering earlier in the same run must not excuse a later fault.
+
+    A run that selected a source, briefed it, and then broke in the renderer or
+    publisher is exactly what exit 21 is for; those logs also carry discovery
+    reasons from the candidates that lost.
+    """
+
+    from run_pipeline import _terminal_exit_code
+
+    assert (
+        _terminal_exit_code(
+            False,
+            {
+                "current_stage": PipelineStage.FAILED.value,
+                "logs": ["Filtered 4 candidates below 50,000 views", "render failed"],
+                "active_brief": {"hook_text": "a brief that existed"},
+            },
+        )
+        == scheduler.EXIT_PIPELINE_ERROR
+    )
+
+
+def test_an_unexplained_failure_still_pages() -> None:
+    """No brief and no reason codes is not a quiet outcome; it is unexplained."""
+
+    from run_pipeline import _terminal_exit_code
+
+    assert (
+        _terminal_exit_code(
+            False,
+            {
+                "current_stage": PipelineStage.FAILED.value,
+                "logs": ["boom"],
+                "active_brief": None,
+            },
+        )
+        == scheduler.EXIT_PIPELINE_ERROR
+    )
+
+
 def test_child_environment_addresses_every_run_scoped_store(
     tmp_path, monkeypatch
 ) -> None:
