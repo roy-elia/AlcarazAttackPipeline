@@ -111,6 +111,7 @@ def _reconcile_fixture(tmp_path):
         mock_mode=True,
         candidate_queue_path=runs_dir / "candidate_queue.sqlite",
         telegram_review_registry_path=runs_dir / "telegram_reviews.sqlite",
+        publish_ledger_path=runs_dir / "publish_ledger.sqlite",
         _env_file=None,
     )
     queue = CandidateQueue(settings, runs_dir=runs_dir)
@@ -177,3 +178,36 @@ def test_retry_reconciliation_is_safe_when_there_is_nothing_to_catch_up(
         is None
     )
     assert queue.get_for_thread("thread-one").state == "failed"
+
+
+def test_a_retried_draft_is_recorded_as_drafted_not_published(tmp_path) -> None:
+    """A draft reached the creator's drafts, so the queue must not claim a post.
+
+    retry_publish delivers drafts as readily as publications, and only the
+    ledger knows which one happened.
+    """
+
+    from services.publish_ledger import PublishLedger
+
+    settings, runs_dir, queue, registry = _reconcile_fixture(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    ledger.claim(
+        thread_id="thread-one",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:source-one",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-one",
+        content_sha256="a" * 64,
+    )
+    ledger.mark_drafted(
+        thread_id="thread-one",
+        platform=Platform.TIKTOK,
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.1",
+    )
+
+    retry_publish._reconcile_queue_and_registry(
+        settings, thread_id="thread-one", runs_dir=runs_dir
+    )
+
+    assert queue.get_for_thread("thread-one").state == "drafted"
