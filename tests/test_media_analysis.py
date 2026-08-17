@@ -1180,6 +1180,52 @@ def test_semantic_gate_rejects_high_quality_non_point_footage() -> None:
     )
 
 
+def _gate() -> SourceMediaAnalysisService:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_analysis_min_score=0,
+        _env_file=None,
+    )
+    return service
+
+
+def test_the_gate_refuses_a_source_that_cannot_reach_the_render_floor() -> None:
+    """A 25s source used to be admitted and then crash the strategist.
+
+    CreativeBrief requires 30s, so the brief raised inside strategy_node, the
+    cycle exited non-zero, and the operator was paged every few minutes on
+    2026-08-17. An unusable source belongs to this gate, which already owns
+    every other floor.
+    """
+
+    analysis = _analysis(active_point=True).model_copy(
+        update={
+            "duration_seconds": 25.0,
+            "recommended_start_time": 0.0,
+            "recommended_end_time": 25.0,
+        }
+    )
+
+    assert _gate()._rejection_reason(analysis) == (
+        "source cannot supply a 30 second edit"
+    )
+
+
+def test_the_gate_admits_a_short_window_the_source_can_still_widen() -> None:
+    """27.05s inside a 60s source is a window to widen, not a source to drop."""
+
+    analysis = _analysis(active_point=True).model_copy(
+        update={
+            "duration_seconds": 60.0,
+            "recommended_start_time": 5.0,
+            "recommended_end_time": 32.05,
+        }
+    )
+
+    assert _gate()._rejection_reason(analysis) is None
+
+
 def test_semantic_gate_requires_a_visible_payoff() -> None:
     service = object.__new__(SourceMediaAnalysisService)
     service.settings = Settings(

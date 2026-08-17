@@ -14,11 +14,11 @@ from models import (
     MIN_TARGET_RENDER_SECONDS,
     PipelineStage,
     PipelineState,
-    SOURCE_END_TOLERANCE_SECONDS,
     SourceVideoAsset,
     StrictSchema,
     VideoEditClip,
     VideoEditRole,
+    widened_render_window,
 )
 from services.llm import create_structured_llm, structured_output_instructions
 from services.reviewer_feedback import (
@@ -459,9 +459,17 @@ def _planned_clips(
     )
 
     if end_time - start_time < MIN_TARGET_RENDER_SECONDS:
-        shortfall = MIN_TARGET_RENDER_SECONDS - (end_time - start_time)
-        if 0 < shortfall <= SOURCE_END_TOLERANCE_SECONDS:
-            end_time += shortfall
+        widened = widened_render_window(
+            start_time,
+            end_time,
+            source_duration=selected_video.duration_seconds,
+        )
+        if widened is None:
+            # The source cannot supply the floor. Returning no clips refuses the
+            # candidate; building a short brief only moves the failure into
+            # CreativeBrief, which raises and takes the whole cycle with it.
+            return []
+        start_time, end_time = widened
     if end_time - start_time > MAX_TARGET_RENDER_SECONDS:
         end_time = start_time + MAX_TARGET_RENDER_SECONDS
 
