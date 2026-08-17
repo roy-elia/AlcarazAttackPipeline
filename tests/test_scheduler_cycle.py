@@ -513,7 +513,7 @@ def test_a_healthy_machine_is_allowed_to_run(tmp_path) -> None:
     from services.resource_preflight import MachineResources
 
     decision = scheduler.evaluate_cycle(
-        _config(tmp_path),
+        _config(tmp_path, resource_preflight_enabled=True),
         _budget(tmp_path),
         posts_today=lambda dest, since: 0,
         now=NOW,
@@ -527,7 +527,7 @@ def test_an_unmeasurable_machine_still_runs(tmp_path) -> None:
     """A failed probe must not be able to stop the pipeline indefinitely."""
 
     decision = scheduler.evaluate_cycle(
-        _config(tmp_path),
+        _config(tmp_path, resource_preflight_enabled=True),
         _budget(tmp_path),
         posts_today=lambda dest, since: 0,
         now=NOW,

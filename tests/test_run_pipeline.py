@@ -13,6 +13,7 @@ import run_pipeline
 from config import Settings
 from models import Platform
 from services.audit import AuditService
+from services.run_budget import BudgetAmounts
 
 
 def test_sigterm_handler_routes_through_the_budget_commit() -> None:
@@ -148,6 +149,49 @@ def test_unused_backup_pass_is_refunded_at_settlement() -> None:
     assert (silent.scraper_runs, silent.scraper_usd) == (2, Decimal("1.0"))
 
 
+def test_a_failed_render_is_not_charged_against_the_daily_ceiling() -> None:
+    """2026-08-17: three failed renders committed a render each, and the day's
+    ceiling of ten filled up with nothing published. Both agents then skipped
+    every remaining cycle with budget_exhausted, so a bad morning closed the day.
+
+    The graph sets render_output on failure too - a dict whose output_path is
+    None - so testing the object's presence charges for a render nobody got.
+    """
+
+    reserved = BudgetAmounts(
+        scraper_usd=Decimal("0"), scraper_runs=0, renders=1, publish_attempts=1
+    )
+
+    actual = run_pipeline._actual_budget_amounts(
+        reserved,
+        {
+            "paid_scrape_started": False,
+            "render_output": {"render_id": "remotion-x", "output_path": None},
+        },
+    )
+
+    assert actual.renders == 0
+
+
+def test_a_successful_render_is_still_charged() -> None:
+    reserved = BudgetAmounts(
+        scraper_usd=Decimal("0"), scraper_runs=0, renders=1, publish_attempts=1
+    )
+
+    actual = run_pipeline._actual_budget_amounts(
+        reserved,
+        {
+            "paid_scrape_started": False,
+            "render_output": {
+                "render_id": "remotion-x",
+                "output_path": "/tmp/out.mp4",
+            },
+        },
+    )
+
+    assert actual.renders == 1
+
+
 def test_no_paid_request_still_refunds_both_reserved_passes() -> None:
     settings = _apify_tiktok_settings()
     reserved = run_pipeline._required_budget_amounts(
@@ -180,7 +224,16 @@ def test_actual_budget_releases_scraper_spend_when_no_paid_request_ran() -> None
 
     actual = run_pipeline._actual_budget_amounts(
         reserved,
-        {"paid_scrape_started": False, "render_output": {"render_id": "render-1"}},
+        {
+            "paid_scrape_started": False,
+            # Carries an output_path, because the subject here is the released
+            # scraper spend and the render is meant to have succeeded. The graph
+            # always emits this key; only a failed render leaves it None.
+            "render_output": {
+                "render_id": "render-1",
+                "output_path": "/tmp/render-1.mp4",
+            },
+        },
     )
 
     assert actual == run_pipeline.BudgetAmounts(

@@ -304,10 +304,19 @@ def _actual_budget_amounts(
         if result.get("backup_scrape_started") is False:
             scraper_usd -= backup_amounts.scraper_usd
             scraper_runs -= backup_amounts.scraper_runs
+    # A render is charged for the file it produced, not for having been
+    # attempted. The graph sets render_output on failure too - the same dict with
+    # output_path None - so testing the object's presence billed the ceiling for
+    # renders nobody got: on 2026-08-17 three failures filled a ten-render day
+    # with nothing published, and both agents then skipped every remaining cycle
+    # as budget_exhausted. A lost render already costs the whole expensive part
+    # of a cycle; it should not also cost the rest of the day.
+    render_output = result.get("render_output") or {}
+    rendered = bool(render_output.get("output_path"))
     return BudgetAmounts(
         scraper_usd=max(scraper_usd, Decimal("0")),
         scraper_runs=max(scraper_runs, 0),
-        renders=reserved.renders if result.get("render_output") is not None else 0,
+        renders=reserved.renders if rendered else 0,
         publish_attempts=reserved.publish_attempts,
     )
 
