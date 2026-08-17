@@ -17,6 +17,28 @@ from services.candidate_queue import CandidateQueue
 from services.publish_ledger import PublishLedger
 
 
+def _reached_the_creator_drafts(candidate: object, destination: Platform) -> bool:
+    """Whether the ledger recorded a draft for this exact attempt.
+
+    STOPGAP. The queue has no state for a draft, so a successful draft upload is
+    reported here as 'published' - which it is not. The honest fix is a 'drafted'
+    state on approved_candidates, and that needs the CHECK-constraint rebuild
+    this file cannot do safely on its own. Until then, mislabelling a real
+    success is less damaging than recording a failure that blocks the source
+    behind reconciliation and invites a duplicate upload.
+    """
+
+    try:
+        record = PublishLedger(settings=get_settings()).record_for(
+            candidate.thread_id,
+            destination,
+            candidate.render_id,
+        )
+    except Exception:  # noqa: BLE001 - a ledger fault must not change the outcome
+        return False
+    return bool(record) and str(record.get("status")) == "drafted"
+
+
 PROJECT_DIR = Path(__file__).resolve().parent
 APPROVAL_WORKER = PROJECT_DIR / "approval_worker.py"
 EXIT_WORKER_FAILURE = 21
@@ -153,14 +175,25 @@ def main(
     )
     if result != 0:
         current = queue.get_for_thread(candidate.thread_id)
+        # A draft upload succeeds while the worker still exits non-zero: it
+        # produces no share URL and no publication, which is what the exit code
+        # actually measures. The ledger is the authority on whether anything
+        # reached TikTok, so consult it before believing the exit code.
+        drafted = _reached_the_creator_drafts(candidate, destination)
         # `attempts` was incremented by the claim above, so this bounds a broken
         # candidate at MAX_PUBLISH_ATTEMPTS leases instead of retrying forever.
+        # A draft is never retryable: the upload already happened, and retrying
+        # puts a second copy of the same clip in the creator's drafts.
         retryable = (
-            result in TRANSIENT_EXIT_CODES
+            not drafted
+            and result in TRANSIENT_EXIT_CODES
             and candidate.attempts < MAX_PUBLISH_ATTEMPTS
         )
         if current is not None and current.state == "publishing" and not retryable:
-            queue.mark_failed(candidate.candidate_id, f"worker_exit_{result}")
+            if drafted:
+                queue.mark_published(candidate.candidate_id)
+            else:
+                queue.mark_failed(candidate.candidate_id, f"worker_exit_{result}")
         print(
             json.dumps(
                 {
