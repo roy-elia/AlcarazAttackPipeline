@@ -1040,10 +1040,18 @@ class VideoRenderService:
             # contain fit; lifting it here means the fit only ever downscales.
             upscaler = SourceUpscaleService(settings=self.settings)
             if upscaler.should_rescue(source_media.width):
-                outcome = await upscaler.rescue(
-                    render_source_path,
-                    upscaled_source_path,
-                )
+                # Taken for the rescue as well as the render. This is a ~12
+                # minute Real-ESRGAN pass on the same box the renderer runs on,
+                # and Remotion's timeout is measured on the Remotion call alone,
+                # so an unlocked rescue never overran its own budget - it
+                # overran the *other* route's, and the render that died was the
+                # one doing no expensive work. Acquired around the rescue only,
+                # not the whole source chain, so the cheap steps stay parallel.
+                async with self._remotion_lock():
+                    outcome = await upscaler.rescue(
+                        render_source_path,
+                        upscaled_source_path,
+                    )
                 if outcome.applied and outcome.output_path is not None:
                     render_source_path = outcome.output_path
                     source_media = await probe_media_file(
@@ -2570,7 +2578,14 @@ class VideoRenderService:
 
     @asynccontextmanager
     async def _remotion_lock(self) -> AsyncIterator[None]:
-        """Serialize persistent bundle-cache writes across pipeline processes."""
+        """Serialize the expensive work across pipeline processes.
+
+        Named for the bundle-cache writes it was introduced to protect, and now
+        also the one-at-a-time guarantee the box needs: the two routes run
+        concurrently, and the source rescue is a ~12 minute pass that will
+        starve whichever render it overlaps. Waiting here is not charged against
+        Remotion's timeout, which starts inside `_invoke_remotion`.
+        """
 
         raw_lock_path = self.settings.remotion_render_lock_path.expanduser()
         if raw_lock_path.is_symlink() or raw_lock_path.parent.is_symlink():

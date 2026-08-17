@@ -67,6 +67,21 @@ class SourceUpscaleService:
         if not self.settings.source_upscale_rescue_enabled:
             return UpscaleOutcome(applied=False, skipped_reason="rescue is disabled")
 
+        # A finished rescue is worth ~12 minutes of GPU time and the destination
+        # is a stable per-thread path, so a second render attempt on the same
+        # candidate would otherwise redo the whole pass - on a box whose
+        # contention is what failed the first attempt. Checked before the model
+        # is required: reusing a completed output does not need the checkpoint.
+        #
+        # Keyed on the destination rather than on a digest of the input, which
+        # holds because the only caller writes it inside one thread's work
+        # directory and the chain feeding it - download, transcode, inpaint - is
+        # deterministic for a given source. Move this to a content key if a
+        # caller ever points two different sources at one destination.
+        reused = self._completed_rescue(destination)
+        if reused is not None:
+            return reused
+
         model_path = Path(self.settings.source_upscale_model_path)
         if not model_path.is_file():
             raise SourceUpscaleError(
@@ -108,6 +123,57 @@ class SourceUpscaleService:
         if not destination.is_file():
             raise SourceUpscaleError("the source upscale produced no output file")
 
+        # Written only after the output is confirmed present, so the receipt's
+        # existence is what distinguishes a finished rescue from the bytes a
+        # killed worker left behind. Nothing else can: a partial MP4 is still a
+        # file of plausible size.
+        self._write_receipt(destination, payload)
+
+        return UpscaleOutcome(
+            applied=True,
+            output_path=destination,
+            width=payload.get("width"),
+            height=payload.get("height"),
+            frames=payload.get("frames"),
+            elapsed_seconds=payload.get("elapsedSeconds"),
+            device=payload.get("device"),
+        )
+
+    @staticmethod
+    def _receipt_path(destination: Path) -> Path:
+        return destination.with_name(destination.name + ".json")
+
+    def _write_receipt(self, destination: Path, payload: dict) -> None:
+        """Record what the finished rescue produced, beside its output."""
+
+        try:
+            receipt = self._receipt_path(destination)
+            receipt.write_text(json.dumps(payload), encoding="utf-8")
+            receipt.chmod(0o600)
+        except OSError:
+            # A missing receipt only costs a redundant rescue later; failing the
+            # render over one would cost the candidate.
+            pass
+
+    def _completed_rescue(self, destination: Path) -> UpscaleOutcome | None:
+        """The outcome of an earlier finished rescue, if one is on disk.
+
+        The geometry is read back rather than re-probed because the approval
+        disclosure quotes it, and a reuse that reported nothing would silently
+        turn a specific note into a vague one.
+        """
+
+        receipt = self._receipt_path(destination)
+        if not destination.is_file() or not receipt.is_file():
+            return None
+        try:
+            payload = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict) or payload.get("status") != "success":
+            return None
+        if destination.stat().st_size <= 0:
+            return None
         return UpscaleOutcome(
             applied=True,
             output_path=destination,
