@@ -155,6 +155,7 @@ def test_a_winning_length_feature_reads_as_a_length_not_a_missing_feature() -> N
     assert "length_short" not in findings[0].headline
     assert "length_short" not in findings[0].action
     assert "4 words or fewer" in findings[0].headline
+    assert "Aim for 4 words or fewer" in findings[0].action
 
 
 def test_no_title_advice_when_we_have_published_no_titles() -> None:

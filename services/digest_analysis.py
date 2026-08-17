@@ -38,9 +38,9 @@ DURATION_BUCKETS: tuple[tuple[int, int | None], ...] = (
 #: Length is not a feature a title can add, it is what the title already is, so
 #: it needs its own phrasing. The bands mirror title_features' own thresholds.
 _LENGTH_PHRASES = {
-    "length_short": "short, 4 words or fewer",
-    "length_medium": "medium, 5 to 8 words",
-    "length_long": "long, 9 words or more",
+    "length_short": ("short, 4 words or fewer", "4 words or fewer"),
+    "length_medium": ("medium, 5 to 8 words", "5 to 8 words"),
+    "length_long": ("long, 9 words or more", "9 words or more"),
 }
 
 
@@ -178,8 +178,8 @@ def title_pattern_findings(
             headline = f"Your titles never use '{pattern.pattern}'"
             action = f"Write the next title with '{pattern.pattern}'"
         else:
-            headline = f"The titles that win in your niche are {phrase}"
-            action = f"Write the next title {phrase.split(',')[0]}"
+            headline = f"The titles that win in your niche are {phrase[0]}"
+            action = f"Aim for {phrase[1]} in the next title"
         findings.append(
             Finding(
                 lever="titles",
