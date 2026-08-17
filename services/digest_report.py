@@ -63,7 +63,8 @@ class DeepReport:
     patterns: tuple[PatternScore, ...] = field(default=())
     rising: tuple[Finding, ...] = field(default=())
     fading: tuple[Finding, ...] = field(default=())
-    limits: tuple[str, ...] = field(default=())
+    method_notes: tuple[str, ...] = field(default=())
+    gaps: tuple[str, ...] = field(default=())
 
 
 def build_deep_report(
@@ -144,7 +145,8 @@ def build_deep_report(
         patterns=tuple(patterns),
         rising=rising,
         fading=fading,
-        limits=_limits(snapshots, videos, actions),
+        method_notes=_method_notes(),
+        gaps=_gaps(snapshots, videos, actions),
     )
 
 
@@ -213,28 +215,39 @@ def _channels(videos: Sequence[CompetitorVideo]) -> tuple[ChannelProfile, ...]:
     return tuple(profiles)
 
 
-def _limits(
-    snapshots: Sequence[YouTubePerformanceSnapshot],
-    videos: Sequence[CompetitorVideo],
-    actions: Sequence[Finding],
-) -> tuple[str, ...]:
-    """State what this week's data cannot support, rather than staying silent."""
+def _method_notes() -> tuple[str, ...]:
+    """State what this report can never support, permanently, not just today.
 
-    limits = [
+    These three hold every week regardless of what got measured, so they are
+    kept apart from `_gaps` - burying this week's one varying line inside three
+    that never change trains the reader to skip the whole section.
+    """
+
+    return (
         "Trends compare recent uploads against older ones. The store keeps no "
         "view history, so none of this measures growth over time.",
         "Hashtag patterns are niche recommendations only: we do not store the "
         "hashtags our own posts used, so no coverage claim is possible.",
         "Retention is an average over the whole video. There is no per-second "
         "curve, so no finding here shows where a viewer left.",
-    ]
+    )
+
+
+def _gaps(
+    snapshots: Sequence[YouTubePerformanceSnapshot],
+    videos: Sequence[CompetitorVideo],
+    actions: Sequence[Finding],
+) -> tuple[str, ...]:
+    """State what this week's data specifically cannot support."""
+
+    gaps = []
     if not snapshots:
-        limits.append("No measured posts yet, so there is not enough data to advise.")
+        gaps.append("No measured posts yet, so there is not enough data to advise.")
     if not videos:
-        limits.append("No competitor captures yet, so there is not enough data to compare against.")
+        gaps.append("No competitor captures yet, so there is not enough data to compare against.")
     if not actions:
-        limits.append("Nothing cleared the evidence bar this week.")
-    return tuple(limits)
+        gaps.append("Nothing cleared the evidence bar this week.")
+    return tuple(gaps)
 
 
 __all__ = [

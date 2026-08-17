@@ -37,7 +37,7 @@ def test_an_empty_deployment_reports_its_limits_instead_of_advice(tmp_path) -> N
 
     assert report.actions == ()
     assert report.videos == ()
-    assert any("not enough" in limit.lower() for limit in report.limits)
+    assert any("not enough" in gap.lower() for gap in report.gaps)
 
 
 def _snapshot(video_id: str, *, days_ago: int) -> YouTubePerformanceSnapshot:
