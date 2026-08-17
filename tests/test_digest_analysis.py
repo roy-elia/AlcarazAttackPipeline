@@ -28,7 +28,7 @@ def test_ratio_is_views_over_the_channels_own_median() -> None:
 
     ratios = within_channel_ratios(videos)
 
-    # Median of the five is 30, so the 60-view video would be 2.0 and 30 is 1.0.
+    # Median of the five is 30: v2 sits exactly on it, and v4's 50 views run 1.67x.
     assert ratios["v2"] == 1.0
     assert ratios["v4"] == 50 / 30
 
