@@ -132,7 +132,12 @@ class SchedulerConfig:
     candidate_queue_enabled: bool = False
     candidate_queue_target_depth: int = 2
     candidate_preparation_window_start: datetime_time = datetime_time(hour=9)
-    resource_preflight_enabled: bool = True
+    #: Off here and on in Settings, deliberately. Reading the real machine is the
+    #: point in production and poison in a test: the suite's own load reached 7.7
+    #: per core and failed 26 unrelated cases, because ambient load was deciding
+    #: their pre-gate. `main()` passes the Settings value, so production is
+    #: guarded and anything building a config directly opts in on purpose.
+    resource_preflight_enabled: bool = False
     #: A floor, not a scheduler. Both defaults are set where a cycle is hopeless
     #: rather than merely slow: a stricter gate on a 16 GB desktop would stop the
     #: pipeline for most of the operator's working day.
