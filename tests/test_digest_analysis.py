@@ -84,3 +84,9 @@ def test_no_finding_when_we_already_sit_in_the_winning_band() -> None:
     """Advice to keep doing what you do is noise dressed as advice."""
 
     assert duration_finding(_band_videos(), our_median_duration=12.0) is None
+
+
+def test_no_duration_advice_when_we_have_no_median_of_our_own() -> None:
+    """With no measured posts there is nothing to compare the niche against."""
+
+    assert duration_finding(_band_videos(), our_median_duration=None) is None
