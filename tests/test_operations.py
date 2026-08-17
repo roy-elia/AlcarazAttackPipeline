@@ -357,3 +357,64 @@ def test_status_warns_while_tiktok_posts_can_only_be_private(
 
     assert ready["safety"]["tiktok_public_ready"] is True
     assert "tiktok_posts_are_private" not in ready["alerts"]
+
+
+def test_status_reports_renders_that_are_failing(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A render dying after every gate has passed is the most expensive loss
+    in the pipeline and had no operational surface at all.
+
+    Thirty percent of attempts were failing while the dashboard read healthy,
+    because the funnel counts discovery and the publish ledger counts
+    publishes, and a candidate dying between them appeared in neither.
+    """
+
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    audit = AuditService(settings, runs_dir=runs_dir)
+    for index in range(3):
+        audit.record_event(f"ok-{index}", "render_completed", stage="rendering")
+    for index in range(2):
+        audit.record_event(f"bad-{index}", "render_failed", stage="failed")
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {"installed": True, "loaded": True, "healthy": True,
+                       "state": "running", "pid": 1, "plist": "/x"},
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
+
+    assert snapshot["render"]["attempts"] == 5
+    assert snapshot["render"]["failed"] == 2
+    assert snapshot["render"]["failure_share"] == 0.4
+    assert "renders_failing" in snapshot["alerts"]
+
+
+def test_status_stays_quiet_when_renders_are_landing(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """The alert has to be worth reacting to, so an occasional loss is normal."""
+
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    audit = AuditService(settings, runs_dir=runs_dir)
+    for index in range(9):
+        audit.record_event(f"ok-{index}", "render_completed", stage="rendering")
+    audit.record_event("bad-0", "render_failed", stage="failed")
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {"installed": True, "loaded": True, "healthy": True,
+                       "state": "running", "pid": 1, "plist": "/x"},
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
+
+    assert snapshot["render"]["failed"] == 1
+    assert "renders_failing" not in snapshot["alerts"]

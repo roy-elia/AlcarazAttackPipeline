@@ -1155,21 +1155,35 @@ async def render_node(state: PipelineState) -> dict:
     render_parent = settings.render_output_dir / _safe_thread_component(
         _audit_thread_id()
     )
+    # A render reaching this point has already cost preflight, discovery, every
+    # quality gate, the rights ledger, local vision and the strategist. The
+    # failures are overwhelmingly timeouts under machine contention rather than
+    # anything wrong with the brief, so the second attempt frequently lands;
+    # discarding on the first one throws all of that away to save one retry of
+    # the single step that failed.
+    max_attempts = max(1, int(settings.render_max_attempts))
+    attempts = 0
+    retry_logs: list[str] = []
     async with VideoRenderService(settings=settings) as renderer:
         # Keep the renderer's rights check bound to the same ledger used by
         # preflight and source qualification without changing its public API.
         setattr(renderer, "rights_ledger", RightsLedger(settings.rights_ledger_path))
-        rendered_asset = await renderer.render_video(
-            state.active_brief,
-            run_dir=render_parent,
-            destination_platform=state.destination_platform,
-        )
+        while True:
+            attempts += 1
+            rendered_asset = await renderer.render_video(
+                state.active_brief,
+                run_dir=render_parent,
+                destination_platform=state.destination_platform,
+            )
+            if not _render_produced_nothing(rendered_asset) or attempts >= max_attempts:
+                break
+            retry_logs.append(
+                f"Render attempt {attempts} of {max_attempts} produced no file "
+                f"({_render_failure_summary(rendered_asset)}); retrying."
+            )
 
-    current_stage = (
-        PipelineStage.FAILED
-        if rendered_asset.error_message
-        else PipelineStage.RENDERING
-    )
+    failed = _render_produced_nothing(rendered_asset)
+    current_stage = PipelineStage.FAILED if failed else PipelineStage.RENDERING
     # Only the renderer knows what it actually altered, so only the renderer
     # reports it. This used to append "cleaned the configured center-bottom
     # source mark" whenever the account merely appeared in the cleanup
@@ -1193,11 +1207,24 @@ async def render_node(state: PipelineState) -> dict:
             *state.logs,
             f"Renderer submitted job {rendered_asset.render_id} via "
             f"{rendered_asset.provider.value}.",
+            *retry_logs,
+            *(
+                [
+                    f"Render failed after {attempts} attempt(s): "
+                    f"{_render_failure_summary(rendered_asset)}."
+                ]
+                if failed
+                else []
+            ),
             *processing_notes,
         ],
     }
+    # The event is named for what happened. It used to be `render_completed`
+    # either way, which is how a 30% loss stayed invisible: the name said
+    # success, the payload's `output_path: None` was the only contradiction,
+    # and nothing was reading the payload.
     _audit_transition(
-        "render_completed",
+        "render_failed" if failed else "render_completed",
         state,
         update,
         {
@@ -1205,9 +1232,28 @@ async def render_node(state: PipelineState) -> dict:
             "output_path": rendered_asset.output_path,
             "provider": rendered_asset.provider.value,
             "error_message": rendered_asset.error_message,
+            "attempts": attempts,
         },
     )
     return update
+
+
+def _render_produced_nothing(asset: RenderedAsset) -> bool:
+    """Whether a render returned no usable asset, however it reported that.
+
+    Self-hosted renders deliver `output_path` and cloud ones deliver `cdn_url`,
+    so neither alone can stand for success.
+    """
+
+    return bool(asset.error_message) or not (asset.output_path or asset.cdn_url)
+
+
+def _render_failure_summary(asset: RenderedAsset) -> str:
+    """A short, identifier-free reason suitable for logs and the audit trail."""
+
+    if asset.error_message:
+        return str(asset.error_message)[:200]
+    return "renderer reported success but produced no output"
 
 
 async def _destination_capability_block(

@@ -1302,6 +1302,19 @@ class Settings(BaseSettings):
         default="AlcarazEdit",
         description="Remotion composition id rendered for the final edit.",
     )
+    render_max_attempts: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description=(
+            "How many times one candidate's render may be attempted before it is "
+            "discarded. Failures are overwhelmingly timeouts under machine "
+            "contention, and a candidate reaching the renderer has already spent "
+            "discovery, the quality gates, rights, vision and the strategist, so "
+            "one retry is far cheaper than the run it saves. Set to 1 to restore "
+            "the previous discard-on-first-failure behaviour."
+        ),
+    )
     remotion_render_timeout_seconds: float = Field(
         default=1200.0,
         gt=0,

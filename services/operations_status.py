@@ -21,6 +21,11 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 
 SCHEMA_VERSION = 2
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
+#: Renders are contended on a single machine, so an occasional loss is normal
+#: and an alert that fires on one is noise. These are set to catch the observed
+#: failure mode - a sustained 30% - rather than a bad afternoon.
+RENDER_FAILURE_ALERT_SHARE = 0.2
+RENDER_FAILURE_ALERT_MINIMUM = 2
 
 
 class OperationsStatusService:
@@ -68,6 +73,7 @@ class OperationsStatusService:
         )
         queue_depth = queue.queued_count(Platform.YOUTUBE_SHORTS)
         discovery_failure_reasons = self._latest_discovery_failure_reasons()
+        render_outcomes = self._render_outcomes()
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
@@ -94,6 +100,11 @@ class OperationsStatusService:
             # the route can look entirely healthy while nothing it publishes is
             # ever visible. Say so rather than reporting a silent success.
             alerts.append("tiktok_posts_are_private")
+        if (
+            render_outcomes["failed"] >= RENDER_FAILURE_ALERT_MINIMUM
+            and render_outcomes["failure_share"] >= RENDER_FAILURE_ALERT_SHARE
+        ):
+            alerts.append("renders_failing")
         overall = (
             "healthy"
             if not alerts
@@ -191,8 +202,58 @@ class OperationsStatusService:
                 "funnel_1d": self._funnel(days=1),
                 "funnel_7d": self._funnel(days=7),
             },
+            # Discovery losses are cheap and expected; a render dying after every
+            # gate has passed is the most expensive loss in the pipeline, and it
+            # appears in neither the funnel nor the publish ledger.
+            "render": render_outcomes,
             "recent_runs": self._recent_runs(limit=12),
             "alerts": alerts,
+        }
+
+    def _render_outcomes(self) -> dict[str, object]:
+        """Count renders that produced a file against those that did not.
+
+        Read from the audit event stream rather than a ledger because a render
+        failure never reaches one: the funnel counts discovery and the publish
+        ledger counts publishes, so a candidate dying between them was only ever
+        visible by reading per-thread event logs by hand.
+        """
+
+        root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir
+        done = failed = 0
+        try:
+            run_dirs = [
+                path
+                for path in root.iterdir()
+                if path.is_dir() and not path.is_symlink()
+            ]
+        except (FileNotFoundError, OSError):
+            return {"attempts": 0, "failed": 0, "failure_share": 0.0}
+        for run_dir in run_dirs:
+            try:
+                lines = (run_dir / "events.jsonl").read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+            except (FileNotFoundError, OSError):
+                continue
+            for line in lines:
+                # Substring first: parsing every event of every run to find two
+                # types is the dashboard's most expensive read otherwise.
+                if "render_" not in line:
+                    continue
+                try:
+                    event_type = json.loads(line).get("event_type")
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if event_type == "render_completed":
+                    done += 1
+                elif event_type == "render_failed":
+                    failed += 1
+        attempts = done + failed
+        return {
+            "attempts": attempts,
+            "failed": failed,
+            "failure_share": round(failed / attempts, 3) if attempts else 0.0,
         }
 
     def _funnel(self, *, days: int) -> dict[str, object]:
