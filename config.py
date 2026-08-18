@@ -1599,6 +1599,25 @@ class Settings(BaseSettings):
             "better edit. Zero disables framing marks out."
         ),
     )
+    vsr_clean_plate_enabled: bool = Field(
+        default=False,
+        description=(
+            "Give VSR a still of the same region from a moment the mark is not "
+            "on it, so the fill comes from real footage aligned per frame "
+            "instead of being invented. There is no inpainting model installed, "
+            "so without this the fill is cv2 diffusion and looks like a blur."
+        ),
+    )
+    vsr_clean_plate_lead_seconds: float = Field(
+        default=1.5,
+        ge=0.1,
+        le=30.0,
+        description=(
+            "How far before the mark appears to take the clean plate. Far "
+            "enough that the mark is absent, near enough that the camera has "
+            "not moved so far that alignment fails."
+        ),
+    )
     vsr_max_introduced_darkness: float = Field(
         default=0.02,
         ge=0.0,
