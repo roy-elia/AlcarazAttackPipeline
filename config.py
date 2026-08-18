@@ -2489,7 +2489,11 @@ class Settings(BaseSettings):
         common_shape_is_safe = (
             parsed.username is None
             and parsed.password is None
-            and parsed.path == "/callback/"
+            # A project page is served under its repository name, so the
+            # callback cannot sit at the root. The suffix is what matters; ".."
+            # is refused outright so a traversal cannot wear a callback's name.
+            and parsed.path.endswith("/callback/")
+            and ".." not in parsed.path
             and not parsed.query
             and not parsed.fragment
         )
@@ -2504,12 +2508,24 @@ class Settings(BaseSettings):
             and parsed.hostname.endswith(".trycloudflare.com")
             and port in {None, 443}
         )
+        # TikTok's Content Posting API requires https and rejects localhost,
+        # 127.0.0.1 and *.local, so the loopback shape cannot serve that route;
+        # and a Cloudflare *quick* tunnel takes a new random hostname on every
+        # start, so a registered one rots. A static page the operator publishes
+        # is the only shape that is both accepted and durable.
+        is_operator_static_page = (
+            parsed.scheme == "https"
+            and parsed.hostname is not None
+            and parsed.hostname.endswith(".github.io")
+            and port in {None, 443}
+        )
         if not common_shape_is_safe or not (
-            is_loopback or is_cloudflare_quick_tunnel
+            is_loopback or is_cloudflare_quick_tunnel or is_operator_static_page
         ):
             raise ValueError(
-                "TIKTOK_OAUTH_REDIRECT_URI must be an exact loopback callback "
-                "or trusted https://*.trycloudflare.com/callback/ URL"
+                "TIKTOK_OAUTH_REDIRECT_URI must be a loopback callback, a "
+                "trusted https://*.trycloudflare.com/callback/ URL, or an "
+                "https://*.github.io/.../callback/ page you publish"
             )
         return value
 
