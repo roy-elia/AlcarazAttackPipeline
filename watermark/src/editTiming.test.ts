@@ -92,11 +92,10 @@ test("the channel mark never outlives a shorter edit", () => {
 });
 
 test("the whole animation is fitted into however long the mark runs", () => {
-  // The tag is authored as 195 frames of 30fps timeline: decode, hold, erase.
-  // Whatever window it is given, all 195 have to land inside it, or the erase
-  // is stranded. So the scale is set by the window, not by the frame rate.
-  assert.equal(channelMarkFrameScale(240), 195 / 240);
-  assert.equal(channelMarkFrameScale(390), 0.5);
+  // A four-second window at 30fps is exactly the authored length, so the tag
+  // plays at its own pace rather than being squeezed into the window.
+  assert.equal(channelMarkFrameScale(120), 1);
+  assert.equal(channelMarkFrameScale(240), 0.5);
   // Degenerate windows must not divide by zero.
   assert.ok(Number.isFinite(channelMarkFrameScale(0)));
 });

@@ -23,15 +23,13 @@ import {
 import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
 import { subscribeCueFrames, subscribeCueStartFrame } from "./subscribeCue";
 
-/**
- * Name size for the sign-off tag on the 1080-wide canvas. The tag is authored
- * at 96px for a 1920-wide frame; 38px puts the whole lockup at roughly a third
- * of the vertical canvas's width, which reads as a signature on the footage
- * rather than a title card over it.
- */
 /** Band the subscribe cue lays out inside, matched to the sign-off's. */
 const SUBSCRIBE_CUE_HEIGHT = 76;
-const CHANNEL_MARK_FONT_SIZE = 38;
+/**
+ * Sized so the name's cap height lands at 24px in the 1080x1920 canvas, which
+ * is the reference mark's. Chakra Petch caps are 0.70 em, so 24 / 0.70.
+ */
+const CHANNEL_MARK_FONT_SIZE = 34.29;
 /** Height of the box the tag is centred in ("MADE BY" overline plus name). */
 const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2;
 

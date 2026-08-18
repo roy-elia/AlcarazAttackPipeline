@@ -71,9 +71,13 @@ export const totalDurationInFrames = (segments: Segment[]): number =>
 /* ----------------------------------------------------------- channel mark */
 /**
  * Length of the AlcarazMadeBy sign-off tag, in frames of the 30fps timeline it
- * is authored against: decode in, hold with the sheen sweep, then erase.
+ * is authored against: bar in, type out, sweep back, hold, clear.
+ *
+ * Deliberately equal to CHANNEL_MARK_SECONDS at 30fps, so the tag plays at the
+ * speed it is written at. The previous tag was authored at 195 frames and
+ * shown in 120, and so was only ever seen running 1.6x fast.
  */
-export const CHANNEL_MARK_SOURCE_FRAMES = 195;
+export const CHANNEL_MARK_SOURCE_FRAMES = 120;
 /** Seconds the tag is on screen. */
 export const CHANNEL_MARK_SECONDS = 4;
 /** Gap between the letterbox bar and the near edge of the tag. */
@@ -86,11 +90,11 @@ export type ChannelMarkAnchor = "top" | "bottom";
  * Multiplier the tag applies to the current frame before reading its own
  * timings.
  *
- * The animation is authored as a fixed 195-frame timeline, so fitting it into
- * a window means scaling by however many frames that window has — all 195 must
- * land inside it or the erase never completes. A four-second window at 30fps
- * runs it a little over 1.6x its authored speed; at 60fps it runs a little
- * under 0.82x. The scale is derived, so the tag stays intact either way.
+ * The animation is authored as a fixed 120-frame timeline, so fitting it into
+ * a window means scaling by however many frames that window has — all 120 must
+ * land inside it or the clear never completes. A four-second window at 30fps
+ * is exactly that, so the scale is 1; at 60fps it is 0.5. The scale is
+ * derived, so the tag stays intact on either.
  */
 export const channelMarkFrameScale = (
   markDurationInFrames: number,
