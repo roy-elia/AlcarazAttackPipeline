@@ -11,6 +11,7 @@ import {
 } from "remotion";
 
 import { AlcarazMadeBy } from "./AlcarazMadeBy";
+import { PLATE } from "./brandPalette";
 import { AlcarazSubscribe } from "./AlcarazSubscribe";
 import {
   channelMarkFrames,
@@ -22,6 +23,8 @@ import {
 } from "./editTiming";
 import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
 import { subscribeCueFrames, subscribeCueStartFrame } from "./subscribeCue";
+import { coverPlacement, coverWindowInFrames } from "./channelMarkCover";
+import type { ChannelMarkCover } from "./channelMarkCover";
 
 /** Band the subscribe cue lays out inside, matched to the sign-off's. */
 const SUBSCRIBE_CUE_HEIGHT = 76;
@@ -49,7 +52,8 @@ const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2.28;
  * The Creative Strategist produces source-relative clip ranges totaling
  * 30-45 seconds. The normal plan preserves one complete point. This composition
  * uses contain framing so horizontal footage stays readable with black bars,
- * and it leaves the video free of pipeline watermarking.
+ * and it signs off with the channel mark - against the letterbox bar normally,
+ * or over a removed source mark when the renderer sends a cover.
  *
  * Everything is deterministic; the output is a vertical 1080x1920 MP4.
  */
@@ -107,6 +111,13 @@ export type AlcarazEditProps = {
    * of them on some videos and not others.
    */
   markAnchor: ChannelMarkAnchor;
+  /**
+   * The rectangle a source mark was removed from, in this composition's own
+   * 1080x1920 space, or null when nothing was removed. When set, the tag takes
+   * that place instead of the letterbox bar, and `opaque` asks for a plate
+   * beneath it because the repair underneath was not clean.
+   */
+  channelMarkCover: ChannelMarkCover | null;
 };
 
 export const DEFAULT_ALCARAZ_EDIT_PROPS: AlcarazEditProps = {
@@ -118,6 +129,7 @@ export const DEFAULT_ALCARAZ_EDIT_PROPS: AlcarazEditProps = {
   muteSource: false,
   markStartInFrames: 0,
   markAnchor: "bottom",
+  channelMarkCover: null,
   clips: [
     {
       startInSeconds: 0,
@@ -347,6 +359,7 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
   muteSource,
   markStartInFrames,
   markAnchor,
+  channelMarkCover,
 }) => {
   const segments = planSegments(clips, ALCARAZ_EDIT_FPS);
   const source = sourceSrc.startsWith("http") ? sourceSrc : staticFile(sourceSrc);
@@ -464,21 +477,56 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
         </Sequence>
       ) : null}
 
-      <Sequence
-        from={markStart}
-        durationInFrames={markFrames}
-        layout="none"
-      >
-        <ChannelMark
-          frameScale={channelMarkFrameScale(markFrames)}
-          topOffset={channelMarkTopOffset(
-            topLetterboxHeight,
-            ALCARAZ_EDIT_HEIGHT,
-            CHANNEL_MARK_HEIGHT,
-            markAnchor,
-          )}
-        />
-      </Sequence>
+      {channelMarkCover === null ? (
+        <Sequence
+          from={markStart}
+          durationInFrames={markFrames}
+          layout="none"
+        >
+          <ChannelMark
+            frameScale={channelMarkFrameScale(markFrames)}
+            topOffset={channelMarkTopOffset(
+              topLetterboxHeight,
+              ALCARAZ_EDIT_HEIGHT,
+              CHANNEL_MARK_HEIGHT,
+              markAnchor,
+            )}
+          />
+        </Sequence>
+      ) : (
+        /* Another creator's mark was taken out of these pixels, so ours stands
+           in its place rather than on the letterbox bar. The plate is what
+           makes an imperfect repair shippable: it is on for exactly as long as
+           the mark it replaced, because a repair is only hidden for the frames
+           something is covering it. */
+        <Sequence
+          {...coverWindowInFrames(channelMarkCover, ALCARAZ_EDIT_FPS)}
+          layout="none"
+        >
+          <AbsoluteFill>
+            {channelMarkCover.opaque ? (
+              <div
+                style={{
+                  position: "absolute",
+                  left: channelMarkCover.x,
+                  top: channelMarkCover.y,
+                  width: channelMarkCover.width,
+                  height: channelMarkCover.height,
+                  backgroundColor: PLATE,
+                }}
+              />
+            ) : null}
+            <div
+              style={{
+                position: "absolute",
+                ...coverPlacement(channelMarkCover, CHANNEL_MARK_HEIGHT),
+              }}
+            >
+              <ChannelMark frameScale={1} topOffset={0} />
+            </div>
+          </AbsoluteFill>
+        </Sequence>
+      )}
 
       {/* The ask. Placed against the sign-off's window rather than beside it,
           so the two never share seconds; see subscribeCue for the rule. It is
