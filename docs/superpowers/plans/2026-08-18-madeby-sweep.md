@@ -2,9 +2,14 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Rebuild the `AlcarazMadeBy` sign-off so its motion, lockup geometry and duration match the `@example_creator_b` reference, with the Alcaraz Attack fire ramp on the handle.
+**Goal:** Rebuild the `AlcarazMadeBy` sign-off so its motion, letter size and duration match the `@example_creator_b` reference, carrying the Alcaraz Attack fire ramp on a single all-caps `@ALCARAZATTACK` — no `MADE BY` overline.
 
 **Architecture:** A single cursor position, derived from the frame, drives everything. `madeBySweep.ts` holds that pure function plus the per-slot state derived from it; `AlcarazMadeBy.tsx` renders that state and owns no timing decisions. The bar is a zero-width overlay pinned to an integer slot boundary, so its position needs no font measurement and letters never shift as it travels.
+
+**Naming note:** the module, component and `MADEBY_DURATION` constant keep their
+current names even though nothing now says "MADE BY". Renaming them would touch
+`Root.tsx`, `AlcarazEdit.tsx` and four composition IDs for no functional gain,
+and is out of scope here.
 
 **Tech Stack:** Remotion 4.0.486, React 19, TypeScript (`noEmit`, `strict`), `@remotion/google-fonts` (Chakra Petch), `node --test` for the pure-logic tests.
 
@@ -21,11 +26,13 @@
 | Property | Target |
 | --- | --- |
 | Name cap height | 24 px |
-| `MADE BY` cap height | 13 px |
-| Gap between the two lines | 5 px |
 | Bar height | ~1.7x name cap height |
 | Bar width | ~0.26x name cap height |
-| `MADE BY` alignment | centred over the name line |
+
+The reference also carries a `MADE BY` overline at 13px cap with a 5px gap.
+**This build deliberately drops it** — the handle stands alone. Nothing in the
+plan should render a second line, and the measuring step in Task 8 expects one
+band, not two.
 
 **Font maths.** Chakra Petch has `unitsPerEm` 1000 and `sCapHeight` 700, so cap height is exactly `0.70 * fontSize`. A 24px cap needs `fontSize = 34.29`. The advance sum of `@ALCARAZATTACK` is 9.022 em, so the name renders ~309px wide — the whole lockup lands near 335px.
 
@@ -38,7 +45,7 @@
 | File | Responsibility |
 | --- | --- |
 | Create `watermark/src/brandPalette.ts` | The five channel colours and the fire text ramp, in one place so the intro and the sign-off cannot drift |
-| Create `watermark/src/madeBySweep.ts` | Pure timeline: cursor position, per-slot fill state, bar and `MADE BY` opacity. No React, no Remotion |
+| Create `watermark/src/madeBySweep.ts` | Pure timeline: cursor position, per-slot fill state, bar opacity. No React, no Remotion |
 | Create `watermark/src/madeBySweep.test.ts` | Property and phase tests for the above |
 | Modify `watermark/src/AlcarazAttackCinematic.tsx:35-39` | Replace five local colour constants with an import |
 | Modify `watermark/src/AlcarazMadeBy.tsx` | Rewrite as a renderer over `madeBySweep` state |
@@ -530,7 +537,7 @@ git commit -m "Read each letter's look off the cursor instead of tracking it"
 
 ---
 
-### Task 4: Bar and overline opacity
+### Task 4: Bar opacity
 
 **Files:**
 - Modify: `watermark/src/madeBySweep.ts`
@@ -550,7 +557,6 @@ import {
   TYPE_END,
   barOpacityAt,
   cursorAt,
-  madeByOpacityAt,
   slotAt,
 } from "./madeBySweep.ts";
 ```
@@ -579,22 +585,17 @@ test("the bar is gone by the last frame", () => {
   assert.equal(barOpacityAt(MADEBY_DURATION), 0);
 });
 
-test("MADE BY is absent until the sweep starts and solid through the hold", () => {
-  assert.equal(madeByOpacityAt(0), 0);
-  assert.equal(madeByOpacityAt(HOLD_RIGHT_END), 0);
-  assert.equal(madeByOpacityAt(SWEEP_END), 1);
-  assert.equal(madeByOpacityAt(HOLD_END), 1);
-});
-
-test("MADE BY clears with the rest of the tag", () => {
-  assert.equal(madeByOpacityAt(MADEBY_DURATION), 0);
-  for (const frame of everyFrame()) {
-    const opacity = madeByOpacityAt(frame);
-    assert.ok(
-      opacity >= 0 && opacity <= 1,
-      `frame ${frame} gave MADE BY opacity ${opacity}`,
-    );
+test("the bar dips rather than vanishing while it is parked", () => {
+  // A cursor that blinks to nothing reads as a render glitch at this size.
+  let sawDip = false;
+  for (let frame = TYPE_END + 1; frame <= HOLD_RIGHT_END; frame++) {
+    const opacity = barOpacityAt(frame);
+    assert.ok(opacity > 0, `the bar went fully out at frame ${frame}`);
+    if (opacity < 1) {
+      sawDip = true;
+    }
   }
+  assert.ok(sawDip, "the bar never blinked while parked at the far end");
 });
 ```
 
@@ -606,9 +607,9 @@ Run from `watermark/`:
 node --test src/madeBySweep.test.ts
 ```
 
-Expected: FAIL — `barOpacityAt` and `madeByOpacityAt` are not exported yet.
+Expected: FAIL — `barOpacityAt` is not exported yet.
 
-- [ ] **Step 3: Implement both**
+- [ ] **Step 3: Implement it**
 
 Append to `watermark/src/madeBySweep.ts`:
 
@@ -643,20 +644,6 @@ export const barOpacityAt = (frame: number): number => {
   }
   return clampMap(frame, [HOLD_END, HOLD_END + 6], [1, 0]);
 };
-
-/**
- * The overline arrives with the sweep, so the tag reads as one thing settling
- * rather than two things that turned up separately.
- */
-export const madeByOpacityAt = (frame: number): number => {
-  if (frame <= HOLD_RIGHT_END) {
-    return 0;
-  }
-  if (frame <= HOLD_END) {
-    return clampMap(frame, [HOLD_RIGHT_END, SWEEP_END], [0, 1]);
-  }
-  return clampMap(frame, [HOLD_END, MADEBY_DURATION - 4], [1, 0]);
-};
 ```
 
 - [ ] **Step 4: Run the test to verify it passes**
@@ -667,13 +654,13 @@ Run from `watermark/`:
 node --test src/madeBySweep.test.ts
 ```
 
-Expected: `# pass 20`, `# fail 0`.
+Expected: `# pass 19`, `# fail 0`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add watermark/src/madeBySweep.ts watermark/src/madeBySweep.test.ts
-git commit -m "Bring the bar and the overline onto the same clock"
+git commit -m "Blink the bar at each end of its trip"
 ```
 
 ---
@@ -702,19 +689,21 @@ import {
   MADEBY_DURATION,
   barOpacityAt,
   cursorAt,
-  madeByOpacityAt,
   slotAt,
 } from "./madeBySweep.ts";
 
 /**
- * AlcarazMadeBy — the "MADE BY @ALCARAZATTACK" sign-off, rebuilt against the
- * mark on @example_creator_b.
+ * AlcarazMadeBy — the "@ALCARAZATTACK" sign-off, rebuilt against the mark on
+ * @example_creator_b.
  *
  * A single bar does the work. It fades in alone, runs out to the end of the
  * handle typing letters in behind it in the channel's fire ramp, then runs
- * back to the start hollowing each letter into a white outline as it passes.
- * The overline arrives on the return trip, and the whole lockup clears left to
- * right.
+ * back to the start hollowing each letter into a white outline as it passes,
+ * and the handle clears left to right.
+ *
+ * The reference carries a "MADE BY" overline; this does not, by choice. The
+ * handle is the only thing that has to land, and dropping the second line lets
+ * it sit alone rather than as the larger half of a two-line block.
  *
  * Geometry is expressed against cap height rather than font size, because cap
  * height is what a viewer compares between two marks. Chakra Petch caps are
@@ -724,7 +713,6 @@ import {
  */
 
 const chakraItalic = loadChakra("italic", { weights: ["700"] });
-const chakraUpright = loadChakra("normal", { weights: ["700"] });
 
 export { CHANNEL_HANDLE, MADEBY_DURATION } from "./madeBySweep.ts";
 
@@ -732,13 +720,10 @@ export { CHANNEL_HANDLE, MADEBY_DURATION } from "./madeBySweep.ts";
 const CAP_RATIO = 0.7;
 
 /* Everything below is a multiple of the name's cap height. */
-const OVERLINE_CAP = 13 / 24;
-const LINE_GAP = 5 / 24;
 const BAR_HEIGHT = 1.7;
 const BAR_WIDTH = 0.26;
 /** Space held to the left of the first letter for the parked bar to sit in. */
 const BAR_GUTTER = 0.75;
-const OVERLINE_TRACKING = 0.14;
 
 const cmap = (
   input: number,
@@ -918,38 +903,7 @@ export const AlcarazMadeBy: React.FC<{
 
   return (
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
-      <div
-        style={{
-          opacity: fadeIn * fadeOut,
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-        }}
-      >
-        {/* Centred over the name line, as the reference has it. */}
-        <div
-          style={{
-            fontFamily: chakraUpright.fontFamily,
-            fontWeight: 700,
-            fontSize: (capHeight * OVERLINE_CAP) / CAP_RATIO,
-            lineHeight: 1,
-            letterSpacing: capHeight * OVERLINE_TRACKING,
-            // Tracking adds a gap after the last letter as well as between
-            // them, which widens the box on one side only and throws the word
-            // left of centre. Taking it back off makes the box the glyph run.
-            marginRight: -capHeight * OVERLINE_TRACKING,
-            color: "rgba(255,255,255,0.95)",
-            textShadow: overFootage
-              ? "0 1px 2px rgba(0,0,0,0.75), 0 0 10px rgba(0,0,0,0.65)," +
-                " 0 0 22px rgba(0,0,0,0.40)"
-              : "0 1px 3px rgba(0,0,0,0.5), 0 0 14px rgba(255,180,90,0.25)",
-            marginBottom: capHeight * LINE_GAP,
-            opacity: madeByOpacityAt(frame),
-          }}
-        >
-          MADE BY
-        </div>
-
+      <div style={{ opacity: fadeIn * fadeOut }}>
         <NameLine
           text={name}
           frame={frame}
@@ -982,7 +936,7 @@ Run from `watermark/`:
 npx remotion still AlcarazMadeBy-Preview --frame=100 out/sweep-hold.png
 ```
 
-Expected: writes the PNG. It should show `MADE BY` in solid white, centred above a hollow white `@ALCARAZATTACK`, with the fire-coloured bar parked at the left. Open it and confirm before moving on — a blank frame means the fonts did not load.
+Expected: writes the PNG. It should show a single line — hollow white `@ALCARAZATTACK` in all caps, with the fire-coloured bar parked at its left. No overline. Open it and confirm before moving on: a blank frame means the fonts did not load.
 
 - [ ] **Step 4: Commit**
 
@@ -1179,9 +1133,10 @@ Create `watermark/scripts/measureMark.mjs`:
 /**
  * Measure the sign-off's lockup in a rendered still.
  *
- * The design targets a 24px name cap, a 13px MADE BY cap and a 5px gap in the
- * 1080x1920 canvas. Those are claims about pixels, so they get checked against
- * pixels rather than against the constants that were supposed to produce them.
+ * The design targets a 24px cap height in the 1080x1920 canvas, on one line.
+ * That is a claim about pixels, so it gets checked against pixels rather than
+ * against the constants that were supposed to produce it. A second band means
+ * something is rendering that should not be.
  *
  * Usage: node scripts/measureMark.mjs <png> [alphaThreshold]
  */
@@ -1282,13 +1237,25 @@ Run from `watermark/`:
 node scripts/measureMark.mjs out/mark-hold.png
 ```
 
-Expected: two bands and one gap. Targets, allowing +/-2px for the glow and the dark edge:
+Expected: **one band and no gaps** — there is no overline in this build, so a
+second band means something is rendering that should not be.
 
-- `MADE BY` band height ~13px
-- name band height ~24px (the bar overshoots it, so the name band may report taller — if a single band swallows both lines, raise the threshold argument until they separate)
-- gap ~5px
+The band spans the bar, which overshoots the letters top and bottom, so it
+reports the bar height rather than the cap height: ~41px (`1.7 x 24`), allowing
++/-3px for the glow.
 
-If the numbers are off, adjust `OVERLINE_CAP`, `LINE_GAP` or `CHANNEL_MARK_FONT_SIZE` and re-measure. Do not adjust the targets.
+To measure the cap height itself, re-run against a frame where the bar is not
+yet on top of the letters — frame 50, just after typing finishes, has the bar
+parked past the last letter but the row still bounded by the glyphs:
+
+```bash
+npx remotion still AlcarazMadeBy-AtPipelineSize --frame=50 --image-format=png out/mark-typed.png
+node scripts/measureMark.mjs out/mark-typed.png 90
+```
+
+Expected: the band measures ~24px +/-2px once the higher threshold trims the
+glow. If it does not, adjust `CHANNEL_MARK_FONT_SIZE` and re-measure. Do not
+adjust the target.
 
 - [ ] **Step 5: Check the hollow state over a bright court**
 
@@ -1324,7 +1291,7 @@ A still cannot show whether the bar travels cleanly. Render the whole thing:
 npx remotion render AlcarazMadeBy-Black --frame=0-119 out/sweep-check.mp4
 ```
 
-Open it and confirm: the bar fades in alone, runs right typing fire-coloured letters, pauses, runs back hollowing them out while `MADE BY` fades in, holds, then clears left to right. Letters must not shift horizontally as the bar passes.
+Open it and confirm: the bar fades in alone, runs right typing fire-coloured letters, pauses and blinks, runs back hollowing them into white outlines, holds, then clears left to right. Letters must not shift horizontally as the bar passes, and no second line may appear at any point.
 
 - [ ] **Step 7: Commit**
 
@@ -1397,7 +1364,13 @@ ffmpeg -v error -y -ss 14.35 -i "$SRC" -vf "crop=260:100:450:1220,scale=1560:600
 ffmpeg -v error -y -ss 13.45 -i "$SRC" -vf "crop=260:100:450:1220,scale=1560:600:flags=lanczos" out/ref-typing.png
 ```
 
-Compare `ref-hold.png` against the held frame from Task 8. Cap height, overline size and line gap should read as the same design. The width will not match — that is the deliberate trade recorded in the design doc.
+Compare `ref-hold.png` against the held frame from Task 8. Cap height, the
+hollow letterforms and the parked bar should read as the same design language.
+
+Two differences are intended and must **not** be "fixed": the reference carries
+a `MADE BY` overline and this build does not, and the reference is 186px wide
+against this build's ~335px because `example_creator_b` is six characters and
+`@ALCARAZATTACK` is fourteen. Both are recorded in the design doc.
 
 - [ ] **Step 4: Clean up and commit**
 

@@ -30,16 +30,24 @@ a cached `@example_creator_b` clip, cross-checked against the removal footprint 
 | | `@example_creator_b` | current | target |
 | --- | --- | --- | --- |
 | Name cap height | 24 | ~27 | 24 |
-| `MADE BY` cap height | 13 | ~9 | 13 |
-| Line gap | 5 | ~12 | 5 |
-| Lockup height | 42 | ~55 | 42 |
+| `MADE BY` cap height | 13 | ~9 | dropped |
+| Line gap | 5 | ~12 | n/a |
+| Lockup height | 42 | ~55 | ~41 (bar) |
 | Lockup width | 186 | 367 | ~335 |
 | Duration | 3.6s | 6.5s authored / 4.0s shown | 4.0s |
 
-Width is the one figure deliberately not matched. `example_creator_b` is six characters
-and `@ALCARAZATTACK` is fourteen; matching 186px would drive the cap height to
-about 10px. Cap height is the property that carries "same size" to a viewer,
-so cap height is what gets matched and the width follows from the handle.
+Two figures are deliberately not matched.
+
+**Width.** `example_creator_b` is six characters and `@ALCARAZATTACK` is fourteen;
+matching 186px would drive the cap height to about 10px. Cap height is the
+property that carries "same size" to a viewer, so cap height is what gets
+matched and the width follows from the handle.
+
+**The overline.** The reference stacks `MADE BY` above its handle. This build
+drops it and shows the handle alone. With a fourteen-character handle the
+second line would sit as a small caption over a much wider block rather than
+the balanced two-line lockup it forms over `example_creator_b`, and the handle is the only
+thing that has to land.
 
 ## Timeline
 
@@ -52,9 +60,9 @@ it is written at. Phase boundaries are the reference proportions scaled to 120.
 | Bar in | 0–8 | Bar fades in alone at the left of the name box |
 | Type out | 8–47 | Cursor advances left to right; each passed slot reveals its letter in **fire gradient**, solid |
 | Hold right | 47–57 | Cursor parked past the last letter, blinking |
-| Sweep back | 57–94 | Cursor retreats right to left; each passed slot converts to **white outline**; `MADE BY` fades in |
-| Hold | 94–107 | Bar parked left, `MADE BY` solid white, name fully outlined |
-| Erase | 107–120 | Slots clear left to right, collapsing toward the right edge; the bar clears with the first slot and `MADE BY` fades with it |
+| Sweep back | 57–94 | Cursor retreats right to left; each passed slot converts to **white outline** |
+| Hold | 94–107 | Bar parked left, handle fully outlined |
+| Erase | 107–120 | Slots clear left to right, collapsing toward the right edge; the bar clears with the first slot |
 
 The cursor position is a single continuous function of frame. Letter state is
 derived from it rather than tracked separately, so the bar and the letters can
@@ -94,7 +102,6 @@ component that owns no timing decisions.
 cursorAt(frame, n): number       -- bar position in slot units, 0..n
 slotAt(i, n, frame): SlotState   -- { fill: "hidden"|"solid"|"outline", opacity }
 barOpacityAt(frame): number      -- fade in, blink while parked, clear on erase
-madeByOpacityAt(frame): number
 ```
 
 The bar's on-screen x is `cursorAt` multiplied by the measured slot advance,
@@ -125,7 +132,8 @@ New tests:
 - Every slot is `outline` for the whole hold phase — the sweep cannot leave a
   letter behind
 - No slot returns to `solid` after the sweep has passed it
-- `MADE BY` opacity is 0 before the sweep starts and 1 through the hold
+- The bar dips but never goes fully out while parked, since a cursor that
+  blinks to nothing reads as a dropped frame at this size
 
 ## Verification
 
@@ -134,8 +142,8 @@ Assumed-correct is not good enough for the outline-over-bright-court case.
 1. Render `AlcarazMadeBy-Preview` across the existing mixed light/dark gradient
 2. Render the tag over a real sunlit-court still pulled from a cached source
 3. Put both next to the `@example_creator_b` reference frames at matched scale
-4. Confirm cap height, `MADE BY` height and line gap measure 24 / 13 / 5 px in
-   the rendered output, not in intent
+4. Confirm the name's cap height measures 24px in the rendered output, not in
+   intent, and that only one line renders
 
 If the outline fails over bright court, the fallback is the faint interior
 tint discussed during design — outline plus a low-opacity white fill — which
