@@ -21,6 +21,7 @@ from models import (
 )
 from services.publisher import validate_local_video_source
 from services.renderer import VideoRenderService
+from services.video_inpainting import InpaintingOutcome
 from services.rights_ledger import RightsGrant, RightsLedger
 
 
@@ -1145,3 +1146,166 @@ def test_props_omit_the_cover_when_no_mark_was_removed(tmp_path) -> None:
     )
 
     assert props["channelMarkCover"] is None
+
+
+def _ladder_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    region_kwargs: dict | None = None,
+):
+    """A renderer whose whole source chain is stubbed except the mark ladder.
+
+    The ladder lives inline in ``render_video``, so reaching it means standing
+    in for every heavy step around it. Tier 0 is disabled deliberately: a run
+    that can shift its window never reaches the repair-versus-crop choice these
+    tests are about.
+    """
+
+    settings = Settings(
+        # mock_mode satisfies the live-publishing guards; mock_renderer=False
+        # is what puts the real source chain, and its mark ladder, back in play.
+        mock_mode=True,
+        mock_renderer=False,
+        render_output_dir=tmp_path,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        source_watermark_cleanup_accounts={"example_creator_e"},
+        _env_file=None,
+    )
+    service = VideoRenderService(settings=settings)
+
+    class _Downloader:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def download_source_video(self, _source: object, path: Path) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"\x00" * 2048)
+
+    class _Media:
+        width = 1080
+        height = 1920
+        fps = 30.0
+        duration_seconds = 40.0
+        video_codec = "h264"
+
+    async def probe(path: Path, _settings: object) -> _Media:
+        del path
+        return _Media()
+
+    region = renderer_module._WatermarkCleanupRegion(
+        **{
+            "start": 1.0, "end": 6.0, "y_position": 1700,
+            "x_position": 820, "width": 240, "height": 120,
+            **(region_kwargs or {}),
+        }
+    )
+
+    async def scan(*_args: object, **_kwargs: object):
+        return (region,), None
+
+    async def invoke(job: dict, _path: Path) -> dict[str, object]:
+        output = Path(job["outputPath"])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"\x00" * 2048)
+        return {"outputPath": str(output), "durationInFrames": 900}
+
+    monkeypatch.setattr(renderer_module, "SourceDownloadService", _Downloader)
+    monkeypatch.setattr(renderer_module, "probe_media_file", probe)
+    monkeypatch.setattr(service, "_scan_source_watermark_regions", scan)
+    monkeypatch.setattr(service, "_clean_window_shift", lambda *a, **k: None)
+    monkeypatch.setattr(
+        service,
+        "_source_inpainting_grant",
+        lambda *a, **k: mock.Mock(grant_id="grant-1234567890abcdef"),
+    )
+    monkeypatch.setattr(service, "_invoke_remotion", invoke)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_a_detected_mark_is_repaired_before_it_is_cropped(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cropping is the fallback now, not the preference.
+
+    A crop is permanent and applies to every frame, including all the ones the
+    mark was never on. A repair costs only the rectangle it already occupied.
+    """
+
+    service = _ladder_service(tmp_path, monkeypatch)
+    cropped: list[bool] = []
+
+    async def never_crop(*_args: object, **_kwargs: object):
+        cropped.append(True)
+        return None
+
+    async def repair(*_args: object, **kwargs: object):
+        assert kwargs["damage_tolerated"] is True
+        return InpaintingOutcome(
+            applied=True, output_path=tmp_path / "repaired.mp4"
+        )
+
+    (tmp_path / "repaired.mp4").write_bytes(b"\x00" * 2048)
+    monkeypatch.setattr(service, "_frame_out_source_mark", never_crop)
+    monkeypatch.setattr(service._inpainting_adapter, "process_asset", repair)
+
+    # The render tail past the ladder is covered elsewhere; what this asserts
+    # is which tier ran, which the processing notes record either way.
+    asset = await service.render_video(_brief())
+
+    assert cropped == [], "the crop tier ran even though the repair succeeded"
+    assert any("cleanly" in note for note in asset.processing_notes), (
+        asset.processing_notes
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_dirty_repair_ships_under_a_cover_instead_of_failing(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The case that used to cost the candidate outright."""
+
+    service = _ladder_service(tmp_path, monkeypatch)
+
+    async def dirty_repair(*_args: object, **_kwargs: object):
+        return InpaintingOutcome(
+            applied=True,
+            output_path=tmp_path / "repaired.mp4",
+            introduced_darkness=0.33,
+        )
+
+    (tmp_path / "repaired.mp4").write_bytes(b"\x00" * 2048)
+    monkeypatch.setattr(service._inpainting_adapter, "process_asset", dirty_repair)
+
+    asset = await service.render_video(_brief())
+
+    assert any(
+        "covered the remainder" in note for note in asset.processing_notes
+    ), asset.processing_notes
+
+
+@pytest.mark.asyncio
+async def test_a_failed_repair_falls_through_to_the_crop(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A VSR timeout used to end the run; losing a strip beats losing the clip."""
+
+    service = _ladder_service(tmp_path, monkeypatch)
+
+    async def failed_repair(*_args: object, **_kwargs: object):
+        return InpaintingOutcome(
+            applied=False, fallback_reason="VSR processing timed out"
+        )
+
+    async def crop(*_args: object, **_kwargs: object):
+        return (0, 0, 1080, 1330)
+
+    monkeypatch.setattr(service._inpainting_adapter, "process_asset", failed_repair)
+    monkeypatch.setattr(service, "_frame_out_source_mark", crop)
+
+    asset = await service.render_video(_brief())
+
+    assert any(
+        "after the repair did not land" in note for note in asset.processing_notes
+    ), asset.processing_notes
