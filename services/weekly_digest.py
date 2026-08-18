@@ -33,7 +33,9 @@ from services.digest_analysis import (
     DIGEST_PERIOD_DAYS,
     MAX_REPORTED_PATTERNS,
     MIN_OWNED_POSTS_FOR_CONFIDENCE,
+    Finding,
 )
+from services.digest_report import build_deep_report
 from services.publish_ledger import PublishLedger
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
 from services.telegram_review_registry import TelegramReviewRegistry
@@ -48,6 +50,10 @@ from services.youtube_performance import (
 #: anybody reads to the end, so the remainder is counted rather than listed.
 MAX_REPORTED_FAILURE_REASONS = 5
 MAX_PROPOSALS = 3
+
+#: Per-video lines the message carries. The rest are counted and named, because
+#: a message that silently drops posts reads the same as one with fewer posts.
+MAX_SUMMARY_VIDEOS = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +98,7 @@ class DigestReport:
                         ("Worth considering:", *(f"  - {item}" for item in self.proposals))
                     )
                 )
+            blocks.append("Full report attached.")
             message = "\n\n".join(blocks)
             if len(message) <= limit or len(kept) <= 1:
                 return message[:limit]
@@ -118,7 +125,14 @@ def build_digest(
 
     snapshots = performance.snapshots(window_hours=24)
     patterns = rank_patterns(competitors.videos(), limit=MAX_REPORTED_PATTERNS)
+    deep = build_deep_report(
+        settings,
+        now=instant,
+        performance_store=performance,
+        competitor_store=competitors,
+    )
     sections = [
+        _actions_section(deep.actions),
         _throughput_section(ledger, instant),
         _reliability_section(registry, ledger, instant),
         _owned_section(snapshots),
@@ -236,7 +250,9 @@ def _owned_section(
     if retentions:
         median = statistics.median(retentions)
         lines.append(f"median day-1 retention: {median:.0f}%")
-    recent = sorted(snapshots, key=lambda item: item.published_at, reverse=True)[:5]
+    recent = sorted(snapshots, key=lambda item: item.published_at, reverse=True)[
+        :MAX_SUMMARY_VIDEOS
+    ]
     for snapshot in recent:
         title = (snapshot.metadata_title or snapshot.video_id)[:44]
         retention = (
@@ -245,6 +261,9 @@ def _owned_section(
             else "no retention"
         )
         lines.append(f"{snapshot.views:>6} views  {retention:>5}  {title}")
+    remainder = len(snapshots) - MAX_SUMMARY_VIDEOS
+    if remainder > 0:
+        lines.append(f"+{remainder} more in the attached report")
     if len(snapshots) < MIN_OWNED_POSTS_FOR_CONFIDENCE:
         # Said plainly rather than implied, because the shape of this section
         # looks identical whether it rests on four posts or forty.
@@ -253,6 +272,21 @@ def _owned_section(
             f"{MIN_OWNED_POSTS_FOR_CONFIDENCE} before these compare meaningfully"
         )
     return DigestSection(title="Your posts", lines=tuple(lines), priority=90)
+
+
+def _actions_section(actions: Sequence[Finding]) -> DigestSection:
+    """The only section that says what to change, so nothing outranks it."""
+
+    lines = [
+        f"{finding.action} - {finding.evidence}"
+        + (" [thin evidence]" if finding.thin else "")
+        for finding in actions
+    ]
+    return DigestSection(
+        title="Do this week",
+        lines=tuple(lines) or ("nothing cleared the evidence bar this week",),
+        priority=110,
+    )
 
 
 def _competitor_section(

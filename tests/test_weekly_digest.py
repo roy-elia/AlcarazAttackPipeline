@@ -13,11 +13,15 @@ from services.competitor_intelligence import (
     CompetitorIntelligenceStore,
     CompetitorVideo,
 )
+from services.digest_analysis import Finding
 from services.publish_ledger import PublishLedger
+from services.telegram import TELEGRAM_MESSAGE_LIMIT
 from services.weekly_digest import (
+    MAX_SUMMARY_VIDEOS,
     MIN_OWNED_POSTS_FOR_CONFIDENCE,
     DigestReport,
     DigestSection,
+    _actions_section,
     build_digest,
 )
 from services.youtube_performance import (
@@ -266,3 +270,87 @@ def test_digest_stays_quiet_about_drafts_when_there_are_none(tmp_path: Path) -> 
     message = build_digest(_settings(tmp_path), now=NOW).as_message()
 
     assert "waiting in your" not in message
+
+
+def test_do_this_week_outranks_every_other_section() -> None:
+    """It is the only section that says what to change, so it is dropped last."""
+
+    section = _actions_section(
+        (
+            Finding(
+                lever="titles",
+                headline="Your titles never use 'question'",
+                evidence="2.40x across 6 videos",
+                action="Write the next title with 'question'",
+                samples=6,
+            ),
+        )
+    )
+
+    assert section.title == "Do this week"
+    assert section.priority > 100
+    assert "question" in section.lines[0]
+
+
+def test_the_summary_keeps_its_per_video_lines(tmp_path: Path) -> None:
+    """A file you have not opened is not a digest; the message stands alone."""
+
+    settings = _settings(tmp_path)
+    store = YouTubePerformanceStore(settings=settings)
+    for index in range(MAX_SUMMARY_VIDEOS + 2):
+        moment = NOW - timedelta(days=index + 1)
+        store.record(
+            YouTubePerformanceSnapshot(
+                video_id=f"video-{index:03d}",
+                thread_id=f"thread-{index}",
+                source_platform=Platform.TIKTOK,
+                source_key=f"tiktok:{index}",
+                metadata_title=f"Title {index}",
+                window_hours=24,
+                published_at=moment,
+                fetched_at=moment + timedelta(hours=24),
+                views=1000 + index,
+                average_view_percentage=50.0,
+            )
+        )
+
+    message = build_digest(settings, now=NOW).as_message()
+
+    assert "Title 0" in message
+    assert message.count("views") >= MAX_SUMMARY_VIDEOS
+    assert "2 more in the attached report" in message
+
+
+def test_the_message_names_the_attachment_it_comes_with(tmp_path: Path) -> None:
+    """The reader has to know a report exists before they will look for it."""
+
+    message = build_digest(_settings(tmp_path), now=NOW).as_message()
+
+    assert "full report attached" in message.lower()
+
+
+def test_do_this_week_survives_a_message_that_will_not_fit() -> None:
+    """Under budget pressure the section that says what to change is kept."""
+
+    actions = _actions_section(
+        (
+            Finding(
+                lever="titles",
+                headline="Your titles never use 'question'",
+                evidence="2.40x across 6 videos",
+                action="Write the next title with 'question'",
+                samples=6,
+            ),
+        )
+    )
+    filler = DigestSection(
+        title="Filler",
+        lines=tuple("x" * 200 for _ in range(30)),
+        priority=10,
+    )
+    report = DigestReport(generated_at=NOW, sections=(filler, actions))
+
+    message = report.as_message()
+
+    assert len(message) <= TELEGRAM_MESSAGE_LIMIT
+    assert "Do this week" in message
