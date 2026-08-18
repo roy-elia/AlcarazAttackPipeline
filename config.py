@@ -1527,7 +1527,7 @@ class Settings(BaseSettings):
         le=16,
         description="VSR GPU index; -1 forces CPU mode and avoids CUDA requirements.",
     )
-    vsr_mode: Literal["sttn", "lama"] = Field(
+    vsr_mode: Literal["sttn", "lama", "propainter"] = Field(
         default="sttn",
         description=(
             "VSR inpainting mode. STTN uses temporal background exposure and is the "
@@ -1575,6 +1575,19 @@ class Settings(BaseSettings):
         ge=0,
         le=16,
         description="Color-match ring width used around the repaired region.",
+    )
+    vsr_max_introduced_darkness: float = Field(
+        default=0.02,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Largest share of a repaired region the fill may turn dark that the "
+            "source did not have, before the repair is refused as damage. The "
+            "post-render verifier cannot catch this: it matches the stored "
+            "wordmark, and a blob is not that shape. Measured on the reference "
+            "source, temporal background exposure scored 0.092 and the "
+            "configured mode 0.000."
+        ),
     )
     vsr_crop_margin_pixels: int = Field(
         default=48,
