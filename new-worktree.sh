@@ -77,6 +77,67 @@ if ! git -C "$root" show-ref --verify --quiet "refs/heads/$BASE_BRANCH"; then
     exit 1
 fi
 
+ensure_main_checkout_guard() {
+    # The project-level hook in .claude/settings.json only covers sessions whose
+    # project directory IS the main checkout. A worktree session reaching into it
+    # loads its own settings and is not gated - which is exactly how two sessions
+    # collided on 2026-08-17. The user-level copy closes that, but it lives in an
+    # untracked file, so it is installed here rather than left to memory.
+    local settings="$HOME/.claude/settings.json"
+    local hook="$root/.claude/hooks/block-main-checkout-edits.sh"
+
+    [ -x "$hook" ] || return 0
+    command -v jq >/dev/null 2>&1 || {
+        echo "note: jq not found; skipped installing the main-checkout guard" >&2
+        return 0
+    }
+
+    mkdir -p "$(dirname "$settings")"
+    [ -f "$settings" ] || printf '{}\n' > "$settings"
+
+    if jq -e --arg cmd "$hook" \
+        '[.. | objects | select(has("command")) | .command] | index($cmd) != null' \
+        "$settings" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local tmp
+    tmp="$(mktemp)"
+    if ! jq --arg cmd "$hook" '
+        .hooks //= {} |
+        .hooks.PreToolUse //= [] |
+        .hooks.PreToolUse += [{
+            matcher: "Edit|Write|NotebookEdit",
+            hooks: [{
+                type: "command",
+                command: $cmd,
+                timeout: 10,
+                statusMessage: "Checking worktree isolation"
+            }]
+        }]
+    ' "$settings" > "$tmp" 2>/dev/null; then
+        echo "warning: could not merge the guard into $settings; left it untouched" >&2
+        rm -f "$tmp"
+        return 0
+    fi
+
+    # That file also holds plugins, theme and TUI settings. Never replace it with
+    # something that does not parse.
+    if ! jq -e . "$tmp" >/dev/null 2>&1; then
+        echo "warning: refusing to write invalid JSON to $settings" >&2
+        rm -f "$tmp"
+        return 0
+    fi
+
+    local backup="$settings.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -p "$settings" "$backup"
+    mv "$tmp" "$settings"
+    echo "Installed the main-checkout guard into $settings"
+    echo "  (backup: $backup - run /hooks or restart to load it)"
+}
+
+ensure_main_checkout_guard
+
 git -C "$root" worktree add -b "$branch" "$path" "$BASE_BRANCH"
 
 # config.py reads env_file=".env" relative to the process's cwd, so a worktree
