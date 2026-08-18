@@ -751,13 +751,12 @@ Replace the entire contents of `watermark/src/AlcarazMadeBy.tsx` with:
 
 ```tsx
 import React from "react";
-import { AbsoluteFill, interpolate, useCurrentFrame } from "remotion";
+import { AbsoluteFill, useCurrentFrame } from "remotion";
 import { loadFont as loadChakra } from "@remotion/google-fonts/ChakraPetch";
 
 import { FIRE_TEXT_GRADIENT } from "./brandPalette.ts";
 import {
   CHANNEL_HANDLE,
-  MADEBY_DURATION,
   barOpacityAt,
   cursorAt,
   slotAt,
@@ -785,6 +784,9 @@ import {
 
 const chakraItalic = loadChakra("italic", { weights: ["700"] });
 
+// Re-exported so Root.tsx and AlcarazEdit.tsx can keep importing the tag's
+// length from the component, without this file importing it just to pass it on
+// — `noUnusedLocals` would reject that, since nothing here reads it.
 export { CHANNEL_HANDLE, MADEBY_DURATION } from "./madeBySweep.ts";
 
 /** Chakra Petch: sCapHeight 700 over unitsPerEm 1000. */
@@ -795,16 +797,6 @@ const BAR_HEIGHT = 1.7;
 const BAR_WIDTH = 0.26;
 /** Space held to the left of the first letter for the parked bar to sit in. */
 const BAR_GUTTER = 0.75;
-
-const cmap = (
-  input: number,
-  inR: readonly [number, number],
-  outR: readonly [number, number],
-): number =>
-  interpolate(input, inR as [number, number], outR as [number, number], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-  });
 
 /**
  * Legibility treatment.
@@ -969,19 +961,18 @@ export const AlcarazMadeBy: React.FC<{
   const frame = useCurrentFrame() * frameScale;
   const capHeight = fontSize * CAP_RATIO;
 
-  const fadeIn = cmap(frame, [0, 5], [0, 1]);
-  const fadeOut = cmap(frame, [MADEBY_DURATION - 6, MADEBY_DURATION - 1], [1, 0]);
-
+  // No whole-tag fade. madeBySweep already brings the bar up from nothing and
+  // clears every letter before the last rendered frame, so a fade on top of it
+  // would double-dim the entry and smear the left-to-right wipe on the way out.
+  // Timing lives in one place; this component only draws what it is told.
   return (
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
-      <div style={{ opacity: fadeIn * fadeOut }}>
-        <NameLine
-          text={name}
-          frame={frame}
-          capHeight={capHeight}
-          overFootage={overFootage}
-        />
-      </div>
+      <NameLine
+        text={name}
+        frame={frame}
+        capHeight={capHeight}
+        overFootage={overFootage}
+      />
     </AbsoluteFill>
   );
 };
