@@ -269,7 +269,15 @@ def _install_worker(monkeypatch, tmp_path, *, interrupts, reviews, max_rounds=2)
     from services.telegram import TelegramReviewSession
 
     settings = Settings(
-        mock_mode=True, revision_max_rounds=max_rounds, _env_file=None
+        mock_mode=True,
+        revision_max_rounds=max_rounds,
+        # Isolated, because the default is the real store. Without this the
+        # revision rounds here reserve against the live daily render ceiling:
+        # they both spend capacity the pipeline needs and pass or fail on
+        # whatever the day already looks like, which is how the per-round
+        # reservation id above hid behind reservations earlier runs had left.
+        run_budget_path=tmp_path / "run_budget.sqlite",
+        _env_file=None,
     )
     settings_fn = lambda: settings  # noqa: E731 - matches the module's own fake
     settings_fn.cache_clear = lambda: None
@@ -448,17 +456,26 @@ def test_only_the_reasons_that_rebuild_the_video_reserve_a_render() -> None:
     assert approval_worker._will_render(None) is False
 
 
-def test_each_revision_render_consumes_one_from_the_daily_ceiling(
+def test_reworking_one_video_costs_one_render_however_many_rounds(
     tmp_path, monkeypatch
 ) -> None:
-    """A run reserves one render up front, so revisions must charge their own."""
+    """A rework is one video, not several.
+
+    REVISION_MAX_ROUNDS already bounds how many times a video may be rebuilt, so
+    charging every round against the daily ceiling guards nothing that is not
+    already guarded - it just takes the capacity away from new candidates. One
+    video reworked twice used to cost three renders of the day.
+    """
 
     settings = _budget_settings(tmp_path, renders=2)
     monkeypatch.setattr(approval_worker, "get_settings", lambda: settings)
 
     assert approval_worker._reserve_revision_render(thread_id="t", round_index=1)
     assert approval_worker._reserve_revision_render(thread_id="t", round_index=2)
-    assert not approval_worker._reserve_revision_render(thread_id="t", round_index=3)
+    assert approval_worker._reserve_revision_render(thread_id="t", round_index=3)
+    # A different video still buys its own, and the ceiling still binds.
+    assert approval_worker._reserve_revision_render(thread_id="u", round_index=1)
+    assert not approval_worker._reserve_revision_render(thread_id="v", round_index=1)
 
 
 def test_the_same_round_cannot_be_charged_twice(tmp_path, monkeypatch) -> None:

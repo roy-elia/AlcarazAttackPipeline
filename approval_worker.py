@@ -1095,8 +1095,14 @@ def _reserve_revision_render(*, thread_id: str, round_index: int) -> bool:
             publish_attempts=settings.run_budget_max_daily_publish_attempts,
         ),
     )
+    # Keyed on the video, not the round. REVISION_MAX_ROUNDS already bounds how
+    # many times one video may be rebuilt, so charging each round was a second
+    # guard on a guarded thing, and the capacity came out of new candidates: a
+    # video reworked twice cost three renders of the day. Every round of one
+    # video now settles onto the same reservation, and round_index stays in the
+    # signature because callers pass it and it reads at the call site.
     reservation_id = "revision-" + hashlib.sha256(
-        f"{thread_id}:{round_index}".encode("utf-8")
+        thread_id.encode("utf-8")
     ).hexdigest()
     existing = budget.reservation(reservation_id)
     if existing is not None:
