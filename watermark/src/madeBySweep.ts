@@ -94,6 +94,17 @@ export const slotAt = (i: number, n: number, frame: number): SlotState => {
     // of frames, so the last index is one less. Mapping to the count meant the
     // erase only completed on a frame the composition never draws, and the tag
     // cut with its final letter still on screen at full opacity.
+    //
+    // Known limitation, left alone: this endpoint assumes frameScale is 1, so
+    // that the authored frames and the drawn frames are the same. Under a
+    // shorter mark window the caller scales the frame up, and the last frame
+    // actually drawn is MADEBY_DURATION - frameScale rather than
+    // MADEBY_DURATION - 1 — the erase never reaches n and the tag hard-cuts
+    // with its final letters still up. That needs a window under 120 frames,
+    // i.e. an edit under four seconds; production edits run 30-45 seconds, so
+    // it is unreachable. Fixing it properly would mean threading frameScale
+    // into this module, which exists precisely to be free of the render's
+    // parameters, for a case that cannot occur.
     const cleared = clampMap(frame, [HOLD_END, MADEBY_DURATION - 1], [0, n]);
     if (cleared >= i + 1) {
       return { fill: "hidden", opacity: 0 };

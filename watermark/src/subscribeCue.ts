@@ -6,8 +6,8 @@
  *
  * Why this exists: the channel converted 8 subscribers from 27,571 views —
  * 0.029%, where a healthy Shorts channel runs 0.5–1.0% — and subscribers gate
- * both YouTube monetization tiers. The edit already carried a "MADE BY
- * @ALCARAZATTACK" sign-off, so the brand was present; nothing ever asked.
+ * both YouTube monetization tiers. The edit already carried an
+ * "@ALCARAZATTACK" sign-off, so the brand was present; nothing ever asked.
  */
 
 /**

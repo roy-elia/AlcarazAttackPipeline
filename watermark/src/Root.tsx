@@ -79,7 +79,7 @@ const MadeByOnSolid: React.FC<{ background: string }> = ({ background }) => {
   );
 };
 
-/** Preview the chrome tag over mixed light/dark mock footage. */
+/** Preview the sign-off tag over mixed light/dark mock footage. */
 const MadeByPreview: React.FC = () => {
   return (
     <AbsoluteFill
@@ -209,7 +209,11 @@ export const RemotionRoot: React.FC = () => {
         defaultProps={{ placement: "tile" as const }}
       />
 
-      {/* ---- "MADE BY @ALCARAZATTACK" chrome decode tag ---- */}
+      {/* ---- "@ALCARAZATTACK" sign-off tag ----
+          One line of Chakra Petch italic. A bar types the handle in in the
+          fire gradient, sweeps back hollowing each letter to a white outline,
+          holds, then clears. No "MADE BY" overline, no chrome fill, no
+          scramble — those all belonged to the tag this replaced. */}
 
       {/* Transparent master (ProRes 4444 / WebM alpha) */}
       <Composition
@@ -241,7 +245,7 @@ export const RemotionRoot: React.FC = () => {
         height={1080}
         defaultProps={{ background: "#00B140" }}
       />
-      {/* Dev-only: judge how the chrome reads over mixed footage */}
+      {/* Dev-only: judge how the hollow white outline reads over mixed footage */}
       <Composition
         id="AlcarazMadeBy-Preview"
         component={MadeByPreview}

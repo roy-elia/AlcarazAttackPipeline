@@ -32,10 +32,11 @@ import {
 
 const chakraItalic = loadChakra("italic", { weights: ["700"] });
 
-// Re-exported so Root.tsx and AlcarazEdit.tsx can keep importing the tag's
-// length from the component, without this file importing it just to pass it on
-// — `noUnusedLocals` would reject that, since nothing here reads it.
-export { CHANNEL_HANDLE, MADEBY_DURATION } from "./madeBySweep.ts";
+// Re-exported so Root.tsx can length its compositions off the tag itself
+// rather than reaching past the component into the timing module. Written as a
+// re-export rather than an import because nothing in this file reads it, and
+// `noUnusedLocals` would reject importing it just to pass it on.
+export { MADEBY_DURATION } from "./madeBySweep.ts";
 
 /** Chakra Petch: sCapHeight 700 over unitsPerEm 1000. */
 const CAP_RATIO = 0.7;

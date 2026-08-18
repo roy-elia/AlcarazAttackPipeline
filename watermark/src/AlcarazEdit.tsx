@@ -160,8 +160,10 @@ export const fitSourceInsideCanvas = (
  *
  * Anchored off the measured letterbox bar rather than a fixed y, so it never
  * lands on the black on a source with a different aspect ratio, and rendered
- * with the over-footage contrast treatment because the chrome fill's mid-grey
- * band would otherwise disappear into bright court surfaces.
+ * with the over-footage contrast treatment because the tag settles into a
+ * hollow outline that has almost no fill of its own to carry it over a sunlit
+ * hard court — the dark contact edge and the offset shadow are the whole of
+ * what keeps it readable. AlcarazMadeBy's contrastFor has the long version.
  */
 const ChannelMark: React.FC<{ topOffset: number; frameScale: number }> = ({
   topOffset,
