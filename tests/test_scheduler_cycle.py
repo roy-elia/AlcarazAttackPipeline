@@ -43,6 +43,11 @@ def _config(tmp_path, **overrides) -> scheduler.SchedulerConfig:
         max_posts_per_destination=2,
         post_destination=Platform.TIKTOK,
         budget_db_path=tmp_path / "run_budget.sqlite",
+        # Off unless a test is about it. The gate reads the host's real load
+        # average, so leaving it on makes every gate assertion below depend on
+        # how busy the machine happens to be - and running this suite is itself
+        # enough load to trip it.
+        resource_preflight_enabled=False,
     )
     params.update(overrides)
     return scheduler.SchedulerConfig(**params)
@@ -486,7 +491,9 @@ def test_a_saturated_machine_defers_before_spending_the_expensive_part(
     budget = _budget(tmp_path)
 
     decision = scheduler.evaluate_cycle(
-        _config(tmp_path),
+        # The one test that is about the gate turns it back on, and injects the
+        # reading so it still does not depend on the host.
+        _config(tmp_path, resource_preflight_enabled=True),
         budget,
         posts_today=lambda dest, since: 0,
         now=NOW,
@@ -506,7 +513,7 @@ def test_a_healthy_machine_is_allowed_to_run(tmp_path) -> None:
     from services.resource_preflight import MachineResources
 
     decision = scheduler.evaluate_cycle(
-        _config(tmp_path),
+        _config(tmp_path, resource_preflight_enabled=True),
         _budget(tmp_path),
         posts_today=lambda dest, since: 0,
         now=NOW,
@@ -520,7 +527,7 @@ def test_an_unmeasurable_machine_still_runs(tmp_path) -> None:
     """A failed probe must not be able to stop the pipeline indefinitely."""
 
     decision = scheduler.evaluate_cycle(
-        _config(tmp_path),
+        _config(tmp_path, resource_preflight_enabled=True),
         _budget(tmp_path),
         posts_today=lambda dest, since: 0,
         now=NOW,

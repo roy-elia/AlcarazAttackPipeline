@@ -13,6 +13,7 @@ import {
   ALCARAZ_EDIT_HEIGHT,
   ALCARAZ_EDIT_WIDTH,
   calculateAlcarazEditMetadata,
+  CHANNEL_MARK_FONT_SIZE,
   DEFAULT_ALCARAZ_EDIT_PROPS,
 } from "./AlcarazEdit";
 import {
@@ -78,7 +79,7 @@ const MadeByOnSolid: React.FC<{ background: string }> = ({ background }) => {
   );
 };
 
-/** Preview the chrome tag over mixed light/dark mock footage. */
+/** Preview the sign-off tag over mixed light/dark mock footage. */
 const MadeByPreview: React.FC = () => {
   return (
     <AbsoluteFill
@@ -208,7 +209,11 @@ export const RemotionRoot: React.FC = () => {
         defaultProps={{ placement: "tile" as const }}
       />
 
-      {/* ---- "MADE BY @ALCARAZATTACK" chrome decode tag ---- */}
+      {/* ---- "@ALCARAZATTACK" sign-off tag ----
+          Orbitron, slanted, white throughout. A bar types the handle in,
+          sweeps back hollowing each letter to a white outline and bringing a
+          "MADE BY" overline up with it, holds, then clears. No chrome fill and
+          no scramble — those belonged to the tag this replaced. */}
 
       {/* Transparent master (ProRes 4444 / WebM alpha) */}
       <Composition
@@ -240,7 +245,7 @@ export const RemotionRoot: React.FC = () => {
         height={1080}
         defaultProps={{ background: "#00B140" }}
       />
-      {/* Dev-only: judge how the chrome reads over mixed footage */}
+      {/* Dev-only: judge how the hollow white outline reads over mixed footage */}
       <Composition
         id="AlcarazMadeBy-Preview"
         component={MadeByPreview}
@@ -248,6 +253,17 @@ export const RemotionRoot: React.FC = () => {
         fps={30}
         width={1920}
         height={1080}
+      />
+      {/* Dev-only: the tag at the exact size and canvas the pipeline ships,
+          so its lockup can be measured rather than assumed. */}
+      <Composition
+        id="AlcarazMadeBy-AtPipelineSize"
+        component={AlcarazMadeBy}
+        durationInFrames={MADEBY_DURATION}
+        fps={30}
+        width={1080}
+        height={1920}
+        defaultProps={{ fontSize: CHANNEL_MARK_FONT_SIZE, overFootage: true }}
       />
 
       {/* Dev-only: render this to public/sample.mp4 as a labeled stand-in source */}

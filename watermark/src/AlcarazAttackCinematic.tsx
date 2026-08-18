@@ -9,6 +9,14 @@ import {
   useVideoConfig,
 } from "remotion";
 import { loadFont } from "@remotion/google-fonts/Anton";
+import {
+  DEEP,
+  FIRE_TEXT_GRADIENT,
+  GOLD,
+  GOLD_HI,
+  ORANGE,
+  RED,
+} from "./brandPalette.ts";
 
 /**
  * AlcarazAttackCinematic — transparent logo sting / watermark for @alcarazattack.
@@ -30,13 +38,6 @@ import { loadFont } from "@remotion/google-fonts/Anton";
  */
 
 const { fontFamily } = loadFont();
-
-/* ---------------------------------------------------------------- palette */
-const RED = "#E8341C";
-const ORANGE = "#FF6A00";
-const GOLD = "#F5A623";
-const GOLD_HI = "#FFD978";
-const DEEP = "#7A1500";
 
 /* --------------------------------------------------------------- timeline */
 export const CINEMATIC_DURATION = 180;
@@ -523,7 +524,7 @@ const Word: React.FC<{
                 transform: `translateY(${ty.toFixed(2)}%)`,
                 opacity: op,
                 filter: filters.length ? filters.join(" ") : undefined,
-                backgroundImage: `linear-gradient(180deg, #FFEFB0 0%, ${GOLD_HI} 20%, ${GOLD} 50%, ${ORANGE} 84%, ${RED} 100%)`,
+                backgroundImage: FIRE_TEXT_GRADIENT,
                 WebkitBackgroundClip: "text",
                 backgroundClip: "text",
                 color: "transparent",

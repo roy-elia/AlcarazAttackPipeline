@@ -326,3 +326,156 @@ def test_requeue_only_applies_to_a_failed_candidate(
 
     with pytest.raises(RuntimeError, match="failed"):
         queue.requeue_failed(candidate_id, now=NOW)
+
+
+def test_failed_candidate_reconciles_to_published_after_an_out_of_band_retry(
+    tmp_path: Path,
+) -> None:
+    """retry_publish.py publishes outside the queue, so the record must catch up.
+
+    Without this the queue keeps saying 'failed' for a render that is live on
+    the destination, which is the state every later report and dashboard reads.
+    """
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is not None
+    queue.mark_failed(candidate_id, "stage_failed", now=NOW)
+
+    reconciled = queue.reconcile_published(candidate_id, now=NOW)
+
+    assert reconciled.state == "published"
+    assert queue.get_for_thread("thread-ab").state == "published"
+
+
+@pytest.mark.parametrize("state", ["queued", "publishing", "published"])
+def test_reconcile_published_only_applies_to_a_failed_candidate(
+    tmp_path: Path, state: str
+) -> None:
+    """Anything else is either owned by a live worker or already correct."""
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    if state in {"publishing", "published"}:
+        assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is not None
+    if state == "published":
+        queue.mark_published(candidate_id, now=NOW)
+
+    with pytest.raises(RuntimeError, match="failed"):
+        queue.reconcile_published(candidate_id, now=NOW)
+
+
+def test_a_draft_is_recorded_as_drafted_not_published(tmp_path: Path) -> None:
+    """A draft reached the creator's drafts; nobody can see it as a post.
+
+    Reporting it as 'published' let a queue record claim an audience the video
+    does not have, and it was the only option before this state existed.
+    """
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is not None
+
+    queue.mark_drafted(candidate_id, now=NOW)
+
+    assert queue.get_for_thread("thread-ab").state == "drafted"
+    # Terminal: the dispatcher must never pick a delivered draft up again.
+    assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is None
+    assert queue.queued_count(Platform.YOUTUBE_SHORTS) == 0
+
+
+def test_failed_candidate_reconciles_to_drafted(tmp_path: Path) -> None:
+    """retry_publish.py delivers drafts too, so catching up must say so."""
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is not None
+    queue.mark_failed(candidate_id, "stage_failed", now=NOW)
+
+    assert queue.reconcile_drafted(candidate_id, now=NOW).state == "drafted"
+
+
+def test_drafted_records_are_pruned_like_any_other_terminal_state(
+    tmp_path: Path,
+) -> None:
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    assert queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW) is not None
+    queue.mark_drafted(candidate_id, now=NOW)
+
+    queue.prune_expired(now=NOW + timedelta(days=90))
+
+    assert queue.get_for_thread("thread-ab") is None
+
+
+def test_a_queue_created_before_drafts_migrates_and_keeps_its_rows(
+    tmp_path: Path,
+) -> None:
+    """SQLite cannot widen a CHECK in place, so the table has to be rebuilt."""
+
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+
+    # Rewind that live queue to the pre-draft schema, rows and all, so the
+    # migration runs against the shape a real deployment actually holds.
+    legacy = sqlite3.connect(queue.path)
+    legacy.execute("ALTER TABLE approved_candidates RENAME TO carried_over")
+    legacy.execute(
+        """
+        CREATE TABLE approved_candidates (
+            candidate_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            source_platform TEXT,
+            source_key TEXT,
+            destination_platform TEXT NOT NULL,
+            render_id TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL,
+            approval_sha256 TEXT NOT NULL,
+            checkpoint_db TEXT NOT NULL,
+            runs_dir TEXT NOT NULL,
+            review_message_id INTEGER,
+            state TEXT NOT NULL CHECK (
+                state IN ('queued', 'publishing', 'published', 'failed', 'expired')
+            ),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            approved_at TEXT NOT NULL,
+            lease_expires_at TEXT,
+            last_error_type TEXT,
+            updated_at TEXT NOT NULL,
+            UNIQUE(thread_id),
+            UNIQUE(destination_platform, content_sha256)
+        )
+        """
+    )
+    columns = ", ".join(
+        str(row[1]) for row in legacy.execute("PRAGMA table_info(approved_candidates)")
+    )
+    legacy.execute(
+        f"INSERT INTO approved_candidates ({columns}) "
+        f"SELECT {columns} FROM carried_over"
+    )
+    legacy.execute("DROP TABLE carried_over")
+    legacy.execute("PRAGMA user_version = 1")
+    legacy.commit()
+    legacy.close()
+
+    migrated = CandidateQueue(
+        Settings(
+            mock_mode=True,
+            candidate_queue_path=runs_dir / "candidate_queue.sqlite",
+            _env_file=None,
+        ),
+        runs_dir=runs_dir,
+    )
+
+    # The history the old schema held survives the rebuild...
+    survivor = migrated.get_for_thread("thread-ab")
+    assert survivor is not None
+    assert survivor.state == "queued"
+    # ...the version marker moved on...
+    assert migrated._schema_version(sqlite3.connect(migrated.path)) == SCHEMA_VERSION
+    # ...and the widened constraint now accepts a draft.
+    claimed = migrated.claim_next(Platform.YOUTUBE_SHORTS, now=NOW)
+    assert claimed is not None
+    migrated.mark_drafted(claimed.candidate_id, now=NOW)
+    assert migrated.get_for_thread("thread-ab").state == "drafted"

@@ -53,6 +53,7 @@ from services.reviewer_feedback import (
 )
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.source_upscaler import SourceUpscaleService
+from services.watermark_avoidance import clean_window_offset
 from services.subprocess_security import communicate_with_cleanup, spawn_process
 from services.video_inpainting import (
     FootprintSpan,
@@ -733,6 +734,72 @@ def _watermark_iou_at(
     return intersection / union if union else 0.0
 
 
+def frame_crop_clearing(
+    regions: "Sequence[_WatermarkCleanupRegion]",
+    *,
+    source_width: int,
+    source_height: int,
+    max_share: float,
+) -> tuple[int, int, int, int] | None:
+    """A crop that leaves every detected mark outside the frame, or None.
+
+    Ranked between the two things already here: below moving the edit window,
+    which costs nothing at all, and above repairing, which invents pixels and
+    erases whatever shares the mask. A mark sitting in a sliver at one edge can
+    simply be framed out - those pixels never reach the delivered video, so
+    there is no fill to judge and nothing left for a verifier to miss.
+
+    This is not the cut that was already rejected. Cutting the mark's *span*
+    removes footage the viewer came for; this removes a strip of frame the
+    creator's own tag was sitting in, which on the measured source also carried
+    the broadcast scoreboard.
+
+    ``max_share`` bounds how much of a dimension may go, because cropping far
+    enough is always possible and past some point a visible repair is the better
+    edit. Returns ``(x, y, width, height)`` in source pixels.
+    """
+
+    if not regions or source_width <= 0 or source_height <= 0:
+        return None
+
+    left = min(region.x_position for region in regions)
+    right = max(region.x_position + region.width for region in regions)
+    top = min(region.y_position for region in regions)
+    bottom = max(region.y_position + region.height for region in regions)
+
+    # Every rectangle is rounded to even sides, and always away from the mark.
+    # H.264 refuses odd dimensions, and left to itself the encoder rounded a
+    # 1213px crop to 1212 - safely, that time. Rounding the other way would
+    # leave a row of the mark in frame, and nothing downstream would notice,
+    # because the detector does not run again after the crop.
+    def _down(value: int) -> int:
+        return value - (value % 2)
+
+    def _up(value: int) -> int:
+        return value + (value % 2)
+
+    # Each candidate is the span eaten, the dimension it is eaten from, and the
+    # rectangle that survives.
+    candidates = (
+        (source_height - top, source_height, (0, 0, _down(source_width), _down(top))),
+        (bottom, source_height, (0, _up(bottom), _down(source_width),
+                                 _down(source_height - _up(bottom)))),
+        (source_width - left, source_width, (0, 0, _down(left), _down(source_height))),
+        (right, source_width, (_up(right), 0, _down(source_width - _up(right)),
+                               _down(source_height))),
+    )
+    best: tuple[int, tuple[int, int, int, int]] | None = None
+    for cost, dimension, rect in candidates:
+        if cost <= 0 or cost > max_share * dimension:
+            continue
+        _x, _y, width, height = rect
+        if width <= 0 or height <= 0:
+            continue
+        if best is None or cost < best[0]:
+            best = (cost, rect)
+    return best[1] if best is not None else None
+
+
 def _watermark_glyph_seeds(
     template: _WatermarkTemplate,
     *,
@@ -1393,6 +1460,7 @@ class VideoRenderService:
         output_path = work_dir / f"{render_id}.mp4"
         source_path = work_dir / "source.mp4"
         inpainted_source_path = work_dir / "source.inpainted.mp4"
+        cropped_source_path = work_dir / "source.cropped.mp4"
         transcoded_source_path = work_dir / "source.h264.mp4"
         upscaled_source_path = work_dir / "source.upscaled.mp4"
         job_path = work_dir / "job.json"
@@ -1445,6 +1513,60 @@ class VideoRenderService:
                     )
                 if narrowed_scan_note is not None:
                     processing_notes.append(narrowed_scan_note)
+
+                # Prefer moving the edit off the mark to painting over it. The
+                # mask is a bounding rectangle, so a repair erases whatever
+                # shares the box - a scoreboard, measurably - and fills it with
+                # invented pixels. A shifted window carries no such cost: those
+                # frames never had the mark on them.
+                if source_regions:
+                    shift = self._clean_window_shift(
+                        render_clips,
+                        source_regions,
+                        brief=brief,
+                        duration_seconds=source_media.duration_seconds,
+                    )
+                    if shift:
+                        render_clips = tuple(
+                            clip.model_copy(
+                                update={
+                                    "start_time": clip.start_time + shift,
+                                    "end_time": clip.end_time + shift,
+                                }
+                            )
+                            for clip in render_clips
+                        )
+                        source_regions = ()
+                        processing_notes.append(
+                            f"Moved the edit {abs(shift):.2f}s "
+                            f"{'later' if shift > 0 else 'earlier'} onto footage the "
+                            "source mark never covered, instead of repairing it."
+                        )
+
+                # Second preference, after moving the window and before
+                # repairing: if every mark sits in a sliver at one edge, frame
+                # it out. Those pixels never reach the delivered video, so there
+                # is no invented fill to judge - which is what a repair can only
+                # approximate.
+                if source_regions:
+                    crop = await self._frame_out_source_mark(
+                        render_source_path,
+                        cropped_source_path,
+                        source_regions,
+                        source_width=source_media.width,
+                        source_height=source_media.height,
+                    )
+                    if crop is not None:
+                        render_source_path = cropped_source_path
+                        source_media = await probe_media_file(
+                            render_source_path, self.settings
+                        )
+                        source_regions = ()
+                        processing_notes.append(
+                            f"Framed the source mark out by cropping to "
+                            f"{crop[2]}x{crop[3]}, instead of repairing it."
+                        )
+
                 inpainting_regions = self._source_inpainting_regions(
                     source_regions,
                     source_width=source_media.width,
@@ -1907,6 +2029,43 @@ class VideoRenderService:
         return cls._merge_watermark_cleanup_regions(
             regions,
             duration_seconds=duration_seconds,
+        )
+
+    def _clean_window_shift(
+        self,
+        clips: Sequence[VideoEditClip],
+        regions: Sequence[_WatermarkCleanupRegion],
+        *,
+        brief: CreativeBrief,
+        duration_seconds: float,
+    ) -> float | None:
+        """How far to move the edit so it clears every detected mark.
+
+        Bounded by two things, and both matter. The scanned window, because
+        footage nobody looked at is unknown rather than clean and may carry the
+        same mark. And the analysis-approved window, because footage outside it
+        failed the media and vision gates - a shift onto it would trade a
+        repaired mark for a clip that should never have been eligible.
+        """
+
+        scan_start, scan_end = self._source_scan_window(
+            brief, duration_seconds=duration_seconds
+        )
+        analysis = brief.source.media_analysis
+        approved_start = (
+            analysis.recommended_start_time if analysis is not None else 0.0
+        )
+        approved_end = (
+            analysis.recommended_end_time if analysis is not None else duration_seconds
+        )
+        allowed = (
+            max(scan_start, approved_start or 0.0),
+            min(scan_end, approved_end or duration_seconds),
+        )
+        return clean_window_offset(
+            clips=[(clip.start_time, clip.end_time) for clip in clips],
+            marked=[(region.start, region.end) for region in regions],
+            scanned=allowed,
         )
 
     def _affordable_scan_seconds(self) -> float:
@@ -2812,6 +2971,100 @@ class VideoRenderService:
             duration_seconds=duration_seconds,
         )
 
+
+    async def _frame_out_source_mark(
+        self,
+        source_path: Path,
+        destination: Path,
+        regions: Sequence[_WatermarkCleanupRegion],
+        *,
+        source_width: int,
+        source_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Put every detected mark outside the frame, or None if unaffordable.
+
+        A method rather than a branch inside the source chain so it can be run
+        against a real file: the claim worth testing is that the detector finds
+        nothing in the result, and no test of the rectangle alone can make it.
+        """
+
+        crop = self._crop_clearing_source_marks(
+            regions, source_width=source_width, source_height=source_height
+        )
+        if crop is None:
+            return None
+        await self._crop_source_clear_of_marks(source_path, destination, crop)
+        return crop
+
+    def _crop_clearing_source_marks(
+        self,
+        regions: Sequence[_WatermarkCleanupRegion],
+        *,
+        source_width: int,
+        source_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Where to crop, in the source's own pixels.
+
+        Detection reports in the normalised 1080x1920 fit and the crop is
+        applied to the source, which are only the same thing for a source that
+        is already 9:16. Mixing them is silent and it does not fail safe: a
+        1080x1540 source pads 190px, so fit coordinates make a 209px bottom
+        margin look like 19px, and the crop that comes back leaves the mark on
+        screen. The repair's own mapping is reused so the two cannot drift.
+        """
+
+        mapped = VideoRenderService._source_inpainting_regions(
+            regions, source_width=source_width, source_height=source_height
+        )
+        if not mapped:
+            return None
+        return frame_crop_clearing(
+            tuple(
+                _WatermarkCleanupRegion(
+                    start=region.start_time,
+                    end=region.end_time,
+                    x_position=region.x,
+                    y_position=region.y,
+                    width=region.width,
+                    height=region.height,
+                )
+                for region in mapped
+            ),
+            source_width=source_width,
+            source_height=source_height,
+            max_share=self.settings.source_mark_max_crop_share,
+        )
+
+    async def _crop_source_clear_of_marks(
+        self,
+        source_path: Path,
+        destination: Path,
+        crop: tuple[int, int, int, int],
+    ) -> None:
+        """Re-encode the source with the marked strip outside the frame."""
+
+        x, y, width, height = crop
+        destination.unlink(missing_ok=True)
+        command = [
+            self.settings.ffmpeg_bin,
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(source_path),
+            "-vf", f"crop={width}:{height}:{x}:{y}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-c:a", "copy",
+            str(destination),
+        ]
+        process = await spawn_process(command)
+        _stdout, stderr = await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.source_analysis_timeout_seconds,
+            timeout_message="cropping the source clear of its mark timed out",
+        )
+        if process.returncode != 0:
+            raise RuntimeError(
+                "could not crop the source clear of its mark: "
+                + stderr.decode("utf-8", errors="replace").strip()[-300:]
+            )
 
     async def _transcode_source_for_renderer(
         self,

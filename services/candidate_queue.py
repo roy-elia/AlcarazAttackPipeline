@@ -20,8 +20,17 @@ from services.checkpoint_security import (
 )
 
 
-_QUEUE_STATES = ("queued", "publishing", "published", "failed", "expired")
-SCHEMA_VERSION = 1
+_QUEUE_STATES = (
+    "queued",
+    "publishing",
+    "published",
+    "drafted",
+    "failed",
+    "expired",
+)
+#: Terminal states. A candidate here is finished and never claimed again.
+_SETTLED_STATES = ("published", "drafted", "failed", "expired")
+SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +326,22 @@ class CandidateQueue:
     ) -> None:
         self._finish(candidate_id, "published", None, now=now)
 
+    def mark_drafted(
+        self,
+        candidate_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Record that the upload reached the creator's drafts, not an audience.
+
+        A draft is terminal for this queue - the upload happened, and retrying
+        puts a second copy of the same clip in the drafts - but it is not a
+        publication. Only the creator can turn it into a post, so counting it as
+        'published' credits the run with an audience the video does not have.
+        """
+
+        self._finish(candidate_id, "drafted", None, now=now)
+
     def mark_failed(
         self,
         candidate_id: str,
@@ -346,17 +371,61 @@ class CandidateQueue:
         owned by a live worker, and 'published' would post a second copy.
         """
 
+        return self._transition_from_failed(candidate_id, "queued", now=now)
+
+    def reconcile_published(
+        self,
+        candidate_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> QueuedCandidate:
+        """Record that a failed candidate's render did reach the destination.
+
+        retry_publish.py publishes straight from the checkpoint, outside the
+        queue, so a candidate can be sitting at 'failed' while its video is live.
+        Every later report reads this record, so leaving it stale makes the queue
+        contradict the publish ledger.
+
+        Only 'failed' can be reconciled. 'queued' and 'publishing' are still
+        owned by the dispatcher, and 'published' is already correct.
+        """
+
+        return self._transition_from_failed(candidate_id, "published", now=now)
+
+    def reconcile_drafted(
+        self,
+        candidate_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> QueuedCandidate:
+        """Record that a failed candidate's render did reach the creator drafts.
+
+        The draft counterpart of reconcile_published: retry_publish.py delivers
+        drafts too, and the queue record has to say which of the two happened.
+        """
+
+        return self._transition_from_failed(candidate_id, "drafted", now=now)
+
+    def _transition_from_failed(
+        self,
+        candidate_id: str,
+        state: str,
+        *,
+        now: datetime | None = None,
+    ) -> QueuedCandidate:
+        """Move a terminal 'failed' candidate to another state, or refuse."""
+
         timestamp = self._utc(now).isoformat()
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 """
                 UPDATE approved_candidates
-                SET state = 'queued', lease_expires_at = NULL,
+                SET state = ?, lease_expires_at = NULL,
                     last_error_type = NULL, updated_at = ?
                 WHERE candidate_id = ? AND state = 'failed'
                 """,
-                (timestamp, candidate_id),
+                (state, timestamp, candidate_id),
             )
             if cursor.rowcount != 1:
                 connection.rollback()
@@ -393,7 +462,7 @@ class CandidateQueue:
             connection.execute(
                 """
                 DELETE FROM approved_candidates
-                WHERE state IN ('published', 'failed', 'expired')
+                WHERE state IN ('published', 'drafted', 'failed', 'expired')
                   AND updated_at < ?
                 """,
                 (cutoff.isoformat(),),
@@ -459,7 +528,10 @@ class CandidateQueue:
                     runs_dir TEXT NOT NULL,
                     review_message_id INTEGER,
                     state TEXT NOT NULL CHECK (
-                        state IN ('queued', 'publishing', 'published', 'failed', 'expired')
+                        state IN (
+                            'queued', 'publishing', 'published', 'drafted',
+                            'failed', 'expired'
+                        )
                     ),
                     attempts INTEGER NOT NULL DEFAULT 0,
                     approved_at TEXT NOT NULL,
@@ -471,13 +543,16 @@ class CandidateQueue:
                 )
                 """
             )
+            # Columns first, so a rebuild copies the full set; indexes after,
+            # because dropping the old table takes its indexes with it.
+            self._ensure_source_identity_columns(connection)
+            self._ensure_drafted_state(connection)
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS approved_candidate_ready_idx
                 ON approved_candidates(destination_platform, state, approved_at)
                 """
             )
-            self._ensure_source_identity_columns(connection)
             connection.execute("DROP INDEX IF EXISTS approved_candidate_source_idx")
             connection.execute(
                 """
@@ -497,9 +572,74 @@ class CandidateQueue:
         """Read the migration marker that keeps readers off the write path."""
 
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        if version not in (0, SCHEMA_VERSION):
+        # Every version up to the current one is an upgrade this code can carry
+        # out; anything above it was written by a newer build than this one.
+        if version > SCHEMA_VERSION:
             raise RuntimeError(f"unsupported candidate queue schema: {version}")
         return version
+
+    @staticmethod
+    def _ensure_drafted_state(connection: sqlite3.Connection) -> None:
+        """Widen an older CHECK constraint so it accepts the drafted state.
+
+        SQLite cannot alter a CHECK in place, so a queue created before drafts
+        existed has to be rebuilt. Rows are copied by name and the swap runs
+        inside the caller's transaction, so a failure leaves the original table
+        untouched rather than half-migrated. Indexes are recreated by the
+        caller, because dropping the old table drops them too.
+        """
+
+        definition = connection.execute(
+            """
+            SELECT sql FROM sqlite_master
+            WHERE type = 'table' AND name = 'approved_candidates'
+            """
+        ).fetchone()
+        if definition is None or "'drafted'" in str(definition["sql"]):
+            return
+
+        columns = ", ".join(
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(approved_candidates)")
+        )
+        connection.execute(
+            "ALTER TABLE approved_candidates RENAME TO approved_candidates_old"
+        )
+        connection.execute(
+            """
+            CREATE TABLE approved_candidates (
+                candidate_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                source_platform TEXT,
+                source_key TEXT,
+                destination_platform TEXT NOT NULL,
+                render_id TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                approval_sha256 TEXT NOT NULL,
+                checkpoint_db TEXT NOT NULL,
+                runs_dir TEXT NOT NULL,
+                review_message_id INTEGER,
+                state TEXT NOT NULL CHECK (
+                    state IN (
+                        'queued', 'publishing', 'published', 'drafted',
+                        'failed', 'expired'
+                    )
+                ),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                approved_at TEXT NOT NULL,
+                lease_expires_at TEXT,
+                last_error_type TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(thread_id),
+                UNIQUE(destination_platform, content_sha256)
+            )
+            """
+        )
+        connection.execute(
+            f"INSERT INTO approved_candidates ({columns}) "
+            f"SELECT {columns} FROM approved_candidates_old"
+        )
+        connection.execute("DROP TABLE approved_candidates_old")
 
     @staticmethod
     def _ensure_source_identity_columns(connection: sqlite3.Connection) -> None:

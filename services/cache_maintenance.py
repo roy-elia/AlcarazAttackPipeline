@@ -6,10 +6,12 @@ import fcntl
 import os
 import shutil
 import sqlite3
+import subprocess
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Sequence
 
 from config import Settings, get_settings
 from services.audit import safe_thread_component
@@ -18,6 +20,63 @@ from services.candidate_queue import CandidateQueue
 
 RENDER_OUTPUT_PREFIXES = ("remotion-", "mock-render-")
 APPROVAL_LOCK_SUFFIX = ".approval.lock"
+
+# Remotion renders every frame to a JPEG in a directory it makes under the
+# system temp dir, then deletes the lot when it finishes - and on Ctrl-C, via a
+# SIGINT handler. The pipeline kills a render with SIGTERM and then SIGKILL, so
+# that handler never runs and the frames outlive the render that made them.
+# Nothing else removes them: 3.3 GB accumulated over five days on the live
+# machine, against the 4 GB free-disk floor the preflight refuses to start a
+# cycle below.
+_RENDER_SCRATCH_PREFIXES = ("react-motion-render", "puppeteer_dev_chrome_profile-")
+# Frames are only ever deleted this long after the directory was last written,
+# which covers the gap between reading the process table and unlinking.
+_RENDER_SCRATCH_RETENTION_SECONDS = 6 * 60 * 60
+_RENDER_SCRIPT_NAME = "renderEdit.mjs"
+_PROCESS_LIST_PATHS = (Path("/bin/ps"), Path("/usr/bin/ps"))
+
+
+def render_scratch_roots() -> list[Path]:
+    """The temp directories a render's frames could be sitting in.
+
+    Under launchd the supervisor is given only HOME, LANG and PATH, so both
+    Node and Python fall back to /tmp and that is where every orphan has ever
+    appeared. An interactive shell sets TMPDIR, so maintenance run by hand would
+    otherwise look somewhere else entirely and report nothing collected - which
+    reads exactly like a clean machine. Sweep both, since only directories
+    Remotion itself names are ever removed.
+    """
+
+    return list(dict.fromkeys([Path(tempfile.gettempdir()), Path("/tmp")]))
+
+
+def _command_is_render(command: str) -> bool:
+    """Whether one command line is a Remotion render rather than a mention of one.
+
+    Matching the script name anywhere in the command is too loose: the process
+    table also holds the shells, greps and monitors that name it, so the guard
+    reads a render in flight on an idle machine and the sweep never runs. The
+    renderer is always invoked by absolute path, so require a whole argument
+    ending in the script - which a bare `pgrep -f renderEdit.mjs` is not.
+    """
+
+    return any(
+        argument.endswith("/" + _RENDER_SCRIPT_NAME)
+        for argument in command.split()
+    )
+
+
+def _is_render_scratch(name: str) -> bool:
+    """Whether a temp directory belongs to a Remotion render.
+
+    ``remotion-`` alone is too broad - it is also the render OUTPUT prefix - so
+    the asset scratch is matched on the ``-assets`` infix its name always
+    carries.
+    """
+
+    if name.startswith(_RENDER_SCRATCH_PREFIXES):
+        return True
+    return name.startswith("remotion-") and "-assets" in name
 
 
 class CacheMaintenanceService:
@@ -50,15 +109,123 @@ class CacheMaintenanceService:
             ),
         }
 
-    def prune_expired_media(self, *, runs_dir: Path | None = None) -> dict[str, int]:
+    def prune_expired_media(
+        self,
+        *,
+        runs_dir: Path | None = None,
+        temp_dirs: Sequence[Path] | None = None,
+    ) -> dict[str, int]:
         """Reclaim rendered bytes and stale locks that live outside the TTL caches."""
 
         return {
             "expired_render_directories": self._prune_render_outputs(runs_dir),
             "stale_approval_locks": self._prune_approval_locks(runs_dir),
+            **self._prune_render_scratch(temp_dirs),
             "render_output_free_bytes": self._free_bytes(
                 self.settings.render_output_dir
             ),
+        }
+
+    def _render_is_running(self) -> bool:
+        """Whether any Remotion render currently owns a temp directory.
+
+        The process table is the only honest witness. A running render's
+        directory is indistinguishable from an orphan by name, age or size, and
+        ``lsof`` reports no open descriptors on it either, because Remotion
+        writes each frame and closes it before starting the next. Checking
+        descriptors instead of processes reads a live render as garbage.
+
+        This also covers renders the pipeline did not start - a hand-run
+        ``remotion render`` for verification is bounded by nobody's timeout.
+        """
+
+        ps_path = next((path for path in _PROCESS_LIST_PATHS if path.is_file()), None)
+        if ps_path is None:
+            # No way to prove the machine is idle, so assume it is not.
+            return True
+        try:
+            listing = subprocess.run(
+                [str(ps_path), "-Ao", "command"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return any(
+            _command_is_render(line) for line in listing.stdout.splitlines()
+        )
+
+    def _prune_render_scratch(
+        self, temp_dirs: Sequence[Path] | None
+    ) -> dict[str, int]:
+        """Delete the frame directories killed renders leave in the temp dir.
+
+        Measures each one before removing it, because the frames are the only
+        surviving evidence of where a render died and deleting them silently
+        throws away the diagnostic for the failure rate this leak is a symptom
+        of. The counts leave through the return value; see the note there.
+
+        The process check comes before the walk, so a machine that is rendering
+        does no work and touches nothing. Passing no directories sweeps nothing:
+        the caller names where to look, so a test that does not care cannot
+        reach out and delete render frames off the machine running it.
+        """
+
+        empty = {
+            "orphaned_render_scratch": 0,
+            "reclaimed_render_scratch_frames": 0,
+            "largest_render_scratch_frames": 0,
+            "reclaimed_render_scratch_bytes": 0,
+        }
+        if not temp_dirs:
+            return empty
+        entries: list[Path] = []
+        for root in temp_dirs:
+            try:
+                entries.extend(sorted(root.iterdir()))
+            except OSError:
+                continue
+        if not any(
+            entry.is_dir() and _is_render_scratch(entry.name) for entry in entries
+        ):
+            return empty
+        if self._render_is_running():
+            return empty
+
+        cutoff = time.time() - _RENDER_SCRATCH_RETENTION_SECONDS
+        swept = frames = reclaimed = deepest = 0
+        for entry in entries:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if not _is_render_scratch(entry.name):
+                continue
+            try:
+                if entry.stat().st_mtime > cutoff:
+                    continue
+                held = [path for path in entry.rglob("*") if path.is_file()]
+                size = sum(path.stat().st_size for path in held)
+                count = sum(1 for path in held if path.suffix == ".jpeg")
+            except OSError:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if entry.exists():
+                continue
+            swept += 1
+            frames += count
+            deepest = max(deepest, count)
+            reclaimed += size
+        return {
+            "orphaned_render_scratch": swept,
+            "reclaimed_render_scratch_frames": frames,
+            # Totals cannot separate one render killed during stitching from
+            # several that died on startup, and that is the distinction worth
+            # keeping. Nothing in this repo configures logging, so the return
+            # value is the record: run_pipeline writes it into the
+            # pipeline_started audit event.
+            "largest_render_scratch_frames": deepest,
+            "reclaimed_render_scratch_bytes": reclaimed,
         }
 
     def _prune_render_outputs(self, runs_dir: Path | None) -> int:

@@ -20,7 +20,15 @@ from services.checkpoint_security import (
 )
 
 
-ReviewStatus = Literal["pending", "queued", "published", "rejected", "failed"]
+#: 'drafted' is deliberately not a kind of 'published'. A draft reached the
+#: creator's drafts and only they can turn it into a post, so folding the two
+#: together would credit a review with an audience the video does not have.
+ReviewStatus = Literal[
+    "pending", "queued", "published", "drafted", "rejected", "failed"
+]
+_REVIEW_STATUSES = frozenset(
+    ("pending", "queued", "published", "drafted", "rejected", "failed")
+)
 
 
 class TelegramReviewLink(StrictSchema):
@@ -122,7 +130,7 @@ class TelegramReviewRegistry:
     def update_status(self, message_id: int, status: ReviewStatus) -> None:
         """Update the terminal state without changing the asset identity."""
 
-        if status not in {"pending", "queued", "published", "rejected", "failed"}:
+        if status not in _REVIEW_STATUSES:
             raise ValueError("unsupported Telegram review status")
         with self._connection() as connection:
             cursor = connection.execute(

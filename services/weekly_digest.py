@@ -154,7 +154,26 @@ def _throughput_section(ledger: PublishLedger, now: datetime) -> DigestSection:
             f"{platform.value}: {recent} of {target} published in "
             f"{DIGEST_PERIOD_DAYS} days"
         )
+        # A draft is finished work one tap from being a post, and it is counted
+        # nowhere above: publications are what throughput measures. Without
+        # this line the digest reports a zero and never says a video is sitting
+        # in the app waiting for the only person who can publish it.
+        waiting = ledger.drafted_count(
+            destination_platform=platform,
+            since=cutoff,
+        )
+        if waiting:
+            lines.append(
+                f"{waiting} waiting in your {_destination_label(platform)} drafts "
+                f"- finish one in the app to publish it"
+            )
     return DigestSection(title="Published", lines=tuple(lines), priority=100)
+
+
+def _destination_label(platform: Platform) -> str:
+    """The destination's name as the creator would say it."""
+
+    return "TikTok" if platform is Platform.TIKTOK else "YouTube"
 
 
 def _reliability_section(
@@ -183,9 +202,10 @@ def _reliability_section(
             priority=95,
         )
 
+    drafted = f"{summary.drafted} drafted, " if summary.drafted else ""
     lines = [
         f"{summary.failed} failed, {summary.rejected} rejected, "
-        f"{summary.successful} published"
+        f"{drafted}{summary.successful} published"
     ]
     # Already ordered worst-first by the summary builder.
     lines.extend(

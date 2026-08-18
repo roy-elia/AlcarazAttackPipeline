@@ -32,7 +32,10 @@ from models import (
 )
 from services.audit import AuditService
 from services.checkpoint_security import private_sqlite_checkpointer
-from services.cache_maintenance import CacheMaintenanceService
+from services.cache_maintenance import (
+    CacheMaintenanceService,
+    render_scratch_roots,
+)
 from services.discovery_diagnostics import (
     classify_discovery_failure_logs,
     count_discovery_failure_reasons,
@@ -304,10 +307,19 @@ def _actual_budget_amounts(
         if result.get("backup_scrape_started") is False:
             scraper_usd -= backup_amounts.scraper_usd
             scraper_runs -= backup_amounts.scraper_runs
+    # A render is charged for the file it produced, not for having been
+    # attempted. The graph sets render_output on failure too - the same dict with
+    # output_path None - so testing the object's presence billed the ceiling for
+    # renders nobody got: on 2026-08-17 three failures filled a ten-render day
+    # with nothing published, and both agents then skipped every remaining cycle
+    # as budget_exhausted. A lost render already costs the whole expensive part
+    # of a cycle; it should not also cost the rest of the day.
+    render_output = result.get("render_output") or {}
+    rendered = bool(render_output.get("output_path"))
     return BudgetAmounts(
         scraper_usd=max(scraper_usd, Decimal("0")),
         scraper_runs=max(scraper_runs, 0),
-        renders=reserved.renders if result.get("render_output") is not None else 0,
+        renders=reserved.renders if rendered else 0,
         publish_attempts=reserved.publish_attempts,
     )
 
@@ -336,11 +348,17 @@ def _startup_maintenance(
     settings,
     *,
     runs_dir: Path,
+    temp_dirs: Sequence[Path] | None = None,
 ) -> dict[str, int]:
     """Reclaim expired run, cache, render and log storage before a run starts.
 
     Rendered MP4s are the only artefacts large enough to fill the disk, and they
     are swept on their own short retention rather than the audit trail's.
+
+    ``temp_dirs`` is the one thing here that names directories outside the run
+    tree, so it is passed in rather than resolved: only main() decides to touch
+    the machine, and every caller below - including a test - sweeps nothing
+    unless it asks to.
     """
 
     cache = CacheMaintenanceService(settings=settings)
@@ -348,7 +366,7 @@ def _startup_maintenance(
         "expired_run_directories": audit.prune_expired_runs(),
         "rotated_worker_logs": audit.rotate_worker_logs(),
         **cache.prune_expired(),
-        **cache.prune_expired_media(runs_dir=runs_dir),
+        **cache.prune_expired_media(runs_dir=runs_dir, temp_dirs=temp_dirs),
     }
 
 
@@ -396,7 +414,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
     if args.preflight_only:
         return await _run_preflight_only(settings, initial_state, route=args.route)
     audit = AuditService(settings=settings, runs_dir=runs_dir)
-    maintenance = _startup_maintenance(audit, settings, runs_dir=runs_dir)
+    maintenance = _startup_maintenance(
+        audit,
+        settings,
+        runs_dir=runs_dir,
+        temp_dirs=render_scratch_roots(),
+    )
     audit.record_event(
         thread_id=thread_id,
         event_type="pipeline_started",

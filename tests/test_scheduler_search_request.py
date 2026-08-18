@@ -34,6 +34,11 @@ def _config(tmp_path, **overrides) -> scheduler.SchedulerConfig:
         max_posts_per_destination=2,
         post_destination=Platform.TIKTOK,
         budget_db_path=tmp_path / "run_budget.sqlite",
+        # Off unless a test is about it. The gate reads the host's real load
+        # average, so leaving it on makes every gate assertion below depend on
+        # how busy the machine happens to be - and running this suite is itself
+        # enough load to trip it.
+        resource_preflight_enabled=False,
     )
     params.update(overrides)
     return scheduler.SchedulerConfig(**params)

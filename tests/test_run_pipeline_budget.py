@@ -156,10 +156,25 @@ def test_actual_budget_keeps_render_when_graph_produced_asset() -> None:
 
     actual = run_pipeline._actual_budget_amounts(
         reserved,
-        {"render_output": {"render_id": "render-1"}},
+        # "Produced an asset" is the output_path, not the presence of the dict:
+        # a failed render emits the same dict with output_path None.
+        {"render_output": {"render_id": "render-1", "output_path": "/tmp/a.mp4"}},
     )
 
     assert actual == reserved
+
+
+def test_actual_budget_refunds_a_render_that_produced_no_file() -> None:
+    """A render that failed emits render_output with output_path None."""
+
+    reserved = run_pipeline.BudgetAmounts(scraper_runs=1, renders=1)
+
+    actual = run_pipeline._actual_budget_amounts(
+        reserved,
+        {"render_output": {"render_id": "render-1", "output_path": None}},
+    )
+
+    assert actual.renders == 0
 
 
 def test_explicit_youtube_apify_fallback_reserves_charge_cap(tmp_path) -> None:

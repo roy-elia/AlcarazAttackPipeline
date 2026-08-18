@@ -76,6 +76,7 @@ def build_weekly_summary(
         period_end=end,
         total=sum(counts.values()),
         successful=counts.get("published", 0),
+        drafted=counts.get("drafted", 0),
         rejected=counts.get("rejected", 0),
         failed=counts.get("failed", 0),
         failure_reasons=_readable_reasons(reasons),

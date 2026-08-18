@@ -38,6 +38,7 @@ from models import (
     PublicationState,
     PipelineStage,
     PipelineState,
+    RenderedAsset,
     SourceVideoAsset,
     TikTokPostConsent,
     TikTokPrivacyLevel,

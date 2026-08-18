@@ -162,3 +162,34 @@ def test_a_command_request_is_recorded_until_something_consumes_it(tmp_path) -> 
     registry.mark_request_consumed(request_id)
 
     assert registry.pending_requests() == []
+
+
+def test_a_draft_is_its_own_review_status(tmp_path) -> None:
+    """A draft is not a publication, and the card must not claim it is.
+
+    Only the creator can turn a TikTok draft into a post, so recording it as
+    'published' credits the review with an audience the video does not have.
+    """
+
+    settings = Settings(
+        telegram_review_registry_path=tmp_path / "telegram-reviews.sqlite",
+        _env_file=None,
+    )
+    registry = TelegramReviewRegistry.from_settings(settings)
+    registry.register(_link())
+
+    registry.update_status(152, "drafted")
+
+    assert registry.get(152).status == "drafted"
+
+
+def test_an_unknown_review_status_is_still_refused(tmp_path) -> None:
+    settings = Settings(
+        telegram_review_registry_path=tmp_path / "telegram-reviews.sqlite",
+        _env_file=None,
+    )
+    registry = TelegramReviewRegistry.from_settings(settings)
+    registry.register(_link())
+
+    with pytest.raises(ValueError, match="unsupported"):
+        registry.update_status(152, "delivered")

@@ -93,3 +93,105 @@ def test_retry_refuses_a_source_that_already_has_a_post_or_draft() -> None:
         )
 
     retry_publish._verify_source_unspent({"tiktok:other"}, "tiktok:source-123")
+
+
+def _reconcile_fixture(tmp_path):
+    """Build a queue and review registry holding one failed-but-published run."""
+
+    from config import Settings
+    from services.candidate_queue import CandidateQueue
+    from services.telegram_review_registry import (
+        TelegramReviewLink,
+        TelegramReviewRegistry,
+    )
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = Settings(
+        mock_mode=True,
+        candidate_queue_path=runs_dir / "candidate_queue.sqlite",
+        telegram_review_registry_path=runs_dir / "telegram_reviews.sqlite",
+        publish_ledger_path=runs_dir / "publish_ledger.sqlite",
+        _env_file=None,
+    )
+    queue = CandidateQueue(settings, runs_dir=runs_dir)
+    candidate = queue.enqueue(
+        thread_id="thread-one",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:source-one",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-one",
+        content_sha256="a" * 64,
+        approval_sha256="b" * 64,
+        checkpoint_db=tmp_path / "checkpoints.sqlite",
+        runs_dir=runs_dir,
+        review_message_id=428,
+    )
+    queue.claim_next(Platform.TIKTOK)
+    queue.mark_failed(candidate.candidate_id, "stage_failed")
+    registry = TelegramReviewRegistry.from_settings(settings)
+    registry.register(
+        TelegramReviewLink(
+            message_id=428,
+            thread_id="thread-one",
+            render_id="render-one",
+            content_sha256="a" * 64,
+            approved=True,
+            status="failed",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+        )
+    )
+    return settings, runs_dir, queue, registry
+
+
+def test_successful_retry_catches_the_queue_and_review_card_up(tmp_path) -> None:
+    """A publish outside the queue must not leave both surfaces saying 'failed'.
+
+    The ledger is the truth about what went out. The queue record and the
+    Telegram card are what a human actually reads, and until now a confirmed
+    retry published the video and left both of them contradicting it.
+    """
+
+    settings, runs_dir, queue, registry = _reconcile_fixture(tmp_path)
+
+    message_id = retry_publish._reconcile_queue_and_registry(
+        settings, thread_id="thread-one", runs_dir=runs_dir
+    )
+
+    assert message_id == 428
+    assert queue.get_for_thread("thread-one").state == "published"
+    assert registry.get(428).status == "published"
+
+
+def test_retry_reconciliation_is_safe_when_there_is_nothing_to_catch_up(
+    tmp_path,
+) -> None:
+    """A thread published straight from the checkpoint has no queue record."""
+
+    settings, runs_dir, queue, registry = _reconcile_fixture(tmp_path)
+
+    assert (
+        retry_publish._reconcile_queue_and_registry(
+            settings, thread_id="thread-absent", runs_dir=runs_dir
+        )
+        is None
+    )
+    assert queue.get_for_thread("thread-one").state == "failed"
+
+
+def test_a_retried_draft_is_recorded_as_drafted_not_published(tmp_path) -> None:
+    """A draft reached the creator's drafts, so neither surface may claim a post.
+
+    A draft finishes at the same stage as a real publication, so the caller
+    reads it off the publication result and passes it down.
+    """
+
+    settings, runs_dir, queue, registry = _reconcile_fixture(tmp_path)
+
+    retry_publish._reconcile_queue_and_registry(
+        settings, thread_id="thread-one", runs_dir=runs_dir, drafted=True
+    )
+
+    assert queue.get_for_thread("thread-one").state == "drafted"
+    assert registry.get(428).status == "drafted"
