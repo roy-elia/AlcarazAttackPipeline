@@ -321,3 +321,40 @@ def test_the_tiktok_route_keeps_the_tiktok_handles() -> None:
     )
 
     assert resolved == ["example_creator_d", "example_creator_b_0"]
+
+
+def test_startup_maintenance_never_resolves_the_real_temp_directories(
+    tmp_path, monkeypatch
+) -> None:
+    """Only the outermost entry point may name a directory on the real machine.
+
+    This hazard moved up a level twice before it was fixed here. While an inner
+    function resolved the temp roots itself, any test calling that function swept
+    the real /tmp - and running the suite deleted render frames off the developer's
+    own machine. The roots are resolved once, in main(), and passed down; every
+    layer below takes them as an argument, so a test that does not ask for a
+    sweep cannot cause one.
+    """
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = Settings(
+        mock_mode=True,
+        audit_runs_dir=runs_dir,
+        candidate_queue_path=runs_dir / "candidate_queue.sqlite",
+        render_output_dir=tmp_path / "renders",
+        _env_file=None,
+    )
+
+    def _forbidden() -> list:
+        raise AssertionError("startup maintenance resolved the machine's temp dirs")
+
+    monkeypatch.setattr(run_pipeline, "render_scratch_roots", _forbidden)
+
+    maintenance = run_pipeline._startup_maintenance(
+        AuditService(settings=settings, runs_dir=runs_dir),
+        settings,
+        runs_dir=runs_dir,
+    )
+
+    assert maintenance["orphaned_render_scratch"] == 0

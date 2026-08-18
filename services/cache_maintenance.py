@@ -11,7 +11,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Sequence
 
 from config import Settings, get_settings
 from services.audit import safe_thread_component
@@ -32,8 +32,38 @@ _RENDER_SCRATCH_PREFIXES = ("react-motion-render", "puppeteer_dev_chrome_profile
 # Frames are only ever deleted this long after the directory was last written,
 # which covers the gap between reading the process table and unlinking.
 _RENDER_SCRATCH_RETENTION_SECONDS = 6 * 60 * 60
-_RENDER_PROCESS_MARKER = "renderEdit.mjs"
+_RENDER_SCRIPT_NAME = "renderEdit.mjs"
 _PROCESS_LIST_PATHS = (Path("/bin/ps"), Path("/usr/bin/ps"))
+
+
+def render_scratch_roots() -> list[Path]:
+    """The temp directories a render's frames could be sitting in.
+
+    Under launchd the supervisor is given only HOME, LANG and PATH, so both
+    Node and Python fall back to /tmp and that is where every orphan has ever
+    appeared. An interactive shell sets TMPDIR, so maintenance run by hand would
+    otherwise look somewhere else entirely and report nothing collected - which
+    reads exactly like a clean machine. Sweep both, since only directories
+    Remotion itself names are ever removed.
+    """
+
+    return list(dict.fromkeys([Path(tempfile.gettempdir()), Path("/tmp")]))
+
+
+def _command_is_render(command: str) -> bool:
+    """Whether one command line is a Remotion render rather than a mention of one.
+
+    Matching the script name anywhere in the command is too loose: the process
+    table also holds the shells, greps and monitors that name it, so the guard
+    reads a render in flight on an idle machine and the sweep never runs. The
+    renderer is always invoked by absolute path, so require a whole argument
+    ending in the script - which a bare `pgrep -f renderEdit.mjs` is not.
+    """
+
+    return any(
+        argument.endswith("/" + _RENDER_SCRIPT_NAME)
+        for argument in command.split()
+    )
 
 
 def _is_render_scratch(name: str) -> bool:
@@ -83,14 +113,14 @@ class CacheMaintenanceService:
         self,
         *,
         runs_dir: Path | None = None,
-        temp_dir: Path | None = None,
+        temp_dirs: Sequence[Path] | None = None,
     ) -> dict[str, int]:
         """Reclaim rendered bytes and stale locks that live outside the TTL caches."""
 
         return {
             "expired_render_directories": self._prune_render_outputs(runs_dir),
             "stale_approval_locks": self._prune_approval_locks(runs_dir),
-            **self._prune_render_scratch(temp_dir),
+            **self._prune_render_scratch(temp_dirs),
             "render_output_free_bytes": self._free_bytes(
                 self.settings.render_output_dir
             ),
@@ -123,9 +153,13 @@ class CacheMaintenanceService:
             )
         except (OSError, subprocess.SubprocessError):
             return True
-        return _RENDER_PROCESS_MARKER in listing.stdout
+        return any(
+            _command_is_render(line) for line in listing.stdout.splitlines()
+        )
 
-    def _prune_render_scratch(self, temp_dir: Path | None) -> dict[str, int]:
+    def _prune_render_scratch(
+        self, temp_dirs: Sequence[Path] | None
+    ) -> dict[str, int]:
         """Delete the frame directories killed renders leave in the temp dir.
 
         Measures each one before removing it, because the frames are the only
@@ -134,7 +168,9 @@ class CacheMaintenanceService:
         of. The counts leave through the return value; see the note there.
 
         The process check comes before the walk, so a machine that is rendering
-        does no work and touches nothing.
+        does no work and touches nothing. Passing no directories sweeps nothing:
+        the caller names where to look, so a test that does not care cannot
+        reach out and delete render frames off the machine running it.
         """
 
         empty = {
@@ -143,11 +179,14 @@ class CacheMaintenanceService:
             "largest_render_scratch_frames": 0,
             "reclaimed_render_scratch_bytes": 0,
         }
-        root = Path(tempfile.gettempdir()) if temp_dir is None else temp_dir
-        try:
-            entries = sorted(root.iterdir())
-        except OSError:
+        if not temp_dirs:
             return empty
+        entries: list[Path] = []
+        for root in temp_dirs:
+            try:
+                entries.extend(sorted(root.iterdir()))
+            except OSError:
+                continue
         if not any(
             entry.is_dir() and _is_render_scratch(entry.name) for entry in entries
         ):

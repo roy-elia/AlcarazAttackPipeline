@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 
@@ -320,7 +321,7 @@ def test_an_orphaned_render_scratch_directory_is_reclaimed(tmp_path) -> None:
     orphan = _aged_scratch(temp_dir, "react-motion-renderAbCdEf", frames=4, age_hours=30)
 
     result = _idle_service(tmp_path).prune_expired_media(
-        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+        runs_dir=tmp_path / "runs", temp_dirs=[temp_dir]
     )
 
     assert not orphan.exists()
@@ -341,7 +342,7 @@ def test_every_kind_of_render_leftover_is_collected(tmp_path) -> None:
     )
 
     result = _idle_service(tmp_path).prune_expired_media(
-        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+        runs_dir=tmp_path / "runs", temp_dirs=[temp_dir]
     )
 
     assert not frames.exists() and not assets.exists() and not profile.exists()
@@ -363,7 +364,7 @@ def test_a_live_render_is_never_swept_out_from_under(tmp_path) -> None:
     service = CacheMaintenanceService(settings=_scratch_settings(tmp_path))
     service._render_is_running = lambda: True  # type: ignore[method-assign]
     result = service.prune_expired_media(
-        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+        runs_dir=tmp_path / "runs", temp_dirs=[temp_dir]
     )
 
     assert live.exists(), "a render in flight must keep its frames"
@@ -378,7 +379,7 @@ def test_a_directory_younger_than_the_retention_is_left_alone(tmp_path) -> None:
     fresh = _aged_scratch(temp_dir, "react-motion-renderNew", frames=2, age_hours=0.1)
 
     result = _idle_service(tmp_path).prune_expired_media(
-        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+        runs_dir=tmp_path / "runs", temp_dirs=[temp_dir]
     )
 
     assert fresh.exists()
@@ -396,7 +397,7 @@ def test_nothing_else_in_the_temp_directory_is_touched(tmp_path) -> None:
     output = _aged_scratch(temp_dir, "remotion-c81ef492227f", frames=1, age_hours=99)
 
     _idle_service(tmp_path).prune_expired_media(
-        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+        runs_dir=tmp_path / "runs", temp_dirs=[temp_dir]
     )
 
     assert stranger.exists()
@@ -418,7 +419,7 @@ def test_the_size_of_what_was_reclaimed_is_reported(tmp_path) -> None:
     _aged_scratch(temp_dir, "react-motion-renderTwo", frames=3, age_hours=30)
 
     result = _idle_service(tmp_path).prune_expired_media(
-        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+        runs_dir=tmp_path / "runs", temp_dirs=[temp_dir]
     )
 
     assert result["reclaimed_render_scratch_frames"] == 10
@@ -427,7 +428,7 @@ def test_the_size_of_what_was_reclaimed_is_reported(tmp_path) -> None:
 
 def test_a_missing_temp_directory_is_not_an_error(tmp_path) -> None:
     result = _idle_service(tmp_path).prune_expired_media(
-        runs_dir=tmp_path / "runs", temp_dir=tmp_path / "absent"
+        runs_dir=tmp_path / "runs", temp_dirs=[tmp_path / "absent"]
     )
 
     assert result["orphaned_render_scratch"] == 0
@@ -448,7 +449,74 @@ def test_the_deepest_render_that_died_is_reported(tmp_path) -> None:
     _aged_scratch(temp_dir, "react-motion-renderEarly", frames=2, age_hours=30)
 
     result = _idle_service(tmp_path).prune_expired_media(
-        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+        runs_dir=tmp_path / "runs", temp_dirs=[temp_dir]
     )
 
     assert result["largest_render_scratch_frames"] == 9
+
+
+def test_a_command_that_merely_names_the_renderer_is_not_a_render() -> None:
+    """The guard reads every command on the machine, including the watcher.
+
+    A bare substring match sees `pgrep -f renderEdit.mjs` - or any shell, log
+    tail or monitoring command carrying the name - as a render in flight, and
+    then the sweep never runs at all. Found on the live machine: 13 orphans
+    present, nothing rendering, nothing collected.
+    """
+
+    render = (
+        "/usr/local/bin/node "
+        "~/AlcarazAttackPipeline/watermark/scripts/renderEdit.mjs "
+        "~/AlcarazAttackPipeline/runs/abc/remotion-def/job.json"
+    )
+    assert cache_maintenance._command_is_render(render)
+
+    assert not cache_maintenance._command_is_render("pgrep -f renderEdit.mjs")
+    assert not cache_maintenance._command_is_render(
+        "/bin/zsh -c pgrep -f renderEdit.mjs >/dev/null"
+    )
+    assert not cache_maintenance._command_is_render("grep renderEdit.mjs run.log")
+    assert not cache_maintenance._command_is_render("/usr/sbin/cupsd -l")
+
+
+def test_the_sweep_covers_the_temp_dir_a_render_actually_used() -> None:
+    """Whoever runs maintenance must look where the renderer wrote.
+
+    Under launchd the supervisor has no TMPDIR - the LaunchAgent passes only
+    HOME, LANG and PATH - so Node and Python both fall back to /tmp, which is
+    where every orphan has ever appeared. An interactive shell DOES set TMPDIR,
+    so the same sweep run by hand looks somewhere else and reports zero
+    collected, which is indistinguishable from a clean machine.
+    """
+
+    roots = cache_maintenance.render_scratch_roots()
+
+    assert Path("/tmp") in roots, "the launchd fallback must always be swept"
+    assert Path(tempfile.gettempdir()) in roots
+    assert len(roots) == len(set(roots)), "a root must not be swept twice"
+
+
+def test_no_temp_directory_is_swept_unless_the_caller_names_one(
+    tmp_path, monkeypatch
+) -> None:
+    """Maintenance must not reach outside the directories it was handed.
+
+    Two tests in this file predate the sweep and call prune_expired_media with
+    only a runs_dir. While the service resolved the temp roots itself, those
+    calls swept the real /tmp, and running the suite deleted render frames off
+    the developer's own machine. Sweeping is opt-in: the caller says where, or
+    nothing is swept. Standing in for the real roots here is the only way to
+    show the service no longer consults them.
+    """
+
+    temp_dir = tmp_path / "stands-in-for-slash-tmp"
+    temp_dir.mkdir()
+    orphan = _aged_scratch(temp_dir, "react-motion-renderQuiet", frames=2, age_hours=99)
+    monkeypatch.setattr(
+        cache_maintenance, "render_scratch_roots", lambda: [temp_dir]
+    )
+
+    result = _idle_service(tmp_path).prune_expired_media(runs_dir=tmp_path / "runs")
+
+    assert orphan.exists(), "an unnamed directory must be left completely alone"
+    assert result["orphaned_render_scratch"] == 0
