@@ -266,3 +266,189 @@ def test_the_sweep_removes_the_thread_directory_it_just_emptied(tmp_path) -> Non
     assert not emptied.parent.exists(), "the emptied thread directory should go too"
     assert kept_parent.exists(), "a thread directory still holding data must survive"
     assert (kept_parent / "operator-notes.txt").exists()
+
+
+# --- orphaned Remotion render scratch ---------------------------------------
+#
+# Remotion renders each frame to a JPEG under the system temp directory and
+# deletes the lot when it finishes, or on Ctrl-C. The pipeline kills a render
+# with SIGTERM then SIGKILL, and neither runs that handler, so every killed
+# render leaves its frames behind: 3.3 GB over five days on the live machine,
+# against a 4 GB free-disk floor the preflight refuses to start a cycle below.
+
+
+def _scratch_settings(tmp_path, **updates):
+    values = {
+        "mock_mode": True,
+        "audit_runs_dir": tmp_path / "runs",
+        "candidate_queue_path": tmp_path / "runs" / "candidate_queue.sqlite",
+        "render_output_dir": tmp_path / "renders",
+        "_env_file": None,
+    }
+    values.update(updates)
+    return Settings(**values)
+
+
+def _idle_service(tmp_path) -> CacheMaintenanceService:
+    """A maintenance service on a machine with no render in flight.
+
+    The guard reads the real process table, so a test that just calls the sweep
+    passes or fails depending on whether the host happens to be rendering. The
+    precondition belongs in the test.
+    """
+
+    service = CacheMaintenanceService(settings=_scratch_settings(tmp_path))
+    service._render_is_running = lambda: False  # type: ignore[method-assign]
+    return service
+
+
+def _aged_scratch(parent: Path, name: str, *, frames: int, age_hours: float) -> Path:
+    directory = parent / name
+    directory.mkdir(parents=True)
+    for index in range(frames):
+        (directory / f"element-{index:04d}.jpeg").write_bytes(b"x" * 16)
+    stamp = time.time() - age_hours * 3600
+    os.utime(directory, (stamp, stamp))
+    return directory
+
+
+def test_an_orphaned_render_scratch_directory_is_reclaimed(tmp_path) -> None:
+    """The leak itself: a killed render's frames are nobody's to delete."""
+
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    orphan = _aged_scratch(temp_dir, "react-motion-renderAbCdEf", frames=4, age_hours=30)
+
+    result = _idle_service(tmp_path).prune_expired_media(
+        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+    )
+
+    assert not orphan.exists()
+    assert result["orphaned_render_scratch"] == 1
+
+
+def test_every_kind_of_render_leftover_is_collected(tmp_path) -> None:
+    """A render leaves three directories, not one, and all three are ours."""
+
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    frames = _aged_scratch(temp_dir, "react-motion-renderZz", frames=2, age_hours=30)
+    assets = _aged_scratch(
+        temp_dir, "remotion-v4.0.486-assetsQq", frames=1, age_hours=30
+    )
+    profile = _aged_scratch(
+        temp_dir, "puppeteer_dev_chrome_profile-Ww", frames=1, age_hours=30
+    )
+
+    result = _idle_service(tmp_path).prune_expired_media(
+        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+    )
+
+    assert not frames.exists() and not assets.exists() and not profile.exists()
+    assert result["orphaned_render_scratch"] == 3
+
+
+def test_a_live_render_is_never_swept_out_from_under(tmp_path) -> None:
+    """The one way this goes badly wrong.
+
+    A running render's directory looks exactly like an orphan - and `lsof`
+    reports no open descriptors on it either, because Remotion writes each
+    frame and closes it. Only the running process proves it is in use.
+    """
+
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    live = _aged_scratch(temp_dir, "react-motion-renderLive", frames=3, age_hours=30)
+
+    service = CacheMaintenanceService(settings=_scratch_settings(tmp_path))
+    service._render_is_running = lambda: True  # type: ignore[method-assign]
+    result = service.prune_expired_media(
+        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+    )
+
+    assert live.exists(), "a render in flight must keep its frames"
+    assert result["orphaned_render_scratch"] == 0
+
+
+def test_a_directory_younger_than_the_retention_is_left_alone(tmp_path) -> None:
+    """Cover the gap between reading the process table and unlinking."""
+
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    fresh = _aged_scratch(temp_dir, "react-motion-renderNew", frames=2, age_hours=0.1)
+
+    result = _idle_service(tmp_path).prune_expired_media(
+        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+    )
+
+    assert fresh.exists()
+    assert result["orphaned_render_scratch"] == 0
+
+
+def test_nothing_else_in_the_temp_directory_is_touched(tmp_path) -> None:
+    """The sweep runs against the shared system temp directory."""
+
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    stranger = _aged_scratch(temp_dir, "com.apple.something", frames=1, age_hours=99)
+    # A render OUTPUT directory shares the "remotion-" prefix and must survive
+    # even if one ever lands here; only the assets scratch carries "-assets".
+    output = _aged_scratch(temp_dir, "remotion-c81ef492227f", frames=1, age_hours=99)
+
+    _idle_service(tmp_path).prune_expired_media(
+        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+    )
+
+    assert stranger.exists()
+    assert output.exists()
+
+
+def test_the_size_of_what_was_reclaimed_is_reported(tmp_path) -> None:
+    """The record half of "record, then delete".
+
+    The frame count is the only surviving evidence of where a render died: a
+    full 1950 means it rendered every frame and was killed in stitching, while
+    a handful means it died in the first seconds. Deleting silently throws away
+    the diagnostic for the failure rate this leak is a symptom of.
+    """
+
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    _aged_scratch(temp_dir, "react-motion-renderOne", frames=7, age_hours=30)
+    _aged_scratch(temp_dir, "react-motion-renderTwo", frames=3, age_hours=30)
+
+    result = _idle_service(tmp_path).prune_expired_media(
+        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+    )
+
+    assert result["reclaimed_render_scratch_frames"] == 10
+    assert result["reclaimed_render_scratch_bytes"] == 10 * 16
+
+
+def test_a_missing_temp_directory_is_not_an_error(tmp_path) -> None:
+    result = _idle_service(tmp_path).prune_expired_media(
+        runs_dir=tmp_path / "runs", temp_dir=tmp_path / "absent"
+    )
+
+    assert result["orphaned_render_scratch"] == 0
+
+
+def test_the_deepest_render_that_died_is_reported(tmp_path) -> None:
+    """Totals alone cannot tell two failure shapes apart.
+
+    A render killed during stitching leaves a full complement of frames; one
+    that died on startup leaves a handful. Ten orphans totalling 4000 frames
+    could be either. The largest single directory is what separates them, and
+    the audit event this rides into only carries integers.
+    """
+
+    temp_dir = tmp_path / "tmp"
+    temp_dir.mkdir()
+    _aged_scratch(temp_dir, "react-motion-renderStitch", frames=9, age_hours=30)
+    _aged_scratch(temp_dir, "react-motion-renderEarly", frames=2, age_hours=30)
+
+    result = _idle_service(tmp_path).prune_expired_media(
+        runs_dir=tmp_path / "runs", temp_dir=temp_dir
+    )
+
+    assert result["largest_render_scratch_frames"] == 9
