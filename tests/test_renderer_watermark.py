@@ -1845,3 +1845,47 @@ def test_covering_can_be_switched_off_entirely() -> None:
     assert source_mark_cover(
         regions, fit_width=1080, fit_height=1920, max_share=0.0
     ) is None
+
+
+@pytest.mark.asyncio
+async def test_refinement_keeps_what_the_frame_lit_outside_the_stored_shape(
+    tmp_path, monkeypatch
+) -> None:
+    """The wipe bar sweeps outside the template, so intersecting loses it.
+
+    Bounding each frame by the stored shape was right while the fill invented
+    pixels: masking more meant damaging more. With a clean plate the fill is
+    real footage, so covering the bar costs nothing and leaving it uncovered is
+    the most visible artefact on screen - it survived every repair until now.
+
+    The lit column sits far enough from the stored shape that the envelope
+    around one cannot reach the other, or this would pass whatever the rule is.
+    """
+
+    from services.video_inpainting import InpaintingRegion
+
+    width, height = 40, 2
+    stored = tuple(bytes([1, 1] + [0] * (width - 2)) for _ in range(height))
+    lit = [0] * width
+    lit[30] = 1
+    region = InpaintingRegion(
+        start_time=1.0, end_time=1.1, x=0, y=0,
+        width=width, height=height, footprint=stored,
+    )
+
+    async def fake_stream(_self, _path, _region):
+        row = bytes(255 if v else 0 for v in lit)
+        return row * height
+
+    monkeypatch.setattr(
+        renderer_module.VideoRenderService, "_stream_region_mask", fake_stream
+    )
+    service = _service(tmp_path)
+
+    refined = (await service._refine_region_footprints(tmp_path / "x.mp4", (region,)))[0]
+    await service.aclose()
+
+    covered = refined.footprint_timeline[0].rows[0]
+    assert covered[30], "the column the frame lit outside the stored shape must survive"
+    assert covered[0], "and the stored shape's own columns must still be covered"
+    assert refined.footprint[0][30], "the union has to grow to admit it"

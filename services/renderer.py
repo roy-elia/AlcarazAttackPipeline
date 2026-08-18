@@ -3248,18 +3248,20 @@ class VideoRenderService:
             if not spans or bound is None:
                 refined.append(region)
                 continue
-            # Bounded by what detection already decided is the mark. Measured on
-            # the reference source, the same per-frame pass unbounded paints 23%
-            # MORE than the scan-rate footprint it replaces, because everything
-            # else lit in the box - the broadcast name burned into the court, a
-            # player's whites - is lit on those frames too. Brightness alone
-            # cannot tell the bar from them; the template can.
-            bounded = tuple(
+            # Union with the stored shape, not intersection. Intersecting was
+            # right while the fill invented pixels - masking more meant damaging
+            # more, and unbounded measured 23% more painted than the scan-rate
+            # footprint. It also dropped the wipe bar, which sweeps outside the
+            # stored shape and so survived every repair. With a clean plate the
+            # fill is real footage aligned per frame, so covering the bar costs
+            # nothing and leaving it uncovered is the most visible artefact on
+            # screen.
+            combined = tuple(
                 replace(
                     span,
                     rows=tuple(
                         bytes(
-                            value & bound[index][column]
+                            value | bound[index][column]
                             for column, value in enumerate(row)
                         )
                         for index, row in enumerate(span.rows)
@@ -3267,10 +3269,24 @@ class VideoRenderService:
                 )
                 for span in spans
             )
-            if not any(any(any(row) for row in span.rows) for span in bounded):
+            if not any(any(any(row) for row in span.rows) for span in combined):
                 refined.append(region)
                 continue
-            refined.append(replace(region, footprint_timeline=bounded))
+            # The union has to admit whatever the frames lit, or it understates
+            # what is repaired and the fallback shape is smaller than the spans.
+            grown = [bytearray(row) for row in bound]
+            for span in combined:
+                for index, row in enumerate(span.rows):
+                    for column, value in enumerate(row):
+                        if value:
+                            grown[index][column] = 1
+            refined.append(
+                replace(
+                    region,
+                    footprint=tuple(bytes(row) for row in grown),
+                    footprint_timeline=combined,
+                )
+            )
         return tuple(refined)
 
     async def _stream_region_mask(
