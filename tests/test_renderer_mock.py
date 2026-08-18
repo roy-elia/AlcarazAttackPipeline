@@ -1106,3 +1106,42 @@ def test_replay_context_still_respects_a_clean_footage_request(
     assert props["hookText"] == ""
     # The replay itself is untouched; only the words over it are withheld.
     assert [clip["role"] for clip in props["clips"]] == ["primary", "replay"]
+
+
+def test_props_carry_the_cover_rectangle_and_its_window(tmp_path) -> None:
+    from services.renderer import _SourceMarkCover
+
+    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    renderer = VideoRenderService(settings=settings)
+
+    props = renderer._map_brief_to_props(
+        _brief(),
+        "source.mp4",
+        source_width=1080,
+        source_height=1920,
+        cover=_SourceMarkCover(
+            x=820, y=1700, width=240, height=120, start=1.0, end=6.0
+        ),
+        cover_is_opaque=True,
+    )
+
+    assert props["channelMarkCover"] == {
+        "x": 820,
+        "y": 1700,
+        "width": 240,
+        "height": 120,
+        "startInSeconds": 1.0,
+        "endInSeconds": 6.0,
+        "opaque": True,
+    }
+
+
+def test_props_omit_the_cover_when_no_mark_was_removed(tmp_path) -> None:
+    settings = Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    renderer = VideoRenderService(settings=settings)
+
+    props = renderer._map_brief_to_props(
+        _brief(), "source.mp4", source_width=1080, source_height=1920
+    )
+
+    assert props["channelMarkCover"] is None
