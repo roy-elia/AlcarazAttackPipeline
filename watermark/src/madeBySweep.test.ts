@@ -8,6 +8,7 @@ import {
   MADEBY_DURATION,
   SWEEP_END,
   TYPE_END,
+  barOpacityAt,
   cursorAt,
   slotAt,
 } from "./madeBySweep.ts";
@@ -159,4 +160,38 @@ test("visible slots are always one unbroken run", () => {
       assert.ok(shown[i], `frame ${frame} left a hole at slot ${i}`);
     }
   }
+});
+
+test("the bar fades up from nothing and is solid while it travels", () => {
+  assert.equal(barOpacityAt(0), 0);
+  assert.equal(barOpacityAt(BAR_IN_END), 1);
+  assert.equal(barOpacityAt(Math.floor((BAR_IN_END + TYPE_END) / 2)), 1);
+  assert.equal(barOpacityAt(Math.floor((HOLD_RIGHT_END + SWEEP_END) / 2)), 1);
+});
+
+test("the bar stays within bounds for the whole tag", () => {
+  for (const frame of everyFrame()) {
+    const opacity = barOpacityAt(frame);
+    assert.ok(
+      opacity >= 0 && opacity <= 1,
+      `frame ${frame} gave the bar opacity ${opacity}`,
+    );
+  }
+});
+
+test("the bar is gone by the last frame", () => {
+  assert.equal(barOpacityAt(MADEBY_DURATION), 0);
+});
+
+test("the bar dips rather than vanishing while it is parked", () => {
+  // A cursor that blinks to nothing reads as a render glitch at this size.
+  let sawDip = false;
+  for (let frame = TYPE_END + 1; frame <= HOLD_RIGHT_END; frame++) {
+    const opacity = barOpacityAt(frame);
+    assert.ok(opacity > 0, `the bar went fully out at frame ${frame}`);
+    if (opacity < 1) {
+      sawDip = true;
+    }
+  }
+  assert.ok(sawDip, "the bar never blinked while parked at the far end");
 });

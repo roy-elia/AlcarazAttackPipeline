@@ -108,3 +108,34 @@ export const slotAt = (i: number, n: number, frame: number): SlotState => {
   }
   return { fill: "solid", opacity: clampMap(cursor, [i, i + 1], [0, 1]) };
 };
+
+/** Frames per blink phase while the bar is parked. */
+const BLINK_PERIOD = 7;
+/** How far the bar dims on the off beat — a dip, not a disappearance. */
+const BLINK_LOW = 0.25;
+
+const blink = (frame: number): number =>
+  Math.floor(frame / BLINK_PERIOD) % 2 === 0 ? 1 : BLINK_LOW;
+
+/**
+ * The bar: fades up alone, holds solid whenever it is moving, blinks at each
+ * end of its trip, and clears with the first letter.
+ */
+export const barOpacityAt = (frame: number): number => {
+  if (frame <= BAR_IN_END) {
+    return clampMap(frame, [0, BAR_IN_END], [0, 1]);
+  }
+  if (frame <= TYPE_END) {
+    return 1;
+  }
+  if (frame <= HOLD_RIGHT_END) {
+    return blink(frame);
+  }
+  if (frame <= SWEEP_END) {
+    return 1;
+  }
+  if (frame <= HOLD_END) {
+    return blink(frame);
+  }
+  return clampMap(frame, [HOLD_END, HOLD_END + 6], [1, 0]);
+};
