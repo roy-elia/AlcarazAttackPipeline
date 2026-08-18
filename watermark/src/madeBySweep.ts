@@ -74,8 +74,9 @@ export const cursorAt = (frame: number, n: number): number => {
 /**
  * What a slot looks like.
  *
- * `solid` is the brand ramp, `outline` is the hollowed-out white the tag
- * settles into. The bar's outward trip fills; its return trip hollows.
+ * `solid` is the filled white the letters type in as, `outline` is the
+ * hollowed-out white the tag settles into. The bar's outward trip fills; its
+ * return trip hollows.
  */
 export type SlotFill = "hidden" | "solid" | "outline";
 
@@ -173,4 +174,31 @@ export const barOpacityAt = (frame: number): number => {
     blinkSince(HOLD_END, SWEEP_END) *
     clampMap(frame, [HOLD_END, HOLD_END + 6], [1, 0])
   );
+};
+
+/**
+ * The "MADE BY" overline, which arrives with the sweep-back.
+ *
+ * It is held out of the type-out entirely. Bringing it up alongside the bar's
+ * fade-in would put two unrelated things on screen at once and read as two
+ * arrivals; ramping it in over the return trip makes it part of the same
+ * gesture, so the lockup reads as one thing settling rather than a second line
+ * turning up on its own. By the time the sweep is home the overline is fully
+ * up and the two lines have become one mark.
+ *
+ * Out again over the erase, on the same window the letters clear on, so the
+ * whole lockup leaves together. The endpoint is the last drawn frame rather
+ * than the duration, for the reason slotAt's clear spells out.
+ */
+export const madeByOpacityAt = (frame: number): number => {
+  if (frame <= HOLD_RIGHT_END) {
+    return 0;
+  }
+  if (frame <= SWEEP_END) {
+    return clampMap(frame, [HOLD_RIGHT_END, SWEEP_END], [0, 1]);
+  }
+  if (frame <= HOLD_END) {
+    return 1;
+  }
+  return clampMap(frame, [HOLD_END, MADEBY_DURATION - 1], [1, 0]);
 };

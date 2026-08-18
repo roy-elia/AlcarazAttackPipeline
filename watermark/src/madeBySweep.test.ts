@@ -11,6 +11,7 @@ import {
   TYPE_END,
   barOpacityAt,
   cursorAt,
+  madeByOpacityAt,
   slotAt,
 } from "./madeBySweep.ts";
 
@@ -75,7 +76,7 @@ test("nothing is on screen before the first letter is typed", () => {
   }
 });
 
-test("typing out fills letters with the brand ramp, left to right", () => {
+test("typing out fills letters in, left to right", () => {
   const fills = fillsAt(Math.floor((BAR_IN_END + TYPE_END) / 2));
   assert.equal(fills[0], "solid", "the first letter should be typed by now");
   assert.equal(fills[N - 1], "hidden", "the last letter should not be yet");
@@ -256,6 +257,52 @@ test("the bar only ever dims once it starts clearing", () => {
     assert.ok(
       barOpacityAt(frame + 1) <= barOpacityAt(frame),
       `the bar brightened between frames ${frame} and ${frame + 1}`,
+    );
+  }
+});
+
+test("the overline is absent until the sweep starts back", () => {
+  // It rides in on the return trip; anything earlier is a second arrival.
+  for (let frame = 0; frame <= HOLD_RIGHT_END; frame++) {
+    assert.equal(
+      madeByOpacityAt(frame),
+      0,
+      `the overline was already up at frame ${frame}`,
+    );
+  }
+});
+
+test("the overline is fully up from the sweep landing through the hold", () => {
+  for (let frame = SWEEP_END; frame <= HOLD_END; frame++) {
+    assert.equal(
+      madeByOpacityAt(frame),
+      1,
+      `the overline was not fully up at frame ${frame}`,
+    );
+  }
+});
+
+test("the overline only brightens while the sweep comes home", () => {
+  for (let frame = HOLD_RIGHT_END; frame < SWEEP_END; frame++) {
+    assert.ok(
+      madeByOpacityAt(frame + 1) >= madeByOpacityAt(frame),
+      `the overline dimmed between frames ${frame} and ${frame + 1}`,
+    );
+  }
+});
+
+test("the overline is gone by the last frame the tag draws", () => {
+  // Against the last drawn frame, not the duration: a tag that only finishes
+  // clearing on a frame nobody renders hard-cuts with its overline still up.
+  assert.equal(madeByOpacityAt(LAST_FRAME), 0);
+});
+
+test("the overline reports a usable opacity at every drawn frame", () => {
+  for (const frame of everyFrame()) {
+    const opacity = madeByOpacityAt(frame);
+    assert.ok(
+      opacity >= 0 && opacity <= 1,
+      `frame ${frame} put the overline at ${opacity}, outside [0, 1]`,
     );
   }
 });
