@@ -167,7 +167,14 @@ def test_worker_persists_feedback_before_resume(tmp_path) -> None:
     }
 
 
-def test_approval_with_watermark_feedback_fails_closed() -> None:
+def test_approval_with_watermark_feedback_stays_approved() -> None:
+    """An explicit Approve press outranks anything the note is read to mean.
+
+    The classifier matches the bare word, so it cannot tell a defect report
+    from a policy note. Guessing wrong used to silently discard a finished
+    video, which is a worse failure than the one the guard was aimed at.
+    """
+
     review = TelegramReviewOutcome(
         approved=True,
         feedback_text=(
@@ -177,10 +184,57 @@ def test_approval_with_watermark_feedback_fails_closed() -> None:
         categories=[FeedbackCategory.AEP_STYLE_MISMATCH],
     )
 
-    resolved = approval_worker._reject_blocking_feedback(review)
+    resolved = approval_worker._reconcile_feedback_categories(review)
 
-    assert resolved.approved is False
+    assert resolved.approved is True
+    # Still learned from, so the standing preference keeps improving.
     assert FeedbackCategory.SOURCE_WATERMARK in resolved.categories
+
+
+def test_a_forward_looking_watermark_note_keeps_the_approval() -> None:
+    """The note that exposed this: a rule for next time, not a defect now."""
+
+    review = TelegramReviewOutcome(
+        approved=True,
+        feedback_text=(
+            "For this video it was acceptable to crop it to hide the watermark "
+            "but usually we shouldn't do that"
+        ),
+    )
+
+    resolved = approval_worker._reconcile_feedback_categories(review)
+
+    assert resolved.approved is True
+
+
+def test_an_approval_mentioning_a_watermark_is_warned_about() -> None:
+    review = TelegramReviewOutcome(
+        approved=True,
+        feedback_text="There is a watermark bottom right.",
+        categories=[FeedbackCategory.SOURCE_WATERMARK],
+    )
+
+    assert approval_worker._watermark_warning(review) is not None
+
+
+def test_an_approval_without_a_watermark_note_is_not_warned_about() -> None:
+    review = TelegramReviewOutcome(
+        approved=True,
+        feedback_text="Perfect, this is the AEP style we want.",
+        categories=[FeedbackCategory.AEP_STYLE_MISMATCH],
+    )
+
+    assert approval_worker._watermark_warning(review) is None
+
+
+def test_a_rejection_is_never_warned_about() -> None:
+    review = TelegramReviewOutcome(
+        approved=False,
+        feedback_text="There is a watermark bottom right.",
+        categories=[FeedbackCategory.SOURCE_WATERMARK],
+    )
+
+    assert approval_worker._watermark_warning(review) is None
 
 
 def test_nonblocking_feedback_preserves_explicit_approval() -> None:
@@ -190,7 +244,7 @@ def test_nonblocking_feedback_preserves_explicit_approval() -> None:
         categories=[FeedbackCategory.AEP_STYLE_MISMATCH],
     )
 
-    resolved = approval_worker._reject_blocking_feedback(review)
+    resolved = approval_worker._reconcile_feedback_categories(review)
 
     assert resolved.approved is True
 

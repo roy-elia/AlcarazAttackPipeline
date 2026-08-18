@@ -195,8 +195,9 @@ async def _run_review_round(
     review_message_id = review_session.details_message_id
     review = review_session.outcome
     requested_approval = review.approved
-    review = _reject_blocking_feedback(review)
+    review = _reconcile_feedback_categories(review)
     approved = review.approved
+    watermark_warning = _watermark_warning(review)
     feedback_record_id = _record_review_feedback(
         settings=settings,
         thread_id=args.thread_id,
@@ -235,7 +236,7 @@ async def _run_review_round(
         payload={
             "approved": approved,
             "requested_approval": requested_approval,
-            "blocking_feedback_override": requested_approval and not approved,
+            "watermark_warning": watermark_warning is not None,
             "feedback_record_id": feedback_record_id,
             "feedback_categories": [
                 category.value for category in review.categories
@@ -244,6 +245,10 @@ async def _run_review_round(
             "interrupt": interrupt_payload,
         },
     )
+    if watermark_warning is not None:
+        # Best effort by design: a failed warning must not hold up a decision
+        # the reviewer already made.
+        await _send_status_update(settings, watermark_warning)
     if approved and settings.candidate_queue_enabled:
         candidate = CandidateQueue(
             settings,
@@ -836,26 +841,49 @@ def _validate_queued_candidate(
         raise ValueError("queued approval digest does not match the approval checkpoint")
 
 
-def _reject_blocking_feedback(
+def _reconcile_feedback_categories(
     review: TelegramReviewOutcome,
 ) -> TelegramReviewOutcome:
-    """Fail closed when an approval also reports third-party source branding."""
+    """Read the note's categories from its text without touching the decision.
+
+    This used to flip an approval to a rejection whenever the note mentioned a
+    source watermark, on the theory that publishing another creator's branding
+    is worse than discarding one video. The classifier cannot carry that
+    weight: it matches the bare word, so "it was acceptable to crop it to hide
+    the watermark but usually we shouldn't" - a rule for next time, written
+    while approving this one - read as a defect report and silently threw the
+    finished video away. An explicit Approve press is the reviewer's decision
+    and is left alone; the risk is surfaced by ``_watermark_warning`` instead,
+    and the category is still recorded so the standing preference keeps
+    learning from it.
+    """
 
     categories = (
         classify_feedback(review.feedback_text)
         if review.feedback_text
         else list(review.categories)
     )
-    if review.approved and FeedbackCategory.SOURCE_WATERMARK in categories:
-        return review.model_copy(
-            update={
-                "approved": False,
-                "categories": categories,
-            }
-        )
     if categories != list(review.categories):
         return review.model_copy(update={"categories": categories})
     return review
+
+
+def _watermark_warning(review: TelegramReviewOutcome) -> str | None:
+    """Name the rights risk on an approval that reported source branding.
+
+    A warning rather than a veto: the reviewer keeps the call, but an approval
+    that publishes someone else's mark should never do so silently.
+    """
+
+    if not review.approved:
+        return None
+    if FeedbackCategory.SOURCE_WATERMARK not in review.categories:
+        return None
+    return (
+        "Published as approved, but your note mentioned a source watermark. "
+        "Check the posted video: another creator's branding must not be "
+        "cropped, covered, or left visible."
+    )
 
 
 def _record_review_feedback(
