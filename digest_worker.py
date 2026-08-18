@@ -10,11 +10,14 @@ from typing import Sequence
 
 from config import get_settings
 from scheduler import AlreadyRunningError, single_instance_lock
-from services.telegram import send_operational_alert
+from services.digest_html import render_html
+from services.digest_report import build_deep_report
+from services.telegram import send_document, send_operational_alert
 from services.weekly_digest import build_digest
 
 
 DEFAULT_LOCK_PATH = Path("runs/digest_worker.lock")
+REPORT_DIR = Path("runs")
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -41,6 +44,21 @@ async def run(args: argparse.Namespace) -> int:
         print("\n(not sent; pass --send to deliver to Telegram)", file=sys.stderr)
         return 0
     await send_operational_alert(message, settings=settings)
+    deep = build_deep_report(settings)
+    report_path = REPORT_DIR / f"weekly-digest-{deep.period_end:%Y-%m-%d}.html"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(render_html(deep), encoding="utf-8")
+    report_path.chmod(0o600)
+    try:
+        await send_document(
+            report_path,
+            caption=f"Full report, {deep.period_start} to {deep.period_end}",
+            settings=settings,
+        )
+    except Exception as exc:  # noqa: BLE001 - the summary already landed
+        # The digest is delivered at this point. A transport fault on the
+        # attachment is worth reporting, not worth failing the run over.
+        print(f"\n(report not attached: {type(exc).__name__})", file=sys.stderr)
     print("\n(sent)", file=sys.stderr)
     return 0
 
