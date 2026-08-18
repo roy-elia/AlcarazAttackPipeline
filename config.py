@@ -1618,6 +1618,20 @@ class Settings(BaseSettings):
             "not moved so far that alignment fails."
         ),
     )
+    source_mark_cover_max_share: float = Field(
+        default=0.12,
+        ge=0.0,
+        le=0.5,
+        description=(
+            "Largest share of the frame area the channel mark may be laid over "
+            "to cover a repaired source mark. A plate bigger than this is a more "
+            "visible edit than the crop it was meant to avoid, so a cover over "
+            "the bound falls through to cropping. Measured as area rather than "
+            "one dimension, because what makes a plate intrusive is how much "
+            "picture it takes in both directions at once. Zero disables "
+            "covering and restores crop-before-repair."
+        ),
+    )
     vsr_max_introduced_darkness: float = Field(
         default=0.02,
         ge=0.0,

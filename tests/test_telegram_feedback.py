@@ -397,3 +397,60 @@ async def test_reject_stays_terminal_when_no_rounds_remain(
 
     assert outcome.approved is False
     assert outcome.reason is None
+
+
+@pytest.mark.asyncio
+async def test_reject_without_a_reason_survives_the_timeout(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tapped Reject outlives a missing reason instead of dying as a timeout.
+
+    Losing it costs the reviewer an hour of silence and records no decision at
+    all, which is exactly how every production rejection went missing once
+    Reject stopped being a single press.
+    """
+
+    import services.telegram as telegram_module
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: None))
+    service = HumanApprovalService(settings=_settings(tmp_path), client=client)
+    queue = [_callback("reject")]
+    exhausted = {"value": False}
+
+    async def get_updates(*, offset: int | None, timeout: int) -> list[dict[str, Any]]:
+        del offset, timeout
+        if queue:
+            update = queue.pop(0)
+            update["update_id"] = 1
+            return [update]
+        exhausted["value"] = True
+        return []
+
+    async def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def answer(*, callback_query_id: str, text: str) -> None:
+        del callback_query_id, text
+
+    monkeypatch.setattr(service, "_get_updates", get_updates)
+    monkeypatch.setattr(service, "_answer_callback_query", answer)
+    monkeypatch.setattr(service, "_replace_inline_keyboard", noop)
+    monkeypatch.setattr(service, "_clear_inline_keyboard", noop)
+    monkeypatch.setattr(service, "_finalize_review_message", noop)
+    monkeypatch.setattr(
+        telegram_module.time,
+        "monotonic",
+        lambda: 10_000.0 if exhausted["value"] else 0.0,
+    )
+
+    try:
+        outcome = await service._wait_for_review(
+            "approval-1",
+            details_message_id=10,
+        )
+    finally:
+        await service.aclose()
+
+    assert outcome.approved is False
+    assert outcome.reason is None
