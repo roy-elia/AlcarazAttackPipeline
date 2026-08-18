@@ -14,6 +14,7 @@ from services.competitor_intelligence import (
     CompetitorVideo,
 )
 from services.digest_analysis import Finding
+from services.digest_report import build_deep_report
 from services.publish_ledger import PublishLedger
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
 from services.weekly_digest import (
@@ -231,6 +232,22 @@ def test_digest_reads_no_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     report = build_digest(_settings(tmp_path), now=NOW)
 
     assert report.sections
+
+
+def test_the_deep_report_reads_no_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same promise as build_digest: the weekly job reads ledgers, not the wire."""
+
+    import httpx
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("deep report attempted a network request")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "get", forbidden)
+
+    build_deep_report(_settings(tmp_path), now=NOW)
 
 
 def test_digest_surfaces_drafts_waiting_on_the_creator(tmp_path: Path) -> None:
