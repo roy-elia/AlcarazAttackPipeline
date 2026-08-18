@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from models import Platform
 from services.competitor_intelligence import CompetitorVideo, PatternScore
 from services.digest_analysis import (
+    MAX_REPORTED_TRENDS,
     duration_finding,
     hook_findings,
     source_findings,
@@ -387,3 +388,79 @@ def test_a_trending_length_pattern_reads_as_a_length_not_a_raw_token() -> None:
         assert "length_short" not in finding.headline
         assert "length_short" not in finding.action
     assert any("4 words or fewer" in finding.headline for finding in rising)
+
+
+def _grouped_tag_videos(channel: str, tags: tuple[str, ...]) -> list[CompetitorVideo]:
+    """The same 4 recent and 4 older videos carrying every tag in `tags`.
+
+    Because every tag rides the identical set of videos on both sides, their
+    recent (ratio, samples) pair is identical too - rank_patterns cannot tell
+    them apart, and trend_findings must not pretend otherwise.
+    """
+
+    videos: list[CompetitorVideo] = []
+    for index in range(4):
+        videos.append(_video(f"{channel}newtag{index}", channel, 300, tags=tags, published_on="20260815"))
+        videos.append(_video(f"{channel}newplain{index}", channel, 100, published_on="20260815"))
+        videos.append(_video(f"{channel}oldtag{index}", channel, 50, tags=tags, published_on="20260501"))
+        videos.append(_video(f"{channel}oldplain{index}", channel, 200, published_on="20260501"))
+    return videos
+
+
+def test_co_moving_tags_collapse_into_one_finding() -> None:
+    """Same recent ratio, same recent sample count: one observation, not three."""
+
+    videos = _grouped_tag_videos("g1", ("alpha", "bravo", "charlie"))
+
+    rising, fading = trend_findings(videos, now=NOW)
+
+    assert len(rising) == 1
+    finding = rising[0]
+    assert "alpha" in finding.headline
+    assert "bravo" in finding.headline
+    assert "charlie" in finding.headline
+    assert "cannot tell them apart" in finding.evidence
+
+
+def _single_tag_trend_videos(channel: str, tag: str, *, recent_tag_views: int) -> list[CompetitorVideo]:
+    """One tag on its own channel, scaled by `recent_tag_views`.
+
+    The older side (50 tagged / 200 plain) is held constant across calls, so
+    only the recent ratio - and therefore the delta - varies between tags.
+    """
+
+    videos: list[CompetitorVideo] = []
+    for index in range(4):
+        videos.append(_video(f"{channel}new{index}", channel, recent_tag_views, tags=(tag,), published_on="20260815"))
+        videos.append(_video(f"{channel}newplain{index}", channel, 100, published_on="20260815"))
+        videos.append(_video(f"{channel}old{index}", channel, 50, tags=(tag,), published_on="20260501"))
+        videos.append(_video(f"{channel}oldplain{index}", channel, 200, published_on="20260501"))
+    return videos
+
+
+def test_tags_with_different_ratios_stay_separate() -> None:
+    videos = (
+        _single_tag_trend_videos("h1", "one", recent_tag_views=300)
+        + _single_tag_trend_videos("h2", "two", recent_tag_views=600)
+    )
+
+    rising, fading = trend_findings(videos, now=NOW)
+
+    assert len(rising) == 2
+    headlines = " ".join(finding.headline for finding in rising)
+    assert "one" in headlines
+    assert "two" in headlines
+    assert "together" not in headlines
+
+
+def test_more_than_max_reported_trends_keeps_the_strongest_movements_first() -> None:
+    videos: list[CompetitorVideo] = []
+    for index, views in enumerate((300, 350, 400, 450, 500, 550, 600)):
+        videos.extend(_single_tag_trend_videos(f"cap{index}", f"tag{index}", recent_tag_views=views))
+
+    rising, fading = trend_findings(videos, now=NOW)
+
+    assert len(rising) == MAX_REPORTED_TRENDS
+    # views=600 (tag6) produces the largest recent ratio and so the largest
+    # delta against the shared 0.40x older baseline - it must sort first.
+    assert "tag6" in rising[0].headline

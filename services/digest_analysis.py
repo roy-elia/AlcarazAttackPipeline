@@ -50,6 +50,9 @@ MIN_TREND_CHANGE = 0.20
 #: comparison entirely. Set high enough that only rank_patterns' own sample and
 #: coverage filters decide what survives; trimming for display happens later.
 TREND_CANDIDATE_LIMIT = 500
+#: Trend findings shown per direction. Beyond this the section stops being read,
+#: and the tail is the weakest movement in it.
+MAX_REPORTED_TRENDS = 5
 MAX_TIPS_PER_VIDEO = 3
 MAX_SUMMARY_ACTIONS = 3
 DIGEST_PERIOD_DAYS = 7
@@ -346,6 +349,133 @@ def _published_date(video: CompetitorVideo) -> datetime | None:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class _TrendCandidate:
+    """One (kind, pattern) that cleared the trend gates, before grouping."""
+
+    kind: str
+    pattern: str
+    new_score: PatternScore
+    old_score: PatternScore
+    delta: float
+
+
+def _display_name(kind: str, pattern: str) -> str:
+    """The reader-facing name for a pattern - a length reads as a length."""
+
+    phrase = _LENGTH_PHRASES.get(pattern) if kind == "title" else None
+    return phrase[1] if phrase is not None else f"'{pattern}'"
+
+
+def _list_names(names: Sequence[str]) -> str:
+    """Join up to three names, then count what is left unnamed."""
+
+    shown = list(names[:3])
+    if len(names) > 3:
+        return ", ".join(shown) + f" and {len(names) - 3} more"
+    if len(shown) == 1:
+        return shown[0]
+    return ", ".join(shown[:-1]) + f" and {shown[-1]}"
+
+
+def _finding_for_single(candidate: _TrendCandidate, *, is_rising: bool) -> Finding:
+    """The existing one-pattern wording, unchanged by grouping."""
+
+    new_score, old_score = candidate.new_score, candidate.old_score
+    verb = "gaining" if is_rising else "losing"
+    phrase = _LENGTH_PHRASES.get(candidate.pattern) if candidate.kind == "title" else None
+    if phrase is None:
+        headline = f"'{candidate.pattern}' is {verb} ground in recent uploads"
+        action = (
+            f"Lean into '{candidate.pattern}'" if is_rising
+            else f"Stop relying on '{candidate.pattern}'"
+        )
+    else:
+        headline = f"Titles that are {phrase[0]} are {verb} ground"
+        action = (
+            f"Aim for {phrase[1]} in the next title" if is_rising
+            else f"Move away from {phrase[1]}"
+        )
+    return Finding(
+        lever="trend",
+        headline=headline,
+        evidence=(
+            f"{new_score.median_outperformance:.2f}x across "
+            f"{new_score.samples} uploads in the last "
+            f"{TREND_RECENT_DAYS} days, against "
+            f"{old_score.median_outperformance:.2f}x across "
+            f"{old_score.samples} older ones"
+        ),
+        action=action,
+        samples=new_score.samples + old_score.samples,
+    )
+
+
+def _finding_for_group(group: list[_TrendCandidate], *, is_rising: bool) -> Finding:
+    """One finding for patterns this data cannot tell apart.
+
+    Every member shares the same recent multiplier over the same recent sample
+    count, which only happens when they are carried by the same videos. Issuing
+    one instruction per tag would dress up a single observation as several.
+    """
+
+    if len(group) == 1:
+        return _finding_for_single(group[0], is_rising=is_rising)
+
+    verb = "gaining" if is_rising else "losing"
+    listed = _list_names([_display_name(c.kind, c.pattern) for c in group])
+    headline = f"{listed} are {verb} ground together"
+    action = "Lean into these together" if is_rising else "Stop relying on these together"
+
+    recent_multiplier = group[0].new_score.median_outperformance
+    recent_samples = group[0].new_score.samples
+    old_values = [c.old_score.median_outperformance for c in group]
+    evidence = (
+        f"all {len(group)} sit on the same {recent_samples} recent uploads at "
+        f"{recent_multiplier:.2f}x, against {min(old_values):.2f}x-{max(old_values):.2f}x "
+        "across their older ones, so this data cannot tell them apart"
+    )
+    return Finding(
+        lever="trend",
+        headline=headline,
+        evidence=evidence,
+        action=action,
+        samples=recent_samples + sum(c.old_score.samples for c in group),
+    )
+
+
+def _grouped_trend_findings(
+    candidates: list[_TrendCandidate],
+    *,
+    is_rising: bool,
+) -> tuple[Finding, ...]:
+    """Merge co-moving patterns, then keep only the strongest movements.
+
+    Grouping key is the recent side only - same rounded multiplier over the
+    same sample count means the same underlying videos, regardless of how each
+    pattern's own older cohort happened to land.
+    """
+
+    groups: dict[tuple[float, int], list[_TrendCandidate]] = defaultdict(list)
+    order: list[tuple[float, int]] = []
+    for candidate in candidates:
+        key = (round(candidate.new_score.median_outperformance, 2), candidate.new_score.samples)
+        if key not in groups:
+            order.append(key)
+        groups[key].append(candidate)
+
+    scored: list[tuple[float, Finding]] = []
+    for key in order:
+        group = groups[key]
+        # A group's "movement" is the average of what each member actually
+        # moved - representative of the group without hiding a wide spread.
+        magnitude = sum(abs(c.delta) for c in group) / len(group)
+        scored.append((magnitude, _finding_for_group(group, is_rising=is_rising)))
+
+    scored.sort(key=lambda item: -item[0])
+    return tuple(finding for _magnitude, finding in scored[:MAX_REPORTED_TRENDS])
+
+
 def trend_findings(
     videos: Sequence[CompetitorVideo],
     *,
@@ -377,8 +507,8 @@ def trend_findings(
         for score in rank_patterns(older, limit=TREND_CANDIDATE_LIMIT)
     }
 
-    rising: list[Finding] = []
-    fading: list[Finding] = []
+    rising_candidates: list[_TrendCandidate] = []
+    fading_candidates: list[_TrendCandidate] = []
     for key, new_score in recent_scores.items():
         old_score = older_scores.get(key)
         if old_score is None:
@@ -390,33 +520,11 @@ def trend_findings(
             # Same performance measured twice - a tie or near-tie is not a
             # direction, and reporting one invents movement the data lacks.
             continue
-        is_rising = delta > 0
-
-        kind, pattern = key
-        phrase = _LENGTH_PHRASES.get(pattern) if kind == "title" else None
-        if phrase is None:
-            headline = f"'{pattern}' is {'gaining' if is_rising else 'losing'} ground in recent uploads"
-            action = f"Lean into '{pattern}'" if is_rising else f"Stop relying on '{pattern}'"
-        else:
-            verb = "gaining" if is_rising else "losing"
-            headline = f"Titles that are {phrase[0]} are {verb} ground"
-            action = (
-                f"Aim for {phrase[1]} in the next title" if is_rising
-                else f"Move away from {phrase[1]}"
-            )
-
-        finding = Finding(
-            lever="trend",
-            headline=headline,
-            evidence=(
-                f"{new_score.median_outperformance:.2f}x across "
-                f"{new_score.samples} uploads in the last "
-                f"{TREND_RECENT_DAYS} days, against "
-                f"{old_score.median_outperformance:.2f}x across "
-                f"{old_score.samples} older ones"
-            ),
-            action=action,
-            samples=new_score.samples + old_score.samples,
+        candidate = _TrendCandidate(
+            kind=key[0], pattern=key[1], new_score=new_score, old_score=old_score, delta=delta
         )
-        (rising if is_rising else fading).append(finding)
-    return tuple(rising), tuple(fading)
+        (rising_candidates if delta > 0 else fading_candidates).append(candidate)
+
+    rising = _grouped_trend_findings(rising_candidates, is_rising=True)
+    fading = _grouped_trend_findings(fading_candidates, is_rising=False)
+    return rising, fading
