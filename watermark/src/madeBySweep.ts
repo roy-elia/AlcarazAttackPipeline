@@ -67,3 +67,44 @@ export const cursorAt = (frame: number, n: number): number => {
   }
   return 0;
 };
+
+/**
+ * What a slot looks like.
+ *
+ * `solid` is the brand ramp, `outline` is the hollowed-out white the tag
+ * settles into. The bar's outward trip fills; its return trip hollows.
+ */
+export type SlotFill = "hidden" | "solid" | "outline";
+
+export type SlotState = {
+  fill: SlotFill;
+  opacity: number;
+};
+
+/** Resolve what a single slot shows at the current frame. */
+export const slotAt = (i: number, n: number, frame: number): SlotState => {
+  // Clearing: slots go out left to right, collapsing toward the far edge.
+  if (frame > HOLD_END) {
+    const cleared = clampMap(frame, [HOLD_END, MADEBY_DURATION], [0, n]);
+    if (cleared >= i + 1) {
+      return { fill: "hidden", opacity: 0 };
+    }
+    return { fill: "outline", opacity: clampMap(cleared, [i, i + 1], [1, 0]) };
+  }
+
+  const cursor = cursorAt(frame, n);
+
+  // Sweeping back and holding: a slot hollows once the cursor has passed it
+  // on the way home, and there is no path back to solid from here.
+  if (frame > HOLD_RIGHT_END) {
+    return cursor <= i
+      ? { fill: "outline", opacity: 1 }
+      : { fill: "solid", opacity: 1 };
+  }
+
+  // Typing out: a slot appears once the cursor has cleared its right edge.
+  if (cursor <= i) {
+    return { fill: "hidden", opacity: 0 };
+  }
+  return { fill: "solid", opacity: clampMap(cursor, [i, i + 1], [0, 1]) };
+};

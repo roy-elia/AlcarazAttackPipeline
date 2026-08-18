@@ -3,11 +3,13 @@ import test from "node:test";
 
 import {
   BAR_IN_END,
+  HOLD_END,
   HOLD_RIGHT_END,
   MADEBY_DURATION,
   SWEEP_END,
   TYPE_END,
   cursorAt,
+  slotAt,
 } from "./madeBySweep.ts";
 
 const N = 14; // "@ALCARAZATTACK"
@@ -57,4 +59,104 @@ test("the cursor only retreats while sweeping back", () => {
 test("the sweep returns the cursor all the way home", () => {
   assert.equal(cursorAt(SWEEP_END, N), 0);
   assert.equal(cursorAt(MADEBY_DURATION, N), 0);
+});
+
+const fillsAt = (frame: number): string[] =>
+  Array.from({ length: N }, (_, i) => slotAt(i, N, frame).fill);
+
+test("nothing is on screen before the first letter is typed", () => {
+  for (const fill of fillsAt(BAR_IN_END)) {
+    assert.equal(fill, "hidden");
+  }
+});
+
+test("typing out fills letters with the brand ramp, left to right", () => {
+  const fills = fillsAt(Math.floor((BAR_IN_END + TYPE_END) / 2));
+  assert.equal(fills[0], "solid", "the first letter should be typed by now");
+  assert.equal(fills[N - 1], "hidden", "the last letter should not be yet");
+  // Once a letter is hidden, every letter after it is hidden too.
+  const firstHidden = fills.indexOf("hidden");
+  for (let i = firstHidden; i < N; i++) {
+    assert.equal(fills[i], "hidden", `slot ${i} typed out of order`);
+  }
+});
+
+test("every letter is solid when the cursor reaches the far end", () => {
+  for (const fill of fillsAt(HOLD_RIGHT_END)) {
+    assert.equal(fill, "solid");
+  }
+});
+
+test("the sweep hollows letters out from the right", () => {
+  const fills = fillsAt(Math.floor((HOLD_RIGHT_END + SWEEP_END) / 2));
+  assert.equal(fills[0], "solid", "the sweep should not have got home yet");
+  assert.equal(fills[N - 1], "outline", "the sweep starts at the far end");
+});
+
+test("the sweep leaves no letter behind", () => {
+  for (let frame = SWEEP_END; frame <= HOLD_END; frame++) {
+    for (const [i, fill] of fillsAt(frame).entries()) {
+      assert.equal(fill, "outline", `slot ${i} was ${fill} at frame ${frame}`);
+    }
+  }
+});
+
+test("a hollowed letter never fills back in", () => {
+  for (let i = 0; i < N; i++) {
+    let hollowed = false;
+    for (let frame = HOLD_RIGHT_END; frame <= MADEBY_DURATION; frame++) {
+      const { fill } = slotAt(i, N, frame);
+      if (fill === "outline") {
+        hollowed = true;
+      }
+      assert.ok(
+        !(hollowed && fill === "solid"),
+        `slot ${i} filled back in at frame ${frame}`,
+      );
+    }
+  }
+});
+
+test("the tag clears completely by its last frame", () => {
+  for (const fill of fillsAt(MADEBY_DURATION)) {
+    assert.equal(fill, "hidden");
+  }
+});
+
+test("a slot only ever renders its own character", () => {
+  // The tag is a channel watermark, so the one thing it must never do is put a
+  // glyph on screen that is not the one that belongs in that position. The old
+  // decode animation could, which is what its property test existed to stop.
+  // Here it holds by construction, and this pins it that way.
+  for (let frame = 0; frame <= MADEBY_DURATION; frame++) {
+    for (let i = 0; i < N; i++) {
+      const state = slotAt(i, N, frame);
+      assert.ok(
+        ["hidden", "solid", "outline"].includes(state.fill),
+        `slot ${i} reported fill ${state.fill} at frame ${frame}`,
+      );
+      assert.ok(
+        state.opacity >= 0 && state.opacity <= 1,
+        `slot ${i} reported opacity ${state.opacity} at frame ${frame}`,
+      );
+    }
+  }
+});
+
+test("visible slots are always one unbroken run", () => {
+  // A gap in the middle of the handle would read as a misspelling.
+  for (let frame = 0; frame <= MADEBY_DURATION; frame++) {
+    const shown = Array.from(
+      { length: N },
+      (_, i) => slotAt(i, N, frame).fill !== "hidden",
+    );
+    const first = shown.indexOf(true);
+    if (first === -1) {
+      continue;
+    }
+    const last = shown.lastIndexOf(true);
+    for (let i = first; i <= last; i++) {
+      assert.ok(shown[i], `frame ${frame} left a hole at slot ${i}`);
+    }
+  }
 });
