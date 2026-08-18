@@ -48,9 +48,19 @@ RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 TELEGRAM_AUTH_STATUS_CODES = {401, 403}
 TELEGRAM_CAPTION_LIMIT = 1024
 TELEGRAM_MESSAGE_LIMIT = 4096
+#: Reject is one press only when nothing can be repaired. While rounds remain
+#: it asks which part is wrong, and that answer is what the rebuild works from,
+#: so the review is not settled until a reason is tapped. The copy has to say
+#: so: a reviewer told only that Reject discards stops at the first press and
+#: leaves the review waiting on a tap nobody asked them for.
 APPROVAL_CAPTION_SUFFIX = (
     "\n\nThe exact post details follow in the next message. "
     "Tap Approve to publish or Reject to discard."
+)
+APPROVAL_CAPTION_SUFFIX_REVISABLE = (
+    "\n\nThe exact post details follow in the next message. "
+    "Tap Approve to publish, or Reject to choose a reason. The edit is then "
+    "redone from that reason and sent back for another review."
 )
 
 # Only reasons the pipeline can currently repair are offered. A button that
@@ -246,13 +256,16 @@ class HumanApprovalService:
             approval_id = uuid4().hex
             # Built before the upload so an over-long brief fails closed without
             # leaving a live approval keyboard in the chat.
-            summary_text = self._build_approval_text(brief_summary)
+            summary_text = self._build_approval_text(
+                brief_summary, rounds_remaining=rounds_remaining
+            )
             details_message = await self._send_approval_video(
                 video_path=video_path,
                 brief_summary=brief_summary,
                 approval_id=approval_id,
                 expected_sha256=expected_sha256,
                 publish_target=publish_target,
+                rounds_remaining=rounds_remaining,
             )
             details_message_id = details_message.get("message_id")
             if not isinstance(details_message_id, int):
@@ -300,6 +313,7 @@ class HumanApprovalService:
         approval_id: str,
         expected_sha256: str | None,
         publish_target: Platform | None = None,
+        rounds_remaining: int = 1,
     ) -> dict[str, Any]:
         """Upload the rendered video for review with inline approval controls."""
 
@@ -317,6 +331,7 @@ class HumanApprovalService:
             brief_summary,
             publish_target,
             is_sandbox=self.settings.use_mock_publisher,
+            rounds_remaining=rounds_remaining,
         )
         video_metadata: dict[str, str] = {}
         try:
@@ -448,6 +463,7 @@ class HumanApprovalService:
         feedback_text: str | None = None
         categories: list[FeedbackCategory] = []
         feedback_prompt_ids: set[int] = set()
+        pending_rejection: object | None = None
 
         while time.monotonic() < deadline:
             remaining = max(1, int(deadline - time.monotonic()))
@@ -554,6 +570,11 @@ class HumanApprovalService:
                             text="Why?",
                         )
                     await self._replace_inline_keyboard(callback_message, reason_markup)
+                    # Held so the press is not lost if the reason never comes.
+                    # The reviewer has already said no; letting that expire as a
+                    # timeout records no decision at all and leaves the run
+                    # waiting on a tap they may never make.
+                    pending_rejection = callback_message
                     continue
 
                 if data.startswith("reason:"):
@@ -587,6 +608,18 @@ class HumanApprovalService:
                     feedback_text=feedback_text,
                     categories=categories,
                 )
+
+        if pending_rejection is not None:
+            # Reject was pressed and only the reason went unanswered. Settling
+            # it as a plain rejection keeps the decision the reviewer actually
+            # made; it cannot publish anything, and no reason means the graph
+            # ends the run rather than spending a render on a guess.
+            await self._finalize_review_message(pending_rejection, approved=False)
+            return TelegramReviewOutcome(
+                approved=False,
+                feedback_text=feedback_text,
+                categories=categories,
+            )
 
         raise TimeoutError("timed out waiting for Telegram approval callback")
 
@@ -1000,31 +1033,42 @@ class HumanApprovalService:
         publish_target: Platform | None = None,
         *,
         is_sandbox: bool = False,
+        rounds_remaining: int = 1,
     ) -> str:
         sandbox_tag = " [SANDBOX MOCK]" if is_sandbox else ""
         target_info = f" for {publish_target.value.upper()}{sandbox_tag}" if publish_target else ""
 
+        suffix = (
+            APPROVAL_CAPTION_SUFFIX_REVISABLE
+            if rounds_remaining > 0
+            else APPROVAL_CAPTION_SUFFIX
+        )
         prefix = f"Review this rendered edit{target_info}.\n\n"
         summary = brief_summary.strip()
-        available = TELEGRAM_CAPTION_LIMIT - len(prefix) - len(APPROVAL_CAPTION_SUFFIX)
+        available = TELEGRAM_CAPTION_LIMIT - len(prefix) - len(suffix)
         if available < 1:
             raise ValueError("Telegram review caption exceeds the platform limit")
         if len(summary) > available:
             # The untruncated details are delivered separately; mark the cut so
             # the reviewer never mistakes this preview for the whole post.
             summary = f"{summary[: available - 1].rstrip()}…"
-        caption = f"{prefix}{summary}{APPROVAL_CAPTION_SUFFIX}"
+        caption = f"{prefix}{summary}{suffix}"
         if len(caption) > TELEGRAM_CAPTION_LIMIT:
             raise ValueError("Telegram review caption exceeds the platform limit")
         return caption
 
     @staticmethod
-    def _build_approval_text(brief_summary: str) -> str:
+    def _build_approval_text(brief_summary: str, rounds_remaining: int = 1) -> str:
+        reject_note = (
+            "Reject then asks for a reason, and the rebuild works from that "
+            "reason, so the review is not finished until you tap one."
+            if rounds_remaining > 0
+            else "A rejection is most useful with written feedback."
+        )
         text = (
             "Review these exact post details. Reply to this message or tap "
             "Add feedback on the video above to describe improvements. Publishing "
-            "still requires an explicit Approve button press. A rejection is most "
-            "useful with written feedback.\n\n"
+            f"still requires an explicit Approve button press. {reject_note}\n\n"
             f"{brief_summary}"
         )
         if len(text) > TELEGRAM_MESSAGE_LIMIT:

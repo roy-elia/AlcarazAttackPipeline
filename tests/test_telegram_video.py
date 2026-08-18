@@ -526,3 +526,27 @@ async def test_a_transient_timeout_does_not_burn_the_rendered_video(
     assert result["message_id"] == 7
     # The file must be re-read on the retry, not sent as an exhausted handle.
     assert b'name="video"' in attempts[1].content
+
+
+def test_caption_tells_the_reviewer_reject_asks_why_when_rounds_remain() -> None:
+    """The copy has to describe the two-step Reject, or nobody taps a reason."""
+
+    caption = HumanApprovalService._build_approval_caption(
+        "Hook: test", rounds_remaining=2
+    )
+    assert "discard" not in caption.casefold()
+    assert "reason" in caption.casefold()
+
+
+def test_caption_still_says_discard_when_no_revision_rounds_remain() -> None:
+    """At zero rounds Reject really is terminal, so 'discard' is the truth."""
+
+    caption = HumanApprovalService._build_approval_caption(
+        "Hook: test", rounds_remaining=0
+    )
+    assert "discard" in caption.casefold()
+
+
+def test_approval_details_name_the_reason_step_when_rounds_remain() -> None:
+    text = HumanApprovalService._build_approval_text("Hook: test", rounds_remaining=1)
+    assert "reason" in text.casefold()
