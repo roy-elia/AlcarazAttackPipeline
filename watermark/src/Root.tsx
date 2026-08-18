@@ -249,6 +249,17 @@ export const RemotionRoot: React.FC = () => {
         width={1920}
         height={1080}
       />
+      {/* Dev-only: the tag at the exact size and canvas the pipeline ships,
+          so its lockup can be measured rather than assumed. */}
+      <Composition
+        id="AlcarazMadeBy-AtPipelineSize"
+        component={AlcarazMadeBy}
+        durationInFrames={MADEBY_DURATION}
+        fps={30}
+        width={1080}
+        height={1920}
+        defaultProps={{ fontSize: 34.29, overFootage: true }}
+      />
 
       {/* Dev-only: render this to public/sample.mp4 as a labeled stand-in source */}
       <Composition
