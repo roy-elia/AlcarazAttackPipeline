@@ -13,6 +13,7 @@ import {
   ALCARAZ_EDIT_HEIGHT,
   ALCARAZ_EDIT_WIDTH,
   calculateAlcarazEditMetadata,
+  CHANNEL_MARK_FONT_SIZE,
   DEFAULT_ALCARAZ_EDIT_PROPS,
 } from "./AlcarazEdit";
 import {
@@ -258,7 +259,7 @@ export const RemotionRoot: React.FC = () => {
         fps={30}
         width={1080}
         height={1920}
-        defaultProps={{ fontSize: 34.29, overFootage: true }}
+        defaultProps={{ fontSize: CHANNEL_MARK_FONT_SIZE, overFootage: true }}
       />
 
       {/* Dev-only: render this to public/sample.mp4 as a labeled stand-in source */}

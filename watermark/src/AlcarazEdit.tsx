@@ -29,7 +29,7 @@ const SUBSCRIBE_CUE_HEIGHT = 76;
  * Sized so the name's cap height lands at 24px in the 1080x1920 canvas, which
  * is the reference mark's. Chakra Petch caps are 0.70 em, so 24 / 0.70.
  */
-const CHANNEL_MARK_FONT_SIZE = 34.29;
+export const CHANNEL_MARK_FONT_SIZE = 34.29;
 /**
  * Height of the box the tag is centred in.
  *
