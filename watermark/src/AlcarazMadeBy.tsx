@@ -1,182 +1,187 @@
 import React from "react";
+import { AbsoluteFill, useCurrentFrame } from "remotion";
+import { loadFont as loadChakra } from "@remotion/google-fonts/ChakraPetch";
+
+import { FIRE_TEXT_GRADIENT } from "./brandPalette.ts";
 import {
-  AbsoluteFill,
-  interpolate,
-  random,
-  useCurrentFrame,
-} from "remotion";
-import { loadFont as loadSaira } from "@remotion/google-fonts/Saira";
-import { loadFont as loadInter } from "@remotion/google-fonts/Inter";
+  CHANNEL_HANDLE,
+  barOpacityAt,
+  cursorAt,
+  slotAt,
+} from "./madeBySweep.ts";
 
 /**
- * AlcarazMadeBy — transparent "MADE BY @ALCARAZATTACK" sign-off tag, rebuilt
- * from a reference clip: a glossy chrome bold-italic name with a typewriter
- * cursor bar on the left and a decode/scramble effect.
+ * AlcarazMadeBy — the "@ALCARAZATTACK" sign-off, rebuilt against the mark on
+ * @example_creator_b.
  *
- * Sequence (30fps):
- *   0–10    cursor + "MADE BY" fade in
- *   10–55   name DECODES in left→right: each slot scrambles random glyphs,
- *           then locks to its real letter with a small brightness pop
- *   55–132  hold (readable); cursor blinks; a specular sheen drifts across
- *  132–164  ERASE back to the cursor right→left: each letter scrambles, then
- *           vanishes, collapsing toward the cursor
- *  164–188  cursor blinks a couple times, then fades out
+ * A single bar does the work. It fades in alone, runs out to the end of the
+ * handle typing letters in behind it in the channel's fire ramp, then runs
+ * back to the start hollowing each letter into a white outline as it passes,
+ * and the handle clears left to right.
  *
- * Colours match the reference (white / silver chrome), no background — a soft
- * outer glow + thin dark edge keep the white type legible over any footage.
- * Fully deterministic (remotion random()), no CSS animations, alpha-ready.
+ * The reference carries a "MADE BY" overline; this does not, by choice. The
+ * handle is the only thing that has to land, and dropping the second line lets
+ * it sit alone rather than as the larger half of a two-line block.
+ *
+ * Geometry is expressed against cap height rather than font size, because cap
+ * height is what a viewer compares between two marks. Chakra Petch caps are
+ * exactly 0.70 em, so a 24px cap — the reference's — is a 34.29px font.
+ *
+ * Fully deterministic, no CSS animation, alpha-ready.
  */
 
-const saira = loadSaira("italic", { weights: ["900"] });
-const inter = loadInter("normal", { weights: ["600"] });
+const chakraItalic = loadChakra("italic", { weights: ["700"] });
 
-import {
-  ERASE_START,
-  MADEBY_DURATION,
-  TYPE_START,
-  letterAt,
-} from "./madeByDecode.ts";
+// Re-exported so Root.tsx and AlcarazEdit.tsx can keep importing the tag's
+// length from the component, without this file importing it just to pass it on
+// — `noUnusedLocals` would reject that, since nothing here reads it.
+export { CHANNEL_HANDLE, MADEBY_DURATION } from "./madeBySweep.ts";
 
-export { CHANNEL_HANDLE, MADEBY_DURATION, letterAt } from "./madeByDecode.ts";
+/** Chakra Petch: sCapHeight 700 over unitsPerEm 1000. */
+const CAP_RATIO = 0.7;
 
-const cmap = (
-  input: number,
-  inR: readonly [number, number],
-  outR: readonly [number, number],
-  easing?: (n: number) => number,
-): number =>
-  interpolate(input, inR as [number, number], outR as [number, number], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-    ...(easing ? { easing } : {}),
-  });
-
-/** Chrome gradient fill (top highlight → silver → dark horizon band → shine). */
-const CHROME =
-  "linear-gradient(180deg, #FFFFFF 0%, #F3F6F9 14%, #C6CED6 36%, #8E97A2 49%," +
-  " #6E7681 52%, #B9C1CA 60%, #FFFFFF 78%, #AEB7C1 100%)";
+/* Everything below is a multiple of the name's cap height. */
+const BAR_HEIGHT = 1.7;
+const BAR_WIDTH = 0.26;
+/** Space held to the left of the first letter for the parked bar to sit in. */
+const BAR_GUTTER = 0.75;
 
 /**
- * The same chrome, lifted for use over video.
+ * Legibility treatment.
  *
- * The horizon band above bottoms out at #6E7681 — luma ~117, which is roughly
- * the luminance of a sunlit hard court and darker than the blue seating behind
- * it. Against that, most of the glyph carries no contrast at all and the tag
- * sinks. Here the ramp keeps its shape and its step at the horizon, so it still
- * reads as chrome, but its darkest stop is ~#AAB3BE (luma ~178): the type is
- * bright almost everywhere, and the dark edge below does the separating on the
- * bright backgrounds where a light fill alone would fail.
+ * The hollow state is the whole risk in this design: an outlined glyph over a
+ * sunlit hard court has almost no fill to carry it, so the dark contact edge
+ * and the offset shadow are what keep it readable. The shadow is offset rather
+ * than centred because a zero-offset blur floods the counters, and on hollow
+ * type the counters are most of the letter.
  */
-const CHROME_OVER_FOOTAGE =
-  "linear-gradient(180deg, #FFFFFF 0%, #FFFFFF 18%, #F2F5F8 40%, #DDE3EA 48%," +
-  " #CBD3DC 52%, #EFF3F7 60%, #FFFFFF 80%, #E8EDF2 100%)";
-
-
-/**
- * Legibility treatment for the glyphs.
- *
- * On black the chrome fill reads fine on its own, but its middle band is a
- * mid-grey (#8E97A2 → #6E7681) that sinks straight into bright footage — a
- * sunlit court, a white line, a pale crowd. Over video the type therefore gets
- * a heavier dark contact edge and a blurred dark halo, which darkens only the
- * pixels immediately around each letter. That buys contrast against anything
- * underneath without a plate or box behind the tag, so it still reads as part
- * of the picture rather than something pasted onto it.
- */
-const glyphContrast = (
-  fontSize: number,
+const contrastFor = (
+  capHeight: number,
   overFootage: boolean,
-): { strokeWidth: number; strokeColor: string; textShadow: string } =>
+): { edgeWidth: number; edgeColor: string; textShadow: string } =>
   overFootage
     ? {
-        // A crisp dark edge separates the bright fill from bright footage.
-        // The halo stays tight and light: text-shadow is painted behind a
-        // background-clip:text fill, so wide dense blurs at zero offset flood
-        // the counters and read as dark lettering instead of chrome.
-        strokeWidth: Math.max(1.2, fontSize * 0.018),
-        strokeColor: "rgba(10,14,20,0.86)",
-        // Offset, not centred: an offset shadow lifts the type off the picture
-        // while leaving the counters clear, where a zero-offset blur fills them.
+        edgeWidth: Math.max(1.1, capHeight * 0.055),
+        edgeColor: "rgba(10,14,20,0.86)",
         textShadow:
           "0 2px 3px rgba(0,0,0,0.65), 0 4px 12px rgba(0,0,0,0.38)," +
-          " 0 0 18px rgba(200,225,255,0.25)",
+          " 0 0 18px rgba(255,180,90,0.22)",
       }
     : {
-        strokeWidth: Math.max(0.8, fontSize * 0.012),
-        strokeColor: "rgba(18,22,28,0.45)",
+        edgeWidth: Math.max(0.8, capHeight * 0.035),
+        edgeColor: "rgba(18,22,28,0.45)",
         textShadow:
           "0 1px 1px rgba(0,0,0,0.45), 0 3px 8px rgba(0,0,0,0.40)," +
-          " 0 0 22px rgba(200,225,255,0.30)",
+          " 0 0 22px rgba(255,180,90,0.28)",
       };
+
+/**
+ * The bar, as a zero-width flex item.
+ *
+ * Width zero and an absolutely positioned child mean it can be dropped between
+ * any two letters without moving them, which is what lets it travel through
+ * the word instead of shoving it along.
+ */
+const Bar: React.FC<{
+  capHeight: number;
+  opacity: number;
+}> = ({ capHeight, opacity }) => {
+  const width = capHeight * BAR_WIDTH;
+  const height = capHeight * BAR_HEIGHT;
+  return (
+    <span
+      style={{
+        position: "relative",
+        display: "inline-block",
+        width: 0,
+        flexShrink: 0,
+      }}
+    >
+      <div
+        style={{
+          position: "absolute",
+          left: -width / 2,
+          top: -height / 2,
+          width,
+          height,
+          borderRadius: width * 0.3,
+          opacity,
+          background: FIRE_TEXT_GRADIENT,
+          boxShadow:
+            "0 0 14px rgba(255,170,60,0.75), 0 2px 6px rgba(0,0,0,0.45)",
+        }}
+      />
+    </span>
+  );
+};
 
 const NameLine: React.FC<{
   text: string;
   frame: number;
-  fontSize: number;
+  capHeight: number;
   overFootage: boolean;
-}> = ({ text, frame, fontSize, overFootage }) => {
-  const contrast = glyphContrast(fontSize, overFootage);
+}> = ({ text, frame, capHeight, overFootage }) => {
   const letters = text.split("");
   const n = letters.length;
+  const contrast = contrastFor(capHeight, overFootage);
+  const barOpacity = barOpacityAt(frame);
+  const slot = Math.round(cursorAt(frame, n));
 
-  // specular sheen sweep during the hold
-  const sheenActive = frame >= 58 && frame <= ERASE_START;
-  const sheenPos = sheenActive
-    ? interpolate(frame, [58, 120], [-2, n + 2], {
-        extrapolateLeft: "clamp",
-        extrapolateRight: "clamp",
-      })
-    : -99;
+  const glyphStyle = (fill: "solid" | "outline"): React.CSSProperties =>
+    fill === "solid"
+      ? {
+          backgroundImage: FIRE_TEXT_GRADIENT,
+          WebkitBackgroundClip: "text",
+          backgroundClip: "text",
+          color: "transparent",
+          WebkitTextStrokeWidth: contrast.edgeWidth,
+          WebkitTextStrokeColor: contrast.edgeColor,
+          textShadow: contrast.textShadow,
+        }
+      : {
+          color: "transparent",
+          WebkitTextStrokeWidth: contrast.edgeWidth,
+          WebkitTextStrokeColor: "rgba(255,255,255,0.96)",
+          textShadow: contrast.textShadow,
+        };
 
   return (
     <div
       style={{
         display: "flex",
-        fontFamily: saira.fontFamily,
-        fontWeight: 900,
+        alignItems: "center",
+        fontFamily: chakraItalic.fontFamily,
+        fontWeight: 700,
         fontStyle: "italic",
-        fontSize,
+        fontSize: capHeight / CAP_RATIO,
         lineHeight: 1,
-        letterSpacing: fontSize * 0.005,
         whiteSpace: "pre",
       }}
     >
-      {letters.map((real, i) => {
-        const st = letterAt(real, i, n, frame, random);
-        const sheen =
-          sheenPos < -50 ? 0 : Math.exp(-((i - sheenPos) ** 2) / 1.6);
-        const bright = st.bright + sheen * 0.7;
+      {slot === 0 ? <Bar capHeight={capHeight} opacity={barOpacity} /> : null}
+      <span
+        style={{ width: capHeight * BAR_GUTTER, flexShrink: 0 }}
+        aria-hidden
+      />
+      {letters.map((ch, i) => {
+        const state = slotAt(i, n, frame);
         return (
-          <span
-            key={i}
-            style={{
-              position: "relative",
-              display: "inline-block",
-              opacity: st.opacity,
-            }}
-          >
-            {/* invisible real char reserves a stable slot width (no jitter) */}
-            <span style={{ visibility: "hidden" }}>{real === " " ? " " : real}</span>
-            {/* visible glyph (scramble or locked), chrome-filled */}
+          <React.Fragment key={i}>
             <span
               style={{
-                position: "absolute",
-                left: "50%",
-                top: 0,
-                transform: "translateX(-50%)",
-                backgroundImage: overFootage ? CHROME_OVER_FOOTAGE : CHROME,
-                WebkitBackgroundClip: "text",
-                backgroundClip: "text",
-                color: "transparent",
-                WebkitTextStrokeWidth: contrast.strokeWidth,
-                WebkitTextStrokeColor: contrast.strokeColor,
-                filter: bright > 1.01 ? `brightness(${bright.toFixed(3)})` : undefined,
-                textShadow: contrast.textShadow,
+                display: "inline-block",
+                opacity: state.opacity,
+                ...(state.fill === "hidden"
+                  ? { visibility: "hidden" as const }
+                  : glyphStyle(state.fill)),
               }}
             >
-              {st.ch === " " ? " " : st.ch}
+              {ch}
             </span>
-          </span>
+            {slot === i + 1 ? (
+              <Bar capHeight={capHeight} opacity={barOpacity} />
+            ) : null}
+          </React.Fragment>
         );
       })}
     </div>
@@ -189,95 +194,33 @@ export const AlcarazMadeBy: React.FC<{
   fontSize?: number;
   /**
    * Multiplier applied to the current frame before any timing is read. Every
-   * constant above is expressed in 30fps frames, so a 60fps composition passes
-   * 0.5 to play the tag at its designed speed instead of double time.
+   * constant in madeBySweep is expressed in 30fps frames, so a 60fps
+   * composition passes 0.5 to play the tag at its designed speed.
    */
   frameScale?: number;
   /** Strengthen the dark edge and halo for legibility over video. */
   overFootage?: boolean;
 }> = ({
-  name = "@ALCARAZATTACK",
+  name = CHANNEL_HANDLE,
   fontSize = 96,
   frameScale = 1,
   overFootage = false,
 }) => {
   const frame = useCurrentFrame() * frameScale;
+  const capHeight = fontSize * CAP_RATIO;
 
-  const nameSize = fontSize;
-  const cursorH = nameSize * 0.86;
-  const cursorW = nameSize * 0.1;
-
-  // cursor: solid while typing/erasing, blinks during hold & after, fades out
-  const typing = frame >= TYPE_START && frame < ERASE_START;
-  const blink = Math.floor(frame / 14) % 2 === 0 ? 1 : 0.12;
-  const cursorBase = typing ? 1 : blink;
-  const cursorFade = cmap(frame, [MADEBY_DURATION - 14, MADEBY_DURATION - 4], [1, 0]);
-  const cursorIn = cmap(frame, [0, 8], [0, 1]);
-  const cursorOpacity = cursorBase * cursorFade * cursorIn;
-
-  // "MADE BY" overline
-  const madeByOpacity =
-    cmap(frame, [2, 12], [0, 1]) *
-    cmap(frame, [ERASE_START + 6, ERASE_START + 22], [1, 0]);
-
-  // whole-tag fades
-  const fadeIn = cmap(frame, [0, 6], [0, 1]);
-  const fadeOut = cmap(frame, [MADEBY_DURATION - 10, MADEBY_DURATION - 1], [1, 0]);
-
+  // No whole-tag fade. madeBySweep already brings the bar up from nothing and
+  // clears every letter before the last rendered frame, so a fade on top of it
+  // would double-dim the entry and smear the left-to-right wipe on the way out.
+  // Timing lives in one place; this component only draws what it is told.
   return (
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
-      <div
-        style={{
-          position: "relative",
-          opacity: fadeIn * fadeOut,
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "flex-start",
-        }}
-      >
-        {/* MADE BY overline — sits above, indented past the cursor */}
-        <div
-          style={{
-            fontFamily: inter.fontFamily,
-            fontWeight: 600,
-            fontSize: nameSize * 0.3,
-            letterSpacing: nameSize * 0.12,
-            color: "rgba(255,255,255,0.92)",
-            textShadow: overFootage
-              ? "0 1px 2px rgba(0,0,0,0.75), 0 0 10px rgba(0,0,0,0.65)," +
-                " 0 0 22px rgba(0,0,0,0.40), 0 0 14px rgba(200,225,255,0.22)"
-              : "0 1px 3px rgba(0,0,0,0.5), 0 0 14px rgba(200,225,255,0.25)",
-            marginLeft: cursorW + 22 + nameSize * 0.12,
-            marginBottom: nameSize * 0.12,
-            opacity: madeByOpacity,
-          }}
-        >
-          MADE BY
-        </div>
-
-        {/* cursor + decoding name */}
-        <div style={{ display: "flex", alignItems: "center" }}>
-          <div
-            style={{
-              width: cursorW,
-              height: cursorH,
-              marginRight: 22,
-              borderRadius: cursorW * 0.28,
-              opacity: cursorOpacity,
-              background:
-                "linear-gradient(180deg, #FFFFFF 0%, #EAEFF4 45%, #FFFFFF 55%, #CDD5DE 100%)",
-              boxShadow:
-                "0 0 14px rgba(220,235,255,0.75), 0 2px 6px rgba(0,0,0,0.45)",
-            }}
-          />
-          <NameLine
-            text={name}
-            frame={frame}
-            fontSize={nameSize}
-            overFootage={overFootage}
-          />
-        </div>
-      </div>
+      <NameLine
+        text={name}
+        frame={frame}
+        capHeight={capHeight}
+        overFootage={overFootage}
+      />
     </AbsoluteFill>
   );
 };
