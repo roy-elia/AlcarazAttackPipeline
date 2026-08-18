@@ -115,20 +115,29 @@ Create `watermark/src/brandPalette.ts`:
  * sign-off tag both wear it, and a second copy would drift the first time
  * either was tuned.
  */
-export const RED = "#E8341C";
-export const ORANGE = "#FF6A00";
-export const GOLD = "#F5A623";
+export const PALE = "#FFEFB0";
 export const GOLD_HI = "#FFD978";
+export const GOLD = "#F5A623";
+export const ORANGE = "#FF6A00";
+export const RED = "#E8341C";
 export const DEEP = "#7A1500";
 
 /**
  * The ramp as a vertical text fill: pale gold at the top burning down to red.
  * Paint it with `background-clip: text` over a transparent colour.
+ *
+ * Declared in ramp order above rather than alphabetically, because the order
+ * is the design — reading the constants top to bottom is reading the gradient.
+ * DEEP sits outside it, as the extrude under the type rather than a stop in it.
  */
 export const FIRE_TEXT_GRADIENT =
-  `linear-gradient(180deg, #FFEFB0 0%, ${GOLD_HI} 20%, ${GOLD} 50%,` +
+  `linear-gradient(180deg, ${PALE} 0%, ${GOLD_HI} 20%, ${GOLD} 50%,` +
   ` ${ORANGE} 84%, ${RED} 100%)`;
 ```
+
+Every stop is a named constant. The lightest one was an inline literal in the
+cinematic's gradient; leaving it inline here would have put a sixth brand colour
+outside the module whose whole job is to stop brand colours living in two places.
 
 - [ ] **Step 3: Point the cinematic at it**
 
