@@ -27,23 +27,34 @@ import { subscribeCueFrames, subscribeCueStartFrame } from "./subscribeCue";
 const SUBSCRIBE_CUE_HEIGHT = 76;
 /**
  * Sized so the name's cap height lands at 24px in the 1080x1920 canvas, which
- * is the reference mark's. Chakra Petch caps are 0.70 em, so 24 / 0.70.
+ * is the reference mark's. Orbitron caps are 0.72 em, so 24 / 0.72.
  */
-export const CHANNEL_MARK_FONT_SIZE = 34.29;
+export const CHANNEL_MARK_FONT_SIZE = 33.33;
 /**
  * Height of the box the tag is centred in.
  *
- * The tag is one line now, so this is the bar's height — it overshoots the
- * caps top and bottom and is the tallest thing drawn. The factor is
- * BAR_HEIGHT * CAP_RATIO, or 1.7 * 0.7.
+ * The tag is a two-line lockup: the MADE BY overline, 6px of air, the handle,
+ * and a bar that overshoots the handle line top and bottom. Adding those up
+ * would mean re-deriving where CSS puts a cap inside a line box, so the drawn
+ * band was measured instead — scripts/measureMark.mjs over a hold frame of
+ * AlcarazMadeBy-AtPipelineSize, which renders at this very font size on the
+ * shipping canvas. It comes to 56px of ink against a 33.33px font, and 1.68 is
+ * that ratio.
  *
  * It matters because channelMarkTopOffset subtracts this from the canvas to
  * place the box, and the tag centres inside it: too tall a box and the mark
  * floats away from the picture edge by half the slack. At the old * 2 — sized
- * for a two-line lockup with an overline that no longer renders — that was
- * about 14px of drift.
+ * for a two-line lockup back when only one line rendered — that was about 14px
+ * of drift.
+ *
+ * The band is not quite centred on the box it sits in, because the bar is
+ * centred on the handle line rather than on the lockup and so reaches 4.5px
+ * further below the middle than the overline does above it. Sized to the band
+ * rather than to twice its deeper half, which leaves the mark 4.5px nearer the
+ * picture edge than the padding asks for — half the error that sizing for the
+ * bar would leave as slack at the top.
  */
-const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 1.19;
+const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 1.68;
 
 /**
  * AlcarazEdit — the pipeline's real renderer.
