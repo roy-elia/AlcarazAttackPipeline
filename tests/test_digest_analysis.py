@@ -8,6 +8,7 @@ from models import Platform
 from services.competitor_intelligence import CompetitorVideo, PatternScore
 from services.digest_analysis import (
     MAX_REPORTED_TRENDS,
+    display_name,
     duration_finding,
     hook_findings,
     source_findings,
@@ -181,6 +182,22 @@ def test_no_title_advice_when_we_have_published_no_titles() -> None:
     """With nothing published there is no habit to report, only missing data."""
 
     assert title_pattern_findings([_pattern("question", 2.4)], our_titles=[]) == ()
+
+
+def test_a_hashtag_and_a_title_feature_render_differently() -> None:
+    """'#goats' and 'an emoji in the title' are different advice.
+
+    Both used to collapse to a bare quoted word ('goats' vs 'emoji'), which
+    made a real hashtag indistinguishable from a description of what a title
+    contains.
+    """
+
+    hashtag_name = display_name("hashtag", "goats")
+    title_feature_name = display_name("title", "emoji")
+
+    assert hashtag_name == "#goats"
+    assert title_feature_name == "an emoji in the title"
+    assert hashtag_name != title_feature_name
 
 
 def test_a_losing_band_is_not_handed_out_as_a_winner() -> None:

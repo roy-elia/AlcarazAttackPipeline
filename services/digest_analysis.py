@@ -75,6 +75,15 @@ _LENGTH_PHRASES = {
     "length_medium": ("medium, 5 to 8 words", "5 to 8 words"),
     "length_long": ("long, 9 words or more", "9 words or more"),
 }
+#: What each non-length title feature means to a reader. The bare feature name
+#: is the optimizer's vocabulary, not the operator's.
+_TITLE_FEATURE_PHRASES = {
+    "emoji": "an emoji in the title",
+    "question": "a question in the title",
+    "versus": "'vs' in the title",
+    "number": "a number in the title",
+    "all_caps": "an all-caps title",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,10 +381,23 @@ class _TrendCandidate:
 
 
 def display_name(kind: str, pattern: str) -> str:
-    """The reader-facing name for a pattern - a length reads as a length."""
+    """The reader-facing name for a pattern, keeping what kind of thing it is.
 
-    phrase = _LENGTH_PHRASES.get(pattern) if kind == "title" else None
-    return phrase[1] if phrase is not None else f"'{pattern}'"
+    A hashtag and a title feature are different advice. Rendering both as a
+    bare quoted word made '#goats' and 'the title contains an emoji' look like
+    the same kind of thing. title_features never emits a name beyond the five
+    keys in _TITLE_FEATURE_PHRASES plus the three length bands, so the final
+    fallback below is a safety net, not a path any title pattern takes today.
+    """
+
+    if kind == "hashtag":
+        return f"#{pattern}"
+    if kind == "title":
+        phrase = _LENGTH_PHRASES.get(pattern)
+        if phrase is not None:
+            return phrase[1]
+        return _TITLE_FEATURE_PHRASES.get(pattern, f"'{pattern}' in the title")
+    return f"'{pattern}'"
 
 
 def _list_names(names: Sequence[str]) -> str:
@@ -390,16 +412,22 @@ def _list_names(names: Sequence[str]) -> str:
 
 
 def _finding_for_single(candidate: _TrendCandidate, *, is_rising: bool) -> Finding:
-    """The existing one-pattern wording, unchanged by grouping."""
+    """The existing one-pattern wording, unchanged by grouping.
+
+    Non-length patterns route through display_name so a hashtag and a title
+    feature read as what they are here too - the same distinction the
+    competitor listings now make - instead of the bare quoted pattern name
+    this used to build on its own.
+    """
 
     new_score, old_score = candidate.new_score, candidate.old_score
     verb = "gaining" if is_rising else "losing"
     phrase = _LENGTH_PHRASES.get(candidate.pattern) if candidate.kind == "title" else None
     if phrase is None:
-        headline = f"'{candidate.pattern}' is {verb} ground in recent uploads"
+        name = display_name(candidate.kind, candidate.pattern)
+        headline = f"{name} is {verb} ground in recent uploads"
         action = (
-            f"Lean into '{candidate.pattern}'" if is_rising
-            else f"Stop relying on '{candidate.pattern}'"
+            f"Lean into {name}" if is_rising else f"Stop relying on {name}"
         )
     else:
         headline = f"Titles that are {phrase[0]} are {verb} ground"
