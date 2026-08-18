@@ -8,9 +8,18 @@
  *
  * Usage: node scripts/measureMark.mjs <png> [alphaThreshold] [x0..x1]
  *
- * The third argument restricts the scan to a column range, which is how the
- * cap height gets measured without the bar — it overshoots the caps top and
- * bottom, so any row band that contains it reports the bar's height instead.
+ * The third argument restricts the ROW-BAND scan to a column range, which is
+ * how the cap height gets measured without the bar — it overshoots the caps
+ * top and bottom, so any row band that contains it reports the bar's height
+ * instead. The column scan always spans the full width, so the ink span and
+ * the per-run widths it reports describe the whole lockup either way. The
+ * output labels which scope each section was measured over.
+ *
+ * Bad arguments exit non-zero rather than measuring something else: an x range
+ * past the image width used to alias into later rows and report a plausible
+ * wrong band, and an unparseable range or threshold used to report "bands: 0",
+ * which this header says means nothing is rendering. A tool whose whole job is
+ * to check a pixel claim has to fail loudly or not at all.
  *
  * The PNG is decoded here rather than through pngjs. The plan reached for
  * pngjs, but node_modules is a symlink to the main checkout and installing
@@ -23,9 +32,29 @@ import { inflateSync } from "node:zlib";
 
 /* ------------------------------------------------------------ png decode */
 
-/** Channels per pixel, by PNG colour type. */
-const CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+/**
+ * Channels per pixel, by PNG colour type.
+ *
+ * A Map rather than an object literal so the lookup is typed: `colorType` is
+ * read out of the file and can be anything, and indexing an object literal
+ * with it is an unchecked `any` under checkJs.
+ *
+ * @type {Map<number, number>}
+ */
+const CHANNELS = new Map([
+  [0, 1],
+  [2, 3],
+  [3, 1],
+  [4, 2],
+  [6, 4],
+]);
 
+/**
+ * @param {number} a
+ * @param {number} b
+ * @param {number} c
+ * @returns {number}
+ */
 const paeth = (a, b, c) => {
   const p = a + b - c;
   const pa = Math.abs(p - a);
@@ -35,7 +64,12 @@ const paeth = (a, b, c) => {
   return pb <= pc ? b : c;
 };
 
-/** Decode a non-interlaced 8-bit PNG to {width, height, data} in RGBA order. */
+/**
+ * Decode a non-interlaced 8-bit PNG to {width, height, data} in RGBA order.
+ *
+ * @param {Buffer} buffer
+ * @returns {{width: number, height: number, data: Buffer}}
+ */
 const readPng = (buffer) => {
   if (buffer.readUInt32BE(0) !== 0x89504e47) {
     throw new Error("not a PNG");
@@ -44,6 +78,7 @@ const readPng = (buffer) => {
   let height = 0;
   let depth = 0;
   let colorType = 0;
+  /** @type {Buffer[]} */
   const idat = [];
   let offset = 8;
   while (offset < buffer.length) {
@@ -65,7 +100,7 @@ const readPng = (buffer) => {
     offset += length + 12;
   }
 
-  const channels = CHANNELS[colorType];
+  const channels = CHANNELS.get(colorType);
   if (!channels || colorType === 3) {
     throw new Error(`unsupported colour type ${colorType}`);
   }
@@ -110,19 +145,68 @@ const readPng = (buffer) => {
 
 /* --------------------------------------------------------------- measure */
 
+const USAGE = "usage: node scripts/measureMark.mjs <png> [threshold] [x0..x1]";
+
+/**
+ * Report a bad argument and stop, rather than measuring something adjacent.
+ *
+ * @param {string} message
+ * @returns {never}
+ */
+const die = (message) => {
+  console.error(`measureMark: ${message}`);
+  console.error(USAGE);
+  process.exit(1);
+};
+
 const [, , file, thresholdArg, rangeArg] = process.argv;
 if (!file) {
-  console.error("usage: node scripts/measureMark.mjs <png> [threshold] [x0..x1]");
-  process.exit(1);
+  die("no PNG given");
 }
 const threshold = Number(thresholdArg ?? 40);
+if (!Number.isFinite(threshold)) {
+  die(`threshold "${thresholdArg}" is not a number`);
+}
 
 const png = readPng(readFileSync(file));
-const [xFrom, xTo] = rangeArg
-  ? rangeArg.split("..").map(Number)
-  : [0, png.width - 1];
 
-/** A pixel counts as ink when it is both opaque enough and bright enough. */
+/** Pull an x0..x1 pair into the image, or fail loudly. */
+const readRange = () => {
+  if (rangeArg === undefined) {
+    return { from: 0, to: png.width - 1, scoped: false };
+  }
+  const parts = rangeArg.split("..");
+  if (parts.length !== 2) {
+    return die(`x range "${rangeArg}" is not of the form x0..x1`);
+  }
+  const from = Number(parts[0]);
+  const to = Number(parts[1]);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) {
+    return die(`x range "${rangeArg}" has a non-numeric endpoint`);
+  }
+  // Clamped, not trusted: inkAt indexes a flat buffer, so an x past the width
+  // silently wraps into a later row and the band it reports is a fiction.
+  const clamp = (/** @type {number} */ v) =>
+    Math.min(png.width - 1, Math.max(0, Math.trunc(v)));
+  const lo = clamp(from);
+  const hi = clamp(to);
+  if (lo > hi) {
+    return die(
+      `x range "${rangeArg}" is empty after clamping to 0..${png.width - 1}`,
+    );
+  }
+  return { from: lo, to: hi, scoped: true };
+};
+
+const { from: xFrom, to: xTo, scoped } = readRange();
+
+/**
+ * A pixel counts as ink when it is both opaque enough and bright enough.
+ *
+ * @param {number} x
+ * @param {number} y
+ * @returns {boolean}
+ */
 const inkAt = (x, y) => {
   const i = (png.width * y + x) << 2;
   const alpha = png.data[i + 3];
@@ -131,9 +215,16 @@ const inkAt = (x, y) => {
   return alpha > threshold && luma > threshold;
 };
 
-/** Collapse a boolean array into its runs of true, as [start, end] pairs. */
+/**
+ * Collapse a boolean array into its runs of true, as [start, end] pairs.
+ *
+ * @param {boolean[]} flags
+ * @returns {[number, number][]}
+ */
 const runsOf = (flags) => {
+  /** @type {[number, number][]} */
   const runs = [];
+  /** @type {number | null} */
   let start = null;
   for (let i = 0; i < flags.length; i++) {
     if (flags[i] && start === null) start = i;
@@ -146,6 +237,7 @@ const runsOf = (flags) => {
   return runs;
 };
 
+/** @type {boolean[]} */
 const rowInked = [];
 for (let y = 0; y < png.height; y++) {
   let count = 0;
@@ -156,6 +248,7 @@ for (let y = 0; y < png.height; y++) {
 }
 const bands = runsOf(rowInked);
 
+/** @type {boolean[]} */
 const colInked = [];
 for (let x = 0; x < png.width; x++) {
   let count = 0;
@@ -166,9 +259,9 @@ for (let x = 0; x < png.width; x++) {
 }
 const columns = runsOf(colInked);
 
-const range = rangeArg ? `, x ${xFrom}..${xTo}` : "";
-console.log(`${file} (${png.width}x${png.height}, threshold ${threshold}${range})`);
-console.log(`  bands: ${bands.length}`);
+const bandScope = scoped ? `x ${xFrom}..${xTo}` : "full width";
+console.log(`${file} (${png.width}x${png.height}, threshold ${threshold})`);
+console.log(`  bands: ${bands.length}  [rows scanned over ${bandScope}]`);
 for (const [top, bottom] of bands) {
   console.log(`  band y ${top}..${bottom}  height ${bottom - top + 1}`);
 }
@@ -178,7 +271,7 @@ for (let i = 1; i < bands.length; i++) {
 if (columns.length > 0) {
   const left = columns[0][0];
   const right = columns[columns.length - 1][1];
-  console.log(`  column runs: ${columns.length}`);
+  console.log(`  column runs: ${columns.length}  [columns always full width]`);
   console.log(`  ink spans x ${left}..${right}  width ${right - left + 1}`);
   for (const [from, to] of columns.slice(0, 20)) {
     console.log(`    run x ${from}..${to}  width ${to - from + 1}`);
