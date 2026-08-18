@@ -1781,3 +1781,67 @@ def test_a_truncated_final_frame_is_discarded_rather_than_guessed() -> None:
     )
 
     assert len(spans) == 1
+
+
+def test_cover_spans_every_region_and_its_whole_window() -> None:
+    from services.renderer import _WatermarkCleanupRegion, source_mark_cover
+
+    regions = (
+        _WatermarkCleanupRegion(
+            start=1.0, end=4.0, y_position=1700,
+            x_position=820, width=200, height=100,
+        ),
+        _WatermarkCleanupRegion(
+            start=3.0, end=6.0, y_position=1720,
+            x_position=860, width=200, height=100,
+        ),
+    )
+
+    cover = source_mark_cover(
+        regions, fit_width=1080, fit_height=1920, max_share=0.2
+    )
+
+    assert (cover.x, cover.y) == (820, 1700)
+    assert cover.x + cover.width == 1060
+    assert cover.y + cover.height == 1820
+    assert (cover.start, cover.end) == (1.0, 6.0)
+
+
+def test_a_cover_larger_than_the_bound_is_refused() -> None:
+    """A plate over that much picture is a worse edit than the crop it avoids."""
+
+    from services.renderer import _WatermarkCleanupRegion, source_mark_cover
+
+    regions = (
+        _WatermarkCleanupRegion(
+            start=0.0, end=5.0, y_position=200,
+            x_position=100, width=880, height=1400,
+        ),
+    )
+
+    assert source_mark_cover(
+        regions, fit_width=1080, fit_height=1920, max_share=0.12
+    ) is None
+
+
+def test_no_regions_means_no_cover() -> None:
+    from services.renderer import source_mark_cover
+
+    assert source_mark_cover(
+        (), fit_width=1080, fit_height=1920, max_share=0.12
+    ) is None
+
+
+def test_covering_can_be_switched_off_entirely() -> None:
+    from services.renderer import _WatermarkCleanupRegion, source_mark_cover
+
+    regions = (
+        _WatermarkCleanupRegion(
+            start=0.0, end=5.0, y_position=1700,
+            x_position=820, width=200, height=100,
+        ),
+    )
+
+    assert source_mark_cover(
+        regions, fit_width=1080, fit_height=1920, max_share=0.0
+    ) is None

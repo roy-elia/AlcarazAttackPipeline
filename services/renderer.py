@@ -796,6 +796,65 @@ def frame_masks_to_spans(
     return tuple(spans)
 
 
+@dataclass(frozen=True, slots=True)
+class _SourceMarkCover:
+    """Where a removed mark sat, and for how long, in the 1080x1920 fit."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+    start: float
+    end: float
+
+
+def source_mark_cover(
+    regions: "Sequence[_WatermarkCleanupRegion]",
+    *,
+    fit_width: int,
+    fit_height: int,
+    max_share: float,
+) -> _SourceMarkCover | None:
+    """The rectangle our own mark must fill to stand in for the source's.
+
+    The union of every detected box, over the union of their windows. A mark
+    that travels is covered everywhere it went, which is the same envelope the
+    repair already paints - so the cover can never be smaller than the damage it
+    is there to hide, which is the only property that makes an imperfect repair
+    safe to ship.
+
+    ``max_share`` is of the frame's *area*, not one dimension. What makes a
+    plate intrusive is how much picture it takes in both directions at once, and
+    a bound per dimension would wave through a band across the whole frame.
+    """
+
+    if not regions or fit_width <= 0 or fit_height <= 0 or max_share <= 0:
+        return None
+
+    left = max(min(region.x_position for region in regions), 0)
+    top = max(min(region.y_position for region in regions), 0)
+    right = min(max(region.x_position + region.width for region in regions), fit_width)
+    bottom = min(
+        max(region.y_position + region.height for region in regions), fit_height
+    )
+
+    width = right - left
+    height = bottom - top
+    if width <= 0 or height <= 0:
+        return None
+    if width * height > max_share * fit_width * fit_height:
+        return None
+
+    return _SourceMarkCover(
+        x=left,
+        y=top,
+        width=width,
+        height=height,
+        start=min(region.start for region in regions),
+        end=max(region.end for region in regions),
+    )
+
+
 def frame_crop_clearing(
     regions: "Sequence[_WatermarkCleanupRegion]",
     *,
