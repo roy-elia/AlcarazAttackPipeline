@@ -60,14 +60,14 @@ const CAP_RATIO = 0.72;
  * brackets. Width and gutter come straight across: a 9px bar and a 28px gap to
  * the first letter, against that mark's 24px cap.
  *
- * The height was fixed while this tag was one line: 1.7 caps was that same
- * ratio against a single 24px line. The overline puts the lockup back at 41px,
- * so the reference ratio would now ask for 2.89 caps and the bar as it stands
- * merely spans what it brackets instead of overshooting it. Left at the height
- * that was verified in motion — how far the bar overshoots is a decision about
- * the bar, and the bar's travel is the part of this that already works.
+ * Height is 1.69x the lockup the bar brackets, not 1.69x the cap — the
+ * reference's 71px bar stands against its 42px two-line lockup. Ours is
+ * 11 + 6 + 24 = 41px, so 1.69 of that is ~69px, or 2.89 caps. It read as 1.7
+ * for a while, which was the same ratio taken against a single line back when
+ * this tag had no overline; restoring the overline made the bar merely span
+ * what it brackets instead of framing it.
  */
-const BAR_HEIGHT = 1.7;
+const BAR_HEIGHT = 2.89;
 const BAR_WIDTH = 0.375;
 /**
  * Space held to the left of the first letter for the parked bar to sit in.
@@ -149,7 +149,7 @@ const contrastFor = (
         edgeColor: "rgba(10,14,20,0.86)",
         textShadow:
           "0 2px 3px rgba(0,0,0,0.65), 0 4px 12px rgba(0,0,0,0.38)," +
-          " 0 0 18px rgba(255,180,90,0.22)",
+          " 0 0 18px rgba(200,225,255,0.20)",
         solidShadow:
           `0 ${capHeight * 0.085}px ${capHeight * 0.125}px rgba(0,0,0,0.70),` +
           ` 0 ${capHeight * 0.17}px ${capHeight * 0.5}px rgba(0,0,0,0.42)`,
@@ -162,7 +162,7 @@ const contrastFor = (
         edgeColor: "rgba(18,22,28,0.45)",
         textShadow:
           "0 1px 1px rgba(0,0,0,0.45), 0 3px 8px rgba(0,0,0,0.40)," +
-          " 0 0 22px rgba(255,180,90,0.28)",
+          " 0 0 22px rgba(200,225,255,0.26)",
         solidShadow:
           `0 ${capHeight * 0.042}px ${capHeight * 0.042}px rgba(0,0,0,0.45),` +
           ` 0 ${capHeight * 0.125}px ${capHeight * 0.33}px rgba(0,0,0,0.40)`,
@@ -285,9 +285,13 @@ const NameLine: React.FC<{
   const glyphStyle = (fill: "solid" | "outline"): React.CSSProperties =>
     fill === "solid"
       ? {
+          // No stroke on the solid state. A dark edge centred on the outline
+          // eats 0.66px into a 24px cap from both sides, which at this size
+          // reads as engraved rather than filled — the reference's typed
+          // letters are clean white carrying a soft shadow, nothing more.
+          // The hollow state below still needs it: an unedged white outline
+          // over a sunlit court has nothing separating it from the court.
           color: "#FFFFFF",
-          WebkitTextStrokeWidth: contrast.edgeWidth,
-          WebkitTextStrokeColor: contrast.edgeColor,
           textShadow: contrast.solidShadow,
         }
       : {

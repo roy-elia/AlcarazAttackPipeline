@@ -33,28 +33,15 @@ export const CHANNEL_MARK_FONT_SIZE = 33.33;
 /**
  * Height of the box the tag is centred in.
  *
- * The tag is a two-line lockup: the MADE BY overline, 6px of air, the handle,
- * and a bar that overshoots the handle line top and bottom. Adding those up
- * would mean re-deriving where CSS puts a cap inside a line box, so the drawn
- * band was measured instead — scripts/measureMark.mjs over a hold frame of
- * AlcarazMadeBy-AtPipelineSize, which renders at this very font size on the
- * shipping canvas. It comes to 56px of ink against a 33.33px font, and 1.68 is
- * that ratio.
+ * Measured off a render rather than derived: the full ink band of the held
+ * lockup is 76px against a 33.33px font, so 2.28. The bar is what sets it —
+ * it overshoots both lines to bracket them, the way the reference's does.
  *
  * It matters because channelMarkTopOffset subtracts this from the canvas to
  * place the box, and the tag centres inside it: too tall a box and the mark
- * floats away from the picture edge by half the slack. At the old * 2 — sized
- * for a two-line lockup back when only one line rendered — that was about 14px
- * of drift.
- *
- * The band is not quite centred on the box it sits in, because the bar is
- * centred on the handle line rather than on the lockup and so reaches 4.5px
- * further below the middle than the overline does above it. Sized to the band
- * rather than to twice its deeper half, which leaves the mark 4.5px nearer the
- * picture edge than the padding asks for — half the error that sizing for the
- * bar would leave as slack at the top.
+ * floats away from the picture edge by half the slack.
  */
-const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 1.68;
+const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2.28;
 
 /**
  * AlcarazEdit — the pipeline's real renderer.
