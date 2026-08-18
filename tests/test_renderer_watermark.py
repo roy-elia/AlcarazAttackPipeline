@@ -1470,3 +1470,35 @@ async def test_framing_out_a_mark_produces_a_source_it_can_no_longer_be_found_in
     await service.aclose()
 
     assert survivors == (), "the mark must be gone from the cropped source"
+
+
+@pytest.mark.asyncio
+async def test_framing_uses_source_pixels_not_the_detector_fit(tmp_path) -> None:
+    """The two coordinate spaces are not the same and mixing them is silent.
+
+    Detection reports in the normalised 1080x1920 fit; the crop is applied to
+    the source's own pixels. A 1080x1540 source is padded 190px top and bottom
+    to reach the fit, so a mark at fit y=1521 is at source y=1331. Handing fit
+    coordinates to a source-pixel crop computes a 19px bottom margin instead of
+    209px, returns a crop that keeps rows 0..1519, and leaves the mark on screen
+    - and nothing downstream looks, because the detector is not run again.
+
+    Measured on the example_creator_c source this is exactly what happened.
+    """
+
+    service = _service(tmp_path)
+    # As the detector reports it, in fit coordinates.
+    detected = renderer_module._WatermarkCleanupRegion(
+        start=4.75, end=10.5, x_position=320, y_position=1521, width=440, height=134
+    )
+
+    crop = service._crop_clearing_source_marks(
+        (detected,), source_width=1080, source_height=1540
+    )
+
+    assert crop is not None, "13.6% of a 1540px frame is affordable"
+    _x, y, _width, height = crop
+    # The mark occupies source rows 1331..1465.
+    assert y + height <= 1331, (
+        "the crop must clear the mark in SOURCE pixels, not fit pixels"
+    )

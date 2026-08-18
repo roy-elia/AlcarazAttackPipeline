@@ -2603,16 +2603,52 @@ class VideoRenderService:
         nothing in the result, and no test of the rectangle alone can make it.
         """
 
-        crop = frame_crop_clearing(
-            regions,
-            source_width=source_width,
-            source_height=source_height,
-            max_share=self.settings.source_mark_max_crop_share,
+        crop = self._crop_clearing_source_marks(
+            regions, source_width=source_width, source_height=source_height
         )
         if crop is None:
             return None
         await self._crop_source_clear_of_marks(source_path, destination, crop)
         return crop
+
+    def _crop_clearing_source_marks(
+        self,
+        regions: Sequence[_WatermarkCleanupRegion],
+        *,
+        source_width: int,
+        source_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Where to crop, in the source's own pixels.
+
+        Detection reports in the normalised 1080x1920 fit and the crop is
+        applied to the source, which are only the same thing for a source that
+        is already 9:16. Mixing them is silent and it does not fail safe: a
+        1080x1540 source pads 190px, so fit coordinates make a 209px bottom
+        margin look like 19px, and the crop that comes back leaves the mark on
+        screen. The repair's own mapping is reused so the two cannot drift.
+        """
+
+        mapped = VideoRenderService._source_inpainting_regions(
+            regions, source_width=source_width, source_height=source_height
+        )
+        if not mapped:
+            return None
+        return frame_crop_clearing(
+            tuple(
+                _WatermarkCleanupRegion(
+                    start=region.start_time,
+                    end=region.end_time,
+                    x_position=region.x,
+                    y_position=region.y,
+                    width=region.width,
+                    height=region.height,
+                )
+                for region in mapped
+            ),
+            source_width=source_width,
+            source_height=source_height,
+            max_share=self.settings.source_mark_max_crop_share,
+        )
 
     async def _crop_source_clear_of_marks(
         self,
