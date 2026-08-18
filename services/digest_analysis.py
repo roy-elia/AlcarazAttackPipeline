@@ -28,6 +28,10 @@ from services.youtube_performance import YouTubePerformanceSnapshot
 TREND_RECENT_DAYS = 30
 #: A duration band needs this many videos before its median means anything.
 MIN_BUCKET_VIDEOS = 5
+#: How far a duration band must beat its channels' median before it is worth
+#: restructuring an edit around. Matches the bar _proposals already applies in
+#: services/weekly_digest.py: below this the "winning" band is the field.
+MIN_BAND_OUTPERFORMANCE = 1.15
 #: An origin account needs this many of our posts before it is ranked.
 MIN_ACCOUNT_POSTS = 2
 #: Below this many mature owned posts, every owned-page number is labelled
@@ -157,6 +161,8 @@ def duration_finding(
         return None
 
     best = max(eligible, key=lambda bucket: eligible[bucket])
+    if eligible[best] < MIN_BAND_OUTPERFORMANCE:
+        return None
     if _bucket_for(our_median_duration) == best:
         return None
 

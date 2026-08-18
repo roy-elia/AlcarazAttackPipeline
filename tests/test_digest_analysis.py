@@ -103,6 +103,17 @@ def test_no_duration_advice_when_we_have_no_median_of_our_own() -> None:
     assert duration_finding(_band_videos(), our_median_duration=None) is None
 
 
+def test_a_band_that_barely_beats_the_field_is_not_a_finding() -> None:
+    """A 2% edge is the field, not a winner worth recutting an edit for."""
+
+    videos: list[CompetitorVideo] = []
+    for index in range(5):
+        videos.append(_video(f"short{index}", "c1", 102, duration_seconds=12.0))
+        videos.append(_video(f"long{index}", "c1", 98, duration_seconds=45.0))
+
+    assert duration_finding(videos, our_median_duration=45.0) is None
+
+
 def _pattern(name: str, multiplier: float, samples: int = 6) -> PatternScore:
     return PatternScore(
         kind="title",
