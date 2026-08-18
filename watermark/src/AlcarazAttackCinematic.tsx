@@ -9,6 +9,7 @@ import {
   useVideoConfig,
 } from "remotion";
 import { loadFont } from "@remotion/google-fonts/Anton";
+import { DEEP, GOLD, GOLD_HI, ORANGE, RED } from "./brandPalette.ts";
 
 /**
  * AlcarazAttackCinematic — transparent logo sting / watermark for @alcarazattack.
@@ -32,11 +33,6 @@ import { loadFont } from "@remotion/google-fonts/Anton";
 const { fontFamily } = loadFont();
 
 /* ---------------------------------------------------------------- palette */
-const RED = "#E8341C";
-const ORANGE = "#FF6A00";
-const GOLD = "#F5A623";
-const GOLD_HI = "#FFD978";
-const DEEP = "#7A1500";
 
 /* --------------------------------------------------------------- timeline */
 export const CINEMATIC_DURATION = 180;
