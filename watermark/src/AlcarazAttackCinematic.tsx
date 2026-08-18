@@ -32,8 +32,6 @@ import { DEEP, GOLD, GOLD_HI, ORANGE, RED } from "./brandPalette.ts";
 
 const { fontFamily } = loadFont();
 
-/* ---------------------------------------------------------------- palette */
-
 /* --------------------------------------------------------------- timeline */
 export const CINEMATIC_DURATION = 180;
 const ENTRY_START = 8;

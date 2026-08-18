@@ -19,6 +19,22 @@ and is out of scope here.
 
 **Where things live.** All work is under `watermark/`. Run every command from that directory. `node_modules` is a symlink to the main checkout — do not reinstall.
 
+**The typecheck is already red, and not because of us.** `scripts/renderEdit.mjs`
+fails `tsc` with seven errors (six implicit `any`, one `import.meta` under
+`module: commonjs`) and `eslint` with three `no-undef` on `process`. That file is
+byte-identical to the base commit and no task here touches it, so `npm run lint`
+— which is `eslint src scripts && tsc` — cannot pass on this branch either way.
+
+Every gate below is therefore scoped to `src/`:
+
+```bash
+npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)"
+```
+
+`grep` exits 1 when it matches nothing, so the `||` fires and prints the all-clear.
+Any `src/` line printed is a real failure. **Do not fix `scripts/renderEdit.mjs`** —
+it is out of scope and tracked separately.
+
 **How the tag reaches a video.** `AlcarazEdit.tsx` mounts `AlcarazMadeBy` inside a four-second `Sequence` and passes `frameScale`, computed by `channelMarkFrameScale` in `editTiming.ts` as `CHANNEL_MARK_SOURCE_FRAMES / windowFrames`. The component multiplies `useCurrentFrame()` by that scale before reading any timing. Authoring at 120 frames against a 120-frame window makes the scale 1.0. Today it is 195/120 = 1.625, which is why the current tag has never been seen at its authored speed.
 
 **Reference numbers** (1080x1920 canvas pixels, measured from a cached `@example_creator_b` clip and its removal footprint — see the design doc):
@@ -120,17 +136,19 @@ and add this import alongside the other imports at the top of the file:
 import { DEEP, GOLD, GOLD_HI, ORANGE, RED } from "./brandPalette.ts";
 ```
 
-Leave the `/* ---- palette ---- */` comment banner where it is.
+Delete the `/* ---- palette ---- */` comment banner too. With the constants
+gone it labels an empty section, and a banner over nothing is worse than no
+banner. Leave the `/* ---- timeline ---- */` banner below it alone.
 
 - [ ] **Step 4: Verify types still check**
 
 Run from `watermark/`:
 
 ```bash
-npx tsc
+npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)"
 ```
 
-Expected: exits 0, no output. `noUnusedLocals` is on, so an unused import fails here.
+Expected: prints `TYPECHECK CLEAN (src)` and nothing else. `noUnusedLocals` is on, so an unused import shows up here as an `src/` error.
 
 - [ ] **Step 5: Verify the render is unchanged**
 
@@ -923,10 +941,10 @@ export default AlcarazMadeBy;
 Run from `watermark/`:
 
 ```bash
-npx tsc
+npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)"
 ```
 
-Expected: exits 0. If it complains that `Root.tsx` imports `MADEBY_DURATION`, that is fine — the re-export above provides it. Any other error is a real problem.
+Expected: prints `TYPECHECK CLEAN (src)` and nothing else. If it lists `Root.tsx` complaining about `MADEBY_DURATION`, the re-export above is missing. Any `src/` line at all is a real problem.
 
 - [ ] **Step 3: Render one frame of the hold to eyeball it**
 
@@ -975,10 +993,10 @@ git rm watermark/src/madeByDecode.ts watermark/src/madeByDecode.test.ts
 Run from `watermark/`:
 
 ```bash
-npx tsc && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
+npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)" && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
 ```
 
-Expected: `tsc` exits 0, `# fail 0`. `editTiming` is still 195-based on both sides at this point, so it passes — Task 7 changes the constant and its test together.
+Expected: `TYPECHECK CLEAN (src)` and `# fail 0`. `editTiming` is still 195-based on both sides at this point, so it passes — Task 7 changes the constant and its test together.
 
 - [ ] **Step 4: Commit**
 
@@ -1104,10 +1122,10 @@ const CHANNEL_MARK_FONT_SIZE = 34.29;
 Run from `watermark/`:
 
 ```bash
-npx tsc && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
+npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)" && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
 ```
 
-Expected: `tsc` exits 0, `# fail 0`.
+Expected: `TYPECHECK CLEAN (src)` and `# fail 0`.
 
 - [ ] **Step 7: Commit**
 
@@ -1222,12 +1240,13 @@ sets a ProRes codec, which means nothing for a still and only confuses the call.
 Then run from `watermark/`:
 
 ```bash
-npx tsc && npx remotion still AlcarazMadeBy-AtPipelineSize --frame=100 --image-format=png out/mark-hold.png
+npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)"
+npx remotion still AlcarazMadeBy-AtPipelineSize --frame=100 --image-format=png out/mark-hold.png
 ```
 
-Expected: `tsc` exits 0 and a transparent PNG appears with the held lockup. If
-`tsc` objects to `defaultProps`, the component's props type and the composition
-disagree — fix the composition, not the component.
+Expected: `TYPECHECK CLEAN (src)` and a transparent PNG with the held lockup. If
+`tsc` reports an `src/` error about `defaultProps`, the component's props type
+and the composition disagree — fix the composition, not the component.
 
 - [ ] **Step 4: Measure it**
 
@@ -1310,10 +1329,10 @@ git commit -m "Measure the lockup instead of trusting the constants"
 Run from `watermark/`:
 
 ```bash
-npx tsc && npx eslint src scripts && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
+npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)" && npx eslint src && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
 ```
 
-Expected: all three exit 0, `# fail 0`.
+Expected: `TYPECHECK CLEAN (src)`, eslint silent, `# fail 0`.
 
 - [ ] **Step 2: Render a real edit end to end**
 
