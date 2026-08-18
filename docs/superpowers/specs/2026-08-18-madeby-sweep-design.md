@@ -33,7 +33,7 @@ a cached `@example_creator_b` clip, cross-checked against the removal footprint 
 | `MADE BY` cap height | 13 | ~9 | 13 |
 | Line gap | 5 | ~12 | 5 |
 | Lockup height | 42 | ~55 | 42 |
-| Lockup width | 186 | 367 | ~370 |
+| Lockup width | 186 | 367 | ~335 |
 | Duration | 3.6s | 6.5s authored / 4.0s shown | 4.0s |
 
 Width is the one figure deliberately not matched. `example_creator_b` is six characters
@@ -64,8 +64,10 @@ never disagree about how far the sweep has got.
 
 **Font.** Chakra Petch 700 italic, replacing Saira 900 italic. Squared
 techno letterforms with true italics, closest available match to the
-reference's face. `fontSize` is set so the measured cap height lands at 24px
-rather than assumed from a ratio.
+reference's face. Its caps are exactly 0.70 em (`sCapHeight` 700 over
+`unitsPerEm` 1000), so a 24px cap is a 34.29px font, and `@ALCARAZATTACK`
+sums to 9.022 em — a 309px name and a ~335px lockup. Those figures come from
+the font's own metrics and still get confirmed against a render.
 
 **Fill states.** Each slot is in exactly one of three states:
 
