@@ -10,6 +10,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
 from uuid import uuid4
 
@@ -1086,6 +1087,58 @@ async def send_operational_alert(
         settings=settings,
         client=client,
     )
+
+
+async def send_document(
+    path: Path,
+    *,
+    caption: str,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> None:
+    """Send a file to the configured Telegram chat as a document.
+
+    The path is resolved and checked before mock mode is consulted, so a
+    missing file fails the same way in tests as it would in production
+    instead of only surfacing once mock mode is off.
+
+    No-ops in mock mode so hermetic runs never touch the network.
+    """
+
+    resolved = path.expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"document not found: {resolved}")
+
+    settings = settings or get_settings()
+    if settings.use_mock_telegram:
+        return
+
+    bot_token = secret_value(settings.telegram_bot_token)
+    chat_id = secret_value(settings.telegram_chat_id)
+    if bot_token is None or chat_id is None:
+        raise ValueError(
+            "document uploads require TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+        )
+
+    base_url = str(settings.telegram_api_base_url).rstrip("/")
+    url = f"{base_url}/bot{bot_token}/sendDocument"
+    owns_client = client is None
+    client = client or httpx.AsyncClient(timeout=settings.request_timeout_seconds)
+    try:
+        with resolved.open("rb") as handle:
+            response = await client.post(
+                url,
+                data={
+                    "chat_id": chat_id,
+                    "caption": escape_html(caption)[:TELEGRAM_CAPTION_LIMIT],
+                    "parse_mode": "HTML",
+                },
+                files={"document": (resolved.name, handle, "text/html")},
+            )
+        _raise_for_telegram_status(response)
+    finally:
+        if owns_client:
+            await client.aclose()
 
 
 async def _send_alert(
