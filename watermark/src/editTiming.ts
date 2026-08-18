@@ -5,6 +5,8 @@
  * much source each segment reads can be exercised directly, without a renderer.
  */
 
+import { MADEBY_DURATION } from "./madeBySweep.ts";
+
 export type AlcarazEditClip = {
   /** Clip start time in seconds within the source video. */
   startInSeconds: number;
@@ -71,9 +73,18 @@ export const totalDurationInFrames = (segments: Segment[]): number =>
 /* ----------------------------------------------------------- channel mark */
 /**
  * Length of the AlcarazMadeBy sign-off tag, in frames of the 30fps timeline it
- * is authored against: decode in, hold with the sheen sweep, then erase.
+ * is authored against: bar in, type out, sweep back, hold, clear.
+ *
+ * Imported rather than restated, because the two have to be equal: if this
+ * drifts from the tag's own authored length, channelMarkFrameScale silently
+ * stops being 1.0 and the tag plays at a speed nobody chose. The previous tag
+ * was authored at 195 frames and shown in 120, and so was only ever seen
+ * running 1.6x fast. The coupling is now the import, not a comment.
+ *
+ * It also happens to equal CHANNEL_MARK_SECONDS at 30fps, which is what makes
+ * that scale come out at exactly 1.0.
  */
-export const CHANNEL_MARK_SOURCE_FRAMES = 195;
+export const CHANNEL_MARK_SOURCE_FRAMES = MADEBY_DURATION;
 /** Seconds the tag is on screen. */
 export const CHANNEL_MARK_SECONDS = 4;
 /** Gap between the letterbox bar and the near edge of the tag. */
@@ -86,11 +97,11 @@ export type ChannelMarkAnchor = "top" | "bottom";
  * Multiplier the tag applies to the current frame before reading its own
  * timings.
  *
- * The animation is authored as a fixed 195-frame timeline, so fitting it into
- * a window means scaling by however many frames that window has — all 195 must
- * land inside it or the erase never completes. A four-second window at 30fps
- * runs it a little over 1.6x its authored speed; at 60fps it runs a little
- * under 0.82x. The scale is derived, so the tag stays intact either way.
+ * The animation is authored as a fixed 120-frame timeline, so fitting it into
+ * a window means scaling by however many frames that window has — all 120 must
+ * land inside it or the clear never completes. A four-second window at 30fps
+ * is exactly that, so the scale is 1; at 60fps it is 0.5. The scale is
+ * derived, so the tag stays intact on either.
  */
 export const channelMarkFrameScale = (
   markDurationInFrames: number,

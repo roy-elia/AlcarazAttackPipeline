@@ -23,17 +23,25 @@ import {
 import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
 import { subscribeCueFrames, subscribeCueStartFrame } from "./subscribeCue";
 
-/**
- * Name size for the sign-off tag on the 1080-wide canvas. The tag is authored
- * at 96px for a 1920-wide frame; 38px puts the whole lockup at roughly a third
- * of the vertical canvas's width, which reads as a signature on the footage
- * rather than a title card over it.
- */
 /** Band the subscribe cue lays out inside, matched to the sign-off's. */
 const SUBSCRIBE_CUE_HEIGHT = 76;
-const CHANNEL_MARK_FONT_SIZE = 38;
-/** Height of the box the tag is centred in ("MADE BY" overline plus name). */
-const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2;
+/**
+ * Sized so the name's cap height lands at 24px in the 1080x1920 canvas, which
+ * is the reference mark's. Orbitron caps are 0.72 em, so 24 / 0.72.
+ */
+export const CHANNEL_MARK_FONT_SIZE = 33.33;
+/**
+ * Height of the box the tag is centred in.
+ *
+ * Measured off a render rather than derived: the full ink band of the held
+ * lockup is 76px against a 33.33px font, so 2.28. The bar is what sets it —
+ * it overshoots both lines to bracket them, the way the reference's does.
+ *
+ * It matters because channelMarkTopOffset subtracts this from the canvas to
+ * place the box, and the tag centres inside it: too tall a box and the mark
+ * floats away from the picture edge by half the slack.
+ */
+const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2.28;
 
 /**
  * AlcarazEdit — the pipeline's real renderer.
@@ -150,8 +158,10 @@ export const fitSourceInsideCanvas = (
  *
  * Anchored off the measured letterbox bar rather than a fixed y, so it never
  * lands on the black on a source with a different aspect ratio, and rendered
- * with the over-footage contrast treatment because the chrome fill's mid-grey
- * band would otherwise disappear into bright court surfaces.
+ * with the over-footage contrast treatment because the tag settles into a
+ * hollow outline that has almost no fill of its own to carry it over a sunlit
+ * hard court — the dark contact edge and the offset shadow are the whole of
+ * what keeps it readable. AlcarazMadeBy's contrastFor has the long version.
  */
 const ChannelMark: React.FC<{ topOffset: number; frameScale: number }> = ({
   topOffset,

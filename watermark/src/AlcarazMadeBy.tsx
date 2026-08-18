@@ -1,182 +1,343 @@
 import React from "react";
-import {
-  AbsoluteFill,
-  interpolate,
-  random,
-  useCurrentFrame,
-} from "remotion";
-import { loadFont as loadSaira } from "@remotion/google-fonts/Saira";
-import { loadFont as loadInter } from "@remotion/google-fonts/Inter";
-
-/**
- * AlcarazMadeBy — transparent "MADE BY @ALCARAZATTACK" sign-off tag, rebuilt
- * from a reference clip: a glossy chrome bold-italic name with a typewriter
- * cursor bar on the left and a decode/scramble effect.
- *
- * Sequence (30fps):
- *   0–10    cursor + "MADE BY" fade in
- *   10–55   name DECODES in left→right: each slot scrambles random glyphs,
- *           then locks to its real letter with a small brightness pop
- *   55–132  hold (readable); cursor blinks; a specular sheen drifts across
- *  132–164  ERASE back to the cursor right→left: each letter scrambles, then
- *           vanishes, collapsing toward the cursor
- *  164–188  cursor blinks a couple times, then fades out
- *
- * Colours match the reference (white / silver chrome), no background — a soft
- * outer glow + thin dark edge keep the white type legible over any footage.
- * Fully deterministic (remotion random()), no CSS animations, alpha-ready.
- */
-
-const saira = loadSaira("italic", { weights: ["900"] });
-const inter = loadInter("normal", { weights: ["600"] });
+import { AbsoluteFill, useCurrentFrame } from "remotion";
+import { loadFont as loadOrbitron } from "@remotion/google-fonts/Orbitron";
 
 import {
-  ERASE_START,
-  MADEBY_DURATION,
-  TYPE_START,
-  letterAt,
-} from "./madeByDecode.ts";
-
-export { CHANNEL_HANDLE, MADEBY_DURATION, letterAt } from "./madeByDecode.ts";
-
-const cmap = (
-  input: number,
-  inR: readonly [number, number],
-  outR: readonly [number, number],
-  easing?: (n: number) => number,
-): number =>
-  interpolate(input, inR as [number, number], outR as [number, number], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-    ...(easing ? { easing } : {}),
-  });
-
-/** Chrome gradient fill (top highlight → silver → dark horizon band → shine). */
-const CHROME =
-  "linear-gradient(180deg, #FFFFFF 0%, #F3F6F9 14%, #C6CED6 36%, #8E97A2 49%," +
-  " #6E7681 52%, #B9C1CA 60%, #FFFFFF 78%, #AEB7C1 100%)";
+  CHANNEL_HANDLE,
+  barOpacityAt,
+  cursorAt,
+  madeByOpacityAt,
+  slotAt,
+} from "./madeBySweep.ts";
 
 /**
- * The same chrome, lifted for use over video.
+ * AlcarazMadeBy — the "@ALCARAZATTACK" sign-off, rebuilt against the mark on
+ * @example_creator_b.
  *
- * The horizon band above bottoms out at #6E7681 — luma ~117, which is roughly
- * the luminance of a sunlit hard court and darker than the blue seating behind
- * it. Against that, most of the glyph carries no contrast at all and the tag
- * sinks. Here the ramp keeps its shape and its step at the horizon, so it still
- * reads as chrome, but its darkest stop is ~#AAB3BE (luma ~178): the type is
- * bright almost everywhere, and the dark edge below does the separating on the
- * bright backgrounds where a light fill alone would fail.
+ * A single bar does the work. It fades in alone, runs out to the end of the
+ * handle typing letters in behind it, then runs back to the start hollowing
+ * each letter into a white outline as it passes, and the handle clears left to
+ * right. A "MADE BY" overline rides in on the return trip, so the second line
+ * arrives as part of the sweep settling rather than as its own entrance.
+ *
+ * White throughout, as the reference is. The channel's fire ramp was worn here
+ * for a while and in motion it read as a different mark entirely; colour now
+ * belongs to the cinematic intro alone.
+ *
+ * Geometry is expressed against cap height rather than font size, because cap
+ * height is what a viewer compares between two marks. Orbitron caps are
+ * exactly 0.72 em, so a 24px cap — the reference's — is a 33.33px font.
+ *
+ * Fully deterministic, no CSS animation, alpha-ready.
  */
-const CHROME_OVER_FOOTAGE =
-  "linear-gradient(180deg, #FFFFFF 0%, #FFFFFF 18%, #F2F5F8 40%, #DDE3EA 48%," +
-  " #CBD3DC 52%, #EFF3F7 60%, #FFFFFF 80%, #E8EDF2 100%)";
-
 
 /**
- * Legibility treatment for the glyphs.
+ * Orbitron, for its flat-topped A, straight-legged R and square-bowled P — the
+ * wide squared face the reference is set in. Chakra Petch, which this replaced,
+ * has a pointed A and is too narrow to read as the same mark.
  *
- * On black the chrome fill reads fine on its own, but its middle band is a
- * mid-grey (#8E97A2 → #6E7681) that sinks straight into bright footage — a
- * sunlit court, a white line, a pale crowd. Over video the type therefore gets
- * a heavier dark contact edge and a blurred dark halo, which darkens only the
- * pixels immediately around each letter. That buys contrast against anything
- * underneath without a plate or box behind the tag, so it still reads as part
- * of the picture rather than something pasted onto it.
+ * The family ships normal only, at every weight; there is no italic face to
+ * load. The reference's slant is asked for with `fontStyle` on the row and
+ * Chrome synthesizes the oblique, which is checked on a rendered still rather
+ * than assumed.
  */
-const glyphContrast = (
-  fontSize: number,
+const orbitron = loadOrbitron("normal", { weights: ["700", "800"] });
+
+// Re-exported so Root.tsx can length its compositions off the tag itself
+// rather than reaching past the component into the timing module. Written as a
+// re-export rather than an import because nothing in this file reads it, and
+// `noUnusedLocals` would reject importing it just to pass it on.
+export { MADEBY_DURATION } from "./madeBySweep.ts";
+
+/** Orbitron: sCapHeight 720 over unitsPerEm 1000. */
+const CAP_RATIO = 0.72;
+
+/* Everything below is a multiple of the name's cap height. */
+/**
+ * Bar geometry, measured off the reference mark rather than guessed.
+ *
+ * Its bar is 71px of core against a 42px two-line lockup — 1.69x what it
+ * brackets. Width and gutter come straight across: a 9px bar and a 28px gap to
+ * the first letter, against that mark's 24px cap.
+ *
+ * Height is 1.69x the lockup the bar brackets, not 1.69x the cap — the
+ * reference's 71px bar stands against its 42px two-line lockup. Ours is
+ * 11 + 6 + 24 = 41px, so 1.69 of that is ~69px, or 2.89 caps. It read as 1.7
+ * for a while, which was the same ratio taken against a single line back when
+ * this tag had no overline; restoring the overline made the bar merely span
+ * what it brackets instead of framing it.
+ */
+const BAR_HEIGHT = 2.89;
+const BAR_WIDTH = 0.375;
+/**
+ * Space held to the left of the first letter for the parked bar to sit in.
+ *
+ * The bar is centred on the slot boundary at the start of this gutter, so the
+ * visible gap is BAR_GUTTER - BAR_WIDTH / 2. Sized to leave the reference's
+ * 1.17 caps of air between bar and letter.
+ */
+const BAR_GUTTER = 1.36;
+
+/**
+ * The overline, measured off the reference in the 1080x1920 canvas.
+ *
+ * Its "MADE BY" caps are 11px against the handle's 24px, and 6px of air sits
+ * between the two lines. Both are held as fractions of the handle's cap height
+ * so the whole lockup still scales off one number.
+ */
+const OVERLINE_CAP = 11 / 24;
+const OVERLINE_GAP = 6 / 24;
+/** Tracking on the overline, in ems of its own size. */
+const OVERLINE_TRACKING = 0.16;
+/**
+ * Slack the two line boxes bring with them, in handle cap heights.
+ *
+ * OVERLINE_GAP is a claim about caps, but what CSS stacks is line boxes: at
+ * lineHeight 1 each box is a full em and the caps sit inside it with leading
+ * above and below, so butting the boxes together already leaves more air than
+ * the target. This is that leftover, measured on a rendered still at shipping
+ * size rather than derived from the font's metrics, and the overline's margin
+ * is the difference between the two. Both terms scale with the same cap height,
+ * so one measurement holds at every size.
+ *
+ * It happens to come out at the target: stacked flush, the two line boxes leave
+ * 6px between the bands at the shipping cap, so the margin resolves to zero.
+ * Left as the difference of two named figures rather than collapsed to nothing,
+ * because they are separate claims — one about the reference, one about the
+ * font's leading — and the day either moves the margin stops being zero.
+ */
+const LINE_BOX_SLACK = 6 / 24;
+
+/**
+ * Legibility treatment.
+ *
+ * The hollow state is the whole risk in this design: an outlined glyph over a
+ * sunlit hard court has almost no fill to carry it, so the dark contact edge
+ * and the offset shadow are what keep it readable. The shadow is offset rather
+ * than centred because a zero-offset blur floods the counters, and on hollow
+ * type the counters are most of the letter.
+ *
+ * Both glyph states shadow themselves with `text-shadow`, which they could not
+ * always do. While the solid state's fill was a `background-clip: text`
+ * gradient it was not painted in its own colour at all, and CSS paints
+ * backgrounds below text shadows, so a `text-shadow` there landed on top of
+ * the ramp rather than behind the letter. Measured on a shipping-size still
+ * that cost the fill two thirds of its brightness — peak luma 139 against the
+ * 236 of the bar beside it — and `filter: drop-shadow`, which applies after
+ * the element is composited, was the way out. A flat white fill has no
+ * background to protect, so the trap left with the gradient and one mechanism
+ * now serves both states.
+ *
+ * The edge and the solid shadow are expressed against cap height so neither
+ * changes character with size, which is what went wrong with the fixed-pixel
+ * version; the outline shadow's fixed pixels are already the values those
+ * multiples resolve to at the 24px cap that ships.
+ */
+const contrastFor = (
+  capHeight: number,
   overFootage: boolean,
-): { strokeWidth: number; strokeColor: string; textShadow: string } =>
+): {
+  edgeWidth: number;
+  edgeColor: string;
+  textShadow: string;
+  solidShadow: string;
+  overlineShadow: string;
+} =>
   overFootage
     ? {
-        // A crisp dark edge separates the bright fill from bright footage.
-        // The halo stays tight and light: text-shadow is painted behind a
-        // background-clip:text fill, so wide dense blurs at zero offset flood
-        // the counters and read as dark lettering instead of chrome.
-        strokeWidth: Math.max(1.2, fontSize * 0.018),
-        strokeColor: "rgba(10,14,20,0.86)",
-        // Offset, not centred: an offset shadow lifts the type off the picture
-        // while leaving the counters clear, where a zero-offset blur fills them.
+        edgeWidth: Math.max(1.1, capHeight * 0.055),
+        edgeColor: "rgba(10,14,20,0.86)",
         textShadow:
           "0 2px 3px rgba(0,0,0,0.65), 0 4px 12px rgba(0,0,0,0.38)," +
-          " 0 0 18px rgba(200,225,255,0.25)",
+          " 0 0 18px rgba(200,225,255,0.20)",
+        solidShadow:
+          `0 ${capHeight * 0.085}px ${capHeight * 0.125}px rgba(0,0,0,0.70),` +
+          ` 0 ${capHeight * 0.17}px ${capHeight * 0.5}px rgba(0,0,0,0.42)`,
+        overlineShadow:
+          `0 ${capHeight * 0.085}px ${capHeight * 0.125}px rgba(0,0,0,0.75),` +
+          ` 0 ${capHeight * 0.17}px ${capHeight * 0.5}px rgba(0,0,0,0.45)`,
       }
     : {
-        strokeWidth: Math.max(0.8, fontSize * 0.012),
-        strokeColor: "rgba(18,22,28,0.45)",
+        edgeWidth: Math.max(0.8, capHeight * 0.035),
+        edgeColor: "rgba(18,22,28,0.45)",
         textShadow:
           "0 1px 1px rgba(0,0,0,0.45), 0 3px 8px rgba(0,0,0,0.40)," +
-          " 0 0 22px rgba(200,225,255,0.30)",
+          " 0 0 22px rgba(200,225,255,0.26)",
+        solidShadow:
+          `0 ${capHeight * 0.042}px ${capHeight * 0.042}px rgba(0,0,0,0.45),` +
+          ` 0 ${capHeight * 0.125}px ${capHeight * 0.33}px rgba(0,0,0,0.40)`,
+        overlineShadow:
+          `0 ${capHeight * 0.042}px ${capHeight * 0.042}px rgba(0,0,0,0.50),` +
+          ` 0 ${capHeight * 0.125}px ${capHeight * 0.33}px rgba(0,0,0,0.42)`,
       };
+
+/**
+ * The bar, as a zero-width flex item.
+ *
+ * Width zero and an absolutely positioned child mean it can be dropped between
+ * any two letters without moving them, which is what lets it travel through
+ * the word instead of shoving it along.
+ */
+const Bar: React.FC<{
+  capHeight: number;
+  opacity: number;
+}> = ({ capHeight, opacity }) => {
+  const width = capHeight * BAR_WIDTH;
+  const height = capHeight * BAR_HEIGHT;
+  return (
+    <span
+      // Zero width is what lets the bar sit between two letters without moving
+      // them. Its vertical placement leans on the row's `alignItems: center`
+      // just as hard: this span is empty and so zero-height, and centring that
+      // box on the flex line is what makes `top: -height / 2` below resolve to
+      // the line's middle. Switch the row back to `stretch` and the bar flies
+      // off the top.
+      style={{
+        position: "relative",
+        width: 0,
+        flexShrink: 0,
+      }}
+    >
+      <div
+        // Flat white with a cool halo, where the fire ramp used to be. The
+        // halo is what separates a 9px bar from bright footage; keeping it
+        // cool rather than neutral stops the white reading as grey against a
+        // blue hard court.
+        style={{
+          position: "absolute",
+          left: -width / 2,
+          top: -height / 2,
+          width,
+          height,
+          borderRadius: width * 0.3,
+          opacity,
+          background: "#FFFFFF",
+          boxShadow:
+            "0 0 14px rgba(198,224,255,0.75), 0 2px 6px rgba(0,0,0,0.45)",
+        }}
+      />
+    </span>
+  );
+};
+
+/**
+ * The "MADE BY" overline.
+ *
+ * Upright while the handle slants: the reference sets the two lines that way,
+ * and a slanted 11px cap loses more to the shear than it gains in character.
+ *
+ * It takes the shadow half of the contrast treatment but not the contact edge.
+ * The edge has a 1.1px floor so that it survives at all over footage, and at an
+ * 11px cap that floor is a tenth of the cap — a stroke that wide is painted
+ * over the fill from both sides and would close these letterforms up. Solid
+ * white this small carries on the shadow alone.
+ */
+const MadeByLine: React.FC<{
+  capHeight: number;
+  opacity: number;
+  overFootage: boolean;
+}> = ({ capHeight, opacity, overFootage }) => {
+  const cap = capHeight * OVERLINE_CAP;
+  const fontSize = cap / CAP_RATIO;
+  const tracking = fontSize * OVERLINE_TRACKING;
+  return (
+    <div
+      style={{
+        fontFamily: orbitron.fontFamily,
+        fontWeight: 700,
+        fontSize,
+        lineHeight: 1,
+        letterSpacing: tracking,
+        // Tracking is applied after the last letter too, so the box runs one
+        // whole space wider than the type it holds and centring the box would
+        // sit the words half a space left of the handle's centre. Pulling that
+        // trailing space back off the margin centres what is actually inked.
+        marginRight: -tracking,
+        marginBottom: capHeight * (OVERLINE_GAP - LINE_BOX_SLACK),
+        whiteSpace: "pre",
+        color: "#FFFFFF",
+        textShadow: contrastFor(cap, overFootage).overlineShadow,
+        opacity,
+      }}
+    >
+      MADE BY
+    </div>
+  );
+};
 
 const NameLine: React.FC<{
   text: string;
   frame: number;
-  fontSize: number;
+  capHeight: number;
   overFootage: boolean;
-}> = ({ text, frame, fontSize, overFootage }) => {
-  const contrast = glyphContrast(fontSize, overFootage);
+}> = ({ text, frame, capHeight, overFootage }) => {
   const letters = text.split("");
   const n = letters.length;
+  const contrast = contrastFor(capHeight, overFootage);
+  const barOpacity = barOpacityAt(frame);
+  // Ceil, not round: slotAt reveals and fills a slot once the cursor is past
+  // its left edge, so the count of live letters is ceil(cursor). Rounding put
+  // the bar a whole letter behind that boundary on half the sweep-back frames
+  // — a filled letter sitting to the right of the cursor that was supposedly
+  // hollowing it out, with no opacity ramp there to disguise it.
+  const slot = Math.ceil(cursorAt(frame, n));
 
-  // specular sheen sweep during the hold
-  const sheenActive = frame >= 58 && frame <= ERASE_START;
-  const sheenPos = sheenActive
-    ? interpolate(frame, [58, 120], [-2, n + 2], {
-        extrapolateLeft: "clamp",
-        extrapolateRight: "clamp",
-      })
-    : -99;
+  const glyphStyle = (fill: "solid" | "outline"): React.CSSProperties =>
+    fill === "solid"
+      ? {
+          // No stroke on the solid state. A dark edge centred on the outline
+          // eats 0.66px into a 24px cap from both sides, which at this size
+          // reads as engraved rather than filled — the reference's typed
+          // letters are clean white carrying a soft shadow, nothing more.
+          // The hollow state below still needs it: an unedged white outline
+          // over a sunlit court has nothing separating it from the court.
+          color: "#FFFFFF",
+          textShadow: contrast.solidShadow,
+        }
+      : {
+          color: "transparent",
+          WebkitTextStrokeWidth: contrast.edgeWidth,
+          WebkitTextStrokeColor: "rgba(255,255,255,0.96)",
+          textShadow: contrast.textShadow,
+        };
 
   return (
     <div
       style={{
         display: "flex",
-        fontFamily: saira.fontFamily,
-        fontWeight: 900,
+        alignItems: "center",
+        fontFamily: orbitron.fontFamily,
+        fontWeight: 800,
         fontStyle: "italic",
-        fontSize,
+        fontSize: capHeight / CAP_RATIO,
         lineHeight: 1,
-        letterSpacing: fontSize * 0.005,
         whiteSpace: "pre",
       }}
     >
-      {letters.map((real, i) => {
-        const st = letterAt(real, i, n, frame, random);
-        const sheen =
-          sheenPos < -50 ? 0 : Math.exp(-((i - sheenPos) ** 2) / 1.6);
-        const bright = st.bright + sheen * 0.7;
+      {slot === 0 ? <Bar capHeight={capHeight} opacity={barOpacity} /> : null}
+      <span
+        style={{ width: capHeight * BAR_GUTTER, flexShrink: 0 }}
+        aria-hidden
+      />
+      {letters.map((ch, i) => {
+        const state = slotAt(i, n, frame);
         return (
-          <span
-            key={i}
-            style={{
-              position: "relative",
-              display: "inline-block",
-              opacity: st.opacity,
-            }}
-          >
-            {/* invisible real char reserves a stable slot width (no jitter) */}
-            <span style={{ visibility: "hidden" }}>{real === " " ? " " : real}</span>
-            {/* visible glyph (scramble or locked), chrome-filled */}
+          <React.Fragment key={i}>
             <span
               style={{
-                position: "absolute",
-                left: "50%",
-                top: 0,
-                transform: "translateX(-50%)",
-                backgroundImage: overFootage ? CHROME_OVER_FOOTAGE : CHROME,
-                WebkitBackgroundClip: "text",
-                backgroundClip: "text",
-                color: "transparent",
-                WebkitTextStrokeWidth: contrast.strokeWidth,
-                WebkitTextStrokeColor: contrast.strokeColor,
-                filter: bright > 1.01 ? `brightness(${bright.toFixed(3)})` : undefined,
-                textShadow: contrast.textShadow,
+                display: "inline-block",
+                opacity: state.opacity,
+                ...(state.fill === "hidden"
+                  ? { visibility: "hidden" as const }
+                  : glyphStyle(state.fill)),
               }}
             >
-              {st.ch === " " ? " " : st.ch}
+              {ch}
             </span>
-          </span>
+            {slot === i + 1 ? (
+              <Bar capHeight={capHeight} opacity={barOpacity} />
+            ) : null}
+          </React.Fragment>
         );
       })}
     </div>
@@ -189,94 +350,49 @@ export const AlcarazMadeBy: React.FC<{
   fontSize?: number;
   /**
    * Multiplier applied to the current frame before any timing is read. Every
-   * constant above is expressed in 30fps frames, so a 60fps composition passes
-   * 0.5 to play the tag at its designed speed instead of double time.
+   * constant in madeBySweep is expressed in 30fps frames, so a 60fps
+   * composition passes 0.5 to play the tag at its designed speed.
    */
   frameScale?: number;
   /** Strengthen the dark edge and halo for legibility over video. */
   overFootage?: boolean;
 }> = ({
-  name = "@ALCARAZATTACK",
+  name = CHANNEL_HANDLE,
   fontSize = 96,
   frameScale = 1,
   overFootage = false,
 }) => {
   const frame = useCurrentFrame() * frameScale;
+  const capHeight = fontSize * CAP_RATIO;
 
-  const nameSize = fontSize;
-  const cursorH = nameSize * 0.86;
-  const cursorW = nameSize * 0.1;
-
-  // cursor: solid while typing/erasing, blinks during hold & after, fades out
-  const typing = frame >= TYPE_START && frame < ERASE_START;
-  const blink = Math.floor(frame / 14) % 2 === 0 ? 1 : 0.12;
-  const cursorBase = typing ? 1 : blink;
-  const cursorFade = cmap(frame, [MADEBY_DURATION - 14, MADEBY_DURATION - 4], [1, 0]);
-  const cursorIn = cmap(frame, [0, 8], [0, 1]);
-  const cursorOpacity = cursorBase * cursorFade * cursorIn;
-
-  // "MADE BY" overline
-  const madeByOpacity =
-    cmap(frame, [2, 12], [0, 1]) *
-    cmap(frame, [ERASE_START + 6, ERASE_START + 22], [1, 0]);
-
-  // whole-tag fades
-  const fadeIn = cmap(frame, [0, 6], [0, 1]);
-  const fadeOut = cmap(frame, [MADEBY_DURATION - 10, MADEBY_DURATION - 1], [1, 0]);
-
+  // No whole-tag fade. madeBySweep already brings the bar up from nothing and
+  // clears every letter before the last rendered frame, so a fade on top of it
+  // would double-dim the entry and smear the left-to-right wipe on the way out.
+  // Timing lives in one place; this component only draws what it is told.
   return (
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
+      {/* The overline is centred on the handle row's box, which runs from the
+          parked bar to the last letter — the same span the reference centres
+          its own overline over. The bar is a zero-width item, so the box does
+          not change width as it travels and the overline cannot drift. */}
       <div
         style={{
-          position: "relative",
-          opacity: fadeIn * fadeOut,
           display: "flex",
           flexDirection: "column",
-          alignItems: "flex-start",
+          alignItems: "center",
         }}
       >
-        {/* MADE BY overline — sits above, indented past the cursor */}
-        <div
-          style={{
-            fontFamily: inter.fontFamily,
-            fontWeight: 600,
-            fontSize: nameSize * 0.3,
-            letterSpacing: nameSize * 0.12,
-            color: "rgba(255,255,255,0.92)",
-            textShadow: overFootage
-              ? "0 1px 2px rgba(0,0,0,0.75), 0 0 10px rgba(0,0,0,0.65)," +
-                " 0 0 22px rgba(0,0,0,0.40), 0 0 14px rgba(200,225,255,0.22)"
-              : "0 1px 3px rgba(0,0,0,0.5), 0 0 14px rgba(200,225,255,0.25)",
-            marginLeft: cursorW + 22 + nameSize * 0.12,
-            marginBottom: nameSize * 0.12,
-            opacity: madeByOpacity,
-          }}
-        >
-          MADE BY
-        </div>
-
-        {/* cursor + decoding name */}
-        <div style={{ display: "flex", alignItems: "center" }}>
-          <div
-            style={{
-              width: cursorW,
-              height: cursorH,
-              marginRight: 22,
-              borderRadius: cursorW * 0.28,
-              opacity: cursorOpacity,
-              background:
-                "linear-gradient(180deg, #FFFFFF 0%, #EAEFF4 45%, #FFFFFF 55%, #CDD5DE 100%)",
-              boxShadow:
-                "0 0 14px rgba(220,235,255,0.75), 0 2px 6px rgba(0,0,0,0.45)",
-            }}
-          />
-          <NameLine
-            text={name}
-            frame={frame}
-            fontSize={nameSize}
-            overFootage={overFootage}
-          />
-        </div>
+        <MadeByLine
+          capHeight={capHeight}
+          opacity={madeByOpacityAt(frame)}
+          overFootage={overFootage}
+        />
+        <NameLine
+          text={name}
+          frame={frame}
+          capHeight={capHeight}
+          overFootage={overFootage}
+        />
       </div>
     </AbsoluteFill>
   );
