@@ -508,7 +508,8 @@ Run from `watermark/`:
 node --test src/madeBySweep.test.ts
 ```
 
-Expected: FAIL — `slotAt` and `HOLD_END` are not exported yet.
+Expected: FAIL — `does not provide an export named 'slotAt'`. Only `slotAt` is
+missing; `HOLD_END` was already exported by Task 2.
 
 - [ ] **Step 3: Implement the slot state**
 
