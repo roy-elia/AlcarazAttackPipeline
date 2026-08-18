@@ -12,7 +12,7 @@ from __future__ import annotations
 from html import escape
 
 from services.competitor_intelligence import ChannelProfile, PatternScore
-from services.digest_analysis import Finding
+from services.digest_analysis import Finding, display_name
 from services.digest_report import DeepReport, VideoReview
 
 _STYLE = """
@@ -152,7 +152,7 @@ def _competitors(
     else:
         items = "\n".join(
             "<li>"
-            f"<strong>{escape(pattern.kind)}:{escape(pattern.pattern)}</strong> "
+            f"<strong>{escape(display_name(pattern.kind, pattern.pattern))}</strong> "
             f"&mdash; {pattern.median_outperformance:.2f}x "
             f"({_plural(pattern.samples, 'sample')}, "
             f"{_plural(pattern.channels, 'channel')})"

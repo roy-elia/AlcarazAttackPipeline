@@ -34,8 +34,9 @@ from services.digest_analysis import (
     MAX_REPORTED_PATTERNS,
     MIN_OWNED_POSTS_FOR_CONFIDENCE,
     Finding,
+    display_name,
 )
-from services.digest_report import build_deep_report
+from services.digest_report import DeepReport, build_deep_report
 from services.publish_ledger import PublishLedger
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
 from services.telegram_review_registry import TelegramReviewRegistry
@@ -113,8 +114,15 @@ def build_digest(
     competitor_store: CompetitorIntelligenceStore | None = None,
     publish_ledger: PublishLedger | None = None,
     review_registry: TelegramReviewRegistry | None = None,
+    deep_report: DeepReport | None = None,
 ) -> DigestReport:
-    """Assemble the weekly digest from the ledgers, without touching a network."""
+    """Assemble the weekly digest from the ledgers, without touching a network.
+
+    Pass `deep_report` when the caller already built one - the attached report
+    and this summary should describe the same instant, and building it twice
+    both opens every ledger twice and risks the two disagreeing if data
+    changes, or a day rolls over, between the two calls.
+    """
 
     settings = settings or get_settings()
     instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -125,7 +133,7 @@ def build_digest(
 
     snapshots = performance.snapshots(window_hours=24)
     patterns = rank_patterns(competitors.videos(), limit=MAX_REPORTED_PATTERNS)
-    deep = build_deep_report(
+    deep = deep_report or build_deep_report(
         settings,
         now=instant,
         performance_store=performance,
@@ -141,7 +149,7 @@ def build_digest(
     return DigestReport(
         generated_at=instant,
         sections=tuple(sections),
-        proposals=_proposals(snapshots, patterns),
+        proposals=_proposals(patterns),
     )
 
 
@@ -315,48 +323,48 @@ def _competitor_section(
     # below 1.00x are things that underperformed. Naming that stops the whole
     # list reading as a set of recommendations.
     lines = [captured, "multiplier vs each pattern's own channel median:"]
-    lines.extend(pattern.as_line() for pattern in patterns)
+    lines.extend(_pattern_line(pattern) for pattern in patterns)
     return DigestSection(title="In the niche", lines=tuple(lines), priority=80)
+
+
+def _pattern_line(pattern: PatternScore) -> str:
+    """Same layout as PatternScore.as_line(), but with a reader-facing name.
+
+    as_line() is left untouched - competitor_worker.py's operator-facing CLI
+    output uses it too, and a raw `kind:pattern` token is the right amount of
+    detail there - so this formats the line itself rather than routing
+    through it, swapping the token for display_name's translation.
+    """
+
+    multiplier = f"{pattern.median_outperformance:.2f}x"
+    videos = "video" if pattern.samples == 1 else "videos"
+    channels = "channel" if pattern.channels == 1 else "channels"
+    return (
+        f"{display_name(pattern.kind, pattern.pattern)} -> {multiplier} "
+        f"({pattern.samples} {videos}, {pattern.channels} {channels})"
+    )
 
 
 def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
-def _proposals(
-    snapshots: Sequence[YouTubePerformanceSnapshot],
-    patterns: Sequence[PatternScore],
-) -> tuple[str, ...]:
-    """Turn the strongest contrasts into changes an operator can accept.
+def _proposals(patterns: Sequence[PatternScore]) -> tuple[str, ...]:
+    """Turn the strongest tag contrasts into changes an operator can accept.
 
-    Only contrasts: a pattern that outperforms elsewhere AND differs from what
-    this channel already does. A suggestion to keep doing what you do is noise
-    dressed as advice.
+    Title-length advice used to be derived here too, from the same ranked
+    patterns, in its own words. title_pattern_findings now owns that call and
+    reports it in "Do this week" - saying it again here would say the same
+    thing twice, in two voices. Only tags remain: a tag that outperforms
+    elsewhere is a suggestion worth trying, not a claim this channel already
+    covers or does not.
     """
 
     proposals: list[str] = []
-    own_titles = [
-        snapshot.metadata_title
-        for snapshot in snapshots
-        if snapshot.metadata_title
-    ]
-
     for pattern in patterns:
         if len(proposals) >= MAX_PROPOSALS:
             break
         if pattern.median_outperformance < 1.15:
-            continue
-        if pattern.kind == "title" and pattern.pattern.startswith("length_") and own_titles:
-            own_median_words = statistics.median(
-                len(title.split()) for title in own_titles
-            )
-            band = _length_band(own_median_words)
-            if band != pattern.pattern:
-                proposals.append(
-                    f"competitors' {pattern.pattern.removeprefix('length_')} titles run "
-                    f"{pattern.median_outperformance:.2f}x their channel median; "
-                    f"yours average {own_median_words:.0f} words ({band.removeprefix('length_')})"
-                )
             continue
         if pattern.kind == "tag":
             proposals.append(
@@ -369,12 +377,6 @@ def _proposals(
             "more than more of our own posts"
         )
     return tuple(proposals[:MAX_PROPOSALS])
-
-
-def _length_band(words: float) -> str:
-    if words <= 4:
-        return "length_short"
-    return "length_medium" if words <= 8 else "length_long"
 
 
 def _parse_timestamp(value: object) -> datetime | None:

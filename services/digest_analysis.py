@@ -28,9 +28,11 @@ from services.youtube_performance import YouTubePerformanceSnapshot
 TREND_RECENT_DAYS = 30
 #: A duration band needs this many videos before its median means anything.
 MIN_BUCKET_VIDEOS = 5
-#: How far a duration band must beat its channels' median before it is worth
-#: restructuring an edit around. Matches the bar _proposals already applies in
-#: services/weekly_digest.py: below this the "winning" band is the field.
+#: How far a duration band, or a title pattern, must beat its channels' median
+#: before it is worth acting on. Below this the "winning" band is the field -
+#: and in a mutually exclusive partition like title length, one band always
+#: "wins" by construction even when none of them clear this bar.
+#: duration_finding and title_pattern_findings both gate on this.
 MIN_BAND_OUTPERFORMANCE = 1.15
 #: An origin account needs this many of our posts before it is ranked.
 MIN_ACCOUNT_POSTS = 2
@@ -187,14 +189,18 @@ def title_pattern_findings(
     *,
     our_titles: Sequence[str],
 ) -> tuple[Finding, ...]:
-    """Name ranked title features our own titles do not use.
+    """Name ranked title features our own titles do not use, above the bar.
 
-    Only `kind == "title"` is considered. Hashtag patterns are reported to the
-    reader elsewhere as recommendations, because neither the publish ledger nor
-    the performance store keeps the hashtags we actually posted - so a coverage
-    claim about them would be invented rather than measured. Findings preserve
-    the order `patterns` arrives in, so callers must pass patterns already
-    ranked strongest first - `rank_patterns` does this today.
+    Only `kind == "title"` is considered, and only patterns that clear
+    MIN_BAND_OUTPERFORMANCE. A pattern that does not beat its own channels'
+    median is not a winner to copy - and in a mutually exclusive partition
+    like title length, one band always "wins" by construction even when none
+    of them do. Hashtag patterns are excluded from this coverage claim
+    entirely, because neither the publish ledger nor the performance store
+    keeps the hashtags we actually posted - so a claim about our own coverage
+    of them would be invented rather than measured. Findings preserve the
+    order `patterns` arrives in, so callers must pass patterns already ranked
+    strongest first - `rank_patterns` does this today.
     """
 
     if not our_titles:
@@ -209,6 +215,11 @@ def title_pattern_findings(
     findings: list[Finding] = []
     for pattern in patterns:
         if pattern.kind != "title" or pattern.pattern in ours:
+            continue
+        if pattern.median_outperformance < MIN_BAND_OUTPERFORMANCE:
+            # Below the bar this is the field, not a winner worth copying -
+            # and every sibling rule (duration, hooks, sources, trend) already
+            # refuses to speak without a real gap. This rule should too.
             continue
         phrase = _LENGTH_PHRASES.get(pattern.pattern)
         if phrase is None:
@@ -360,7 +371,7 @@ class _TrendCandidate:
     delta: float
 
 
-def _display_name(kind: str, pattern: str) -> str:
+def display_name(kind: str, pattern: str) -> str:
     """The reader-facing name for a pattern - a length reads as a length."""
 
     phrase = _LENGTH_PHRASES.get(pattern) if kind == "title" else None
@@ -423,7 +434,7 @@ def _finding_for_group(group: list[_TrendCandidate], *, is_rising: bool) -> Find
         return _finding_for_single(group[0], is_rising=is_rising)
 
     verb = "gaining" if is_rising else "losing"
-    listed = _list_names([_display_name(c.kind, c.pattern) for c in group])
+    listed = _list_names([display_name(c.kind, c.pattern) for c in group])
     headline = f"{listed} are {verb} ground together"
     action = "Lean into these together" if is_rising else "Stop relying on these together"
 

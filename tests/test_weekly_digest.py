@@ -129,8 +129,16 @@ def test_digest_reports_throughput_against_the_period_target(tmp_path: Path) -> 
     assert "tiktok: 0 of 7 published in 7 days" in message
 
 
-def test_digest_proposes_only_where_the_niche_differs_from_us(tmp_path: Path) -> None:
-    """A suggestion to keep doing what you already do is noise dressed as advice."""
+def test_digest_proposes_a_tag_that_differs_from_what_we_already_do(tmp_path: Path) -> None:
+    """A suggestion to keep doing what you already do is noise dressed as advice.
+
+    Title-length advice used to come from this same setup through _proposals'
+    own (now-deleted) length branch - it was asserted by substring match on
+    "medium" in the rendered message. That branch is gone: title-length
+    findings now come only from title_pattern_findings, in "Do this week"
+    (see test_title_length_advice_appears_only_in_do_this_week below). What
+    remains here, and is still _proposals' job, is the tag contrast.
+    """
 
     settings = _settings(tmp_path)
     performance = YouTubePerformanceStore(settings=settings)
@@ -167,12 +175,86 @@ def test_digest_proposes_only_where_the_niche_differs_from_us(tmp_path: Path) ->
         competitors.record(video, observed_at=NOW)
 
     report = build_digest(settings, now=NOW)
-    message = report.as_message()
 
-    # Their medium titles outperform and ours are short, so that contrast is
-    # worth raising.
-    assert "medium" in message
-    assert "clay season" in message
+    assert any("clay season" in proposal for proposal in report.proposals)
+    assert not any("yours average" in proposal for proposal in report.proposals)
+
+
+def test_title_length_advice_appears_only_in_do_this_week(tmp_path: Path) -> None:
+    """The same signal must not be said twice, in two voices.
+
+    _proposals used to derive its own title-length line from these same
+    ranked patterns, in its own words ("competitors' ... titles run ...;
+    yours average ... words"). title_pattern_findings now supersedes it: the
+    advice lives in "Do this week", and "Worth considering" (built from
+    _proposals) must not repeat it in a different voice. "In the niche" is a
+    plain ranking table rather than advice, so it is allowed to name the same
+    pattern - only the imperative-voice proposal must not duplicate it.
+    """
+
+    settings = _settings(tmp_path)
+    performance = YouTubePerformanceStore(settings=settings)
+    for index in range(3):
+        performance.record(
+            _snapshot(f"Own{index:08d}", views=500, retention=44.0, title="Medvedev point")
+        )
+
+    competitors = CompetitorIntelligenceStore(settings=settings)
+    videos = [
+        *[
+            _competitor(f"low{index}", views=1_000, title="Big point", tags=())
+            for index in range(8)
+        ],
+        *[
+            _competitor(
+                f"high{index}",
+                views=20_000,
+                title="The rally that ended the whole match",
+                tags=(),
+            )
+            for index in range(3)
+        ],
+    ]
+    for video in videos:
+        competitors.record(video, observed_at=NOW)
+
+    report = build_digest(settings, now=NOW)
+    do_this_week = next(
+        section for section in report.sections if section.title == "Do this week"
+    )
+
+    assert any("5 to 8 words" in line for line in do_this_week.lines)
+    assert not any(
+        "5 to 8" in proposal or "length_medium" in proposal
+        for proposal in report.proposals
+    )
+    assert not any("yours average" in proposal for proposal in report.proposals)
+
+
+def test_competitor_section_reads_a_length_pattern_as_words_not_a_raw_token(
+    tmp_path: Path,
+) -> None:
+    """The plain-text digest must not leak the internal `kind:pattern` token."""
+
+    settings = _settings(tmp_path)
+    competitors = CompetitorIntelligenceStore(settings=settings)
+    for index in range(4):
+        competitors.record(
+            _competitor(f"short{index}", views=2_000, title="Two words", tags=()),
+            observed_at=NOW,
+        )
+    competitors.record(
+        _competitor(
+            "filler", views=100, title="A somewhat longer competitor title", tags=()
+        ),
+        observed_at=NOW,
+    )
+
+    message = build_digest(settings, now=NOW).as_message()
+
+    assert "length_short" not in message
+    assert "title:length_short" not in message
+    assert "4 words or fewer" in message
 
 
 def test_message_drops_low_priority_sections_rather_than_cutting_the_tail() -> None:

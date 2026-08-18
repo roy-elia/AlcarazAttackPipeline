@@ -183,6 +183,23 @@ def test_no_title_advice_when_we_have_published_no_titles() -> None:
     assert title_pattern_findings([_pattern("question", 2.4)], our_titles=[]) == ()
 
 
+def test_a_losing_band_is_not_handed_out_as_a_winner() -> None:
+    """0.18x is a clear underperformer; a mutually exclusive band 'winning'
+    the ranking does not mean it beat anything.
+
+    Our own titles are short (length_short), so length_medium is not already
+    covered - without the outperformance gate this would still produce a
+    finding recommending the losing band.
+    """
+
+    findings = title_pattern_findings(
+        [_pattern("length_medium", 0.18)],
+        our_titles=["Short two word title"],
+    )
+
+    assert findings == ()
+
+
 def _snapshot(
     video_id: str,
     retention: float | None,

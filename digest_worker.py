@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
@@ -35,7 +36,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 async def run(args: argparse.Namespace) -> int:
     settings = get_settings()
-    report = build_digest(settings)
+    # Built once, up front: build_digest needs the deep report for its own
+    # actions section whether or not this run sends, and the attachment
+    # (built only on the send path) must describe the same instant as the
+    # summary rather than a fresh ledger read taken after the Telegram
+    # round-trip.
+    instant = datetime.now(timezone.utc)
+    deep = build_deep_report(settings, now=instant)
+    report = build_digest(settings, now=instant, deep_report=deep)
     message = report.as_message()
     print(message)
     if not args.send:
@@ -44,7 +52,6 @@ async def run(args: argparse.Namespace) -> int:
         print("\n(not sent; pass --send to deliver to Telegram)", file=sys.stderr)
         return 0
     await send_operational_alert(message, settings=settings)
-    deep = build_deep_report(settings)
     report_path = REPORT_DIR / f"weekly-digest-{deep.period_end:%Y-%m-%d}.html"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(render_html(deep), encoding="utf-8")

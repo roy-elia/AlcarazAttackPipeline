@@ -84,6 +84,24 @@ def test_every_video_review_reaches_the_document() -> None:
     assert "6,056" in html
 
 
+def test_competitor_listing_reads_a_length_pattern_as_words_not_a_raw_token() -> None:
+    """A length pattern must read as words, next to sections that already do."""
+
+    length_pattern = PatternScore(
+        kind="title",
+        pattern="length_short",
+        samples=5,
+        channels=2,
+        median_outperformance=1.5,
+    )
+
+    html = render_html(_report(patterns=(length_pattern,)))
+
+    assert "length_short" not in html
+    assert "title:length_short" not in html
+    assert "4 words or fewer" in html
+
+
 def test_a_single_sample_pattern_is_not_pluralised() -> None:
     solo = PatternScore(
         kind="title",
