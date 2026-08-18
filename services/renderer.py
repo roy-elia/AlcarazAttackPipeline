@@ -734,6 +734,68 @@ def _watermark_iou_at(
     return intersection / union if union else 0.0
 
 
+def frame_masks_to_spans(
+    payload: bytes,
+    *,
+    width: int,
+    height: int,
+    start: float,
+    end: float,
+    envelope: int = _WATERMARK_GLYPH_ENVELOPE_PIXELS,
+) -> tuple[FootprintSpan, ...]:
+    """One shape per rendered frame, from a full-rate scan of the mark's box.
+
+    These marks are wipe animations: a bar sweeps the band, swapping the
+    broadcast text for the creator's, and sweeps back. Measured on a real one it
+    reaches 940 px/s against a bar about 10px wide, so the 4fps detection scan
+    lands up to 235px apart and cannot follow it. Worse, the union of the bar's
+    positions is the whole band, so a scan-rate footprint collapses back into
+    painting the band on every frame - exactly what the footprint replaced.
+
+    Refining at the render's own rate is affordable only because the box is
+    already known: 345 frames of a 460x140 box measured 1.69s, against 1.05s for
+    the 23 whole frames the 4fps scan of the same window costs. Scanning whole
+    frames at this rate would not be.
+
+    ``payload`` is one byte per pixel, non-zero where lit, frames back to back.
+    A trailing partial frame is dropped rather than padded.
+    """
+
+    pixels = width * height
+    if pixels <= 0 or end <= start:
+        return ()
+    frames = len(payload) // pixels
+    if frames <= 0:
+        return ()
+    step = (end - start) / frames
+    spans: list[FootprintSpan] = []
+    for index in range(frames):
+        base = index * pixels
+        seeds = [
+            bytearray(
+                1 if payload[base + row * width + column] else 0
+                for column in range(width)
+            )
+            for row in range(height)
+        ]
+        if envelope > 0:
+            rows, _population = _dilate_watermark_seeds(
+                seeds, box_width=width, box_height=height
+            )
+        else:
+            rows = tuple(bytes(row) for row in seeds)
+        spans.append(
+            FootprintSpan(
+                start=start + index * step,
+                # The last span ends exactly on the window, not a float sum of
+                # steps, so the timeline tiles what it was measured over.
+                end=end if index == frames - 1 else start + (index + 1) * step,
+                rows=rows,
+            )
+        )
+    return tuple(spans)
+
+
 def frame_crop_clearing(
     regions: "Sequence[_WatermarkCleanupRegion]",
     *,
@@ -1572,6 +1634,13 @@ class VideoRenderService:
                     source_width=source_media.width,
                     source_height=source_media.height,
                 )
+                if inpainting_regions and self.settings.source_mark_refine_per_frame:
+                    # These marks are wipe animations and the 4fps detection
+                    # scan cannot follow the bar. Refining costs a second pass
+                    # over the box alone, which is why it is affordable at all.
+                    inpainting_regions = await self._refine_region_footprints(
+                        render_source_path, inpainting_regions
+                    )
                 inpainting_grant = self._source_inpainting_grant(
                     brief,
                     destination_platform=destination_platform,
@@ -3034,6 +3103,87 @@ class VideoRenderService:
             source_height=source_height,
             max_share=self.settings.source_mark_max_crop_share,
         )
+
+    async def _refine_region_footprints(
+        self,
+        source_path: Path,
+        regions: Sequence[InpaintingRegion],
+    ) -> tuple[InpaintingRegion, ...]:
+        """Re-measure each region's shape at the source's own frame rate.
+
+        Detection runs at 4fps over whole frames, which is the right trade for
+        finding a mark and the wrong one for following a wipe bar across the
+        band. This second pass decodes only the box already located, at full
+        rate, so every rendered frame gets the shape that frame actually had.
+
+        A region that cannot be re-measured keeps the timeline detection gave
+        it: a failed probe must never widen what gets repaired.
+        """
+
+        refined: list[InpaintingRegion] = []
+        for region in regions:
+            payload = await self._stream_region_mask(source_path, region)
+            spans = frame_masks_to_spans(
+                payload,
+                width=region.width,
+                height=region.height,
+                start=region.start_time,
+                end=region.end_time,
+            )
+            bound = region.footprint
+            if not spans or bound is None:
+                refined.append(region)
+                continue
+            # Bounded by what detection already decided is the mark. Measured on
+            # the reference source, the same per-frame pass unbounded paints 23%
+            # MORE than the scan-rate footprint it replaces, because everything
+            # else lit in the box - the broadcast name burned into the court, a
+            # player's whites - is lit on those frames too. Brightness alone
+            # cannot tell the bar from them; the template can.
+            bounded = tuple(
+                replace(
+                    span,
+                    rows=tuple(
+                        bytes(
+                            value & bound[index][column]
+                            for column, value in enumerate(row)
+                        )
+                        for index, row in enumerate(span.rows)
+                    ),
+                )
+                for span in spans
+            )
+            if not any(any(any(row) for row in span.rows) for span in bounded):
+                refined.append(region)
+                continue
+            refined.append(replace(region, footprint_timeline=bounded))
+        return tuple(refined)
+
+    async def _stream_region_mask(
+        self,
+        source_path: Path,
+        region: InpaintingRegion,
+    ) -> bytes:
+        """One thresholded byte per pixel of a region's box, every frame."""
+
+        command = [
+            self.settings.ffmpeg_bin,
+            "-hide_banner", "-loglevel", "error",
+            "-ss", f"{region.start_time:.3f}",
+            "-t", f"{region.end_time - region.start_time:.3f}",
+            "-i", str(source_path),
+            "-vf",
+            f"crop={region.width}:{region.height}:{region.x}:{region.y},"
+            f"format=gray,geq=lum='gt(lum(X,Y),{_WATERMARK_MASK_LUMA_MIN})*255'",
+            "-an", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+        ]
+        process = await spawn_process(command)
+        stdout, _stderr = await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.source_analysis_timeout_seconds,
+            timeout_message="per-frame watermark refinement timed out",
+        )
+        return stdout if process.returncode == 0 else b""
 
     async def _crop_source_clear_of_marks(
         self,

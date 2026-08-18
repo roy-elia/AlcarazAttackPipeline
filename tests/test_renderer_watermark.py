@@ -1702,3 +1702,82 @@ async def test_framing_uses_source_pixels_not_the_detector_fit(tmp_path) -> None
     assert y + height <= 1331, (
         "the crop must clear the mark in SOURCE pixels, not fit pixels"
     )
+
+
+# --- per-rendered-frame refinement -----------------------------------------
+#
+# These marks are wipe animations: a bar sweeps the band and swaps the broadcast
+# text for the creator's, then sweeps back. Measured on a real one it reaches
+# 940 px/s against a 10px bar, so the 4fps detection scan samples it up to 235px
+# apart and cannot track it. The union of its positions is the whole band, so a
+# scan-rate footprint degenerates to painting the band on every frame - which is
+# the behaviour the footprint was meant to replace.
+#
+# Refining at the render's own frame rate is affordable because it only needs
+# the box already located: measured 1.69s for 345 frames of a 460x140 box,
+# against 1.05s for the 23 whole frames the 4fps scan of the same window costs.
+
+
+def test_each_rendered_frame_gets_its_own_shape() -> None:
+    """One span per frame, each carrying only what was lit in that frame."""
+
+    width, height, frames = 6, 2, 4
+    # A 1px bar stepping right one column per frame.
+    payload = bytearray()
+    for index in range(frames):
+        for _row in range(height):
+            payload.extend(
+                bytes(255 if column == index else 0 for column in range(width))
+            )
+
+    spans = renderer_module.frame_masks_to_spans(
+        bytes(payload),
+        width=width,
+        height=height,
+        start=10.0,
+        end=10.4,
+        envelope=0,
+    )
+
+    assert len(spans) == frames
+    for index, span in enumerate(spans):
+        lit = [c for c in range(width) if span.rows[0][c]]
+        assert lit == [index], f"span {index} should cover only column {index}"
+
+
+def test_the_spans_tile_the_window_they_were_measured_over() -> None:
+    payload = bytes([255] * (4 * 1 * 3))
+
+    spans = renderer_module.frame_masks_to_spans(
+        bytes(payload), width=4, height=1, start=2.0, end=2.3, envelope=0
+    )
+
+    assert spans[0].start == pytest.approx(2.0)
+    assert spans[-1].end == pytest.approx(2.3)
+    for previous, following in zip(spans, spans[1:]):
+        assert following.start == pytest.approx(previous.end)
+
+
+def test_a_frame_with_nothing_lit_yields_an_empty_shape_not_a_gap() -> None:
+    """Between sweeps the band is clear, and repairing it then is pure damage."""
+
+    width, height = 4, 1
+    payload = bytes([255] * width + [0] * width)
+
+    spans = renderer_module.frame_masks_to_spans(
+        bytes(payload), width=width, height=height, start=0.0, end=0.2, envelope=0
+    )
+
+    assert len(spans) == 2
+    assert any(spans[0].rows[0])
+    assert not any(spans[1].rows[0]), "an empty frame must still hold its place"
+
+
+def test_a_truncated_final_frame_is_discarded_rather_than_guessed() -> None:
+    payload = bytes([255] * 4 + [255] * 2)
+
+    spans = renderer_module.frame_masks_to_spans(
+        bytes(payload), width=4, height=1, start=0.0, end=0.2, envelope=0
+    )
+
+    assert len(spans) == 1

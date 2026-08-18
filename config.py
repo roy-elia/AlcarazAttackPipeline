@@ -1576,6 +1576,18 @@ class Settings(BaseSettings):
         le=16,
         description="Color-match ring width used around the repaired region.",
     )
+    source_mark_refine_per_frame: bool = Field(
+        default=False,
+        description=(
+            "Re-measure a detected mark's shape at the source's own frame rate "
+            "instead of the 4fps detection scan, so a wipe bar is followed "
+            "frame by frame. Measured on a real wipe-animated mark it paints 9% "
+            "less per frame and costs 21s per region, against a 120s scan "
+            "budget on a machine that loses renders to contention - so it is "
+            "off unless that trade is wanted. Cropping the mark out of frame "
+            "beats both and costs nothing."
+        ),
+    )
     source_mark_max_crop_share: float = Field(
         default=0.2,
         ge=0.0,
