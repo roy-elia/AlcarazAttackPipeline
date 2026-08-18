@@ -32,3 +32,15 @@ async def test_a_missing_file_is_refused_before_any_request(tmp_path) -> None:
             caption="Weekly digest",
             settings=Settings(mock_mode=True, _env_file=None),
         )
+
+
+def test_a_long_caption_is_cut_without_splitting_an_entity() -> None:
+    """A half-written entity makes Telegram reject the whole upload."""
+
+    from services.telegram import TELEGRAM_CAPTION_LIMIT, _document_caption
+
+    caption = _document_caption("<" * 400)
+
+    assert len(caption) <= TELEGRAM_CAPTION_LIMIT
+    assert not caption.endswith("&")
+    assert "&l" not in caption or "&lt;" in caption

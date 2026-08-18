@@ -119,7 +119,7 @@ def render_text(text: str) -> RenderedMessage:
 
     plain = _clean(text) if "\n" not in text else text.strip()
     return RenderedMessage(
-        text=_safe_slice(escape_html(plain), TELEGRAM_MESSAGE_LIMIT),
+        text=safe_slice(escape_html(plain), TELEGRAM_MESSAGE_LIMIT),
         visible_length=len(plain),
         exceeds_target=len(plain) > NOTIFICATION_TARGET_LENGTH,
         plain=plain[:TELEGRAM_MESSAGE_LIMIT],
@@ -233,7 +233,7 @@ def _render(
 
     plain = "\n".join(plain_lines)
     return RenderedMessage(
-        text=_safe_slice("\n".join(html_lines), TELEGRAM_MESSAGE_LIMIT),
+        text=safe_slice("\n".join(html_lines), TELEGRAM_MESSAGE_LIMIT),
         visible_length=len(plain),
         exceeds_target=len(plain) > NOTIFICATION_TARGET_LENGTH,
         truncated=truncated,
@@ -288,7 +288,7 @@ def _escape_within(text: str, budget: int) -> tuple[str, str, bool]:
     return "".join(escaped), text, False
 
 
-def _safe_slice(text: str, limit: int) -> str:
+def safe_slice(text: str, limit: int) -> str:
     """Backstop the platform ceiling without leaving a half-written entity."""
 
     if len(text) <= limit:

@@ -40,6 +40,7 @@ from services.telegram_format import (
     event_from_kind,
     render_event,
     render_text,
+    safe_slice,
 )
 
 
@@ -1089,6 +1090,16 @@ async def send_operational_alert(
     )
 
 
+def _document_caption(caption: str) -> str:
+    """Escape then cut, never the other way round.
+
+    Cutting escaped text can land inside an entity, and Telegram rejects the
+    whole request when it does.
+    """
+
+    return safe_slice(escape_html(caption), TELEGRAM_CAPTION_LIMIT)
+
+
 async def send_document(
     path: Path,
     *,
@@ -1130,7 +1141,7 @@ async def send_document(
                 url,
                 data={
                     "chat_id": chat_id,
-                    "caption": escape_html(caption)[:TELEGRAM_CAPTION_LIMIT],
+                    "caption": _document_caption(caption),
                     "parse_mode": "HTML",
                 },
                 files={"document": (resolved.name, handle, "text/html")},
