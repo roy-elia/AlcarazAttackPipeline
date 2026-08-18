@@ -32,8 +32,20 @@ npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)"
 ```
 
 `grep` exits 1 when it matches nothing, so the `||` fires and prints the all-clear.
-Any `src/` line printed is a real failure. **Do not fix `scripts/renderEdit.mjs`** —
-it is out of scope and tracked separately.
+Any `src/` line printed is a real failure.
+
+Where the gate is chained with tests, it is written as an `if` instead:
+
+```bash
+if npx tsc 2>&1 | grep '^src/'; then echo 'TYPECHECK FAILED'; else echo 'OK'; node --test ...; fi
+```
+
+`||` and `&&` have equal precedence and bind left to right, so
+`grep || echo && tests` would parse as `(grep || echo) && tests` — a group that
+always exits 0, letting the tests run over a red typecheck. The `if` form gates.
+
+**Do not fix `scripts/renderEdit.mjs`.** It is out of scope here and tracked
+separately.
 
 **How the tag reaches a video.** `AlcarazEdit.tsx` mounts `AlcarazMadeBy` inside a four-second `Sequence` and passes `frameScale`, computed by `channelMarkFrameScale` in `editTiming.ts` as `CHANNEL_MARK_SOURCE_FRAMES / windowFrames`. The component multiplies `useCurrentFrame()` by that scale before reading any timing. Authoring at 120 frames against a 120-frame window makes the scale 1.0. Today it is 195/120 = 1.625, which is why the current tag has never been seen at its authored speed.
 
@@ -993,7 +1005,7 @@ git rm watermark/src/madeByDecode.ts watermark/src/madeByDecode.test.ts
 Run from `watermark/`:
 
 ```bash
-npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)" && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
+if npx tsc 2>&1 | grep '^src/'; then echo 'TYPECHECK FAILED — fix the src errors above'; else echo 'TYPECHECK CLEAN (src)'; node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts; fi
 ```
 
 Expected: `TYPECHECK CLEAN (src)` and `# fail 0`. `editTiming` is still 195-based on both sides at this point, so it passes — Task 7 changes the constant and its test together.
@@ -1122,7 +1134,7 @@ const CHANNEL_MARK_FONT_SIZE = 34.29;
 Run from `watermark/`:
 
 ```bash
-npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)" && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
+if npx tsc 2>&1 | grep '^src/'; then echo 'TYPECHECK FAILED — fix the src errors above'; else echo 'TYPECHECK CLEAN (src)'; node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts; fi
 ```
 
 Expected: `TYPECHECK CLEAN (src)` and `# fail 0`.
@@ -1329,7 +1341,7 @@ git commit -m "Measure the lockup instead of trusting the constants"
 Run from `watermark/`:
 
 ```bash
-npx tsc 2>&1 | grep '^src/' || echo "TYPECHECK CLEAN (src)" && npx eslint src && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts
+if npx tsc 2>&1 | grep '^src/'; then echo 'TYPECHECK FAILED — fix the src errors above'; else echo 'TYPECHECK CLEAN (src)'; npx eslint src && node --test src/madeBySweep.test.ts src/editTiming.test.ts src/subscribeCue.test.ts; fi
 ```
 
 Expected: `TYPECHECK CLEAN (src)`, eslint silent, `# fail 0`.
