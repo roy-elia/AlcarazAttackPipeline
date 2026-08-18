@@ -90,9 +90,14 @@ const Bar: React.FC<{
   const height = capHeight * BAR_HEIGHT;
   return (
     <span
+      // Zero width is what lets the bar sit between two letters without moving
+      // them. Its vertical placement leans on the row's `alignItems: center`
+      // just as hard: this span is empty and so zero-height, and centring that
+      // box on the flex line is what makes `top: -height / 2` below resolve to
+      // the line's middle. Switch the row back to `stretch` and the bar flies
+      // off the top.
       style={{
         position: "relative",
-        display: "inline-block",
         width: 0,
         flexShrink: 0,
       }}
@@ -125,7 +130,12 @@ const NameLine: React.FC<{
   const n = letters.length;
   const contrast = contrastFor(capHeight, overFootage);
   const barOpacity = barOpacityAt(frame);
-  const slot = Math.round(cursorAt(frame, n));
+  // Ceil, not round: slotAt reveals and fills a slot once the cursor is past
+  // its left edge, so the count of live letters is ceil(cursor). Rounding put
+  // the bar a whole letter behind that boundary on half the sweep-back frames
+  // — a fire-filled letter sitting to the right of the cursor that was
+  // supposedly hollowing it out, with no opacity ramp there to disguise it.
+  const slot = Math.ceil(cursorAt(frame, n));
 
   const glyphStyle = (fill: "solid" | "outline"): React.CSSProperties =>
     fill === "solid"

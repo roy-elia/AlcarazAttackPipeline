@@ -30,8 +30,20 @@ const SUBSCRIBE_CUE_HEIGHT = 76;
  * is the reference mark's. Chakra Petch caps are 0.70 em, so 24 / 0.70.
  */
 const CHANNEL_MARK_FONT_SIZE = 34.29;
-/** Height of the box the tag is centred in ("MADE BY" overline plus name). */
-const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2;
+/**
+ * Height of the box the tag is centred in.
+ *
+ * The tag is one line now, so this is the bar's height — it overshoots the
+ * caps top and bottom and is the tallest thing drawn. The factor is
+ * BAR_HEIGHT * CAP_RATIO, or 1.7 * 0.7.
+ *
+ * It matters because channelMarkTopOffset subtracts this from the canvas to
+ * place the box, and the tag centres inside it: too tall a box and the mark
+ * floats away from the picture edge by half the slack. At the old * 2 — sized
+ * for a two-line lockup with an overline that no longer renders — that was
+ * about 14px of drift.
+ */
+const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 1.19;
 
 /**
  * AlcarazEdit — the pipeline's real renderer.
