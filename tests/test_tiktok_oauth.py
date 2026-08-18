@@ -229,7 +229,7 @@ async def test_pasted_redirect_url_rejects_a_foreign_redirect_target(tmp_path) -
 
 
 def test_settings_reject_non_loopback_tiktok_callback(tmp_path) -> None:
-    with pytest.raises(ValueError, match="exact loopback callback or trusted"):
+    with pytest.raises(ValueError, match="must be a loopback callback"):
         Settings(
             mock_mode=True,
             tiktok_oauth_redirect_uri="https://example.com/callback/",
