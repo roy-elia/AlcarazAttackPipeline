@@ -1,12 +1,12 @@
 import React from "react";
 import { AbsoluteFill, useCurrentFrame } from "remotion";
-import { loadFont as loadChakra } from "@remotion/google-fonts/ChakraPetch";
+import { loadFont as loadOrbitron } from "@remotion/google-fonts/Orbitron";
 
-import { FIRE_TEXT_GRADIENT } from "./brandPalette.ts";
 import {
   CHANNEL_HANDLE,
   barOpacityAt,
   cursorAt,
+  madeByOpacityAt,
   slotAt,
 } from "./madeBySweep.ts";
 
@@ -15,22 +15,33 @@ import {
  * @example_creator_b.
  *
  * A single bar does the work. It fades in alone, runs out to the end of the
- * handle typing letters in behind it in the channel's fire ramp, then runs
- * back to the start hollowing each letter into a white outline as it passes,
- * and the handle clears left to right.
+ * handle typing letters in behind it, then runs back to the start hollowing
+ * each letter into a white outline as it passes, and the handle clears left to
+ * right. A "MADE BY" overline rides in on the return trip, so the second line
+ * arrives as part of the sweep settling rather than as its own entrance.
  *
- * The reference carries a "MADE BY" overline; this does not, by choice. The
- * handle is the only thing that has to land, and dropping the second line lets
- * it sit alone rather than as the larger half of a two-line block.
+ * White throughout, as the reference is. The channel's fire ramp was worn here
+ * for a while and in motion it read as a different mark entirely; colour now
+ * belongs to the cinematic intro alone.
  *
  * Geometry is expressed against cap height rather than font size, because cap
- * height is what a viewer compares between two marks. Chakra Petch caps are
- * exactly 0.70 em, so a 24px cap — the reference's — is a 34.29px font.
+ * height is what a viewer compares between two marks. Orbitron caps are
+ * exactly 0.72 em, so a 24px cap — the reference's — is a 33.33px font.
  *
  * Fully deterministic, no CSS animation, alpha-ready.
  */
 
-const chakraItalic = loadChakra("italic", { weights: ["700"] });
+/**
+ * Orbitron, for its flat-topped A, straight-legged R and square-bowled P — the
+ * wide squared face the reference is set in. Chakra Petch, which this replaced,
+ * has a pointed A and is too narrow to read as the same mark.
+ *
+ * The family ships normal only, at every weight; there is no italic face to
+ * load. The reference's slant is asked for with `fontStyle` on the row and
+ * Chrome synthesizes the oblique, which is checked on a rendered still rather
+ * than assumed.
+ */
+const orbitron = loadOrbitron("normal", { weights: ["700", "800"] });
 
 // Re-exported so Root.tsx can length its compositions off the tag itself
 // rather than reaching past the component into the timing module. Written as a
@@ -38,17 +49,23 @@ const chakraItalic = loadChakra("italic", { weights: ["700"] });
 // `noUnusedLocals` would reject importing it just to pass it on.
 export { MADEBY_DURATION } from "./madeBySweep.ts";
 
-/** Chakra Petch: sCapHeight 700 over unitsPerEm 1000. */
-const CAP_RATIO = 0.7;
+/** Orbitron: sCapHeight 720 over unitsPerEm 1000. */
+const CAP_RATIO = 0.72;
 
 /* Everything below is a multiple of the name's cap height. */
 /**
  * Bar geometry, measured off the reference mark rather than guessed.
  *
  * Its bar is 71px of core against a 42px two-line lockup — 1.69x what it
- * brackets. Ours brackets one 24px line, so the same ratio gives 1.7 here.
- * Width and gutter come straight across: a 9px bar and a 28px gap to the first
- * letter, against that mark's 24px cap.
+ * brackets. Width and gutter come straight across: a 9px bar and a 28px gap to
+ * the first letter, against that mark's 24px cap.
+ *
+ * The height was fixed while this tag was one line: 1.7 caps was that same
+ * ratio against a single 24px line. The overline puts the lockup back at 41px,
+ * so the reference ratio would now ask for 2.89 caps and the bar as it stands
+ * merely spans what it brackets instead of overshooting it. Left at the height
+ * that was verified in motion — how far the bar overshoots is a decision about
+ * the bar, and the bar's travel is the part of this that already works.
  */
 const BAR_HEIGHT = 1.7;
 const BAR_WIDTH = 0.375;
@@ -62,6 +79,36 @@ const BAR_WIDTH = 0.375;
 const BAR_GUTTER = 1.36;
 
 /**
+ * The overline, measured off the reference in the 1080x1920 canvas.
+ *
+ * Its "MADE BY" caps are 11px against the handle's 24px, and 6px of air sits
+ * between the two lines. Both are held as fractions of the handle's cap height
+ * so the whole lockup still scales off one number.
+ */
+const OVERLINE_CAP = 11 / 24;
+const OVERLINE_GAP = 6 / 24;
+/** Tracking on the overline, in ems of its own size. */
+const OVERLINE_TRACKING = 0.16;
+/**
+ * Slack the two line boxes bring with them, in handle cap heights.
+ *
+ * OVERLINE_GAP is a claim about caps, but what CSS stacks is line boxes: at
+ * lineHeight 1 each box is a full em and the caps sit inside it with leading
+ * above and below, so butting the boxes together already leaves more air than
+ * the target. This is that leftover, measured on a rendered still at shipping
+ * size rather than derived from the font's metrics, and the overline's margin
+ * is the difference between the two. Both terms scale with the same cap height,
+ * so one measurement holds at every size.
+ *
+ * It happens to come out at the target: stacked flush, the two line boxes leave
+ * 6px between the bands at the shipping cap, so the margin resolves to zero.
+ * Left as the difference of two named figures rather than collapsed to nothing,
+ * because they are separate claims — one about the reference, one about the
+ * font's leading — and the day either moves the margin stops being zero.
+ */
+const LINE_BOX_SLACK = 6 / 24;
+
+/**
  * Legibility treatment.
  *
  * The hollow state is the whole risk in this design: an outlined glyph over a
@@ -70,29 +117,21 @@ const BAR_GUTTER = 1.36;
  * than centred because a zero-offset blur floods the counters, and on hollow
  * type the counters are most of the letter.
  *
- * The two states shadow themselves by different mechanisms, and the reason is
- * a paint-order trap rather than a style preference.
+ * Both glyph states shadow themselves with `text-shadow`, which they could not
+ * always do. While the solid state's fill was a `background-clip: text`
+ * gradient it was not painted in its own colour at all, and CSS paints
+ * backgrounds below text shadows, so a `text-shadow` there landed on top of
+ * the ramp rather than behind the letter. Measured on a shipping-size still
+ * that cost the fill two thirds of its brightness — peak luma 139 against the
+ * 236 of the bar beside it — and `filter: drop-shadow`, which applies after
+ * the element is composited, was the way out. A flat white fill has no
+ * background to protect, so the trap left with the gradient and one mechanism
+ * now serves both states.
  *
- * A `solid` glyph is not painted in its own colour — it is `transparent` text
- * over a `background-clip: text` gradient, so the fire ramp arrives as the
- * element's *background*. CSS paints backgrounds below text shadows, so a
- * `text-shadow` on this element lands on top of the ramp instead of behind the
- * letter, tinting the fill rather than separating it from the picture. The
- * shadow offsets are absolute pixels, so how much of the glyph they cover
- * depends on how big the glyph is: at the 67px cap the preview composition
- * uses they graze the bottom edge, and at the 24px cap that actually ships
- * they cover nearly the whole letter. Measured on a rendered still, that cost
- * the shipping-size fill two thirds of its brightness — peak luma 139 against
- * the 236 of the bar beside it, wearing the very same gradient — and the fire
- * ramp read as flat bronze. `filter: drop-shadow` applies to the element after
- * it is composited, so the shadow falls behind the ramp and the fill keeps its
- * colour; the same still then peaks at 220.
- *
- * An `outline` glyph has no background to protect, so `text-shadow` is correct
- * there and keeps the counters behaving as the note above describes.
- *
- * Both are expressed against cap height so neither changes character with
- * size, which is what went wrong with the fixed-pixel version.
+ * The edge and the solid shadow are expressed against cap height so neither
+ * changes character with size, which is what went wrong with the fixed-pixel
+ * version; the outline shadow's fixed pixels are already the values those
+ * multiples resolve to at the 24px cap that ships.
  */
 const contrastFor = (
   capHeight: number,
@@ -102,6 +141,7 @@ const contrastFor = (
   edgeColor: string;
   textShadow: string;
   solidShadow: string;
+  overlineShadow: string;
 } =>
   overFootage
     ? {
@@ -111,9 +151,11 @@ const contrastFor = (
           "0 2px 3px rgba(0,0,0,0.65), 0 4px 12px rgba(0,0,0,0.38)," +
           " 0 0 18px rgba(255,180,90,0.22)",
         solidShadow:
-          `drop-shadow(0 ${capHeight * 0.085}px ${capHeight * 0.125}px` +
-          ` rgba(0,0,0,0.70)) drop-shadow(0 ${capHeight * 0.17}px` +
-          ` ${capHeight * 0.5}px rgba(0,0,0,0.42))`,
+          `0 ${capHeight * 0.085}px ${capHeight * 0.125}px rgba(0,0,0,0.70),` +
+          ` 0 ${capHeight * 0.17}px ${capHeight * 0.5}px rgba(0,0,0,0.42)`,
+        overlineShadow:
+          `0 ${capHeight * 0.085}px ${capHeight * 0.125}px rgba(0,0,0,0.75),` +
+          ` 0 ${capHeight * 0.17}px ${capHeight * 0.5}px rgba(0,0,0,0.45)`,
       }
     : {
         edgeWidth: Math.max(0.8, capHeight * 0.035),
@@ -122,9 +164,11 @@ const contrastFor = (
           "0 1px 1px rgba(0,0,0,0.45), 0 3px 8px rgba(0,0,0,0.40)," +
           " 0 0 22px rgba(255,180,90,0.28)",
         solidShadow:
-          `drop-shadow(0 ${capHeight * 0.042}px ${capHeight * 0.042}px` +
-          ` rgba(0,0,0,0.45)) drop-shadow(0 ${capHeight * 0.125}px` +
-          ` ${capHeight * 0.33}px rgba(0,0,0,0.40))`,
+          `0 ${capHeight * 0.042}px ${capHeight * 0.042}px rgba(0,0,0,0.45),` +
+          ` 0 ${capHeight * 0.125}px ${capHeight * 0.33}px rgba(0,0,0,0.40)`,
+        overlineShadow:
+          `0 ${capHeight * 0.042}px ${capHeight * 0.042}px rgba(0,0,0,0.50),` +
+          ` 0 ${capHeight * 0.125}px ${capHeight * 0.33}px rgba(0,0,0,0.42)`,
       };
 
 /**
@@ -155,6 +199,10 @@ const Bar: React.FC<{
       }}
     >
       <div
+        // Flat white with a cool halo, where the fire ramp used to be. The
+        // halo is what separates a 9px bar from bright footage; keeping it
+        // cool rather than neutral stops the white reading as grey against a
+        // blue hard court.
         style={{
           position: "absolute",
           left: -width / 2,
@@ -163,12 +211,57 @@ const Bar: React.FC<{
           height,
           borderRadius: width * 0.3,
           opacity,
-          background: FIRE_TEXT_GRADIENT,
+          background: "#FFFFFF",
           boxShadow:
-            "0 0 14px rgba(255,170,60,0.75), 0 2px 6px rgba(0,0,0,0.45)",
+            "0 0 14px rgba(198,224,255,0.75), 0 2px 6px rgba(0,0,0,0.45)",
         }}
       />
     </span>
+  );
+};
+
+/**
+ * The "MADE BY" overline.
+ *
+ * Upright while the handle slants: the reference sets the two lines that way,
+ * and a slanted 11px cap loses more to the shear than it gains in character.
+ *
+ * It takes the shadow half of the contrast treatment but not the contact edge.
+ * The edge has a 1.1px floor so that it survives at all over footage, and at an
+ * 11px cap that floor is a tenth of the cap — a stroke that wide is painted
+ * over the fill from both sides and would close these letterforms up. Solid
+ * white this small carries on the shadow alone.
+ */
+const MadeByLine: React.FC<{
+  capHeight: number;
+  opacity: number;
+  overFootage: boolean;
+}> = ({ capHeight, opacity, overFootage }) => {
+  const cap = capHeight * OVERLINE_CAP;
+  const fontSize = cap / CAP_RATIO;
+  const tracking = fontSize * OVERLINE_TRACKING;
+  return (
+    <div
+      style={{
+        fontFamily: orbitron.fontFamily,
+        fontWeight: 700,
+        fontSize,
+        lineHeight: 1,
+        letterSpacing: tracking,
+        // Tracking is applied after the last letter too, so the box runs one
+        // whole space wider than the type it holds and centring the box would
+        // sit the words half a space left of the handle's centre. Pulling that
+        // trailing space back off the margin centres what is actually inked.
+        marginRight: -tracking,
+        marginBottom: capHeight * (OVERLINE_GAP - LINE_BOX_SLACK),
+        whiteSpace: "pre",
+        color: "#FFFFFF",
+        textShadow: contrastFor(cap, overFootage).overlineShadow,
+        opacity,
+      }}
+    >
+      MADE BY
+    </div>
   );
 };
 
@@ -185,20 +278,17 @@ const NameLine: React.FC<{
   // Ceil, not round: slotAt reveals and fills a slot once the cursor is past
   // its left edge, so the count of live letters is ceil(cursor). Rounding put
   // the bar a whole letter behind that boundary on half the sweep-back frames
-  // — a fire-filled letter sitting to the right of the cursor that was
-  // supposedly hollowing it out, with no opacity ramp there to disguise it.
+  // — a filled letter sitting to the right of the cursor that was supposedly
+  // hollowing it out, with no opacity ramp there to disguise it.
   const slot = Math.ceil(cursorAt(frame, n));
 
   const glyphStyle = (fill: "solid" | "outline"): React.CSSProperties =>
     fill === "solid"
       ? {
-          backgroundImage: FIRE_TEXT_GRADIENT,
-          WebkitBackgroundClip: "text",
-          backgroundClip: "text",
-          color: "transparent",
+          color: "#FFFFFF",
           WebkitTextStrokeWidth: contrast.edgeWidth,
           WebkitTextStrokeColor: contrast.edgeColor,
-          filter: contrast.solidShadow,
+          textShadow: contrast.solidShadow,
         }
       : {
           color: "transparent",
@@ -212,8 +302,8 @@ const NameLine: React.FC<{
       style={{
         display: "flex",
         alignItems: "center",
-        fontFamily: chakraItalic.fontFamily,
-        fontWeight: 700,
+        fontFamily: orbitron.fontFamily,
+        fontWeight: 800,
         fontStyle: "italic",
         fontSize: capHeight / CAP_RATIO,
         lineHeight: 1,
@@ -277,12 +367,29 @@ export const AlcarazMadeBy: React.FC<{
   // Timing lives in one place; this component only draws what it is told.
   return (
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
-      <NameLine
-        text={name}
-        frame={frame}
-        capHeight={capHeight}
-        overFootage={overFootage}
-      />
+      {/* The overline is centred on the handle row's box, which runs from the
+          parked bar to the last letter — the same span the reference centres
+          its own overline over. The bar is a zero-width item, so the box does
+          not change width as it travels and the overline cannot drift. */}
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+        }}
+      >
+        <MadeByLine
+          capHeight={capHeight}
+          opacity={madeByOpacityAt(frame)}
+          overFootage={overFootage}
+        />
+        <NameLine
+          text={name}
+          frame={frame}
+          capHeight={capHeight}
+          overFootage={overFootage}
+        />
+      </div>
     </AbsoluteFill>
   );
 };

@@ -210,10 +210,10 @@ export const RemotionRoot: React.FC = () => {
       />
 
       {/* ---- "@ALCARAZATTACK" sign-off tag ----
-          One line of Chakra Petch italic. A bar types the handle in in the
-          fire gradient, sweeps back hollowing each letter to a white outline,
-          holds, then clears. No "MADE BY" overline, no chrome fill, no
-          scramble — those all belonged to the tag this replaced. */}
+          Orbitron, slanted, white throughout. A bar types the handle in,
+          sweeps back hollowing each letter to a white outline and bringing a
+          "MADE BY" overline up with it, holds, then clears. No chrome fill and
+          no scramble — those belonged to the tag this replaced. */}
 
       {/* Transparent master (ProRes 4444 / WebM alpha) */}
       <Composition
