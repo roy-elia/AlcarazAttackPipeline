@@ -40,12 +40,14 @@ h2 {
 .video { margin: 1.2rem 0; }
 .video .title { font-weight: 600; }
 .video .numbers { opacity: 0.8; font-size: 0.9rem; margin-bottom: 0.3rem; }
+.channel-table-wrap { overflow-x: auto; }
 .channel-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
 .channel-table th, .channel-table td {
   text-align: left;
   padding: 0.2rem 0.4rem;
   border-bottom: 1px solid currentColor;
 }
+.channel-table td.handle { word-break: break-word; }
 .empty { opacity: 0.7; font-style: italic; }
 .gaps { margin: 0.6rem 0; }
 .method-notes { opacity: 0.6; font-size: 0.85rem; }
@@ -130,7 +132,7 @@ def _competitors(
     else:
         rows = "\n".join(
             "<tr>"
-            f"<td>{escape(channel.handle)}</td>"
+            f'<td class="handle">{escape(channel.handle)}</td>'
             f"<td>{channel.subscribers:,}</td>"
             f"<td>{channel.videos}</td>"
             f"<td>{channel.median_duration:.0f}s</td>"
@@ -139,10 +141,11 @@ def _competitors(
             for channel in channels
         )
         parts.append(
+            '<div class="channel-table-wrap">\n'
             '<table class="channel-table">\n<tr>'
             "<th>Channel</th><th>Subs</th><th>Videos</th>"
             "<th>Median dur.</th><th>Median views</th></tr>\n"
-            f"{rows}\n</table>"
+            f"{rows}\n</table>\n</div>"
         )
     if not patterns:
         parts.append('<p class="empty">No patterns ranked highly enough to show.</p>')
@@ -151,7 +154,8 @@ def _competitors(
             "<li>"
             f"<strong>{escape(pattern.kind)}:{escape(pattern.pattern)}</strong> "
             f"&mdash; {pattern.median_outperformance:.2f}x "
-            f"({pattern.samples} samples, {pattern.channels} channels)"
+            f"({_plural(pattern.samples, 'sample')}, "
+            f"{_plural(pattern.channels, 'channel')})"
             "</li>"
             for pattern in patterns
         )
@@ -183,10 +187,13 @@ def _method_and_limits(method_notes: tuple[str, ...]) -> str:
     return f"<h2>Method and limits</h2>\n<ul class=\"method-notes\">\n{items}\n</ul>"
 
 
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
 def _finding_block(finding: Finding) -> str:
     thin_marker = (
-        f'<div class="thin">Thin evidence: {finding.samples} sample'
-        f'{"s" if finding.samples != 1 else ""}.</div>'
+        f'<div class="thin">Thin evidence: {_plural(finding.samples, "sample")}.</div>'
         if finding.thin
         else ""
     )
@@ -205,8 +212,11 @@ def _video_block(video: VideoReview) -> str:
     if video.retention is not None:
         retention = f"{video.retention:.0f}% retention"
         if video.retention_delta is not None:
-            sign = "+" if video.retention_delta >= 0 else ""
-            retention += f" ({sign}{video.retention_delta:.0f} vs. median)"
+            if abs(video.retention_delta) < 0.5:
+                retention += " (about the same as your median)"
+            else:
+                sign = "+" if video.retention_delta >= 0 else ""
+                retention += f" ({sign}{video.retention_delta:.0f} vs. median)"
         numbers.append(retention)
     if video.duration_seconds is not None:
         numbers.append(f"{video.duration_seconds:.0f}s")

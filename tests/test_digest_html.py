@@ -84,12 +84,63 @@ def test_every_video_review_reaches_the_document() -> None:
     assert "6,056" in html
 
 
+def test_a_single_sample_pattern_is_not_pluralised() -> None:
+    solo = PatternScore(
+        kind="title",
+        pattern="never wins",
+        samples=1,
+        channels=1,
+        median_outperformance=1.2,
+    )
+
+    html = render_html(_report(patterns=(solo,)))
+
+    assert "1 samples" not in html
+    assert "1 channels" not in html
+    assert "1 sample," in html
+    assert "1 channel)" in html
+
+
+def test_a_sub_point_retention_delta_does_not_render_as_negative_zero() -> None:
+    """-0.4 rounds to "-0", which reads like a bug rather than a real number."""
+
+    review = VideoReview(
+        video_id="vid1",
+        title="Alcaraz breaks serve",
+        views=6056,
+        retention=60.0,
+        retention_delta=-0.4,
+        duration_seconds=30.0,
+        hook_text=None,
+        origin_account=None,
+    )
+
+    html = render_html(_report(videos=(review,)))
+
+    assert "-0 vs. median" not in html
+    assert "about the same as your median" in html
+
+
 def test_this_weeks_gaps_are_stated_and_not_buried_with_the_method_notes() -> None:
     """The line that varies must not sit inside three that never do."""
 
-    html = render_html(_report(gaps=("Nothing cleared the evidence bar this week.",)))
+    gap = "No competitor captures yet, so there is not enough data to compare against."
+    html = render_html(_report(gaps=(gap,)))
 
-    assert "Nothing cleared the evidence bar this week." in html
-    gaps_at = html.index("Nothing cleared the evidence bar")
+    assert gap in html
+    gaps_at = html.index("No competitor captures yet")
     notes_at = html.index("Trends compare recent uploads")
     assert gaps_at < notes_at
+
+
+def test_the_empty_actions_notice_renders_exactly_once() -> None:
+    """`_do_this_week` already says it; `gaps` must not repeat it.
+
+    An empty actions list is this channel's steady state, so this line is on
+    the page most weeks - a reader who sees it twice will assume the page is
+    broken rather than reading it as one fact stated once.
+    """
+
+    html = render_html(_report(actions=(), gaps=()))
+
+    assert html.count("Nothing cleared the evidence bar this week.") == 1

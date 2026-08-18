@@ -238,15 +238,18 @@ def _gaps(
     videos: Sequence[CompetitorVideo],
     actions: Sequence[Finding],
 ) -> tuple[str, ...]:
-    """State what this week's data specifically cannot support."""
+    """State what this week's data specifically cannot support.
+
+    Nothing here repeats what "Do this week" already says when `actions` is
+    empty - that section states it in the place a reader looks for it, and
+    saying it twice would just teach the reader to skip one of the two.
+    """
 
     gaps = []
     if not snapshots:
         gaps.append("No measured posts yet, so there is not enough data to advise.")
     if not videos:
         gaps.append("No competitor captures yet, so there is not enough data to compare against.")
-    if not actions:
-        gaps.append("Nothing cleared the evidence bar this week.")
     return tuple(gaps)
 
 
