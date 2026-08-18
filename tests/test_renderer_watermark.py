@@ -1415,3 +1415,58 @@ def test_an_odd_offset_crop_rounds_away_from_the_mark() -> None:
     x, y, width, height = crop
     assert y % 2 == 0 and height % 2 == 0
     assert y >= 111, "the crop must still start below the mark"
+
+
+@pytest.mark.asyncio
+async def test_framing_out_a_mark_produces_a_source_it_can_no_longer_be_found_in(
+    tmp_path,
+) -> None:
+    """The step itself, on a real file, not the decision in isolation.
+
+    Every other case here calls the geometry and stops. This runs the crop the
+    renderer runs, on a clip carrying a real detected mark, and then puts the
+    detector back over the result - which is the only claim that matters and the
+    one no unit test of the rectangle can make.
+    """
+
+    _require_ffmpeg()
+    clip = tmp_path / "marked.mp4"
+    _synth_marked_clip(clip, duration=16.0, mark_from=5.0, mark_to=9.0)
+    root = tmp_path / "templates"
+    _install(root, "synth_account", _capture_template_from(clip, timestamp=7.0))
+    # This fixture's mark sits 21.9% up from the bottom edge, past the shipped
+    # default of 20%; the real reference mark sits at 15.7% and clears it. The
+    # share is raised so the case under test is the crop, not the budget.
+    service = VideoRenderService(
+        settings=Settings(
+            mock_mode=True,
+            render_output_dir=tmp_path,
+            source_watermark_template_dir=root,
+            source_mark_max_crop_share=0.25,
+            _env_file=None,
+        )
+    )
+
+    regions = await service._detect_source_watermark_regions(
+        clip, source_account="synth_account", duration_seconds=16.0
+    )
+    assert regions, "the fixture must carry a detectable mark for this to mean anything"
+
+    cropped = tmp_path / "cropped.mp4"
+    crop = await service._frame_out_source_mark(
+        clip,
+        cropped,
+        regions,
+        source_width=renderer_module.VERTICAL_WIDTH,
+        source_height=renderer_module.VERTICAL_HEIGHT,
+    )
+
+    assert crop is not None, "a mark in the scan band must be affordable to frame out"
+    assert cropped.is_file() and cropped.stat().st_size > 0
+
+    survivors = await service._detect_source_watermark_regions(
+        cropped, source_account="synth_account", duration_seconds=16.0
+    )
+    await service.aclose()
+
+    assert survivors == (), "the mark must be gone from the cropped source"

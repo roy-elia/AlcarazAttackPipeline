@@ -1274,16 +1274,14 @@ class VideoRenderService:
                 # is no invented fill to judge - which is what a repair can only
                 # approximate.
                 if source_regions:
-                    crop = frame_crop_clearing(
+                    crop = await self._frame_out_source_mark(
+                        render_source_path,
+                        cropped_source_path,
                         source_regions,
                         source_width=source_media.width,
                         source_height=source_media.height,
-                        max_share=self.settings.source_mark_max_crop_share,
                     )
                     if crop is not None:
-                        await self._crop_source_clear_of_marks(
-                            render_source_path, cropped_source_path, crop
-                        )
                         render_source_path = cropped_source_path
                         source_media = await probe_media_file(
                             render_source_path, self.settings
@@ -2588,6 +2586,33 @@ class VideoRenderService:
             duration_seconds=duration_seconds,
         )
 
+
+    async def _frame_out_source_mark(
+        self,
+        source_path: Path,
+        destination: Path,
+        regions: Sequence[_WatermarkCleanupRegion],
+        *,
+        source_width: int,
+        source_height: int,
+    ) -> tuple[int, int, int, int] | None:
+        """Put every detected mark outside the frame, or None if unaffordable.
+
+        A method rather than a branch inside the source chain so it can be run
+        against a real file: the claim worth testing is that the detector finds
+        nothing in the result, and no test of the rectangle alone can make it.
+        """
+
+        crop = frame_crop_clearing(
+            regions,
+            source_width=source_width,
+            source_height=source_height,
+            max_share=self.settings.source_mark_max_crop_share,
+        )
+        if crop is None:
+            return None
+        await self._crop_source_clear_of_marks(source_path, destination, crop)
+        return crop
 
     async def _crop_source_clear_of_marks(
         self,
