@@ -54,8 +54,15 @@ separately.
 | Property | Target |
 | --- | --- |
 | Name cap height | 24 px |
-| Bar height | ~1.7x name cap height |
-| Bar width | ~0.26x name cap height |
+| Bar height | 1.7x cap height (~41 px) |
+| Bar width | 0.375x cap height (~9 px) |
+| Gutter, bar to first letter | 1.36x cap height (~33 px) |
+
+Bar height is 1.7x of *what the bar brackets*, not of the cap. The reference's
+bar is 71px against its 42px two-line lockup; this build brackets one 24px
+line, so the ratio gives ~41px. An earlier draft of these numbers read the
+reference's two-line span as a cap height and came out with 0.26x for the
+width — visibly too thin next to it.
 
 The reference also carries a `MADE BY` overline at 13px cap with a 5px gap.
 **This build deliberately drops it** — the handle stands alone. Nothing in the
@@ -1419,13 +1426,25 @@ patch, apply the interior-tint fallback from Task 8 Step 5 and re-check.
 
 - [ ] **Step 3: Compare against the reference side by side**
 
-The `@example_creator_b` reference frames come from a clip already on disk. Regenerate them and put them next to the new mark:
+The `@example_creator_b` reference frames were pulled from a cached source clip. **That
+cache is transient** — the pipeline clears run directories, and the specific
+clip these measurements came from is already gone. Do not assume any particular
+path exists.
+
+To regenerate: find a `@example_creator_b` clip under `../runs/.cache/sources/`, locate its
+sign-off (it runs for about 3.6s and ends the video), and crop the mark's
+region. The held state and the typing state are the two worth comparing:
 
 ```bash
-SRC=../runs/19ade837e7e1402c9321815ad9cc8687/remotion-2e65c287480e/source.mp4
-ffmpeg -v error -y -ss 14.35 -i "$SRC" -vf "crop=260:100:450:1220,scale=1560:600:flags=lanczos" out/ref-hold.png
-ffmpeg -v error -y -ss 13.45 -i "$SRC" -vf "crop=260:100:450:1220,scale=1560:600:flags=lanczos" out/ref-typing.png
+SRC=../runs/.cache/sources/<hash>.mp4   # whichever cached clip is a @example_creator_b video
+ffmpeg -v error -y -ss <hold-time> -i "$SRC" \
+  -vf "crop=260:100:450:1220,scale=1560:600:flags=lanczos" out/ref-hold.png
 ```
+
+The crop offsets above are for a 1080x1440 source; adjust for other aspects.
+If no `@example_creator_b` clip is cached, the measurements in the design doc stand on
+their own — they were taken from pixels and recorded there precisely so this
+step is a confirmation rather than the only record.
 
 Compare `ref-hold.png` against the held frame from Task 8. Cap height, the
 hollow letterforms and the parked bar should read as the same design language.

@@ -85,8 +85,17 @@ the font's own metrics and still get confirmed against a render.
   the same gradient as the cinematic intro title, over a `#7A1500` extrude
 - `outline` — transparent fill, white `-webkit-text-stroke`
 
-**Bar.** Fire ramp top to bottom, warm outer glow, width ~10% of cap height,
-height ~86% of cap height. Solid while moving, blinking while parked.
+**Bar.** Fire ramp top to bottom, warm outer glow. Measured off the reference
+rather than estimated: 0.375x cap height wide, standing 1.7x cap height tall,
+with 1.36x cap height of gutter before the first letter.
+
+The height needs its reasoning written down or it will look wrong later. The
+reference's bar is 71px of core against a 42px two-line lockup — 1.69x the
+thing it brackets, not 1.69x its cap height. This build's lockup is one 24px
+line, so the same *relationship* gives ~41px here. Copying the absolute 71px
+instead would tower over a single line.
+
+Solid while moving, blinking while parked.
 
 **Legibility.** Both fill states keep a dark contact edge and an offset drop
 shadow. Outlined type over a sunlit hard court is the weakest case in the whole

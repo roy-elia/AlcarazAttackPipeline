@@ -41,10 +41,24 @@ export { CHANNEL_HANDLE, MADEBY_DURATION } from "./madeBySweep.ts";
 const CAP_RATIO = 0.7;
 
 /* Everything below is a multiple of the name's cap height. */
+/**
+ * Bar geometry, measured off the reference mark rather than guessed.
+ *
+ * Its bar is 71px of core against a 42px two-line lockup — 1.69x what it
+ * brackets. Ours brackets one 24px line, so the same ratio gives 1.7 here.
+ * Width and gutter come straight across: a 9px bar and a 28px gap to the first
+ * letter, against that mark's 24px cap.
+ */
 const BAR_HEIGHT = 1.7;
-const BAR_WIDTH = 0.26;
-/** Space held to the left of the first letter for the parked bar to sit in. */
-const BAR_GUTTER = 0.75;
+const BAR_WIDTH = 0.375;
+/**
+ * Space held to the left of the first letter for the parked bar to sit in.
+ *
+ * The bar is centred on the slot boundary at the start of this gutter, so the
+ * visible gap is BAR_GUTTER - BAR_WIDTH / 2. Sized to leave the reference's
+ * 1.17 caps of air between bar and letter.
+ */
+const BAR_GUTTER = 1.36;
 
 /**
  * Legibility treatment.
