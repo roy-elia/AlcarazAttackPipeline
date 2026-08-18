@@ -1,0 +1,69 @@
+/**
+ * Timeline for the AlcarazMadeBy sign-off tag.
+ *
+ * Kept free of React and Remotion imports, like editTiming.ts, so the rule
+ * that decides where the bar is and what each letter looks like can be
+ * exercised directly.
+ *
+ * One cursor drives the whole animation. It runs out to the end of the handle
+ * typing letters in, then runs back to the start hollowing them out, and every
+ * other piece of state is read off its position rather than tracked alongside
+ * it — so the bar and the letters cannot disagree about how far the sweep got.
+ */
+
+/** The channel handle this tag signs off with. */
+export const CHANNEL_HANDLE = "@ALCARAZATTACK";
+
+/**
+ * Authored length, in frames of the 30fps timeline it is written against.
+ *
+ * This is also the length of the window AlcarazEdit gives it, which makes
+ * channelMarkFrameScale exactly 1.0. The previous tag was authored at 195 and
+ * shown in 120, so it always ran 1.6x fast and was never seen at its own pace.
+ */
+export const MADEBY_DURATION = 120;
+
+/* --------------------------------------------------------------- timeline */
+/** The bar has finished fading in, alone, and typing can start. */
+export const BAR_IN_END = 8;
+/** The last letter is on screen and the cursor has cleared it. */
+export const TYPE_END = 47;
+/** The cursor stops resting at the far end and starts back. */
+export const HOLD_RIGHT_END = 57;
+/** The cursor is home and every letter has been hollowed out. */
+export const SWEEP_END = 94;
+/** The lockup stops holding and starts clearing. */
+export const HOLD_END = 107;
+
+/** Clamped linear map; nothing here eases, so this is interpolate's rule. */
+const clampMap = (
+  input: number,
+  [inFrom, inTo]: readonly [number, number],
+  [outFrom, outTo]: readonly [number, number],
+): number => {
+  if (inTo === inFrom) {
+    return outTo;
+  }
+  const t = Math.min(1, Math.max(0, (input - inFrom) / (inTo - inFrom)));
+  return outFrom + (outTo - outFrom) * t;
+};
+
+/**
+ * Where the bar is, in slot units: 0 is before every letter, n is past the
+ * last one.
+ */
+export const cursorAt = (frame: number, n: number): number => {
+  if (frame <= BAR_IN_END) {
+    return 0;
+  }
+  if (frame <= TYPE_END) {
+    return clampMap(frame, [BAR_IN_END, TYPE_END], [0, n]);
+  }
+  if (frame <= HOLD_RIGHT_END) {
+    return n;
+  }
+  if (frame <= SWEEP_END) {
+    return clampMap(frame, [HOLD_RIGHT_END, SWEEP_END], [n, 0]);
+  }
+  return 0;
+};
