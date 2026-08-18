@@ -10,7 +10,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Protocol
 from uuid import uuid4
 
 import httpx
@@ -127,6 +127,19 @@ def _raise_for_telegram_status(response: httpx.Response) -> None:
         raise RuntimeError(f"Telegram API request failed with status {response.status_code}")
 
 
+class UpdateCursorStore(Protocol):
+    """The one Telegram update offset both poll consumers ride.
+
+    Structural rather than a concrete import so the approval path does not take
+    a hard dependency on the review registry, and so tests can substitute a
+    plain in-memory cursor.
+    """
+
+    def cursor(self) -> int | None: ...
+
+    def advance_cursor(self, next_offset: int) -> None: ...
+
+
 class HumanApprovalService:
     """Send rendered videos to Telegram and wait for approval callbacks."""
 
@@ -134,10 +147,25 @@ class HumanApprovalService:
         self,
         settings: Settings | None = None,
         client: httpx.AsyncClient | None = None,
+        cursor_store: "UpdateCursorStore | None" = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._client = client or httpx.AsyncClient(timeout=self.settings.request_timeout_seconds)
         self._owns_client = client is None
+        self._cursor_store = cursor_store
+
+    def _updates_cursor(self) -> "UpdateCursorStore":
+        """The offset shared with the feedback worker.
+
+        Built lazily so constructing the service stays cheap and hermetic; the
+        registry opens a SQLite file the moment it is asked for.
+        """
+
+        if self._cursor_store is None:
+            from services.telegram_review_registry import TelegramReviewRegistry
+
+            self._cursor_store = TelegramReviewRegistry.from_settings(self.settings)
+        return self._cursor_store
 
     async def __aenter__(self) -> "HumanApprovalService":
         return self
@@ -409,7 +437,12 @@ class HumanApprovalService:
         """
 
         deadline = time.monotonic() + self.settings.telegram_approval_timeout_seconds
-        offset: int | None = None
+        # Telegram deletes every update below the offset it is handed, so a
+        # private cursor here would acknowledge the feedback worker's unread
+        # backlog and leave its persisted offset pointing at a gap that is never
+        # redelivered. Both consumers ride one offset instead.
+        cursor = self._updates_cursor()
+        offset: int | None = cursor.cursor()
         feedback_text: str | None = None
         categories: list[FeedbackCategory] = []
         feedback_prompt_ids: set[int] = set()
@@ -422,7 +455,10 @@ class HumanApprovalService:
             for update in updates:
                 update_id = update.get("update_id")
                 if isinstance(update_id, int):
-                    offset = max(offset or 0, update_id + 1)
+                    advanced = max(offset or 0, update_id + 1)
+                    if advanced != offset:
+                        offset = advanced
+                        cursor.advance_cursor(offset)
 
                 message = update.get("message")
                 if isinstance(message, dict):

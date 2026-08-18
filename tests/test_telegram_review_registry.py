@@ -193,3 +193,22 @@ def test_an_unknown_review_status_is_still_refused(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="unsupported"):
         registry.update_status(152, "delivered")
+
+
+def test_cursor_never_moves_backwards(tmp_path) -> None:
+    """The offset is shared by two poll consumers, so it may only advance.
+
+    Telegram deletes every update below the offset it is handed. Rewinding
+    cannot recover them, and only makes the surviving consumer re-handle work it
+    already did, so the store refuses the move rather than trusting its callers.
+    """
+
+    registry = TelegramReviewRegistry(tmp_path / "telegram-reviews.sqlite")
+    registry.advance_cursor(900)
+
+    registry.advance_cursor(400)
+
+    assert registry.cursor() == 900
+
+    registry.advance_cursor(901)
+    assert registry.cursor() == 901

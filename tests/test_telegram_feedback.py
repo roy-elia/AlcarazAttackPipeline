@@ -22,6 +22,9 @@ def _settings(tmp_path) -> Settings:
         telegram_allowed_user_ids={555000111},
         telegram_approval_timeout_seconds=5,
         telegram_poll_lock_path=tmp_path / "poll.lock",
+        # The approval wait now rides the shared update cursor, so an
+        # unset path here would read and write the production registry.
+        telegram_review_registry_path=tmp_path / "telegram_reviews.sqlite",
         _env_file=None,
     )
 

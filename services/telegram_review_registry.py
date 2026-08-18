@@ -289,7 +289,14 @@ class TelegramReviewRegistry:
         return int(row["value"]) if row is not None else None
 
     def advance_cursor(self, next_offset: int) -> None:
-        """Persist the next Telegram update offset atomically."""
+        """Persist the next Telegram update offset atomically.
+
+        The offset is shared by the approval wait and the feedback worker, and
+        Telegram deletes every update below it. A rewind therefore recovers
+        nothing and only makes the next consumer re-handle what the other
+        already did, so the move is clamped here rather than trusted from two
+        call sites.
+        """
 
         if next_offset < 0:
             raise ValueError("Telegram update offset cannot be negative")
@@ -297,7 +304,8 @@ class TelegramReviewRegistry:
             connection.execute(
                 """
                 INSERT INTO telegram_review_state (key, value) VALUES ('update_offset', ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                ON CONFLICT(key) DO UPDATE SET
+                    value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))
                 """,
                 (str(next_offset),),
             )
