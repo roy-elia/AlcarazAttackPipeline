@@ -54,11 +54,40 @@ const BAR_GUTTER = 0.75;
  * and the offset shadow are what keep it readable. The shadow is offset rather
  * than centred because a zero-offset blur floods the counters, and on hollow
  * type the counters are most of the letter.
+ *
+ * The two states shadow themselves by different mechanisms, and the reason is
+ * a paint-order trap rather than a style preference.
+ *
+ * A `solid` glyph is not painted in its own colour — it is `transparent` text
+ * over a `background-clip: text` gradient, so the fire ramp arrives as the
+ * element's *background*. CSS paints backgrounds below text shadows, so a
+ * `text-shadow` on this element lands on top of the ramp instead of behind the
+ * letter, tinting the fill rather than separating it from the picture. The
+ * shadow offsets are absolute pixels, so how much of the glyph they cover
+ * depends on how big the glyph is: at the 67px cap the preview composition
+ * uses they graze the bottom edge, and at the 24px cap that actually ships
+ * they cover nearly the whole letter. Measured on a rendered still, that cost
+ * the shipping-size fill two thirds of its brightness — peak luma 139 against
+ * the 236 of the bar beside it, wearing the very same gradient — and the fire
+ * ramp read as flat bronze. `filter: drop-shadow` applies to the element after
+ * it is composited, so the shadow falls behind the ramp and the fill keeps its
+ * colour; the same still then peaks at 220.
+ *
+ * An `outline` glyph has no background to protect, so `text-shadow` is correct
+ * there and keeps the counters behaving as the note above describes.
+ *
+ * Both are expressed against cap height so neither changes character with
+ * size, which is what went wrong with the fixed-pixel version.
  */
 const contrastFor = (
   capHeight: number,
   overFootage: boolean,
-): { edgeWidth: number; edgeColor: string; textShadow: string } =>
+): {
+  edgeWidth: number;
+  edgeColor: string;
+  textShadow: string;
+  solidShadow: string;
+} =>
   overFootage
     ? {
         edgeWidth: Math.max(1.1, capHeight * 0.055),
@@ -66,6 +95,10 @@ const contrastFor = (
         textShadow:
           "0 2px 3px rgba(0,0,0,0.65), 0 4px 12px rgba(0,0,0,0.38)," +
           " 0 0 18px rgba(255,180,90,0.22)",
+        solidShadow:
+          `drop-shadow(0 ${capHeight * 0.085}px ${capHeight * 0.125}px` +
+          ` rgba(0,0,0,0.70)) drop-shadow(0 ${capHeight * 0.17}px` +
+          ` ${capHeight * 0.5}px rgba(0,0,0,0.42))`,
       }
     : {
         edgeWidth: Math.max(0.8, capHeight * 0.035),
@@ -73,6 +106,10 @@ const contrastFor = (
         textShadow:
           "0 1px 1px rgba(0,0,0,0.45), 0 3px 8px rgba(0,0,0,0.40)," +
           " 0 0 22px rgba(255,180,90,0.28)",
+        solidShadow:
+          `drop-shadow(0 ${capHeight * 0.042}px ${capHeight * 0.042}px` +
+          ` rgba(0,0,0,0.45)) drop-shadow(0 ${capHeight * 0.125}px` +
+          ` ${capHeight * 0.33}px rgba(0,0,0,0.40))`,
       };
 
 /**
@@ -146,7 +183,7 @@ const NameLine: React.FC<{
           color: "transparent",
           WebkitTextStrokeWidth: contrast.edgeWidth,
           WebkitTextStrokeColor: contrast.edgeColor,
-          textShadow: contrast.textShadow,
+          filter: contrast.solidShadow,
         }
       : {
           color: "transparent",
