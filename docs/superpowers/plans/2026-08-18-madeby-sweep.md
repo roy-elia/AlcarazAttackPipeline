@@ -532,8 +532,14 @@ export type SlotState = {
 /** Resolve what a single slot shows at the current frame. */
 export const slotAt = (i: number, n: number, frame: number): SlotState => {
   // Clearing: slots go out left to right, collapsing toward the far edge.
+  // The bar starts fading at the same moment, though it outlasts the first
+  // letter by a few frames rather than going with it.
   if (frame > HOLD_END) {
-    const cleared = clampMap(frame, [HOLD_END, MADEBY_DURATION], [0, n]);
+    // Against the last rendered frame, not the duration: a duration is a count
+    // of frames, so the last index is one less. Mapping to the count meant the
+    // erase only completed on a frame the composition never draws, and the tag
+    // cut with its final letter still on screen at full opacity.
+    const cleared = clampMap(frame, [HOLD_END, MADEBY_DURATION - 1], [0, n]);
     if (cleared >= i + 1) {
       return { fill: "hidden", opacity: 0 };
     }
@@ -659,12 +665,21 @@ const BLINK_PERIOD = 7;
 /** How far the bar dims on the off beat — a dip, not a disappearance. */
 const BLINK_LOW = 0.25;
 
-const blink = (frame: number): number =>
-  Math.floor(frame / BLINK_PERIOD) % 2 === 0 ? 1 : BLINK_LOW;
+/**
+ * Blink, counted from the moment the bar parked rather than from frame 0.
+ *
+ * Anchored to the park, every park opens lit, so the bar carries the full
+ * brightness of the travel it just finished across the boundary. Counted from
+ * frame 0 instead, whether a park opened lit or dim was an accident of the
+ * boundary constant modulo the period — and the left-hand one opened dim, so
+ * the bar snapped to a quarter brightness the frame after it got home.
+ */
+const blinkSince = (frame: number, parkedAt: number): number =>
+  Math.floor((frame - parkedAt) / BLINK_PERIOD) % 2 === 0 ? 1 : BLINK_LOW;
 
 /**
  * The bar: fades up alone, holds solid whenever it is moving, blinks at each
- * end of its trip, and clears with the first letter.
+ * end of its trip, and fades out as the letters clear.
  */
 export const barOpacityAt = (frame: number): number => {
   if (frame <= BAR_IN_END) {
@@ -674,15 +689,21 @@ export const barOpacityAt = (frame: number): number => {
     return 1;
   }
   if (frame <= HOLD_RIGHT_END) {
-    return blink(frame);
+    return blinkSince(frame, TYPE_END);
   }
   if (frame <= SWEEP_END) {
     return 1;
   }
   if (frame <= HOLD_END) {
-    return blink(frame);
+    return blinkSince(frame, SWEEP_END);
   }
-  return clampMap(frame, [HOLD_END, HOLD_END + 6], [1, 0]);
+  // Fades from wherever the blink left it, rather than re-reading the blink
+  // per frame: doing that let the bar brighten on its way out, popping at the
+  // exact moment the tag should be settling.
+  return (
+    blinkSince(HOLD_END, SWEEP_END) *
+    clampMap(frame, [HOLD_END, HOLD_END + 6], [1, 0])
+  );
 };
 ```
 
@@ -695,6 +716,16 @@ node --test src/madeBySweep.test.ts
 ```
 
 Expected: `# pass 19`, `# fail 0`.
+
+> **The shipped suite is larger than the blocks above.** Code review found that
+> 7 of 10 deliberately-introduced bugs survived these tests — they sampled
+> single frames where a property happened to hold rather than proving it over
+> the range. `watermark/src/madeBySweep.test.ts` now carries 23 tests: the
+> frame domain was corrected to the frames a composition actually draws
+> (`0..MADEBY_DURATION - 1`), `N` is derived from `CHANNEL_HANDLE` rather than
+> hardcoded, and contiguity properties for the sweep and the erase are looped
+> over every frame in their phase. Read the file, not this block, for the
+> current suite.
 
 - [ ] **Step 5: Commit**
 
