@@ -1274,3 +1274,144 @@ def test_learned_intervals_widen_the_timing_without_moving_the_box() -> None:
     assert widened.x_position == detected.x_position
     assert widened.width == detected.width
     assert widened.height == detected.height
+
+
+# --- removing a mark by framing instead of repair ---------------------------
+#
+# Ranked below moving the edit window, which costs nothing at all, and above
+# repairing, which invents pixels. A mark sitting in a sliver at one edge can be
+# framed out: those pixels are simply not in the delivered video, so there is no
+# fill to judge and nothing for a verifier to catch. Measured on the reference
+# source the mark sat in the bottom 15.7% of the frame, alongside the broadcast
+# scoreboard that a repair had to work to preserve.
+
+
+def _region_at(x: int, y: int, width: int, height: int):
+    return renderer_module._WatermarkCleanupRegion(
+        start=1.0, end=2.0, x_position=x, y_position=y, width=width, height=height
+    )
+
+
+def test_a_mark_in_a_bottom_sliver_is_framed_out() -> None:
+    mark = _region_at(394, 1213, 289, 113)
+
+    crop = renderer_module.frame_crop_clearing(
+        (mark,), source_width=1080, source_height=1440, max_share=0.2
+    )
+
+    assert crop is not None
+    x, y, width, height = crop
+    assert (x, y, width) == (0, 0, 1080)
+    assert height <= 1213, "the crop must end above the mark"
+    assert height >= 1440 * 0.8, "and take no more than it was allowed"
+
+
+def test_a_mark_at_the_top_is_framed_out_from_that_side() -> None:
+    mark = _region_at(400, 20, 200, 90)
+
+    crop = renderer_module.frame_crop_clearing(
+        (mark,), source_width=1080, source_height=1440, max_share=0.2
+    )
+
+    assert crop is not None
+    x, y, width, height = crop
+    assert y >= 110, "the crop must start below the mark"
+    assert (x, width) == (0, 1080)
+
+
+def test_a_mark_in_the_middle_cannot_be_framed_out() -> None:
+    """Then repair is the only option left, and it is why the gate exists."""
+
+    mark = _region_at(400, 700, 289, 113)
+
+    assert (
+        renderer_module.frame_crop_clearing(
+            (mark,), source_width=1080, source_height=1440, max_share=0.2
+        )
+        is None
+    )
+
+
+def test_a_mark_too_big_to_afford_is_not_framed_out() -> None:
+    """Cropping half the frame away is a worse edit than a visible repair."""
+
+    mark = _region_at(0, 500, 1080, 940)
+
+    assert (
+        renderer_module.frame_crop_clearing(
+            (mark,), source_width=1080, source_height=1440, max_share=0.2
+        )
+        is None
+    )
+
+
+def test_every_detected_mark_has_to_clear_the_same_crop() -> None:
+    """Two marks at opposite edges cannot both be framed out by one crop."""
+
+    top = _region_at(400, 20, 200, 90)
+    bottom = _region_at(394, 1213, 289, 113)
+
+    assert (
+        renderer_module.frame_crop_clearing(
+            (top, bottom), source_width=1080, source_height=1440, max_share=0.2
+        )
+        is None
+    )
+
+
+def test_two_marks_at_the_same_edge_are_framed_out_together() -> None:
+    first = _region_at(100, 1250, 200, 90)
+    second = _region_at(600, 1300, 200, 100)
+
+    crop = renderer_module.frame_crop_clearing(
+        (first, second), source_width=1080, source_height=1440, max_share=0.2
+    )
+
+    assert crop is not None
+    assert crop[3] <= 1250, "the crop must clear the higher of the two"
+
+
+def test_no_marks_means_no_crop() -> None:
+    assert (
+        renderer_module.frame_crop_clearing(
+            (), source_width=1080, source_height=1440, max_share=0.2
+        )
+        is None
+    )
+
+
+def test_the_crop_is_even_sided_so_the_encoder_never_has_to_adjust() -> None:
+    """H.264 needs even dimensions and quietly rounded a 1213px crop to 1212.
+
+    It happened to round the safe way. Rounding the other way would have left a
+    row of the mark in frame, and nothing downstream would have looked: the
+    detector is not run again after the crop. Rounding belongs here, toward the
+    mark, where it can be reasoned about.
+    """
+
+    mark = _region_at(394, 1213, 289, 113)
+
+    crop = renderer_module.frame_crop_clearing(
+        (mark,), source_width=1080, source_height=1440, max_share=0.2
+    )
+
+    assert crop is not None
+    x, y, width, height = crop
+    assert width % 2 == 0 and height % 2 == 0
+    assert x % 2 == 0 and y % 2 == 0
+    assert y + height <= 1213, "rounding must never reach back into the mark"
+
+
+def test_an_odd_offset_crop_rounds_away_from_the_mark() -> None:
+    """A mark at the top leaves an odd origin; it must move down, not up."""
+
+    mark = _region_at(400, 20, 200, 91)  # ends at y=111, odd
+
+    crop = renderer_module.frame_crop_clearing(
+        (mark,), source_width=1080, source_height=1440, max_share=0.2
+    )
+
+    assert crop is not None
+    x, y, width, height = crop
+    assert y % 2 == 0 and height % 2 == 0
+    assert y >= 111, "the crop must still start below the mark"

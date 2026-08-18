@@ -1576,6 +1576,17 @@ class Settings(BaseSettings):
         le=16,
         description="Color-match ring width used around the repaired region.",
     )
+    source_mark_max_crop_share: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=0.5,
+        description=(
+            "Largest share of a frame dimension that may be cropped away to put "
+            "a source mark outside the frame instead of repairing it. Cropping "
+            "far enough always works, so past some point a visible repair is the "
+            "better edit. Zero disables framing marks out."
+        ),
+    )
     vsr_max_introduced_darkness: float = Field(
         default=0.02,
         ge=0.0,
