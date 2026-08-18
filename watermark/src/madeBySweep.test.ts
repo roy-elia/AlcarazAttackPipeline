@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   BAR_IN_END,
+  CHANNEL_HANDLE,
   HOLD_END,
   HOLD_RIGHT_END,
   MADEBY_DURATION,
@@ -13,10 +14,13 @@ import {
   slotAt,
 } from "./madeBySweep.ts";
 
-const N = 14; // "@ALCARAZATTACK"
+const N = CHANNEL_HANDLE.length;
+
+/** The last frame a durationInFrames={MADEBY_DURATION} composition draws. */
+const LAST_FRAME = MADEBY_DURATION - 1;
 
 const everyFrame = (): number[] =>
-  Array.from({ length: MADEBY_DURATION + 1 }, (_, frame) => frame);
+  Array.from({ length: MADEBY_DURATION }, (_, frame) => frame);
 
 test("the cursor never leaves the word", () => {
   for (const frame of everyFrame()) {
@@ -119,16 +123,17 @@ test("a hollowed letter never fills back in", () => {
 });
 
 test("the tag clears completely by its last frame", () => {
-  for (const fill of fillsAt(MADEBY_DURATION)) {
+  for (const fill of fillsAt(LAST_FRAME)) {
     assert.equal(fill, "hidden");
   }
 });
 
-test("a slot only ever renders its own character", () => {
-  // The tag is a channel watermark, so the one thing it must never do is put a
-  // glyph on screen that is not the one that belongs in that position. The old
-  // decode animation could, which is what its property test existed to stop.
-  // Here it holds by construction, and this pins it that way.
+test("every slot reports a usable state at every frame", () => {
+  // Only that the state is renderable: a fill the component knows how to draw
+  // and an opacity it can hand to CSS. It says nothing about which glyph lands
+  // where — the component indexes CHANNEL_HANDLE by slot, so a slot cannot
+  // render another slot's character, and the contiguity properties below are
+  // what keep the run of visible slots from reading as a misspelt handle.
   for (let frame = 0; frame <= MADEBY_DURATION; frame++) {
     for (let i = 0; i < N; i++) {
       const state = slotAt(i, N, frame);
@@ -162,6 +167,41 @@ test("visible slots are always one unbroken run", () => {
   }
 });
 
+test("erasing clears from the left, never leaving a hole", () => {
+  for (let frame = HOLD_END; frame <= LAST_FRAME; frame++) {
+    const hidden = Array.from(
+      { length: N },
+      (_, i) => slotAt(i, N, frame).fill === "hidden",
+    );
+    const lastHidden = hidden.lastIndexOf(true);
+    for (let i = 0; i <= lastHidden; i++) {
+      assert.ok(
+        hidden[i],
+        `frame ${frame} cleared slot ${lastHidden} while slot ${i} was still up`,
+      );
+    }
+  }
+});
+
+test("the sweep hollows a suffix, never a letter out of turn", () => {
+  for (let frame = HOLD_RIGHT_END; frame <= SWEEP_END; frame++) {
+    const outlined = Array.from(
+      { length: N },
+      (_, i) => slotAt(i, N, frame).fill === "outline",
+    );
+    const first = outlined.indexOf(true);
+    if (first === -1) {
+      continue;
+    }
+    for (let i = first; i < N; i++) {
+      assert.ok(
+        outlined[i],
+        `frame ${frame} hollowed slot ${first} but left slot ${i} solid`,
+      );
+    }
+  }
+});
+
 test("the bar fades up from nothing and is solid while it travels", () => {
   assert.equal(barOpacityAt(0), 0);
   assert.equal(barOpacityAt(BAR_IN_END), 1);
@@ -185,13 +225,37 @@ test("the bar is gone by the last frame", () => {
 
 test("the bar dips rather than vanishing while it is parked", () => {
   // A cursor that blinks to nothing reads as a render glitch at this size.
-  let sawDip = false;
-  for (let frame = TYPE_END + 1; frame <= HOLD_RIGHT_END; frame++) {
-    const opacity = barOpacityAt(frame);
-    assert.ok(opacity > 0, `the bar went fully out at frame ${frame}`);
-    if (opacity < 1) {
-      sawDip = true;
+  const parks = [
+    ["the far end", TYPE_END + 1, HOLD_RIGHT_END],
+    ["home", SWEEP_END + 1, HOLD_END],
+  ] as const;
+  for (const [where, from, to] of parks) {
+    let sawDip = false;
+    for (let frame = from; frame <= to; frame++) {
+      const opacity = barOpacityAt(frame);
+      assert.ok(
+        opacity > 0,
+        `the bar went fully out at frame ${frame}, parked at ${where}`,
+      );
+      if (opacity < 1) {
+        sawDip = true;
+      }
     }
+    assert.ok(sawDip, `the bar never blinked while parked at ${where}`);
   }
-  assert.ok(sawDip, "the bar never blinked while parked at the far end");
+});
+
+test("the bar carries its brightness into the park it just travelled to", () => {
+  // It used to snap from full to a quarter the frame after it got home.
+  assert.equal(barOpacityAt(SWEEP_END + 1), barOpacityAt(SWEEP_END));
+});
+
+test("the bar only ever dims once it starts clearing", () => {
+  // It used to brighten on its way out, popping as the tag settled.
+  for (let frame = HOLD_END; frame < LAST_FRAME; frame++) {
+    assert.ok(
+      barOpacityAt(frame + 1) <= barOpacityAt(frame),
+      `the bar brightened between frames ${frame} and ${frame + 1}`,
+    );
+  }
 });
