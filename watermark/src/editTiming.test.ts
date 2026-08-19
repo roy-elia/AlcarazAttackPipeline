@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  CHANNEL_MARK_SECONDS,
+  CHANNEL_MARK_SLOWEST_RATE,
+  CHANNEL_MARK_SOURCE_FRAMES,
   channelMarkFrames,
   channelMarkFrameScale,
   channelMarkStartFrame,
@@ -81,9 +84,20 @@ test("clamps playback rate into the supported range", () => {
   assert.equal(planSegments([clip(0, 2, 0.1)], FPS)[0].playbackRate, 0.5);
 });
 
-test("the channel mark shows for four seconds", () => {
-  assert.equal(channelMarkFrames(1950, FPS), 240);
-  assert.equal(channelMarkFrames(240, FPS), 240);
+test("the channel mark shows for exactly as long as the asset runs", () => {
+  // 286 frames of a 60fps master, which is what this 60fps window holds. Not
+  // written as 286: the point of the assertion is that the window and the
+  // asset are the same length, and a literal would keep passing after one of
+  // them moved.
+  const assetFrames = Math.round(CHANNEL_MARK_SECONDS * FPS);
+
+  assert.equal(channelMarkFrames(1950, FPS), assetFrames);
+  assert.equal(channelMarkFrames(assetFrames, FPS), assetFrames);
+  // ...and at that length it plays at its own pace.
+  assert.equal(
+    channelMarkFrameScale(Math.round(CHANNEL_MARK_SECONDS * 30)),
+    1,
+  );
 });
 
 test("the channel mark never outlives a shorter edit", () => {
@@ -92,12 +106,28 @@ test("the channel mark never outlives a shorter edit", () => {
 });
 
 test("the whole animation is fitted into however long the mark runs", () => {
-  // A four-second window at 30fps is exactly the authored length, so the tag
-  // plays at its own pace rather than being squeezed into the window.
-  assert.equal(channelMarkFrameScale(120), 1);
-  assert.equal(channelMarkFrameScale(240), 0.5);
+  // A window of exactly the asset's own length plays it at its own pace
+  // rather than squeezing it.
+  assert.equal(channelMarkFrameScale(CHANNEL_MARK_SOURCE_FRAMES), 1);
+  // Half the frames, so twice the speed: the erase still lands inside.
+  assert.equal(channelMarkFrameScale(CHANNEL_MARK_SOURCE_FRAMES / 2), 2);
   // Degenerate windows must not divide by zero.
   assert.ok(Number.isFinite(channelMarkFrameScale(0)));
+});
+
+test("a window longer than the mark does not slow it past the floor", () => {
+  // The cover path hands it whatever window the source's mark occupied. Twice
+  // the length would otherwise halve the speed.
+  assert.equal(
+    channelMarkFrameScale(CHANNEL_MARK_SOURCE_FRAMES * 2),
+    CHANNEL_MARK_SLOWEST_RATE,
+  );
+  // Just past the mark's own length it still stretches, because a sign-off
+  // that ends a few frames early under a plate is worse than one 10% slower.
+  assert.equal(
+    channelMarkFrameScale(CHANNEL_MARK_SOURCE_FRAMES / 0.9),
+    0.9,
+  );
 });
 
 test("the channel mark sits above the bottom letterbox bar", () => {

@@ -5,7 +5,7 @@
  * much source each segment reads can be exercised directly, without a renderer.
  */
 
-import { MADEBY_DURATION } from "./madeBySweep.ts";
+import { MARK_ASSET_TIMELINE_FRAMES } from "./channelMarkAsset.ts";
 
 export type AlcarazEditClip = {
   /** Clip start time in seconds within the source video. */
@@ -72,21 +72,29 @@ export const totalDurationInFrames = (segments: Segment[]): number =>
 
 /* ----------------------------------------------------------- channel mark */
 /**
- * Length of the AlcarazMadeBy sign-off tag, in frames of the 30fps timeline it
- * is authored against: bar in, type out, sweep back, hold, clear.
+ * Length of the sign-off, in frames of the 30fps timeline the edit is planned
+ * against: bar in, type out, sweep back, hold, clear.
  *
  * Imported rather than restated, because the two have to be equal: if this
- * drifts from the tag's own authored length, channelMarkFrameScale silently
- * stops being 1.0 and the tag plays at a speed nobody chose. The previous tag
- * was authored at 195 frames and shown in 120, and so was only ever seen
- * running 1.6x fast. The coupling is now the import, not a comment.
+ * drifts from the mark's own length, channelMarkFrameScale silently stops
+ * being 1.0 and the mark plays at a speed nobody chose. An earlier tag was
+ * authored at 195 frames and shown in 120, and so was only ever seen running
+ * 1.6x fast. The coupling is the import, not a comment.
  *
- * It also happens to equal CHANNEL_MARK_SECONDS at 30fps, which is what makes
- * that scale come out at exactly 1.0.
+ * It used to import the drawn tag's own timeline. It now imports the finished
+ * asset's length, which is the same claim about a different artefact: 286
+ * frames at 60fps, so 143 here.
  */
-export const CHANNEL_MARK_SOURCE_FRAMES = MADEBY_DURATION;
-/** Seconds the tag is on screen. */
-export const CHANNEL_MARK_SECONDS = 4;
+export const CHANNEL_MARK_SOURCE_FRAMES = MARK_ASSET_TIMELINE_FRAMES;
+/**
+ * Seconds the mark is on screen.
+ *
+ * Derived rather than chosen, so the window is exactly as long as the thing
+ * that plays in it and channelMarkFrameScale comes out at 1.0. It was a flat 4
+ * while the tag was drawn to fit whatever it was given; the asset has a length
+ * of its own and 4.767 is it.
+ */
+export const CHANNEL_MARK_SECONDS = CHANNEL_MARK_SOURCE_FRAMES / 30;
 /** Gap between the letterbox bar and the near edge of the tag. */
 export const CHANNEL_MARK_TOP_PADDING = 40;
 
@@ -94,20 +102,30 @@ export const CHANNEL_MARK_TOP_PADDING = 40;
 export type ChannelMarkAnchor = "top" | "bottom";
 
 /**
- * Multiplier the tag applies to the current frame before reading its own
- * timings.
+ * The rate the mark plays at, so its whole animation lands inside its window.
  *
- * The animation is authored as a fixed 120-frame timeline, so fitting it into
- * a window means scaling by however many frames that window has — all 120 must
- * land inside it or the clear never completes. A four-second window at 30fps
- * is exactly that, so the scale is 1; at 60fps it is 0.5. The scale is
- * derived, so the tag stays intact on either.
+ * The animation has a fixed length, so fitting it into a window means scaling
+ * by however many frames that window has — all of it must land inside or the
+ * clear never completes. A window of exactly the authored length gives 1; the
+ * same seconds at 60fps give 0.5. Derived, so the mark stays intact on either.
+ *
+ * Floored, because the mark can now be handed a window LONGER than itself. On
+ * the cover path the window is whatever the source's mark occupied, and that
+ * is not our animation's length — stretching to fill a window half again as
+ * long would have the sign-off crawl. Past the floor it simply finishes early
+ * and the plate underneath carries the remaining frames, which is what the
+ * plate is there for.
  */
+export const CHANNEL_MARK_SLOWEST_RATE = 0.75;
+
 export const channelMarkFrameScale = (
   markDurationInFrames: number,
 ): number =>
   markDurationInFrames > 0
-    ? CHANNEL_MARK_SOURCE_FRAMES / markDurationInFrames
+    ? Math.max(
+        CHANNEL_MARK_SLOWEST_RATE,
+        CHANNEL_MARK_SOURCE_FRAMES / markDurationInFrames,
+      )
     : 1;
 
 /**

@@ -10,7 +10,6 @@ import {
   useCurrentFrame,
 } from "remotion";
 
-import { AlcarazMadeBy } from "./AlcarazMadeBy";
 import { PLATE } from "./brandPalette";
 import { AlcarazSubscribe } from "./AlcarazSubscribe";
 import {
@@ -24,27 +23,12 @@ import {
 import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
 import { subscribeCueFrames, subscribeCueStartFrame } from "./subscribeCue";
 import { coverPlacement, coverWindowInFrames } from "./channelMarkCover";
+import { markPlacement } from "./channelMarkAsset";
+import markSrc from "../assets/channel-mark.webm";
 import type { ChannelMarkCover } from "./channelMarkCover";
 
 /** Band the subscribe cue lays out inside, matched to the sign-off's. */
 const SUBSCRIBE_CUE_HEIGHT = 76;
-/**
- * Sized so the name's cap height lands at 24px in the 1080x1920 canvas, which
- * is the reference mark's. Orbitron caps are 0.72 em, so 24 / 0.72.
- */
-export const CHANNEL_MARK_FONT_SIZE = 33.33;
-/**
- * Height of the box the tag is centred in.
- *
- * Measured off a render rather than derived: the full ink band of the held
- * lockup is 76px against a 33.33px font, so 2.28. The bar is what sets it —
- * it overshoots both lines to bracket them, the way the reference's does.
- *
- * It matters because channelMarkTopOffset subtracts this from the canvas to
- * place the box, and the tag centres inside it: too tall a box and the mark
- * floats away from the picture edge by half the slack.
- */
-const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2.28;
 
 /**
  * AlcarazEdit — the pipeline's real renderer.
@@ -77,6 +61,26 @@ const CHANNEL_MARK_HEIGHT = CHANNEL_MARK_FONT_SIZE * 2.28;
 export const ALCARAZ_EDIT_FPS = 30;
 export const ALCARAZ_EDIT_WIDTH = 1080;
 export const ALCARAZ_EDIT_HEIGHT = 1920;
+
+/**
+ * The sign-off's geometry on this canvas, resolved once.
+ *
+ * Derived from the asset rather than measured off a render, which is what the
+ * drawn tag needed: the asset's band is a fixed fraction of its own canvas, so
+ * scaling it is arithmetic. channelMarkAsset holds the fractions and why they
+ * are what they are.
+ */
+const MARK = markPlacement(ALCARAZ_EDIT_WIDTH);
+/**
+ * Height of the box the mark is centred in.
+ *
+ * It matters because channelMarkTopOffset subtracts this from the canvas to
+ * place the box, and the mark centres inside it: too tall a box and the mark
+ * floats away from the picture edge by half the slack. At 96px it is 20px
+ * taller than the drawn tag it replaces, because the asset carries a glow the
+ * drawn one did not.
+ */
+const CHANNEL_MARK_HEIGHT = MARK.bandHeight;
 
 const CONTEXT_SECONDS = 1.25;
 const REPLAY_LABEL_SECONDS = 0.9;
@@ -166,25 +170,29 @@ export const fitSourceInsideCanvas = (
 };
 
 /**
- * The animated sign-off tag, sitting at the bottom of the picture.
+ * The animated sign-off, sitting at the bottom of the picture.
  *
  * Anchored off the measured letterbox bar rather than a fixed y, so it never
- * lands on the black on a source with a different aspect ratio, and rendered
- * with the over-footage contrast treatment because the tag settles into a
- * hollow outline that has almost no fill of its own to carry it over a sunlit
- * hard court — the dark contact edge and the offset shadow are the whole of
- * what keeps it readable. AlcarazMadeBy's contrastFor has the long version.
+ * lands on the black on a source with a different aspect ratio. No scrim: the
+ * asset carries its own glow and outline, which is what holds it over a sunlit
+ * hard court, and a wash behind it reads as a smudge on the picture.
+ *
+ * Two boxes, because the asset is mostly empty. The outer one is the band —
+ * the strip the mark actually occupies — and it is what the layout above
+ * positions. The inner video is pulled up and left out of that box so its own
+ * band lands inside it, and the transparent remainder of the 9:16 canvas hangs
+ * out of all four sides. Nothing clips it: the overhang is transparent, and
+ * clipping to the band would cut the glow at the one edge where it still
+ * shows.
+ *
+ * `transparent` is what makes the alpha survive. Without it the mark composites
+ * on black and the sign-off arrives as a filled rectangle.
  */
-const ChannelMark: React.FC<{ topOffset: number; frameScale: number }> = ({
+const ChannelMark: React.FC<{ topOffset: number; playbackRate: number }> = ({
   topOffset,
-  frameScale,
+  playbackRate,
 }) => (
   <AbsoluteFill>
-    {/* AlcarazMadeBy renders its own AbsoluteFill and centres inside it, so it
-        needs a positioned box of its own to sit in rather than the canvas.
-        No scrim: at this size, over a quiet stretch, the dark contact edge and
-        offset shadow carry the type on their own, and a wash behind it reads
-        as a smudge on the picture. */}
     <div
       style={{
         position: "absolute",
@@ -194,11 +202,37 @@ const ChannelMark: React.FC<{ topOffset: number; frameScale: number }> = ({
         height: CHANNEL_MARK_HEIGHT,
       }}
     >
-      <AlcarazMadeBy
-        fontSize={CHANNEL_MARK_FONT_SIZE}
-        frameScale={frameScale}
-        overFootage
-      />
+      {/* The asset's whole canvas, hung off the box above by its own band.
+          `left: 50%` puts this box's left edge on the centre line and the
+          margins walk it back — left by everything ahead of the band, up by
+          everything above it — so what lands centred on the box is the mark
+          rather than 1215x2160 of mostly nothing.
+
+          The video is sized at 100% of this box rather than in pixels of its
+          own. Sizing it directly does not work: measured on a render, the
+          frame comes out at the width of whatever encloses it no matter what
+          `width` says, so a pixel size on the video silently became the band's
+          width and drew the mark at 0.63 of the size it should have been. A
+          box that is already the right size cannot be got wrong that way. */}
+      <div
+        style={{
+          position: "absolute",
+          left: "50%",
+          top: 0,
+          width: MARK.clipWidth,
+          height: MARK.clipHeight,
+          marginLeft: MARK.clipLeft - MARK.bandWidth / 2,
+          marginTop: MARK.clipTop,
+        }}
+      >
+        <OffthreadVideo
+          src={markSrc}
+          transparent
+          muted
+          playbackRate={playbackRate}
+          style={{ width: "100%", height: "100%" }}
+        />
+      </div>
     </div>
   </AbsoluteFill>
 );
@@ -484,7 +518,7 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
           layout="none"
         >
           <ChannelMark
-            frameScale={channelMarkFrameScale(markFrames)}
+            playbackRate={channelMarkFrameScale(markFrames)}
             topOffset={channelMarkTopOffset(
               topLetterboxHeight,
               ALCARAZ_EDIT_HEIGHT,
@@ -522,7 +556,13 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
                 ...coverPlacement(channelMarkCover, CHANNEL_MARK_HEIGHT),
               }}
             >
-              <ChannelMark frameScale={1} topOffset={0} />
+              <ChannelMark
+                playbackRate={channelMarkFrameScale(
+                  coverWindowInFrames(channelMarkCover, ALCARAZ_EDIT_FPS)
+                    .durationInFrames,
+                )}
+                topOffset={0}
+              />
             </div>
           </AbsoluteFill>
         </Sequence>

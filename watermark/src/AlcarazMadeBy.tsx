@@ -49,6 +49,18 @@ const orbitron = loadOrbitron("normal", { weights: ["700", "800"] });
 // `noUnusedLocals` would reject importing it just to pass it on.
 export { MADEBY_DURATION } from "./madeBySweep.ts";
 
+/**
+ * Size the tag is drawn at when it is rendered at the canvas the pipeline
+ * ships, chosen so the name's cap height lands at 24px in 1080x1920 — the
+ * reference mark's. Orbitron caps are 0.72 em, so 24 / 0.72.
+ *
+ * It lived in AlcarazEdit while the edit drew this tag. The edit composites a
+ * finished asset now and never sizes type, so the figure came back here, where
+ * the only thing that still reads it is the standalone composition Root
+ * renders for hand-editing in CapCut.
+ */
+export const CHANNEL_MARK_FONT_SIZE = 33.33;
+
 /** Orbitron: sCapHeight 720 over unitsPerEm 1000. */
 const CAP_RATIO = 0.72;
 

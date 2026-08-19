@@ -6,14 +6,17 @@ import {
   CINEMATIC_DURATION,
 } from "./AlcarazAttackCinematic";
 import { AlcarazAttackTextMark } from "./AlcarazAttackTextMark";
-import { AlcarazMadeBy, MADEBY_DURATION } from "./AlcarazMadeBy";
+import {
+  AlcarazMadeBy,
+  CHANNEL_MARK_FONT_SIZE,
+  MADEBY_DURATION,
+} from "./AlcarazMadeBy";
 import {
   AlcarazEdit,
   ALCARAZ_EDIT_FPS,
   ALCARAZ_EDIT_HEIGHT,
   ALCARAZ_EDIT_WIDTH,
   calculateAlcarazEditMetadata,
-  CHANNEL_MARK_FONT_SIZE,
   DEFAULT_ALCARAZ_EDIT_PROPS,
 } from "./AlcarazEdit";
 import {

@@ -1367,8 +1367,15 @@ _MOTION_SAMPLE_RATE = 4
 # off its house position, so it does not wander between videos over noise.
 _MARK_ANCHOR_MOVE_RATIO = 0.6
 _MOTION_YAVG_PATTERN = re.compile(r"lavfi\.signalstats\.YAVG=([0-9.]+)")
-# Mirrors CHANNEL_MARK_SECONDS in watermark/src/editTiming.ts.
-_CHANNEL_MARK_SECONDS = 4
+# Mirrors CHANNEL_MARK_SECONDS in watermark/src/editTiming.ts, which is itself
+# derived from the sign-off asset: 286 frames of a 60fps master. Written as the
+# division rather than 4.767 so the two figures that actually moved are visible
+# here, and pinned by tests/test_channel_mark_duration_coupling.py.
+#
+# Only used to size the search for a quiet moment to put the mark on. Left at
+# the old flat 4 it would pick the quietest four seconds and then play a mark
+# three quarters of a second longer over whatever followed.
+_CHANNEL_MARK_SECONDS = 286 / 60
 # Fraction of source height sampled at each edge when choosing which band the
 # tag sits on. Roughly the depth the tag plus its padding occupies.
 _MARK_BAND_FRACTION = 0.08
