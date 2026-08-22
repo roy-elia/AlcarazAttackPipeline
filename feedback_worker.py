@@ -35,6 +35,10 @@ COMMAND_DESTINATION = Platform.YOUTUBE_SHORTS
 
 
 EXIT_RETRYABLE_TELEGRAM = 75
+
+# Update id of the approval tap this worker is holding for approval_worker.py,
+# so a stranded decision is logged once instead of on every poll.
+_deferred_callback_update_id: int | None = None
 EXIT_ALREADY_RUNNING = 73
 EXIT_TELEGRAM_REQUEST_FAILED = 74
 EXIT_TELEGRAM_AUTH_FAILED = 76
@@ -143,6 +147,7 @@ async def poll_once(
 ) -> int:
     """Consume one bounded batch of Telegram updates and persist replies."""
 
+    global _deferred_callback_update_id
     recorded = 0
     resolved_ledger = ledger or PublishLedger(settings)
     async with service._poller_lock():
@@ -154,6 +159,26 @@ async def poll_once(
         for update in updates:
             if not isinstance(update, dict):
                 continue
+            if isinstance(update.get("callback_query"), dict):
+                # Approve and Reject taps belong to approval_worker.py. Telegram
+                # drops every update below the offset we send, so confirming one
+                # here would delete a decision the reviewer already made before
+                # the approval worker can read it. Stop the batch and leave the
+                # cursor on the tap; a reviewer who answers after the approval
+                # window closed still gets their answer honoured.
+                deferred = update.get("update_id")
+                if deferred != _deferred_callback_update_id:
+                    _deferred_callback_update_id = deferred
+                    print(
+                        json.dumps(
+                            {
+                                "feedback_worker": "approval_callback_deferred",
+                                "update_id": deferred,
+                            }
+                        ),
+                        flush=True,
+                    )
+                break
             # Commands are checked first so "/retry a1b2c3" is not filed as a
             # note about the video's content.
             reply = command_reply_for_update(
@@ -179,6 +204,7 @@ async def poll_once(
             update_id = update.get("update_id")
             if isinstance(update_id, int):
                 registry.advance_cursor(update_id + 1)
+                _deferred_callback_update_id = None
     return recorded
 
 
