@@ -553,7 +553,11 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
             <div
               style={{
                 position: "absolute",
-                ...coverPlacement(channelMarkCover, CHANNEL_MARK_HEIGHT),
+                ...coverPlacement(
+                  channelMarkCover,
+                  CHANNEL_MARK_HEIGHT,
+                  MARK.bandWidth,
+                ),
               }}
             >
               <ChannelMark

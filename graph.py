@@ -1178,12 +1178,43 @@ async def render_node(state: PipelineState) -> dict:
             )
             if not _render_produced_nothing(rendered_asset) or attempts >= max_attempts:
                 break
+            if rendered_asset.source_mark_unrepairable:
+                # The reasoning above holds for contention, not for this. The
+                # mark either comes out of this footage or it does not, and a
+                # second attempt re-downloads, re-scans and re-repairs to reach
+                # the identical answer. With a clean-plate pass in the chain
+                # that is another ~12 minutes of every core, spent to learn
+                # nothing, inside a cycle the scheduler kills at 30.
+                retry_logs.append(
+                    f"Render attempt {attempts} of {max_attempts} could not remove "
+                    f"the source watermark ({_render_failure_summary(rendered_asset)}); "
+                    "not retrying, because the same footage gives the same answer."
+                )
+                break
             retry_logs.append(
                 f"Render attempt {attempts} of {max_attempts} produced no file "
                 f"({_render_failure_summary(rendered_asset)}); retrying."
             )
 
     failed = _render_produced_nothing(rendered_asset)
+    if failed and rendered_asset.source_mark_unrepairable:
+        # Nothing else records a render failure anywhere durable, so without
+        # this the scout re-picks this exact clip on the next cycle and pays the
+        # whole scan-and-repair cost again, every cycle, forever. The rejection
+        # cache is the right home rather than the run's own
+        # `excluded_source_keys`: that list is per-run state and the scout never
+        # reads it, whereas this is keyed on platform:source_id before the
+        # download and carries a TTL. It also fingerprints the two repair
+        # thresholds, so raising either one reopens the clips it refused instead
+        # of stranding them until the TTL lapses.
+        SourceRejectionCache(settings).record(
+            state.active_brief.source,
+            reason=(rendered_asset.error_message or "source watermark unrepairable"),
+        )
+        retry_logs.append(
+            "Retired this source for the cache TTL: its watermark cannot be "
+            "removed under the current thresholds."
+        )
     current_stage = PipelineStage.FAILED if failed else PipelineStage.RENDERING
     # Only the renderer knows what it actually altered, so only the renderer
     # reports it. This used to append "cleaned the configured center-bottom

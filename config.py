@@ -1427,7 +1427,11 @@ class Settings(BaseSettings):
         ),
     )
     video_inpainting_backend: Literal[
-        "disabled", "propainter_local", "propainter_remote", "vsr_local"
+        "disabled",
+        "propainter_local",
+        "propainter_remote",
+        "vsr_local",
+        "clean_plate_local",
     ] = Field(
         default="disabled",
         description=(
@@ -1508,6 +1512,58 @@ class Settings(BaseSettings):
         default=Path("third_party/VideoSubtitleRemover"),
         description=(
             "Path to a trusted checkout of the reviewed MIT VideoSubtitleRemover adapter."
+        ),
+    )
+    clean_plate_python_bin: str = Field(
+        default="python",
+        min_length=1,
+        description=(
+            "Absolute path to the interpreter that owns cv2 and numpy, used to run "
+            "tools/clean_plate.py. This package has neither on purpose, so the repair "
+            "runs out of process; a bare name is refused because it would resolve to "
+            "the pipeline's own interpreter and fail on import."
+        ),
+    )
+    clean_plate_max_subject_pixels: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Pixels per frame the repair may change on a moving subject before it is "
+            "refused. Zero refuses any contact at all, which is the safe reading and "
+            "the default. Raising it is a judgement call that cannot be made from the "
+            "number alone: a player being erased and a mark that genuinely overlapped "
+            "a moving graphic look the same at this magnitude. Measured on "
+            "@example_creator_b/IJ0QdWpuazI, whose mark sits on a sliding scoreboard for about a "
+            "second, a sound repair peaks at 1,665px across 20 frames; the erasure "
+            "this gate was built to catch peaked at 1,560px across 5. Refusing costs "
+            "the repair and falls back to cropping or to the reviewer."
+        ),
+    )
+    clean_plate_max_guessed_share: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Largest share of any one repaired frame that may be invented rather than "
+            "recovered from another frame of the same shot. This backend rebuilds "
+            "background from real pixels and reports what it could not reach; where no "
+            "donor ever saw a pixel it falls back to diffusion, which is the blur the "
+            "whole approach exists to avoid. It replaces the darkness bar, which is "
+            "meaningless here: that bar counts pixels the repair turned dark against a "
+            "source that still contains the mark, so removing bright lettering scores "
+            "high for succeeding. Measured: a sound repair reports 0.00%; the same "
+            "repair with its donor pool pushed too far away reported 16.2%."
+        ),
+    )
+    clean_plate_timeout_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description=(
+            "Ceiling for one clean-plate repair or verification pass. Measured on an "
+            "M1/16GB: about 85s of fixed cost plus 1.27s per repaired frame, so a "
+            "five-second mark at 60fps lands near 480s. Kept under the 1800s process "
+            "cap the scheduler enforces, so an overrun is reported as a repair "
+            "failure instead of taking the whole run down with it."
         ),
     )
     vsr_python_bin: str = Field(

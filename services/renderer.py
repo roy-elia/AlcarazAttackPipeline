@@ -58,6 +58,7 @@ from services.subprocess_security import communicate_with_cleanup, spawn_process
 from services.video_inpainting import (
     FootprintSpan,
     InpaintingRegion,
+    CleanPlateLocalAdapter,
     ProPainterAdapter,
     VsrLocalAdapter,
 )
@@ -559,6 +560,33 @@ _WATERMARK_TRANSIENT_LAG_FRAMES = 8
 #: lets one wide blob eat the budget and lose the real mark.
 _WATERMARK_ANCHOR_BLOB_BUDGET = 1024
 _WATERMARK_ANCHOR_FRAME_BUDGET = 2048
+#: Horizontal gap, in pixels, that still counts as one piece of lettering when a
+#: residue row is split into runs.
+#:
+#: A row used to contribute a single interval spanning its leftmost and rightmost
+#: lit pixel, so any speck sharing a scanline with the mark stretched the blob
+#: across everything between them. Measured on @example_creator_b / IJ0QdWpuazI: residue
+#: specks at x 19-100 share rows with a wordmark at x 442-663, which grew one
+#: blob 19..663 wide, cost ~10,600 placements against the 1024 budget above, and
+#: discarded the only windows containing the true origin. Splitting that row into
+#: runs costs 416 placements and finds it.
+#:
+#: The gap has to clear the widest gap *inside* one mark while staying well under
+#: the distance to unrelated residue. Both bounds are measured, and they are far
+#: apart:
+#:   - Internal: these marks carry detached parts. The travelling bar separates
+#:     from the lettering as it sweeps, and the synthetic mark in
+#:     tests/test_renderer_watermark.py hangs a vertical rule 50px off its
+#:     strokes. Splitting there costs more than it saves - a detached part is
+#:     what holds a blob open across the row gaps between strokes, and once the
+#:     pieces separate each one falls under _WATERMARK_ANCHOR_MIN_BLOB_SHARE and
+#:     none of them seeds.
+#:   - External: the residue specks that caused the @example_creator_b failure sat 341px
+#:     from the mark.
+#: 64 sits above every internal gap measured and five times below the external
+#: one. It is not a tuned number; anything in roughly 55-300 behaves identically
+#: on both cases.
+_WATERMARK_ROW_RUN_GAP = 64
 #: A blob has to hold at least this share of the template's population before it
 #: is worth testing as that template.
 _WATERMARK_ANCHOR_MIN_BLOB_SHARE = 0.30
@@ -624,11 +652,66 @@ def _watermark_anchor_residue(frames: list[int], index: int) -> int:
     return static & ~(lit_behind & lit_ahead)
 
 
+class SourceMarkUnrepairable(RuntimeError):
+    """A detected source watermark survived every tier of the removal ladder.
+
+    Carried as a type rather than inferred from the message, because the two
+    callers that need to know - the retry predicate and the source-retirement
+    set - would otherwise be matching on prose. Deterministic by nature: the
+    same detector over the same footage reaches the same answer, so a retry buys
+    a second full attempt and an identical failure.
+    """
+
+
+def _watermark_row_runs(value: int) -> list[tuple[int, int, int]]:
+    """Split one residue row into ``(left, right, population)`` runs.
+
+    Bit ``VERTICAL_WIDTH - 1 - x`` is column ``x``, so the most significant bit is
+    the leftmost pixel. Runs closer together than ``_WATERMARK_ROW_RUN_GAP`` are
+    merged, because the gaps between the letters of one wordmark are small and
+    splitting on them would leave every letter its own blob, each too light to
+    clear ``_WATERMARK_ANCHOR_MIN_BLOB_SHARE``.
+
+    Walks set bits rather than columns: cost is proportional to the number of
+    runs in the row, not to ``VERTICAL_WIDTH``.
+    """
+
+    raw: list[tuple[int, int, int]] = []
+    remaining = value
+    while remaining:
+        lowest = remaining & -remaining
+        start = lowest.bit_length() - 1
+        shifted = remaining >> start
+        # shifted ends in a run of ones; adding one carries through exactly that
+        # run, so the lowest set bit of the sum sits just past its top.
+        boundary = shifted + 1
+        length = (boundary & -boundary).bit_length() - 1
+        raw.append((VERTICAL_WIDTH - start - length, VERTICAL_WIDTH - 1 - start, length))
+        remaining &= ~(((1 << length) - 1) << start)
+    # Walking set bits upward walks columns right to left, because the most
+    # significant bit is the leftmost pixel. Merging needs them left to right.
+    raw.reverse()
+
+    runs: list[tuple[int, int, int]] = []
+    for left, right, population in raw:
+        if runs and left - runs[-1][1] - 1 <= _WATERMARK_ROW_RUN_GAP:
+            previous_left, _previous_right, previous_pop = runs[-1]
+            runs[-1] = (previous_left, right, previous_pop + population)
+        else:
+            runs.append((left, right, population))
+    return runs
+
+
 def _watermark_residue_blobs(residue: int) -> list[tuple[int, int, int, int, int]]:
     """Group lit rows of the residue into coarse blobs.
 
     Row-interval merging rather than connected components: for a pinned wordmark
     the two agree, and this needs no per-pixel walk.
+
+    Each row contributes one interval *per run* rather than a single interval
+    spanning the whole row. One interval per row silently welds anything that
+    shares a scanline into the same blob, however far apart, and the placement
+    budget then throws the result away - see ``_WATERMARK_ROW_RUN_GAP``.
 
     Returns ``(population, x0, y0, x1, y1)`` per blob.
     """
@@ -643,21 +726,19 @@ def _watermark_residue_blobs(residue: int) -> list[tuple[int, int, int, int, int
         value = (residue >> shift) & mask
         if not value:
             continue
-        left = VERTICAL_WIDTH - value.bit_length()
-        right = VERTICAL_WIDTH - 1 - ((value & -value).bit_length() - 1)
-        population = value.bit_count()
-        placed = False
-        for blob in open_blobs:
-            # blob = [pop, x0, y0, x1, y1]
-            if row - blob[4] <= 3 and left <= blob[3] + 8 and right >= blob[1] - 8:
-                blob[0] += population
-                blob[1] = min(blob[1], left)
-                blob[3] = max(blob[3], right)
-                blob[4] = row
-                placed = True
-                break
-        if not placed and len(open_blobs) < 64:
-            open_blobs.append([population, left, row, right, row])
+        for left, right, population in _watermark_row_runs(value):
+            placed = False
+            for blob in open_blobs:
+                # blob = [pop, x0, y0, x1, y1]
+                if row - blob[4] <= 3 and left <= blob[3] + 8 and right >= blob[1] - 8:
+                    blob[0] += population
+                    blob[1] = min(blob[1], left)
+                    blob[3] = max(blob[3], right)
+                    blob[4] = row
+                    placed = True
+                    break
+            if not placed and len(open_blobs) < 64:
+                open_blobs.append([population, left, row, right, row])
         # Retire blobs that can no longer absorb another row.
         still_open = []
         for blob in open_blobs:
@@ -1510,6 +1591,8 @@ class VideoRenderService:
             self._inpainting_adapter = inpainting_adapter
         elif self.settings.video_inpainting_backend == "vsr_local":
             self._inpainting_adapter = VsrLocalAdapter(self.settings)
+        elif self.settings.video_inpainting_backend == "clean_plate_local":
+            self._inpainting_adapter = CleanPlateLocalAdapter(self.settings)
         else:
             self._inpainting_adapter = ProPainterAdapter(
                 self.settings,
@@ -1704,10 +1787,10 @@ class VideoRenderService:
                     brief,
                     destination_platform=destination_platform,
                 )
-                inpainting_backend_label = (
-                    "VSR" if self.settings.video_inpainting_backend == "vsr_local"
-                    else "ProPainter"
-                )
+                inpainting_backend_label = {
+                    "vsr_local": "VSR",
+                    "clean_plate_local": "clean-plate",
+                }.get(self.settings.video_inpainting_backend, "ProPainter")
                 repair_failure: str | None = None
 
                 # Repairing outranks cropping. A crop is a permanent change to
@@ -1718,18 +1801,27 @@ class VideoRenderService:
                 # on whether the mark is gone rather than on whether the fill
                 # underneath would survive being looked at.
                 if source_regions and inpainting_regions and inpainting_grant is not None:
-                    outcome = await self._inpainting_adapter.process_asset(
-                        source_path,
-                        inpainted_source_path,
-                        inpainting_regions,
-                        fps=source_media.fps,
-                        duration_seconds=source_media.duration_seconds,
-                        frame_width=source_media.width,
-                        frame_height=source_media.height,
-                        work_dir=work_dir,
-                        authorization_reference=inpainting_grant.grant_id,
-                        damage_tolerated=source_mark_cover_region is not None,
-                    )
+                    # Taken for the repair for the same reason the upscale
+                    # rescue below takes it, and it now matters more: a
+                    # clean-plate pass is ~12 minutes of every core on the same
+                    # box the other route renders on. Unlocked, it does not
+                    # overrun its own budget - it overruns the other route's,
+                    # and the render that dies is the one doing no expensive
+                    # work. Around the repair only, so the scan, the transcode
+                    # and the crop stay parallel.
+                    async with self._remotion_lock():
+                        outcome = await self._inpainting_adapter.process_asset(
+                            source_path,
+                            inpainted_source_path,
+                            inpainting_regions,
+                            fps=source_media.fps,
+                            duration_seconds=source_media.duration_seconds,
+                            frame_width=source_media.width,
+                            frame_height=source_media.height,
+                            work_dir=work_dir,
+                            authorization_reference=inpainting_grant.grant_id,
+                            damage_tolerated=source_mark_cover_region is not None,
+                        )
                     if outcome.applied and outcome.output_path is not None:
                         render_source_path = outcome.output_path
                         source_media = await probe_media_file(
@@ -1800,16 +1892,16 @@ class VideoRenderService:
                     # edits to footage the viewer came for, so the render fails
                     # and lets the next candidate through instead.
                     if inpainting_grant is None:
-                        raise RuntimeError(
+                        raise SourceMarkUnrepairable(
                             "detected a source watermark but no active exact-source "
                             "rights grant covers this route, so it cannot be repaired"
                         )
                     if not inpainting_regions:
-                        raise RuntimeError(
+                        raise SourceMarkUnrepairable(
                             "detected a source watermark that could not be mapped to "
                             "a repairable source region"
                         )
-                    raise RuntimeError(
+                    raise SourceMarkUnrepairable(
                         f"{inpainting_backend_label} could not repair the "
                         f"{len(inpainting_regions)} detected source watermark "
                         f"region(s), and it could not be framed out either: "
@@ -1908,6 +2000,7 @@ class VideoRenderService:
                 render_id=render_id,
                 error_message=f"{type(exc).__name__}: {exc}",
                 processing_notes=processing_notes,
+                source_mark_unrepairable=isinstance(exc, SourceMarkUnrepairable),
             )
         finally:
             self._cleanup(
@@ -1945,11 +2038,22 @@ class VideoRenderService:
             media_info = await validate_rendered_media(output_path, self.settings)
         except Exception as exc:  # noqa: BLE001 - returned as a typed render failure
             output_path.unlink(missing_ok=True)
+            unrepairable = isinstance(exc, SourceMarkUnrepairable)
+            # The guard's own message names the account and the exact seconds the
+            # mark is still on screen. Collapsing every failure to a class name
+            # threw that away and left the operator reading "Rendered media
+            # validation failed: RuntimeError", so this class keeps its text.
+            detail = (
+                f"{exc}"
+                if unrepairable
+                else f"Rendered media validation failed: {exc.__class__.__name__}"
+            )
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
-                error_message=f"Rendered media validation failed: {exc.__class__.__name__}",
+                error_message=detail[:1_000],
                 processing_notes=processing_notes,
+                source_mark_unrepairable=unrepairable,
             )
 
         output_path.chmod(0o600)
@@ -2005,7 +2109,7 @@ class VideoRenderService:
         if not regions:
             return ()
         spans = ", ".join(f"{region.start:.2f}-{region.end:.2f}s" for region in regions)
-        raise RuntimeError(
+        raise SourceMarkUnrepairable(
             f"@{source_account} watermark still visible in the rendered short at "
             f"{spans} after source repair"
         )
