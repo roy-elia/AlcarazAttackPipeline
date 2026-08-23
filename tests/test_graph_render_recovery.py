@@ -179,3 +179,105 @@ async def test_exhausting_the_attempts_reports_every_one_of_them(
     assert [name for name, _ in events] == ["render_failed"]
     assert events[0][1]["attempts"] == 2
     assert update["current_stage"] == PipelineStage.FAILED.value
+
+
+def _unrepairable() -> RenderedAsset:
+    return RenderedAsset(
+        provider=RenderProvider.REMOTION,
+        render_id="render-watermark",
+        output_path=None,
+        error_message=(
+            "SourceMarkUnrepairable: clean-plate could not repair the 1 detected "
+            "source watermark region(s), and it could not be framed out either: "
+            "clean-plate verification refused it - subject: 20 frame(s) changed "
+            "pixels on the moving subject; worst 1665 px at frame 1206"
+        ),
+        source_mark_unrepairable=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unremovable_watermark_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """The retry exists for contention, and this is not that.
+
+    The mark either comes out of this footage or it does not; a second attempt
+    re-downloads, re-scans and re-repairs to reach the identical answer. With a
+    clean-plate pass in the chain that is another ~12 minutes of every core,
+    inside a cycle the scheduler kills at 30.
+    """
+
+    attempts = _install(
+        monkeypatch, tmp_path, [_unrepairable(), _rendered(tmp_path)]
+    )
+    monkeypatch.setattr(
+        pipeline_graph.SourceRejectionCache, "record", lambda *a, **k: None
+    )
+
+    update = await pipeline_graph.render_node(_state(_brief()))
+
+    assert len(attempts) == 1, "a deterministic failure must not buy a second attempt"
+    assert update["current_stage"] == PipelineStage.FAILED.value
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_is_still_retried_after_the_watermark_carve_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """The carve-out must not quietly disable the retry it was carved out of."""
+
+    attempts = _install(monkeypatch, tmp_path, [_timed_out(), _rendered(tmp_path)])
+
+    update = await pipeline_graph.render_node(_state(_brief()))
+
+    assert len(attempts) == 2
+    assert update["current_stage"] == PipelineStage.RENDERING.value
+
+
+@pytest.mark.asyncio
+async def test_an_unremovable_watermark_retires_the_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Otherwise the scout re-picks the same clip on the next cycle, forever.
+
+    Nothing else records a render failure anywhere durable: the run's own
+    `excluded_source_keys` is per-run state the scout never reads, and the
+    budget ledger only counts successes. The rejection cache is keyed on
+    platform:source_id before the download, so it is the one place that stops
+    the clip being paid for again.
+    """
+
+    recorded: list[tuple[str, str]] = []
+
+    def _record(self, source, *, reason: str) -> None:
+        recorded.append((source.source_id or "", reason))
+
+    _install(monkeypatch, tmp_path, [_unrepairable()])
+    monkeypatch.setattr(pipeline_graph.SourceRejectionCache, "record", _record)
+
+    await pipeline_graph.render_node(_state(_brief()))
+
+    assert len(recorded) == 1
+    source_id, reason = recorded[0]
+    assert source_id == "example123"
+    assert "watermark" in reason
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_render_failure_does_not_retire_the_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A timeout says the machine was busy, not that the footage is unusable."""
+
+    recorded: list[str] = []
+    _install(monkeypatch, tmp_path, [_timed_out(), _timed_out()])
+    monkeypatch.setattr(
+        pipeline_graph.SourceRejectionCache,
+        "record",
+        lambda self, source, *, reason: recorded.append(reason),
+    )
+
+    await pipeline_graph.render_node(_state(_brief()))
+
+    assert recorded == []

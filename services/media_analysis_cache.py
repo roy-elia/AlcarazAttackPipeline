@@ -226,5 +226,16 @@ class SourceRejectionCache:
                 "watermark_cleanup_accounts": sorted(
                     self.settings.source_watermark_cleanup_accounts
                 ),
+                # The two thresholds that decide whether a clean-plate repair is
+                # accepted. Here so that relaxing either one reopens the sources
+                # it had refused, on the next cycle, without anyone remembering
+                # to clear a cache - which is the whole point of fingerprinting
+                # a verdict rather than just dating it.
+                "clean_plate_max_subject_pixels": (
+                    self.settings.clean_plate_max_subject_pixels
+                ),
+                "clean_plate_max_guessed_share": (
+                    self.settings.clean_plate_max_guessed_share
+                ),
             }
         )

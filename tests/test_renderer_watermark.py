@@ -1889,3 +1889,69 @@ async def test_refinement_keeps_what_the_frame_lit_outside_the_stored_shape(
     assert covered[30], "the column the frame lit outside the stored shape must survive"
     assert covered[0], "and the stored shape's own columns must still be covered"
     assert refined.footprint[0][30], "the union has to grow to admit it"
+
+
+# --- residue rows split into runs ------------------------------------------
+
+
+def _row_bits(columns: list[int]) -> int:
+    """One residue row as the detector packs it: the MSB is column 0."""
+
+    width = renderer_module.VERTICAL_WIDTH
+    value = 0
+    for column in columns:
+        value |= 1 << (width - 1 - column)
+    return value
+
+
+def _residue_row(columns: list[int], *, row: int) -> int:
+    """Place one packed row at ``row`` inside a whole-frame residue."""
+
+    shift = (renderer_module.VERTICAL_HEIGHT - 1 - row) * renderer_module.VERTICAL_WIDTH
+    return _row_bits(columns) << shift
+
+
+def test_a_row_splits_into_runs_and_merges_only_nearby_ones() -> None:
+    """The gap decides what counts as one piece of lettering."""
+
+    gap = renderer_module._WATERMARK_ROW_RUN_GAP
+    runs = renderer_module._watermark_row_runs
+
+    assert runs(_row_bits([5])) == [(5, 5, 1)]
+    assert runs(_row_bits([0, 1, 2])) == [(0, 2, 3)], "column 0 is the MSB"
+
+    edge = renderer_module.VERTICAL_WIDTH - 1
+    assert runs(_row_bits([edge])) == [(edge, edge, 1)]
+
+    # 12 is the last lit column; the next run starts exactly `gap` clear pixels later.
+    near = list(range(10, 13)) + list(range(13 + gap, 16 + gap))
+    assert runs(_row_bits(near)) == [(10, 15 + gap, 6)], "a gap of the tolerance merges"
+
+    far = list(range(10, 13)) + list(range(14 + gap, 17 + gap))
+    assert runs(_row_bits(far)) == [(10, 12, 3), (14 + gap, 16 + gap, 3)], "one past splits"
+
+
+def test_a_speck_sharing_a_scanline_no_longer_swallows_the_mark() -> None:
+    """The @example_creator_b failure, reduced.
+
+    Residue specks at x 19-100 shared rows with the wordmark at x 442-663. While
+    each row collapsed to a single interval, the two fused into one blob 645px
+    wide whose origin windows cost ~10,600 placements against a 1024 budget, so
+    every window containing the true origin was discarded and the mark was never
+    offered to the scorer. The blob for the mark alone costs a few hundred.
+    """
+
+    speck = list(range(19, 22))
+    mark = list(range(442, 664))
+    residue = 0
+    for row in range(1438, 1448):
+        residue |= _residue_row(speck + mark, row=row)
+
+    blobs = renderer_module._watermark_residue_blobs(residue)
+    spans = sorted((x0, x1) for _pop, x0, _y0, x1, _y1 in blobs)
+
+    assert len(blobs) == 2, f"speck and mark must not fuse, got {spans}"
+    assert spans[0] == (19, 21)
+    assert spans[1] == (442, 663)
+    widest = max(x1 - x0 + 1 for _pop, x0, _y0, x1, _y1 in blobs)
+    assert widest == 222, "the mark's blob is its own width, not the row's span"

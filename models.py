@@ -806,6 +806,17 @@ class RenderedAsset(StrictSchema):
             "or deterministic fallback selection."
         ),
     )
+    source_mark_unrepairable: bool = Field(
+        default=False,
+        description=(
+            "The render failed because a detected source watermark could not be "
+            "removed, rather than because the machine was busy. The distinction is "
+            "what makes a retry worth attempting or not: render failures are "
+            "overwhelmingly timeouts under contention and retrying those is sound, "
+            "but this one re-runs the same detector over the same footage and "
+            "reaches the same answer, at the cost of a second full attempt."
+        ),
+    )
 
 
 class OptimizedMetadata(StrictSchema):

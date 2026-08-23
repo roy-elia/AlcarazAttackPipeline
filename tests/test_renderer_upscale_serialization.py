@@ -126,3 +126,70 @@ def test_the_remotion_invocation_is_still_serialized() -> None:
             f"_invoke_remotion at services/renderer.py:{line} is no longer "
             "inside _remotion_lock"
         )
+
+
+def test_the_source_repair_runs_inside_the_render_lock() -> None:
+    """The same argument as the upscale, and by now a larger pass than it.
+
+    A clean-plate repair is roughly 12 minutes of every core on this box,
+    measured end to end on a five-second mark at 60fps. Unlocked it does not
+    overrun its own budget - the adapter has its own timeout - it overruns the
+    other route's Remotion clock, and the render that dies is the one doing no
+    expensive work.
+    """
+
+    function = _render_video()
+    repair_lines = _call_lines(function, "process_asset")
+    assert repair_lines, "no inpainting process_asset call found inside render_video"
+
+    lock_ranges = _lock_line_ranges(function)
+    assert lock_ranges, "render_video takes no _remotion_lock at all"
+
+    for line in repair_lines:
+        assert any(line in span for span in lock_ranges), (
+            f"the source repair at services/renderer.py:{line} runs outside "
+            "_remotion_lock, so it can starve another route's render"
+        )
+
+
+def _plain_call_lines(function: ast.AST, name: str) -> list[int]:
+    """Calls to a module-level function, which `_call_lines` cannot see.
+
+    `_call_lines` matches `self.foo()`. `probe_media_file` is imported and called
+    bare, so looking for it as an attribute finds nothing and any assertion built
+    on it passes without testing anything.
+    """
+
+    return [
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == name
+    ]
+
+
+def test_the_cheap_source_steps_stay_outside_the_lock() -> None:
+    """Widening the lock step by step must not end up serialising everything.
+
+    The lock exists to keep two routes from running heavy passes at once. Taking
+    it around the download and the probes as well would make one route's whole
+    source chain block the other's, turning a contention guard into a queue.
+    """
+
+    function = _render_video()
+    lock_ranges = _lock_line_ranges(function)
+
+    cheap = {
+        "download_source_video": _call_lines(function, "download_source_video"),
+        "probe_media_file": _plain_call_lines(function, "probe_media_file"),
+    }
+    for name, lines in cheap.items():
+        # Guarded, so a rename turns this into a failure rather than into a test
+        # that quietly asserts nothing.
+        assert lines, f"no {name} call found inside render_video"
+        for line in lines:
+            assert not any(line in span for span in lock_ranges), (
+                f"{name} at services/renderer.py:{line} is inside _remotion_lock; "
+                "only the expensive passes belong there"
+            )
