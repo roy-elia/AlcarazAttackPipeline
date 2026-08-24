@@ -53,7 +53,7 @@ from services.reviewer_feedback import (
 )
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.source_upscaler import SourceUpscaleService
-from services.watermark_avoidance import clean_window_offset
+from services.watermark_avoidance import clean_window_offset, clean_window_trim
 from services.subprocess_security import communicate_with_cleanup, spawn_process
 from services.video_inpainting import (
     FootprintSpan,
@@ -1760,6 +1760,38 @@ class VideoRenderService:
                             f"{'later' if shift > 0 else 'earlier'} onto footage the "
                             "source mark never covered, instead of repairing it."
                         )
+                    else:
+                        # No shift of the whole edit clears the mark, which
+                        # happens whenever the mark sits far enough inside the
+                        # scanned range. The choice left is a shorter clean edit
+                        # or a repair over live footage, and the repair is the
+                        # worse of the two when the mark is on a moving subject:
+                        # measured on @example_creator_b_0, it erased a player's legs while
+                        # the same source held an unmarked 14.4s run needing no
+                        # reconstruction at all. Still only a preference - the
+                        # repair and the crop are both still below this.
+                        trimmed = self._clean_window_trim(
+                            render_clips,
+                            source_regions,
+                            brief=brief,
+                            duration_seconds=source_media.duration_seconds,
+                        )
+                        if trimmed is not None:
+                            start, end = trimmed
+                            was = sum(
+                                clip.duration_seconds for clip in render_clips
+                            )
+                            render_clips = (
+                                render_clips[0].model_copy(
+                                    update={"start_time": start, "end_time": end}
+                                ),
+                            )
+                            source_regions = ()
+                            processing_notes.append(
+                                f"Trimmed the edit from {was:.1f}s to "
+                                f"{end - start:.1f}s onto footage the source mark "
+                                "never covered, instead of repairing it."
+                            )
 
                 # What our own mark would have to fill to stand in for the
                 # source's. Computed before any tier clears the regions, because
@@ -1829,7 +1861,19 @@ class VideoRenderService:
                             self.settings,
                         )
                         source_regions = ()
-                        if outcome.introduced_darkness is None:
+                        if outcome.requires_opaque_cover:
+                            # The repair only passed its subject test because
+                            # this plate was promised. Painting a transparent
+                            # mark here instead would ship the damage the test
+                            # agreed to ignore.
+                            channel_mark_covers = True
+                            processing_notes.append(
+                                "Repaired the source mark and put the channel "
+                                "mark on an opaque plate over it, because the "
+                                "repair disturbed the subject only underneath "
+                                "that plate."
+                            )
+                        elif outcome.introduced_darkness is None:
                             processing_notes.append(
                                 "Repaired the source mark cleanly and put the "
                                 "channel mark in its place."
@@ -2360,6 +2404,42 @@ class VideoRenderService:
             clips=[(clip.start_time, clip.end_time) for clip in clips],
             marked=[(region.start, region.end) for region in regions],
             scanned=allowed,
+        )
+
+    def _clean_window_trim(
+        self,
+        clips: Sequence[VideoEditClip],
+        regions: Sequence[_WatermarkCleanupRegion],
+        *,
+        brief: CreativeBrief,
+        duration_seconds: float,
+    ) -> tuple[float, float] | None:
+        """A shorter window on unmarked footage, when no whole-edit shift fits.
+
+        Bounded by exactly what `_clean_window_shift` is bounded by, and for the
+        same reasons: only scanned footage is known to be clean, and only
+        analysis-approved footage passed the gates that made the clip eligible.
+        """
+
+        scan_start, scan_end = self._source_scan_window(
+            brief, duration_seconds=duration_seconds
+        )
+        analysis = brief.source.media_analysis
+        approved_start = (
+            analysis.recommended_start_time if analysis is not None else 0.0
+        )
+        approved_end = (
+            analysis.recommended_end_time if analysis is not None else duration_seconds
+        )
+        allowed = (
+            max(scan_start, approved_start or 0.0),
+            min(scan_end, approved_end or duration_seconds),
+        )
+        return clean_window_trim(
+            clips=[(clip.start_time, clip.end_time) for clip in clips],
+            marked=[(region.start, region.end) for region in regions],
+            scanned=allowed,
+            minimum_seconds=self.settings.source_mark_trim_min_seconds,
         )
 
     def _affordable_scan_seconds(self) -> float:
