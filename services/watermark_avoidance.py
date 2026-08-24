@@ -92,3 +92,84 @@ def clean_window_offset(
             continue
         return offset
     return None
+
+
+def clean_runs(
+    *,
+    marked: Sequence[tuple[float, float]],
+    scanned: tuple[float, float],
+) -> list[tuple[float, float]]:
+    """The stretches of scanned footage no mark touches, in time order."""
+
+    scan_start, scan_end = scanned
+    if scan_end <= scan_start:
+        return []
+    blocks = sorted(
+        (max(scan_start, start), min(scan_end, end))
+        for start, end in marked
+        if min(scan_end, end) > max(scan_start, start)
+    )
+    runs: list[tuple[float, float]] = []
+    cursor = scan_start
+    for start, end in blocks:
+        if start > cursor:
+            runs.append((cursor, start))
+        cursor = max(cursor, end)
+    if cursor < scan_end:
+        runs.append((cursor, scan_end))
+    return runs
+
+
+def clean_window_trim(
+    *,
+    clips: Sequence[tuple[float, float]],
+    marked: Sequence[tuple[float, float]],
+    scanned: tuple[float, float],
+    minimum_seconds: float,
+) -> tuple[float, float] | None:
+    """A shorter window on clean footage, when no shift of the full edit fits.
+
+    ``clean_window_offset`` preserves the edit's length and moves it whole. When
+    the mark sits far enough inside the scanned range that no whole-edit shift
+    clears it, the choice left is between a shorter clean edit and repairing
+    over live footage. Measured on @example_creator_b_0/7564008762403589398, repair was the
+    worse of the two by a wide margin: the mark sat over a moving player for
+    five seconds and removing it erased his legs, while the same source held an
+    unmarked 14.4s run that needed no reconstruction at all.
+
+    Never lengthens the edit, and never returns a run shorter than
+    ``minimum_seconds`` - a clip too short to post is not an improvement on a
+    marked one, and the caller still has repair and crop to try. Ties go to the
+    run nearest the strategist's original start, for the same reason the shift
+    is tried nearest-first: the chosen moment is an editorial decision and the
+    mark is the only reason to overrule it.
+    """
+
+    if not clips or minimum_seconds <= 0:
+        return None
+    span_start = min(start for start, _ in clips)
+    span_end = max(end for _, end in clips)
+    if span_end <= span_start:
+        return None
+
+    best: tuple[float, float] | None = None
+    best_key: tuple[float, float] | None = None
+    for run_start, run_end in clean_runs(marked=marked, scanned=scanned):
+        length = min(run_end - run_start, span_end - span_start)
+        if length < minimum_seconds:
+            continue
+        if length >= span_end - span_start:
+            # A run that holds the whole edit is a shift, and
+            # `clean_window_offset` searches the same range and will have found
+            # it. Returning it here would duplicate that answer under a name
+            # that says footage was given up when none was.
+            continue
+        # Keep the trimmed window as close to the original start as the run
+        # allows, so the edit lands on the nearest usable footage rather than
+        # at an arbitrary edge of it.
+        start = min(max(span_start, run_start), run_end - length)
+        candidate = (start, start + length)
+        key = (-length, abs(start - span_start))
+        if best_key is None or key < best_key:
+            best, best_key = candidate, key
+    return best

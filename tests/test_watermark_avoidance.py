@@ -102,3 +102,115 @@ def test_a_mark_spanning_everything_scanned_reports_none() -> None:
         )
         is None
     )
+
+
+# --- trimming onto clean footage when no shift fits -------------------------
+
+
+def test_a_mark_in_the_middle_leaves_no_shift_but_two_clean_runs() -> None:
+    """The @example_creator_b_0 case: 30s edit, mark 14.25-20.00s, 34.5s source."""
+
+    from services.watermark_avoidance import clean_runs, clean_window_offset
+
+    marked = [(14.25, 20.0)]
+    scanned = (0.0, 34.07)
+    assert clean_window_offset(
+        clips=[(3.0, 33.0)], marked=marked, scanned=scanned
+    ) is None, "no shift of a 30s edit can clear a 5.75s mark in 34s of footage"
+    assert clean_runs(marked=marked, scanned=scanned) == [(0.0, 14.25), (20.0, 34.07)]
+
+
+def test_the_trim_takes_the_longest_clean_run_and_never_lengthens() -> None:
+    from services.watermark_avoidance import clean_window_trim
+
+    trimmed = clean_window_trim(
+        clips=[(3.0, 33.0)],
+        marked=[(14.25, 20.0)],
+        scanned=(0.0, 34.07),
+        minimum_seconds=12.0,
+    )
+    assert trimmed is not None
+    start, end = trimmed
+    assert end - start <= 30.0, "a trim must never make the edit longer"
+    assert (end - start) >= 12.0
+    # The head run is 14.25s against the tail's 14.07s, so the head wins.
+    assert (round(start, 2), round(end, 2)) == (0.0, 14.25)
+
+
+def test_a_run_shorter_than_the_floor_is_refused() -> None:
+    """A clip too short to post is not an improvement on a marked one.
+
+    Refusing here matters: the ladder still has the repair and the crop below
+    it, and silently returning a 4s clip would spend the candidate on something
+    nobody would publish.
+    """
+
+    from services.watermark_avoidance import clean_window_trim
+
+    assert clean_window_trim(
+        clips=[(3.0, 33.0)],
+        marked=[(4.0, 30.0)],
+        scanned=(0.0, 34.07),
+        minimum_seconds=12.0,
+    ) is None
+
+
+def test_trimming_is_disabled_by_a_zero_floor() -> None:
+    from services.watermark_avoidance import clean_window_trim
+
+    assert clean_window_trim(
+        clips=[(3.0, 33.0)],
+        marked=[(14.25, 20.0)],
+        scanned=(0.0, 34.07),
+        minimum_seconds=0.0,
+    ) is None
+
+
+def test_the_trim_stays_inside_the_scanned_range() -> None:
+    """Unscanned footage is unknown, not clean - the same rule the shift obeys."""
+
+    from services.watermark_avoidance import clean_window_trim
+
+    trimmed = clean_window_trim(
+        clips=[(3.0, 33.0)],
+        marked=[(0.0, 12.0)],
+        scanned=(0.0, 20.0),
+        minimum_seconds=5.0,
+    )
+    assert trimmed is not None
+    start, end = trimmed
+    assert start >= 12.0 and end <= 20.0
+
+
+def test_a_run_that_holds_the_whole_edit_is_left_to_the_shift() -> None:
+    """A trim that gives up no footage is a shift wearing the wrong name.
+
+    `clean_window_offset` searches the same range, so it has already found this
+    answer. Returning it here too would report "trimmed the edit" on a render
+    that lost nothing, and would put a second, competing implementation of the
+    shift into the ladder.
+    """
+
+    from services.watermark_avoidance import clean_window_offset, clean_window_trim
+
+    clips = [(3.0, 13.0)]          # 10s edit
+    marked = [(20.0, 22.0)]        # mark nowhere near it
+    scanned = (0.0, 34.0)
+
+    assert clean_window_offset(clips=clips, marked=marked, scanned=scanned) == 0.0
+    assert clean_window_trim(
+        clips=clips, marked=marked, scanned=scanned, minimum_seconds=5.0
+    ) is None
+
+
+def test_the_trim_still_fires_when_only_a_shorter_run_exists() -> None:
+    from services.watermark_avoidance import clean_window_offset, clean_window_trim
+
+    clips = [(3.0, 33.0)]
+    marked = [(14.25, 20.0)]
+    scanned = (0.0, 34.07)
+    assert clean_window_offset(clips=clips, marked=marked, scanned=scanned) is None
+    trimmed = clean_window_trim(
+        clips=clips, marked=marked, scanned=scanned, minimum_seconds=12.0
+    )
+    assert trimmed is not None and trimmed[1] - trimmed[0] < 30.0

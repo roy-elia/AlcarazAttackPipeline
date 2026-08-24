@@ -1539,6 +1539,16 @@ class Settings(BaseSettings):
             "the repair and falls back to cropping or to the reviewer."
         ),
     )
+    source_mark_trim_min_seconds: float = Field(
+        default=12.0,
+        ge=0.0,
+        description=(
+            "Shortest edit worth trimming to when a source mark cannot be shifted "
+            "off. Below this the trim is refused and the ladder falls through to "
+            "repairing instead, because a clip too short to post is not an "
+            "improvement on a marked one. Zero disables trimming entirely."
+        ),
+    )
     clean_plate_max_guessed_share: float = Field(
         default=0.05,
         ge=0.0,
