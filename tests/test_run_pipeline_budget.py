@@ -202,3 +202,13 @@ def test_bootstrap_oauth_token_store_noops_in_mock(tmp_path, monkeypatch) -> Non
     )
     # Must not raise and must not touch any token store in mock mode.
     run_pipeline._bootstrap_oauth_token_store()
+
+
+def test_actual_budget_releases_render_when_the_graph_never_returned() -> None:
+    # A crashed or terminated run rendered nothing, so it owes no render.
+
+    reserved = run_pipeline.BudgetAmounts(scraper_runs=1, renders=1)
+
+    actual = run_pipeline._actual_budget_amounts(reserved, {})
+
+    assert actual.renders == 0

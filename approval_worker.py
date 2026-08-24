@@ -992,7 +992,10 @@ def _review_status_message(
         return "Rejected ❌"
     if current_stage == "published":
         if drafted:
-            return "Uploaded to your TikTok drafts 📥 Finish it in the app to post it."
+            return (
+                "Uploaded to your TikTok Inbox 📥 Tap the notification there "
+                "to finish the post - it is not under Drafts."
+            )
         return "Successfully Published ✅"
     if current_stage == "failed":
         return (

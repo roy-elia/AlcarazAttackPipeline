@@ -828,7 +828,13 @@ class TikTokPublisher:
         revalidate_rights: Callable[[], None] | None = None,
         claim_publication: Callable[[], None] | None = None,
     ) -> PublicationResult:
-        """Upload to the creator's TikTok drafts instead of publishing.
+        """Upload to the creator's TikTok inbox instead of publishing.
+
+        Despite the name, this route does not write to Drafts. TikTok stores
+        the file and sends the creator an in-app notification; they tap it to
+        open the editor and finish the post. Nothing ever appears under
+        Profile -> Drafts, so any message that says "drafts" sends them to an
+        empty screen and the upload reads as lost.
 
         The inbox endpoint is not gated behind the Content Posting API audit,
         because a human finishes the post in the app. Verified live on
@@ -930,11 +936,13 @@ class TikTokPublisher:
         return payload
 
     async def _wait_for_tiktok_draft(self, publish_id: str) -> PublicationResult:
-        """Wait for the upload to land in the creator's drafts.
+        """Wait for the upload to land in the creator's inbox.
 
         SEND_TO_USER_INBOX is terminal here and is as far as this route ever
         gets: there is no post to poll for, and no share URL will ever appear
-        unless the creator publishes it themselves.
+        unless the creator publishes it themselves. The name is literal - the
+        video is attached to a notification in the Inbox tab, not filed as a
+        draft.
         """
 
         deadline = time.monotonic() + self.settings.tiktok_publish_status_timeout_seconds

@@ -62,9 +62,12 @@ finished MP4 and the caption, so a clip can be posted by hand.
 
 **The draft route is the one automated way round the audit, and it is unbuilt.**
 TikTok's Content Posting API has a second mode, `/v2/post/publish/inbox/video/init/`,
-which uploads to the creator's drafts for them to publish in the app. It is not
-audit-gated, because a human finishes the post — which is the concern the audit
-exists to address. Two things stand in the way:
+which uploads to the creator's TikTok **inbox** for them to publish in the app.
+It is not audit-gated, because a human finishes the post — which is the concern
+the audit exists to address. Note the destination carefully: TikTok stores the
+file and sends an in-app notification, and the creator taps that notification to
+open the editor. It never lands in Profile → Drafts, and calling it a "draft" in
+anything the creator reads sends them to an empty screen. Two things stand in the way:
 
 1. It needs the `video.upload` scope. The grant holds `user.info.basic` and
    `video.publish`; `services/tiktok_oauth.py` has never requested more:

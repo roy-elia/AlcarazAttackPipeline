@@ -697,7 +697,12 @@ def test_the_draft_approval_says_it_is_not_a_post(monkeypatch, tmp_path) -> None
     state = type("S", (), {"destination_platform": Platform.TIKTOK})()
     summary = graph._destination_options_summary(state)
 
-    assert "DRAFTS" in summary
+    # The upload lands as a notification in the Inbox tab, never under Drafts,
+    # so the prompt has to send the creator to the tab that will actually have
+    # it - and say plainly that Drafts will not.
+    assert "inbox" in summary.lower()
+    assert "notification" in summary
+    assert "not appear under Drafts" in summary
     assert "does not post anything" in summary
     # One approval has to cover the caption too, because the creator pastes it
     # by hand and TikTok never receives what we generated.

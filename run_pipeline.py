@@ -461,7 +461,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
     finally:
         if budget is not None and reservation is not None:
             actual = (
-                reservation.amounts
+                # A crashed or terminated run produced no render output, so
+                # the same "charge only what ran" rule applies to it as to a
+                # completed one. Charging the worst case here would spend the
+                # day's render ceiling on runs that never rendered anything.
+                _actual_budget_amounts(reservation.amounts, {})
                 if result is None
                 else _actual_budget_amounts(
                     reservation.amounts,

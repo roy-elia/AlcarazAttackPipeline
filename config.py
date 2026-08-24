@@ -2145,7 +2145,7 @@ class Settings(BaseSettings):
     )
     tiktok_inbox_publish_path: str = Field(
         default="/v2/post/publish/inbox/video/init/",
-        description="Endpoint path for uploading to the creator's TikTok drafts.",
+        description="Endpoint path for uploading to the creator's TikTok inbox.",
     )
     tiktok_creator_info_path: str = Field(
         default="/v2/post/publish/creator_info/query/",
@@ -2193,7 +2193,7 @@ class Settings(BaseSettings):
     )
     tiktok_draft_route_enabled: bool = Field(
         default=False,
-        description="Upload to the creator's TikTok drafts instead of publishing directly. "
+        description="Upload to the creator's TikTok inbox instead of publishing directly. "
         "The inbox endpoint is not audit-gated, because a human finishes the post - "
         "which also means the caption, privacy and attribution are theirs to set.",
     )

@@ -360,7 +360,9 @@ def test_digest_surfaces_drafts_waiting_on_the_creator(tmp_path: Path) -> None:
     message = build_digest(settings, now=NOW).as_message()
 
     assert "tiktok: 0 of 7 published in 7 days" in message
-    assert "1 waiting in your TikTok drafts" in message
+    assert "1 waiting in your TikTok inbox" in message
+    # Naming Drafts would send the creator to a screen this route never fills.
+    assert "TikTok drafts" not in message
 
 
 def test_digest_stays_quiet_about_drafts_when_there_are_none(tmp_path: Path) -> None:

@@ -179,7 +179,7 @@ def main(
         # `attempts` was incremented by the claim above, so this bounds a broken
         # candidate at MAX_PUBLISH_ATTEMPTS leases instead of retrying forever.
         # A draft is never retryable: the upload already happened, and retrying
-        # puts a second copy of the same clip in the creator's drafts.
+        # puts a second copy of the same clip in the creator's inbox.
         retryable = (
             not drafted
             and result in TRANSIENT_EXIT_CODES

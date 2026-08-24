@@ -183,8 +183,8 @@ def _throughput_section(ledger: PublishLedger, now: datetime) -> DigestSection:
         )
         if waiting:
             lines.append(
-                f"{waiting} waiting in your {_destination_label(platform)} drafts "
-                f"- finish one in the app to publish it"
+                f"{waiting} waiting in your {_destination_label(platform)} inbox "
+                f"- tap the notification in the app to finish the post"
             )
     return DigestSection(title="Published", lines=tuple(lines), priority=100)
 

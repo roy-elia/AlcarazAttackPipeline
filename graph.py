@@ -2704,7 +2704,7 @@ async def _publish_node(
             _audit_transition("publish_reconciliation_required", state, update)
             return update
         if publication_result.state is PublicationState.DRAFTED:
-            # Not a publication: it reached the creator's drafts and only they
+            # Not a publication: it reached the creator's inbox and only they
             # can turn it into a post. Recording it as a success would satisfy
             # the daily goal with something nobody can see, and would clear the
             # preflight guard that is holding Direct Post back.
@@ -3122,10 +3122,12 @@ def _destination_options_summary(state: PipelineState) -> str:
         # every one of those choices - including the credit the licence
         # requires - is made by the human in the app afterwards.
         return (
-            "\n\nDestination: your TikTok DRAFTS, not the feed.\n"
-            "This upload does not post anything. You finish it in the TikTok "
-            "app, where you choose the privacy level and whether comments, "
-            "duets and stitches are allowed.\n"
+            "\n\nDestination: your TikTok INBOX, not the feed.\n"
+            "This upload does not post anything. TikTok sends you a "
+            "notification - open the Inbox tab and tap it to finish the post "
+            "in the app, where you choose the privacy level and whether "
+            "comments, duets and stitches are allowed. It will not appear "
+            "under Drafts.\n"
             "Approving here covers the video and this caption together."
             f"{_paste_ready_caption(state)}"
         )

@@ -205,7 +205,11 @@ class PublicationState(str, Enum):
 
     COMPLETED = "completed"
     DRAFTED = "drafted"
-    """Accepted into the creator's drafts; only a human can turn it into a post."""
+    """Accepted into the creator's TikTok inbox as a notification they must tap.
+
+    Not a draft in the app's Drafts folder - that folder is local to the phone
+    and no API writes to it. The state keeps its name for the ledger's sake.
+    """
 
 
 class FactVerificationStatus(str, Enum):

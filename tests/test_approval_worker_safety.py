@@ -616,15 +616,22 @@ def test_a_draft_reads_as_a_draft_on_the_review_card() -> None:
 
     A TikTok draft reaches stage 'published' like any post does, so the stage
     alone cannot tell them apart - and telling the reviewer their video is
-    published when it is sitting in their drafts is the one thing this message
+    published when it is still waiting on them is the one thing this message
     must never do.
+
+    It must also name the right place. The inbox route sends a notification to
+    the Inbox tab; it never writes to Drafts, so a message that says "drafts"
+    sends the creator to an empty screen and the upload looks lost.
     """
 
-    assert approval_worker._review_status_message(
+    message = approval_worker._review_status_message(
         approved=True,
         current_stage="published",
         drafted=True,
-    ) == "Uploaded to your TikTok drafts 📥 Finish it in the app to post it."
+    )
+    assert "Inbox" in message
+    assert "notification" in message
+    assert "not under Drafts" in message
     # The default is unchanged for a real publication.
     assert approval_worker._review_status_message(
         approved=True,

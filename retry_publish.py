@@ -116,7 +116,7 @@ def _reconcile_queue_and_registry(
     publish ledger is the truth about what went out, but the queue record and
     the Telegram card are what a human reads.
 
-    `drafted` says the upload only reached the creator's drafts, which finishes
+    `drafted` says the upload only reached the creator's inbox, which finishes
     at the same stage as a real post and must not be reported as one.
 
     Returns the review message whose card still needs editing, or None when the
