@@ -7,7 +7,7 @@ import sqlite3
 import stat
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable, Iterator, Literal
@@ -164,10 +164,14 @@ class RunBudget:
         *,
         clock: Callable[[], datetime] | None = None,
         busy_timeout_seconds: float = 30,
+        reservation_ttl_seconds: float | None = None,
     ) -> None:
         if busy_timeout_seconds <= 0:
             raise ValueError("busy_timeout_seconds must be positive")
+        if reservation_ttl_seconds is not None and reservation_ttl_seconds <= 0:
+            raise ValueError("reservation_ttl_seconds must be positive")
         self.ceilings = ceilings
+        self.reservation_ttl_seconds = reservation_ttl_seconds
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._busy_timeout_ms = int(busy_timeout_seconds * 1000)
         self.path = _prepare_private_path(Path(path))
@@ -470,9 +474,16 @@ class RunBudget:
             FROM reservations
             WHERE utc_day = ? AND state IN ('reserved', 'committed')
               AND (? IS NULL OR reservation_id != ?)
+              AND (state = 'committed' OR ? IS NULL OR created_at >= ?)
             GROUP BY state
             """,
-            (day.isoformat(), exclude_reservation_id, exclude_reservation_id),
+            (
+                day.isoformat(),
+                exclude_reservation_id,
+                exclude_reservation_id,
+                self._stale_reservation_cutoff(),
+                self._stale_reservation_cutoff(),
+            ),
         ).fetchall()
         totals = {row["state"]: _amounts_from_row(row) for row in rows}
         return BudgetSnapshot(
@@ -516,6 +527,22 @@ class RunBudget:
                 timestamp,
             ),
         )
+
+    def _stale_reservation_cutoff(self) -> str | None:
+        """Oldest ``created_at`` a reservation may have and still hold capacity.
+
+        A process killed before it could commit or release leaves its row in the
+        ``reserved`` state forever, silently holding a slice of the day's
+        ceiling. Callers that know every run they start is terminated within a
+        bounded time pass ``reservation_ttl_seconds`` so those orphans stop
+        counting. The row itself is left untouched, so a still-running owner can
+        commit normally; committing re-checks the ceiling either way.
+        """
+
+        if self.reservation_ttl_seconds is None:
+            return None
+        cutoff = self._utc_now() - timedelta(seconds=self.reservation_ttl_seconds)
+        return cutoff.isoformat()
 
     def _utc_now(self) -> datetime:
         now = self._clock()

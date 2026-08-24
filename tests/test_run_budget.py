@@ -384,3 +384,61 @@ def test_subprocess_timeout_triggers_process_group_cleanup(
 
     assert result == scheduler.EXIT_TIMEOUT
     assert cleanup["grace"] == 2
+
+def test_killed_run_reservation_stops_holding_capacity_after_ttl(tmp_path) -> None:
+    # A child killed before cleanup must not spend the day's renders.
+
+    current = [datetime(2026, 7, 12, 9, 0, tzinfo=timezone.utc)]
+    budget = RunBudget(
+        tmp_path / "budget.sqlite",
+        _ceilings(renders=1),
+        clock=lambda: current[0],
+        reservation_ttl_seconds=1800,
+    )
+    budget.reserve(renders=1)
+
+    # Still inside the kill deadline: the run may yet commit, so it keeps its slot.
+    current[0] = datetime(2026, 7, 12, 9, 20, tzinfo=timezone.utc)
+    assert budget.usage().available.renders == 0
+    with pytest.raises(BudgetExceeded, match="renders"):
+        budget.reserve(renders=1)
+
+    # Past the deadline the row is orphaned and must release its hold.
+    current[0] = datetime(2026, 7, 12, 9, 45, tzinfo=timezone.utc)
+    assert budget.usage().available.renders == 1
+    assert budget.reserve(renders=1).amounts.renders == 1
+
+
+def test_committed_usage_is_never_expired_by_the_ttl(tmp_path) -> None:
+    current = [datetime(2026, 7, 12, 9, 0, tzinfo=timezone.utc)]
+    budget = RunBudget(
+        tmp_path / "budget.sqlite",
+        _ceilings(renders=1),
+        clock=lambda: current[0],
+        reservation_ttl_seconds=1800,
+    )
+    budget.commit(budget.reserve(renders=1).reservation_id)
+
+    current[0] = datetime(2026, 7, 12, 23, 0, tzinfo=timezone.utc)
+
+    assert budget.usage().committed.renders == 1
+    assert budget.usage().available.renders == 0
+    with pytest.raises(BudgetExceeded, match="renders"):
+        budget.reserve(renders=1)
+
+
+def test_reservation_ttl_is_opt_in(tmp_path) -> None:
+    current = [datetime(2026, 7, 12, 9, 0, tzinfo=timezone.utc)]
+    budget = RunBudget(
+        tmp_path / "budget.sqlite", _ceilings(renders=1), clock=lambda: current[0]
+    )
+    budget.reserve(renders=1)
+
+    current[0] = datetime(2026, 7, 12, 22, 0, tzinfo=timezone.utc)
+
+    assert budget.usage().available.renders == 0
+
+
+def test_reservation_ttl_must_be_positive(tmp_path) -> None:
+    with pytest.raises(ValueError, match="reservation_ttl_seconds"):
+        RunBudget(tmp_path / "budget.sqlite", _ceilings(), reservation_ttl_seconds=0)
