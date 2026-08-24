@@ -619,7 +619,9 @@ def run_scheduled_cycle(
     return return_code
 
 
-def _discovery_reason_detail(runs_dir: Path | None = None) -> str:
+def _discovery_reason_detail(
+    runs_dir: Path | None = None, *, expected_exit_code: int | None = None
+) -> str:
     """Append the child's own rejection reasons to an empty-discovery alert.
 
     The child is a separate process, so this side only sees an exit code. Every
@@ -635,7 +637,15 @@ def _discovery_reason_detail(runs_dir: Path | None = None) -> str:
         )
     except (OSError, ValueError):
         return ""
-    reasons = payload.get("reasons") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return ""
+    # The child overwrites this file on every terminal outcome it survives, so
+    # a payload written under a different exit code belongs to a different
+    # run. Explaining this failure with those reasons would be worse than
+    # explaining it with none.
+    if expected_exit_code is not None and payload.get("exit_code") != expected_exit_code:
+        return ""
+    reasons = payload.get("reasons")
     if not isinstance(reasons, list) or not reasons:
         return ""
     lines = "\n".join(f"- {str(reason)[:200]}" for reason in reasons[-5:])
@@ -660,7 +670,9 @@ def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
             "Discovery finished but found no source video that passed the quality "
             "and rights gates. Free queue-starvation recovery will rotate one "
             "cooled-down rights-cleared profile on the next health cycle."
-            + _discovery_reason_detail(),
+            + _discovery_reason_detail(
+                expected_exit_code=EXIT_PIPELINE_NO_SUITABLE_VIDEO
+            ),
         )
         return
     if return_code == EXIT_TIMEOUT:
@@ -669,7 +681,12 @@ def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
         )
         return
     _emit_notification(
-        notify, "error", f"The discovery run failed with exit code {return_code}."
+        notify,
+        "error",
+        f"The discovery run failed with exit code {return_code}."
+        # Self-gating: the payload names the code it was written under, so a
+        # timeout or an unhandled crash appends nothing rather than guessing.
+        + _discovery_reason_detail(expected_exit_code=return_code),
     )
 
 

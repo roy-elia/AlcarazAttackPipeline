@@ -795,13 +795,19 @@ def _record_discovery_reasons(
     failed (ValueError)".
     """
 
-    if exit_code != EXIT_PIPELINE_NO_SUITABLE_VIDEO:
+    if exit_code == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
+        reasons = [
+            str(entry)
+            for entry in (result.get("logs") or [])
+            if "ejected" in str(entry) or "no " in str(entry).lower()
+        ]
+    elif exit_code == EXIT_PIPELINE_ERROR:
+        # A failed run has no rejection reasons to filter for. What the
+        # operator needs is the last thing it managed to say, so the tail is
+        # kept verbatim rather than matched against discovery wording.
+        reasons = [str(entry) for entry in (result.get("logs") or [])]
+    else:
         return
-    reasons = [
-        str(entry)
-        for entry in (result.get("logs") or [])
-        if "ejected" in str(entry) or "no " in str(entry).lower()
-    ]
     payload = {
         "exit_code": exit_code,
         "reasons": reasons[-MAX_RECORDED_DISCOVERY_REASONS:],
