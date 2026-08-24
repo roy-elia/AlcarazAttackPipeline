@@ -4347,3 +4347,142 @@ def _brief_for_watermark_test() -> CreativeBrief:
         clips=[VideoEditClip(start_time=0, end_time=30, overlay_text=None)],
         fact_checks=[],
     )
+
+
+@pytest.mark.asyncio
+async def test_niche_movement_reaches_the_optimizer_below_the_platform_rules(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    """The digest's trend reading is advisory, and its position says so.
+
+    It sits after the naming limits and before the platform title rules, so
+    both still bind it. Order is the whole point: a model reading top-down
+    meets the measured rules last, and last is what wins.
+    """
+
+    captured: list[object] = []
+
+    class _RecordingLlm:
+        async def ainvoke(self, prompt: object) -> OptimizedMetadata:
+            captured.append(prompt)
+            return OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title=creative_brief.hook_text,
+                caption="Grounded caption.",
+                tags=["tennis"],
+                hashtags=["#tennis"],
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: _RecordingLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "build_niche_trend_guidance",
+        lambda *_args, **_kwargs: "MOVEMENT-BLOCK-SENTINEL",
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-optimizer-movement",
+            output_path="runs/render-optimizer-movement/video.mp4",
+            content_sha256="f" * 64,
+        ),
+    )
+
+    await pipeline_graph.optimize_node(state)
+
+    assert captured, "the optimizer never invoked the model"
+    human_turn = "".join(str(part) for part in captured[0])
+    assert "MOVEMENT-BLOCK-SENTINEL" in human_turn
+    assert human_turn.index("HARD NAMING LIMITS") < human_turn.index(
+        "MOVEMENT-BLOCK-SENTINEL"
+    )
+    assert human_turn.index("MOVEMENT-BLOCK-SENTINEL") < human_turn.index(
+        "YouTube Shorts rules"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_silent_trend_reading_leaves_the_optimizer_prompt_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    """An empty ledger must add no stray separator to the prompt."""
+
+    captured: list[object] = []
+
+    class _RecordingLlm:
+        async def ainvoke(self, prompt: object) -> OptimizedMetadata:
+            captured.append(prompt)
+            return OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title=creative_brief.hook_text,
+                caption="Grounded caption.",
+                tags=["tennis"],
+                hashtags=["#tennis"],
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: _RecordingLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "build_niche_trend_guidance",
+        lambda *_args, **_kwargs: "",
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-optimizer-no-movement",
+            output_path="runs/render-optimizer-no-movement/video.mp4",
+            content_sha256="a" * 64,
+        ),
+    )
+
+    await pipeline_graph.optimize_node(state)
+
+    human_turn = "".join(str(part) for part in captured[0])
+    assert "Recurring phrases" in human_turn or "No external trend profile" in human_turn
+    assert "\n\n\n" not in human_turn

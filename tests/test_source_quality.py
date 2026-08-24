@@ -8,6 +8,7 @@ from config import Settings
 from models import Platform, SourceVideoAsset
 from services.source_quality import (
     filter_source_quality,
+    is_preferred_source_account,
     normalize_account_name,
     source_content_score,
     source_looks_preedited,
@@ -16,7 +17,7 @@ from services.source_quality import (
 )
 
 
-def _settings() -> Settings:
+def _settings(**overrides) -> Settings:
     return Settings(
         mock_mode=True,
         min_source_view_count=100_000,
@@ -25,6 +26,7 @@ def _settings() -> Settings:
         min_source_duration_seconds=30,
         max_source_duration_seconds=90,
         _env_file=None,
+        **overrides,
     )
 
 
@@ -35,10 +37,11 @@ def _source(
     likes: int = 20_000,
     duration: float | None = 36,
     transcript: str = "Average Djokovic vs Alcaraz Rally.",
+    account: str = "example_creator_f",
 ) -> SourceVideoAsset:
     return SourceVideoAsset(
         platform=Platform.YOUTUBE_SHORTS,
-        origin_account="example_creator_f",
+        origin_account=account,
         video_url=f"https://www.youtube.com/shorts/{url_id}",
         duration_seconds=duration,
         view_count=views,
@@ -486,3 +489,81 @@ def test_account_normalisation_survives_leading_whitespace_and_at_sign() -> None
     assert normalize_account_name(" @example_creator_a") == "example_creator_a"
     assert normalize_account_name("@example_creator_d") == "example_creator_d"
     assert normalize_account_name("  example_creator_b_0  ") == "example_creator_b_0"
+
+
+def test_preferred_account_breaks_a_tie_between_equal_candidates() -> None:
+    """The digest measures retention per origin account, so it lands here.
+
+    The scout pools every account's results before ranking, so the order of the
+    account list decides nothing at all. This term is the only thing that can
+    act on a per-account finding.
+    """
+
+    settings = _settings(preferred_source_accounts=frozenset({"example_creator_b_0"}))
+    # Identical in every other term, including the text the viral score reads,
+    # so only the account can separate them. The preferred one is second, and a
+    # stable sort would leave it second if the term did nothing.
+    ordinary = _source(url_id="tied", views=528_892, likes=9_271, account="example_creator_d")
+    preferred = _source(url_id="tied", views=528_892, likes=9_271, account="example_creator_b_0")
+
+    ranked = sorted(
+        [ordinary, preferred],
+        key=lambda video: source_quality_sort_key(video, settings=settings),
+        reverse=True,
+    )
+
+    assert ranked[0].origin_account == "example_creator_b_0"
+
+
+def test_preferred_account_never_promotes_a_worse_clip() -> None:
+    """A favoured account is a tiebreak, not an override.
+
+    Ranked below every per-video signal, so a candidate that loses on a real
+    quality difference keeps losing however well its account retains.
+    """
+
+    settings = _settings(preferred_source_accounts=frozenset({"example_creator_b_0"}))
+    preferred_but_unrenderable = _source(
+        url_id="preferred-unknown-duration",
+        views=900_000,
+        duration=None,
+        account="example_creator_b_0",
+    )
+    ordinary_but_sound = _source(
+        url_id="ordinary-benchmark",
+        views=528_892,
+        likes=9_271,
+        duration=36,
+        account="example_creator_d",
+    )
+
+    ranked = sorted(
+        [preferred_but_unrenderable, ordinary_but_sound],
+        key=lambda video: source_quality_sort_key(video, settings=settings),
+        reverse=True,
+    )
+
+    assert ranked[0].audio_id == "ordinary-benchmark"
+
+
+def test_preferred_account_matching_ignores_case_and_at_sign() -> None:
+    """Same normalisation every other account comparison in the codebase uses."""
+
+    settings = _settings(preferred_source_accounts=frozenset({"@example_creator_b_0"}))
+
+    assert is_preferred_source_account(
+        _source(url_id="a", views=100, account="example_creator_b_0"),
+        settings=settings,
+    )
+
+
+def test_no_preferred_accounts_leaves_ranking_untouched() -> None:
+    """The default is empty, and an empty set must not reorder anything."""
+
+    settings = _settings()
+    first = _source(url_id="tied", views=528_892, likes=9_271, account="example_creator_d")
+    second = _source(url_id="tied", views=528_892, likes=9_271, account="example_creator_b_0")
+
+    assert source_quality_sort_key(first, settings=settings) == source_quality_sort_key(
+        second, settings=settings
+    )

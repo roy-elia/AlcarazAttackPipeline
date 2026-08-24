@@ -69,6 +69,7 @@ from services.media_analysis import (
     SourceMediaAnalysisService,
 )
 from services.media_analysis_cache import SourceRejectionCache
+from services.niche_trend_guidance import build_niche_trend_guidance
 from services.preflight import PreflightService
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
@@ -1610,6 +1611,13 @@ async def optimize_node(state: PipelineState) -> dict:
             f"Recurring tags: {state.trend_profile.recurring_tags}\n"
             f"Recurring phrases: {state.trend_profile.recurring_phrases}"
         )
+    # The weekly digest measures which niche patterns are gaining and losing
+    # ground and, until now, told only a human once a week. The same reading is
+    # worth having at the moment metadata is written. It is appended after the
+    # naming limits and before the platform rules so that both still bind it,
+    # and it is empty whenever the ledger has nothing measured to say.
+    niche_movement = build_niche_trend_guidance(settings)
+    movement_block = f"\n\n{niche_movement}" if niche_movement else ""
     prompt = [
         (
             "system",
@@ -1640,7 +1648,7 @@ async def optimize_node(state: PipelineState) -> dict:
             f"Exact visible player labels: {visible_players[:300]}\n"
             f"Exact visible event/location text: {visible_event[:120]}"
             f"{grounding_block}\n\n"
-            f"Niche trend profile:\n{trend_context}\n\n"
+            f"Niche trend profile:\n{trend_context}{movement_block}\n\n"
             "YouTube Shorts rules: the title is 4-5 words and about 30 "
             "characters, names a player, and ends with exactly one reaction "
             "emoji. Measured across 40 videos from the two reference accounts: "

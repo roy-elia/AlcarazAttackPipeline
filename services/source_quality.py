@@ -357,6 +357,19 @@ def filter_source_quality(
     return filtered, logs
 
 
+def is_preferred_source_account(video: SourceVideoAsset, *, settings: Any) -> bool:
+    """Whether this candidate came from an account the operator favours.
+
+    Normalized the same way every other account comparison in the codebase is,
+    so '@Handle' and 'handle' are one account here too.
+    """
+
+    preferred = getattr(settings, "preferred_source_accounts", frozenset())
+    if not preferred:
+        return False
+    return video.origin_account.strip().casefold().lstrip("@") in preferred
+
+
 def source_quality_sort_key(
     video: SourceVideoAsset,
     *,
@@ -365,6 +378,7 @@ def source_quality_sort_key(
     """Return a ranking tuple that favors viral-caliber, edit-friendly sources."""
 
     preferred_views = float(video.view_count >= settings.preferred_source_view_count)
+    preferred_account = float(is_preferred_source_account(video, settings=settings))
     analysis_present = float(video.media_analysis is not None)
     media_quality = (
         float(video.media_analysis.quality_score)
@@ -382,6 +396,12 @@ def source_quality_sort_key(
         source_viral_potential_score(video, settings=settings),
         float(_duration_fit_rank(video.duration_seconds)),
         media_quality,
+        # Origin account, below every per-video signal above and above the
+        # engagement tail below. Retention is a property the digest measures per
+        # account, not per clip, so it belongs where it separates candidates the
+        # per-clip signals already called equal - never where it would promote a
+        # visibly worse one.
+        preferred_account,
         min(video.weighted_engagement_rate, 1.0),
         _view_velocity_rank(video),
         preferred_views,

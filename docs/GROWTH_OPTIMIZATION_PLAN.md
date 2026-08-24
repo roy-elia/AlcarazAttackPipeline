@@ -69,9 +69,15 @@ The strategist now:
 - Preserves the complete approved action window.
 - Uses at most one payoff replay after relevant edit feedback.
 
-The optimizer now front-loads the searchable player/action, uses concise
-YouTube titles, and asks a natural question grounded in the point. It receives
-only deterministic aggregate feedback rules, never raw Telegram prose.
+The optimizer now front-loads the searchable player/action and uses concise
+YouTube titles. It receives only deterministic aggregate feedback rules, never
+raw Telegram prose.
+
+The YouTube title rule is measured, not chosen: across 40 videos from the two
+reference accounts, the median title is 4-5 words, 18 of 20 name a player, 40 of
+40 end in a single trailing emoji, and none asks a question. An earlier draft of
+this document described the optimizer as asking a question; the measurement
+replaced that, and the prompt has said "never ask a question" since.
 
 Telegram feedback is stored privately in SQLite as decisions plus bounded
 categories. Typography, duration, and replay preferences are converted into
@@ -114,3 +120,40 @@ Track each published asset at mature intervals and optimize primarily for:
 Do not promote a learned creative rule from raw views alone. Require unique
 assets, mature analytics, balanced positive/negative evidence, and a bounded
 effect size.
+
+## Acting on the weekly digest
+
+`digest_worker.py` renders the digest; nothing in it changes the pipeline. Two
+paths carry a finding into the running system, and which one applies depends on
+what the digest itself decided the finding was worth.
+
+**"Do this week" findings are configuration.** `_summary_actions` only promotes a
+finding here after it clears its lever's own bar — a source ranking needs two
+accounts, a 10-point retention gap, and eight measured posts before it is said
+out loud. Apply these deliberately, one knob at a time.
+
+The scout's account list is *pooled* before ranking, so reordering `--accounts`
+applies nothing. `PREFERRED_SOURCE_ACCOUNTS` is the knob that acts on a
+per-account finding. It sits in `source_quality_sort_key` below every per-video
+signal and above the engagement tail: it separates candidates the per-clip
+signals already called equal, and never promotes a visibly worse clip. If a
+future digest argues the account effect should outrank clip quality, move the
+term above `source_viral_potential_score` — deliberately, and with the reason
+written down, because that is the placement that can cost a render on a weaker
+source.
+
+**Trend findings are context, not configuration.** The rising/fading section
+compares competitor cohorts against each other, and the digest deliberately does
+not promote it into "Do this week". `NICHE_TREND_GUIDANCE_ENABLED` passes that
+same reading to Agent 4 with its evidence attached, positioned after the naming
+limits and before the platform rules so both still bind it. The model may use a
+rising pattern to choose between phrasings the source already supports; it may
+not use one to widen what it is allowed to name.
+
+Do not hardcode a trend finding into the platform rules. On 2026-08-24 the
+trends argued for 9-plus-word titles and for asking a question, against a
+prompt rule measured on 40 videos from the two reference accounts. The trend
+sample was 21 recent uploads for the length claim and 4 for the question, drawn
+from other channels; the prompt rule was measured on the accounts being
+modelled. Cross-channel movement is a reason to offer the model a choice, not a
+reason to overwrite a first-party measurement.

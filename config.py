@@ -811,6 +811,26 @@ class Settings(BaseSettings):
         le=5,
         description="Maximum title and caption examples passed to the optimizer.",
     )
+    niche_trend_guidance_enabled: bool = Field(
+        default=True,
+        description=(
+            "Pass the weekly digest's rising and fading niche patterns to the "
+            "optimizer as advisory context. Reads the competitor ledger the "
+            "digest already keeps, so it adds no fetch. Advisory only: the "
+            "platform title rules and the naming limits still bind, and an "
+            "empty or disabled ledger simply contributes nothing."
+        ),
+    )
+    niche_trend_guidance_max_items: int = Field(
+        default=3,
+        ge=1,
+        le=5,
+        description=(
+            "Rising and fading patterns shown to the optimizer, per direction. "
+            "The digest ranks by how far each pattern moved, so a short list "
+            "is the strongest movement rather than an arbitrary slice."
+        ),
+    )
     trend_intelligence_queries: Annotated[tuple[str, ...], NoDecode] = Field(
         default=(
             "tennis point of the match",
@@ -834,6 +854,17 @@ class Settings(BaseSettings):
         default=500_000,
         ge=0,
         description="View-count target that receives ranking priority during source selection.",
+    )
+    preferred_source_accounts: Annotated[frozenset[str], NoDecode] = Field(
+        default_factory=frozenset,
+        description=(
+            "Source accounts whose candidates win a tie during scout ranking. "
+            "The weekly digest measures day-1 retention by origin account, and "
+            "this is the one knob that applies that finding: the account list "
+            "itself is pooled before ranking, so its order decides nothing. "
+            "Ranked below every per-video quality signal so it breaks a tie "
+            "rather than promoting a worse clip."
+        ),
     )
     min_source_action_score: int = Field(
         default=3,
@@ -2463,6 +2494,7 @@ class Settings(BaseSettings):
         "youtube_search_allowed_accounts",
         "youtube_clean_replacement_allowed_accounts",
         "source_watermark_cleanup_accounts",
+        "preferred_source_accounts",
         mode="before",
     )
     @classmethod
@@ -2482,6 +2514,7 @@ class Settings(BaseSettings):
         "youtube_search_allowed_accounts",
         "youtube_clean_replacement_allowed_accounts",
         "source_watermark_cleanup_accounts",
+        "preferred_source_accounts",
     )
     @classmethod
     def normalize_approved_source_accounts(
