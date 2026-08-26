@@ -442,3 +442,13 @@ def test_reservation_ttl_is_opt_in(tmp_path) -> None:
 def test_reservation_ttl_must_be_positive(tmp_path) -> None:
     with pytest.raises(ValueError, match="reservation_ttl_seconds"):
         RunBudget(tmp_path / "budget.sqlite", _ceilings(), reservation_ttl_seconds=0)
+
+
+def test_reservation_ttl_outlives_the_child_kill_deadline() -> None:
+    class _Deadline:
+        timeout_seconds = 1800.0
+        terminate_grace_seconds = 10.0
+
+    ttl = scheduler._reservation_ttl_seconds(_Deadline())
+
+    assert ttl > _Deadline.timeout_seconds + _Deadline.terminate_grace_seconds

@@ -48,6 +48,8 @@ PIPELINE_SCRIPT = PROJECT_DIR / "run_pipeline.py"
 DEFAULT_PIPELINE_ARGS: tuple[str, ...] = ()
 EXIT_BUDGET_EXHAUSTED = 75
 EXIT_TIMEOUT = 124
+# Safety margin so a child about to be killed is never treated as orphaned.
+RESERVATION_TTL_MARGIN_SECONDS = 300.0
 # Child (run_pipeline.py) terminal-outcome exit codes, mapped to notifications here.
 EXIT_PIPELINE_NO_SUITABLE_VIDEO = 20
 EXIT_PIPELINE_ERROR = 21
@@ -652,6 +654,31 @@ def _discovery_reason_detail(
     return f"\n\nWhat the run actually reported:\n{lines}"
 
 
+def _stale_before(budget: RunBudget, utc_now: datetime) -> str | None:
+    """Cutoff below which a reserved row no longer holds a cadence slot either."""
+
+    ttl_seconds = budget.reservation_ttl_seconds
+    if ttl_seconds is None:
+        return None
+    return (utc_now - timedelta(seconds=ttl_seconds)).isoformat()
+
+
+def _reservation_ttl_seconds(config) -> float:
+    """Age past which a still-'reserved' row cannot belong to a live child.
+
+    Every child this scheduler starts is SIGTERMed at ``--timeout`` and SIGKILLed
+    ``--terminate-grace`` later, and it reserves budget only after starting. A
+    reservation older than that was orphaned by a kill that outran the child's
+    own cleanup, so it must stop holding part of the day's ceiling.
+    """
+
+    return (
+        config.timeout_seconds
+        + config.terminate_grace_seconds
+        + RESERVATION_TTL_MARGIN_SECONDS
+    )
+
+
 def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
     if return_code == 0:
         return
@@ -1167,8 +1194,14 @@ def _scraper_runs_in_current_slot(
             FROM reservations
             WHERE state IN ('reserved', 'committed')
               AND created_at >= ? AND created_at < ?
+              AND (state = 'committed' OR ? IS NULL OR created_at >= ?)
             """,
-            (slot_start.isoformat(), slot_end.isoformat()),
+            (
+                slot_start.isoformat(),
+                slot_end.isoformat(),
+                _stale_before(budget, utc_now),
+                _stale_before(budget, utc_now),
+            ),
         ).fetchone()
     return int(row[0]) if row is not None else 0
 
@@ -1263,7 +1296,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     clock = lambda: datetime.now(timezone.utc)  # noqa: E731
-    budget = RunBudget(invocation.budget_db_path, ceilings, clock=clock)
+    budget = RunBudget(
+        invocation.budget_db_path,
+        ceilings,
+        clock=clock,
+        reservation_ttl_seconds=_reservation_ttl_seconds(config),
+    )
     posts_today = default_posts_counter(invocation.runs_dir)
     queued_candidates = (
         default_candidate_queue_counter(invocation.runs_dir)
