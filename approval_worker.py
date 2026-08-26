@@ -24,6 +24,7 @@ from langgraph.types import Command
 from graph import _describe_publish_failure, build_graph
 from config import get_settings
 from models import Platform, revision_fingerprint
+from models import MAX_FEEDBACK_CATEGORIES
 from services.reviewer_feedback import (
     FeedbackCategory,
     FeedbackStore,
@@ -863,6 +864,17 @@ def _reconcile_feedback_categories(
         if review.feedback_text
         else list(review.categories)
     )
+    if review.reason is not None:
+        # The picked reason is authoritative - see TelegramReviewOutcome.reason.
+        # It reached the revision all along but never the record, because this
+        # read the text and nothing else: a Reject with a reason and no note
+        # stored an empty category list, so the standing preference never
+        # counted it. First in the list, because the reason a render is spent
+        # on should be the one the reviewer actually named.
+        categories = [
+            review.reason,
+            *(category for category in categories if category != review.reason),
+        ][:MAX_FEEDBACK_CATEGORIES]
     if categories != list(review.categories):
         return review.model_copy(update={"categories": categories})
     return review
@@ -906,6 +918,7 @@ def _record_review_feedback(
         approved=review.approved,
         feedback_text=review.feedback_text,
         categories=review.categories,
+        reason=review.reason,
         source_platform=Platform(str(interrupt_payload["source_platform"])),
         destination_platform=Platform(
             str(interrupt_payload["destination_platform"])

@@ -313,6 +313,107 @@ def test_feedback_store_upserts_one_render_and_sanitizes_text(tmp_path) -> None:
     assert json.loads(rows[0]["categories_json"]) == ["bad_metadata"]
 
 
+def test_the_store_keeps_categories_the_caller_already_settled(tmp_path) -> None:
+    """Classifying the note again must not overrule a category the caller set.
+
+    The store re-derived categories from the text and threw the caller's away,
+    which is a second copy of the reconciliation the approval worker had just
+    done. When a reviewer pressed Reject, picked a reason and also typed a note
+    about something else, the picked reason reached the revision and then died
+    here - the row kept only what the classifier read in the prose.
+    """
+
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    store.record(
+        _review(
+            approved=False,
+            feedback_text="The crop is squished and the hook is weak.",
+            categories=[FeedbackCategory.SOURCE_WATERMARK],
+        )
+    )
+
+    with store._connection() as connection:
+        stored = json.loads(
+            connection.execute(
+                "SELECT categories_json FROM reviewer_feedback"
+            ).fetchone()["categories_json"]
+        )
+
+    # The reviewer's own category leads, because they named it outright.
+    assert stored[0] == "source_watermark"
+    # What the note said is still learned from, just not instead of it.
+    assert "bad_crop" in stored
+
+
+def test_a_picked_reason_outlives_a_reclassification(tmp_path) -> None:
+    """The reason is the reviewer speaking, so re-reading prose cannot erase it.
+
+    ``refresh_classifications`` runs on every store construction and rebuilt
+    ``categories_json`` from the note alone. A reason picked alongside a note
+    therefore survived until the next store was built - about a millisecond in
+    production, since recording a review constructs one. It now has its own
+    column, and the rebuild re-sources it from there.
+    """
+
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    store.record(
+        _review(
+            approved=False,
+            feedback_text="The crop is squished and the hook is weak.",
+            reason=FeedbackCategory.SOURCE_WATERMARK,
+            categories=[],
+        )
+    )
+
+    def stored(active: FeedbackStore) -> list[str]:
+        with active._connection() as connection:
+            return json.loads(
+                connection.execute(
+                    "SELECT categories_json FROM reviewer_feedback"
+                ).fetchone()["categories_json"]
+            )
+
+    assert "source_watermark" in stored(store)
+    # Any later construction runs the refresh; the reason must still be there.
+    rebuilt = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    categories = stored(rebuilt)
+    assert categories[0] == "source_watermark"
+    # And the prose is still re-derived, which is what the refresh is for.
+    assert "bad_crop" in categories
+
+
+def test_the_reason_column_is_what_makes_it_durable(tmp_path) -> None:
+    """Stored in its own column, not inferred back out of the category list."""
+
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    store.record(
+        _review(approved=False, reason=FeedbackCategory.BORING_SOURCE, categories=[])
+    )
+
+    with store._connection() as connection:
+        assert (
+            connection.execute(
+                "SELECT reason FROM reviewer_feedback"
+            ).fetchone()["reason"]
+            == "boring_source"
+        )
+
+
+def test_a_review_with_no_reason_stores_null(tmp_path) -> None:
+    """Most reviews have no picked reason and must not invent one."""
+
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    store.record(_review(approved=True, feedback_text=None, categories=[]))
+
+    with store._connection() as connection:
+        assert (
+            connection.execute(
+                "SELECT reason FROM reviewer_feedback"
+            ).fetchone()["reason"]
+            is None
+        )
+
+
 def test_feedback_store_reclassifies_existing_other_records(tmp_path) -> None:
     store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
     store.record(
