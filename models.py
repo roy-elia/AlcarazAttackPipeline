@@ -810,6 +810,19 @@ class RenderedAsset(StrictSchema):
             "or deterministic fallback selection."
         ),
     )
+    source_mark_resolution: (
+        Literal["shifted", "trimmed", "repaired", "cropped"] | None
+    ) = Field(
+        default=None,
+        description=(
+            "How a detected source watermark was dealt with, or None when none was "
+            "detected. None and 'repaired' are the two that must never be confused "
+            "with the rest: None means nothing was looked at or nothing was found, "
+            "and 'repaired' means pixels were synthesised. 'shifted', 'trimmed' and "
+            "'cropped' all mean the edit moved away from the mark, so no pixel was "
+            "invented and there is nothing for a reviewer to judge."
+        ),
+    )
     source_mark_unrepairable: bool = Field(
         default=False,
         description=(

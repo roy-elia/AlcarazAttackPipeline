@@ -1570,6 +1570,20 @@ class Settings(BaseSettings):
             "the repair and falls back to cropping or to the reviewer."
         ),
     )
+    auto_approve_avoided_source_marks: bool = Field(
+        default=False,
+        description=(
+            "Publish without human approval when a detected source watermark was "
+            "avoided rather than repaired - the edit shifted, trimmed or cropped away "
+            "from it. Those outcomes invent no pixel: the frames that ship never "
+            "carried the mark, so there is nothing for a reviewer to judge that the "
+            "detector has not already decided. Deliberately does NOT cover 'repaired', "
+            "where pixels are synthesised and every measured failure has lived, nor "
+            "renders where no mark was found at all - that would remove review from "
+            "the whole pipeline rather than from watermark handling. Off by default; "
+            "turning it on is a decision to publish unattended."
+        ),
+    )
     source_mark_trim_min_seconds: float = Field(
         default=12.0,
         ge=0.0,

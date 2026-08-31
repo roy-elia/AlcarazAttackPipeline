@@ -1328,6 +1328,30 @@ def human_approval_node(state: PipelineState) -> dict:
         raise ValueError("human_approval_node requires render_output.content_sha256")
 
     approval_sha256 = _approval_payload_sha256(state)
+
+    auto = _auto_approval_grant(state)
+    if auto is not None:
+        update = {
+            "approval_status": ApprovalDecision.APPROVED.value,
+            "current_stage": PipelineStage.APPROVED.value,
+            "revision_reason": None,
+            "revision_feedback": None,
+            "logs": [*state.logs, f"Approved without review: {auto}."],
+        }
+        _audit_transition(
+            "approval_auto_granted",
+            state,
+            update,
+            {
+                "reason": auto,
+                "render_id": state.render_output.render_id,
+                "content_sha256": state.render_output.content_sha256,
+                "approval_sha256": approval_sha256,
+                "source_mark_resolution": state.render_output.source_mark_resolution,
+            },
+        )
+        return update
+
     approval_response = interrupt(
         {
             "output_path": state.render_output.output_path,
@@ -2888,6 +2912,36 @@ def _route_after_publication_options(state: PipelineState) -> str:
 
     state = PipelineState.model_validate(state)
     return "end" if state.current_stage == PipelineStage.FAILED else "approval"
+
+
+#: Ladder outcomes that move the edit away from a mark instead of rebuilding it.
+#: Every frame that ships was photographed without the mark on it.
+_AVOIDED_SOURCE_MARK = frozenset({"shifted", "trimmed", "cropped"})
+
+
+def _auto_approval_grant(state: PipelineState) -> str | None:
+    """Why this render may publish unreviewed, or None to ask a human.
+
+    Only one case qualifies: a mark was detected and the edit moved off it. That
+    is not a judgement call - the frames being published never carried the mark,
+    so there is no fill to inspect and no subject to check for damage.
+
+    Everything else asks. A repair synthesises pixels and is where every measured
+    failure has been, and a render with no detected mark is the ordinary case
+    that this must not quietly swallow: keying on "no reconstruction happened"
+    alone would auto-approve the entire pipeline.
+    """
+
+    settings = get_settings()
+    if not settings.auto_approve_avoided_source_marks:
+        return None
+    rendered = state.render_output
+    if rendered is None or rendered.error_message:
+        return None
+    resolution = rendered.source_mark_resolution
+    if resolution not in _AVOIDED_SOURCE_MARK:
+        return None
+    return f"the source watermark was {resolution} away from, not repaired"
 
 
 def _route_after_approval(state: PipelineState) -> str:

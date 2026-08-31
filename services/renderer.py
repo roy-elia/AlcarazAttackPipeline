@@ -1710,6 +1710,11 @@ class VideoRenderService:
                 )
 
             source_mark_cover_region: "_SourceMarkCover | None" = None
+            # Which rung of the ladder dealt with the mark. None stays None when
+            # no mark was found, and that distinction is load-bearing: the
+            # auto-approval downstream keys on "a mark was found and avoided
+            # without inventing anything", never on "nothing was found".
+            mark_resolution: str | None = None
             channel_mark_covers = False
             if self._should_clean_source_watermark(brief):
                 # The heaviest step in the whole chain and the first one: an
@@ -1755,6 +1760,7 @@ class VideoRenderService:
                             for clip in render_clips
                         )
                         source_regions = ()
+                        mark_resolution = "shifted"
                         processing_notes.append(
                             f"Moved the edit {abs(shift):.2f}s "
                             f"{'later' if shift > 0 else 'earlier'} onto footage the "
@@ -1787,6 +1793,7 @@ class VideoRenderService:
                                 ),
                             )
                             source_regions = ()
+                            mark_resolution = "trimmed"
                             processing_notes.append(
                                 f"Trimmed the edit from {was:.1f}s to "
                                 f"{end - start:.1f}s onto footage the source mark "
@@ -1855,6 +1862,7 @@ class VideoRenderService:
                             damage_tolerated=source_mark_cover_region is not None,
                         )
                     if outcome.applied and outcome.output_path is not None:
+                        mark_resolution = "repaired"
                         render_source_path = outcome.output_path
                         source_media = await probe_media_file(
                             render_source_path,
@@ -1917,6 +1925,7 @@ class VideoRenderService:
                             render_source_path, self.settings
                         )
                         source_regions = ()
+                        mark_resolution = "cropped"
                         # Those pixels are outside the frame now, so there is
                         # nothing left for our mark to stand in for.
                         source_mark_cover_region = None
@@ -2105,6 +2114,7 @@ class VideoRenderService:
         return RenderedAsset(
             provider=RenderProvider.REMOTION,
             render_id=render_id,
+            source_mark_resolution=mark_resolution,
             output_path=str(output_path),
             content_sha256=sha256_file(output_path),
             duration_seconds=round(media_info.duration_seconds, 3),
