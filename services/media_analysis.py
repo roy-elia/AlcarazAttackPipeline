@@ -39,6 +39,7 @@ from services.media_analysis_cache import (
     SourceRejectionCache,
 )
 from services.reviewer_feedback import (
+    REPAIRING_INPAINTING_BACKENDS,
     feedback_requires_clean_source_substitution,
     feedback_requires_watermark_scan,
     load_feedback_watermarked_accounts,
@@ -667,7 +668,7 @@ class SourceMediaAnalysisService:
             self.settings.source_rights_confirmed
             and account in self.settings.source_watermark_cleanup_accounts
             and self.settings.video_inpainting_backend
-            in {"propainter_local", "propainter_remote", "vsr_local"}
+            in REPAIRING_INPAINTING_BACKENDS
         )
 
     def _source_rejection_reason(

@@ -47,6 +47,7 @@ from services.media_integrity import (
     validate_rendered_media,
 )
 from services.reviewer_feedback import (
+    REPAIRING_INPAINTING_BACKENDS,
     feedback_requires_clean_source_substitution,
     feedback_prefers_clean_footage,
     load_feedback_watermark_intervals,
@@ -2665,7 +2666,7 @@ class VideoRenderService:
 
         if (
             self.settings.video_inpainting_backend
-            not in {"propainter_local", "propainter_remote", "vsr_local"}
+            not in REPAIRING_INPAINTING_BACKENDS
         ):
             return None
         return self._source_repair_grant(
