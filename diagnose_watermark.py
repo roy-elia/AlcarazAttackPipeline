@@ -168,7 +168,7 @@ async def main() -> int:
         )
         return 0
 
-    _section(f"analysis cost per cached source (production code path)")
+    _section("analysis cost per cached source (production code path)")
     print("ffprobe columns: codec width height fps duration size\n")
     for source in sources:
         print(f"{source.name}\n  {await _time_analysis(source)}")
