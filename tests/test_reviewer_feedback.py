@@ -414,6 +414,104 @@ def test_a_review_with_no_reason_stores_null(tmp_path) -> None:
         )
 
 
+def test_a_late_reply_does_not_erase_the_picked_reason(tmp_path) -> None:
+    """The feedback worker upserts follow-up notes with no reason of its own.
+
+    Reject with a picked reason, then a later reply about something else: the
+    reason-less second write must keep the reason the reviewer already named,
+    both in its column and at the front of the derived view.
+    """
+
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+    store.record(
+        _review(
+            approved=False,
+            feedback_text=None,
+            categories=[],
+            reason=FeedbackCategory.SOURCE_WATERMARK,
+        )
+    )
+    store.record(
+        _review(approved=False, feedback_text="The hook is weak.", categories=[])
+    )
+
+    with store._connection() as connection:
+        row = connection.execute(
+            "SELECT reason, categories_json FROM reviewer_feedback"
+        ).fetchone()
+    assert row["reason"] == "source_watermark"
+    assert json.loads(row["categories_json"])[0] == "source_watermark"
+
+
+def test_an_unrecognised_stored_reason_does_not_block_the_store(tmp_path) -> None:
+    """Refresh runs inside every construction, so it tolerates a bad value.
+
+    One row holding a reason outside today's enum (an older vocabulary, a hand
+    edit) must degrade to "no reason" instead of making every FeedbackStore
+    construction - and with it all review recording - raise.
+    """
+
+    path = tmp_path / "reviewer_feedback.sqlite"
+    store = FeedbackStore(path, max_examples=10)
+    store.record(_review(approved=False))
+    with store._connection() as connection:
+        connection.execute(
+            "UPDATE reviewer_feedback SET reason = 'not-a-category'"
+        )
+        connection.commit()
+
+    rebuilt = FeedbackStore(path, max_examples=10)
+
+    with rebuilt._connection() as connection:
+        stored = json.loads(
+            connection.execute(
+                "SELECT categories_json FROM reviewer_feedback"
+            ).fetchone()["categories_json"]
+        )
+    assert "not-a-category" not in stored
+
+
+def test_a_version_two_stamp_is_accepted_and_healed(tmp_path) -> None:
+    """2 came from a partial deploy; opening accepts it and stamps back 1."""
+
+    path = tmp_path / "reviewer_feedback.sqlite"
+    store = FeedbackStore(path, max_examples=10)
+    store.record(
+        _review(approved=False, reason=FeedbackCategory.SOURCE_WATERMARK)
+    )
+    with store._connection() as connection:
+        connection.execute("PRAGMA user_version = 2")
+
+    rebuilt = FeedbackStore(path, max_examples=10)
+
+    with rebuilt._connection() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert (
+            connection.execute(
+                "SELECT reason FROM reviewer_feedback"
+            ).fetchone()["reason"]
+            == "source_watermark"
+        )
+
+
+def test_a_fresh_store_stamps_version_one_with_the_reason_column(
+    tmp_path,
+) -> None:
+    """Additive column, no version bump: v1 readers keep opening the file."""
+
+    store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
+
+    with store._connection() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        columns = {
+            str(row["name"])
+            for row in connection.execute(
+                "PRAGMA table_info(reviewer_feedback)"
+            ).fetchall()
+        }
+    assert "reason" in columns
+
+
 def test_feedback_store_reclassifies_existing_other_records(tmp_path) -> None:
     store = FeedbackStore(tmp_path / "reviewer_feedback.sqlite", max_examples=10)
     store.record(

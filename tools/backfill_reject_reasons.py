@@ -29,6 +29,10 @@ DEFAULT_REPO = Path(__file__).resolve().parent.parent
 FEEDBACK_DB = "runs/.alcaraz-attack-pipeline-feedback/reviewer_feedback.sqlite"
 AUDIT_DIR = "runs/.alcaraz-attack-pipeline-audit"
 
+sys.path.insert(0, str(DEFAULT_REPO))
+from models import MAX_FEEDBACK_CATEGORIES  # noqa: E402
+from services.reviewer_feedback import FeedbackCategory  # noqa: E402
+
 
 def reason_for(record_id: int, thread_id: str, audit: Path) -> str | None:
     """The reason the audit says this decision produced, if it produced one."""
@@ -36,7 +40,14 @@ def reason_for(record_id: int, thread_id: str, audit: Path) -> str | None:
     events_path = audit / thread_id / "events.jsonl"
     if not events_path.exists():
         return None
-    events = [json.loads(line) for line in events_path.open()]
+    # One torn or hand-mangled line must not abort the whole recovery; the
+    # other audit readers tolerate per-line damage the same way.
+    events = []
+    for line in events_path.open():
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
     for index, event in enumerate(events):
         if event.get("event_type") != "approval_worker_decision":
             continue
@@ -88,10 +99,24 @@ def main() -> int:
         if reason is None:
             print(f"  skip  {record_id:>3}  {created_at}  no revision followed")
             continue
+        try:
+            FeedbackCategory(str(reason))
+        except ValueError:
+            # Every reader parses this column with FeedbackCategory(...), so a
+            # value outside today's enum must never reach the ledger.
+            print(
+                f"  skip  {record_id:>3}  {created_at}  "
+                f"unrecognised reason {reason!r}"
+            )
+            continue
         # The reason leads the derived view; anything already classified from
-        # the note stays behind it rather than being thrown away.
+        # the note stays behind it rather than being thrown away. Same cap and
+        # encoding as FeedbackStore.record, so a refresh does not rewrite it.
         existing = [c for c in json.loads(categories_json) if c != reason]
-        merged = json.dumps([reason, *existing])
+        merged = json.dumps(
+            [reason, *existing][:MAX_FEEDBACK_CATEGORIES],
+            separators=(",", ":"),
+        )
         recovered.append((record_id, reason, merged))
         print(f"  fill  {record_id:>3}  {created_at}  {reason}")
 

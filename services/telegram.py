@@ -18,7 +18,7 @@ import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import Settings, get_settings, secret_value
-from models import Platform
+from models import MAX_FEEDBACK_CATEGORIES, Platform
 from services.checkpoint_security import (
     dedicated_storage_path,
     ensure_dedicated_storage_directory,
@@ -496,7 +496,7 @@ class HumanApprovalService:
                                 dict.fromkeys(
                                     [*categories, *classify_feedback(submitted)]
                                 )
-                            )[:8]
+                            )[:MAX_FEEDBACK_CATEGORIES]
                             await self._send_feedback_acknowledgement(categories)
 
                 callback_query = update.get("callback_query")

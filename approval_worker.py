@@ -859,8 +859,12 @@ def _reconcile_feedback_categories(
     learning from it.
     """
 
+    # Capped here because model_copy skips validation: an effusive note can
+    # match more patterns than ReviewerFeedback.categories accepts, and the
+    # overflow would only surface as a ValidationError after the reviewer
+    # already decided.
     categories = (
-        classify_feedback(review.feedback_text)
+        classify_feedback(review.feedback_text)[:MAX_FEEDBACK_CATEGORIES]
         if review.feedback_text
         else list(review.categories)
     )

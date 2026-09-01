@@ -33,7 +33,11 @@ from services.checkpoint_security import (
 from services.source_quality import source_content_score
 
 
-SCHEMA_VERSION = 2
+#: Stored schema stamp. The reason column is additive and detected by name,
+#: so adding it did not bump this: still-running version-1 readers and any
+#: rollback must keep opening the file. 2 is accepted and healed back to 1 -
+#: a partial 2026-08 deploy stamped production with it.
+SCHEMA_VERSION = 1
 
 _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 _TELEGRAM_TOKEN_PATTERN = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b")
@@ -445,6 +449,22 @@ def _merge_categories(
     return merged[:MAX_FEEDBACK_CATEGORIES]
 
 
+def _parse_stored_reason(value: object) -> FeedbackCategory | None:
+    """The stored reason, or None when the column holds nothing usable.
+
+    Tolerant on purpose: this runs inside every store construction, so one
+    unrecognised value (an older vocabulary, a hand edit, an unvalidated
+    writer) must degrade to "no reason", not make the store unconstructible.
+    """
+
+    if not value:
+        return None
+    try:
+        return FeedbackCategory(str(value))
+    except ValueError:
+        return None
+
+
 def classify_feedback(value: str) -> list[FeedbackCategory]:
     """Classify free-form feedback with deterministic, non-executable rules."""
 
@@ -762,18 +782,31 @@ class FeedbackStore:
             if normalized.feedback_text
             else []
         )
-        categories = _merge_categories(
-            reason=normalized.reason,
-            explicit=normalized.categories,
-            classified=classified,
-        )
-        categories_json = json.dumps(
-            [category.value for category in categories],
-            separators=(",", ":"),
-        )
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                # A follow-up note carries no reason of its own - the feedback
+                # worker upserts the same (thread_id, render_id) with
+                # reason=None for every late reply - so a missing reason means
+                # "keep the one already on the row", never "erase it".
+                reason = normalized.reason
+                if reason is None:
+                    existing = connection.execute(
+                        "SELECT reason FROM reviewer_feedback"
+                        " WHERE thread_id = ? AND render_id = ?",
+                        (normalized.thread_id, normalized.render_id),
+                    ).fetchone()
+                    if existing is not None:
+                        reason = _parse_stored_reason(existing["reason"])
+                categories = _merge_categories(
+                    reason=reason,
+                    explicit=normalized.categories,
+                    classified=classified,
+                )
+                categories_json = json.dumps(
+                    [category.value for category in categories],
+                    separators=(",", ":"),
+                )
                 connection.execute(
                     """
                     INSERT INTO reviewer_feedback (
@@ -800,7 +833,7 @@ class FeedbackStore:
                         int(normalized.approved),
                         normalized.feedback_text,
                         categories_json,
-                        normalized.reason.value if normalized.reason else None,
+                        reason.value if reason else None,
                         normalized.source_platform.value,
                         normalized.destination_platform.value,
                         normalized.origin_account,
@@ -839,13 +872,8 @@ class FeedbackStore:
                     # The prose is re-read, which is the point of this pass; the
                     # reason is re-sourced from its column rather than re-derived,
                     # because no classifier can recover a button press from text.
-                    stored_reason = row["reason"]
                     categories = _merge_categories(
-                        reason=(
-                            FeedbackCategory(str(stored_reason))
-                            if stored_reason
-                            else None
-                        ),
+                        reason=_parse_stored_reason(row["reason"]),
                         explicit=[],
                         classified=classify_feedback(str(row["feedback_text"])),
                     )
@@ -1177,7 +1205,7 @@ class FeedbackStore:
         secure_private_file(self.path, category="feedback")
         with self._connection() as connection:
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if version not in (0, 1, SCHEMA_VERSION):
+            if version not in (0, SCHEMA_VERSION, 2):
                 raise RuntimeError(f"unsupported reviewer feedback schema: {version}")
             connection.execute(
                 """
@@ -1214,9 +1242,15 @@ class FeedbackStore:
                 ).fetchall()
             }
             if "reason" not in columns:
-                connection.execute(
-                    "ALTER TABLE reviewer_feedback ADD COLUMN reason TEXT"
-                )
+                try:
+                    connection.execute(
+                        "ALTER TABLE reviewer_feedback ADD COLUMN reason TEXT"
+                    )
+                except sqlite3.OperationalError as exc:
+                    # Two openers can pass the column check together on a
+                    # fresh v1 file; the loser's ALTER must not fail the open.
+                    if "duplicate column name" not in str(exc).casefold():
+                        raise
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager

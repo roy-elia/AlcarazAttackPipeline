@@ -11,11 +11,13 @@ import pytest
 
 import approval_worker
 from config import Settings
-from models import Platform
+from models import MAX_FEEDBACK_CATEGORIES, Platform
 from services.reviewer_feedback import (
     FeedbackCategory,
     FeedbackStore,
+    ReviewerFeedback,
     TelegramReviewOutcome,
+    classify_feedback,
 )
 from services.run_budget import BudgetExceeded, DailyCeilings, RunBudget
 from services.telegram import TelegramReviewSession
@@ -244,6 +246,42 @@ def test_a_terminal_rejection_without_a_reason_stays_empty() -> None:
     resolved = approval_worker._reconcile_feedback_categories(review)
 
     assert resolved.categories == []
+
+
+def test_an_effusive_no_reason_note_stays_within_the_category_cap() -> None:
+    """model_copy skips validation, so the classify branch must cap itself.
+
+    A terminal-round Reject can carry a note matching more patterns than
+    ReviewerFeedback.categories accepts; recording it must not turn into a
+    ValidationError after the reviewer has already decided.
+    """
+
+    review = TelegramReviewOutcome(
+        approved=False,
+        feedback_text=(
+            "Boring source with no tennis action and a weak moment. The crop "
+            "is off with black bars and it looks squished. Text covers the "
+            "action and the text is too long with a tacky font. Weak hook, "
+            "wrong title, bad audio, and the video is too long."
+        ),
+    )
+    # Premise: the note really does overflow the cap before reconciliation.
+    assert len(classify_feedback(review.feedback_text)) > MAX_FEEDBACK_CATEGORIES
+
+    resolved = approval_worker._reconcile_feedback_categories(review)
+
+    assert len(resolved.categories) <= MAX_FEEDBACK_CATEGORIES
+    # The capped list must construct the persisted model without raising.
+    ReviewerFeedback(
+        thread_id="thread-1",
+        render_id="render-1",
+        content_sha256="a" * 64,
+        approved=False,
+        feedback_text=review.feedback_text,
+        categories=resolved.categories,
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+    )
 
 
 def test_a_forward_looking_watermark_note_keeps_the_approval() -> None:
