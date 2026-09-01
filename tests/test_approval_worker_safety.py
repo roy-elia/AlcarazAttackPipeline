@@ -191,6 +191,61 @@ def test_approval_with_watermark_feedback_stays_approved() -> None:
     assert FeedbackCategory.SOURCE_WATERMARK in resolved.categories
 
 
+def test_a_button_only_rejection_records_the_reason_it_was_given() -> None:
+    """The reason button is the reviewer saying why, and it must be recorded.
+
+    ``categories`` used to be filled only by classifying typed text, so a Reject
+    with a reason picked and no note stored ``[]`` - the pick reached the
+    revision but never the ledger. Six real rejections were logged that way
+    before it was caught, five of them source_watermark, which is exactly the
+    count the standing preference reads.
+    """
+
+    review = TelegramReviewOutcome(
+        approved=False,
+        reason=FeedbackCategory.SOURCE_WATERMARK,
+    )
+
+    resolved = approval_worker._reconcile_feedback_categories(review)
+
+    assert resolved.categories == [FeedbackCategory.SOURCE_WATERMARK]
+
+
+def test_the_picked_reason_outranks_what_the_text_classifier_read() -> None:
+    """The model calls the reason authoritative, so it wins outright.
+
+    The classifier matches bare words and gets polarity wrong; the reviewer
+    pressed a button that says precisely what they meant. When the two disagree
+    the button is the one that spends the render.
+    """
+
+    review = TelegramReviewOutcome(
+        approved=False,
+        feedback_text="The crop is squished and the hook is weak.",
+        reason=FeedbackCategory.SOURCE_WATERMARK,
+    )
+
+    resolved = approval_worker._reconcile_feedback_categories(review)
+
+    assert resolved.categories[0] == FeedbackCategory.SOURCE_WATERMARK
+    # What the note said is still learned from, just not ahead of the button.
+    assert FeedbackCategory.BAD_CROP in resolved.categories
+
+
+def test_a_terminal_rejection_without_a_reason_stays_empty() -> None:
+    """On the last round the reason keyboard is never shown, so [] is correct.
+
+    Two of the nine empty records were this, not a dropped pick. Inventing a
+    category for them would teach the preference something nobody said.
+    """
+
+    review = TelegramReviewOutcome(approved=False)
+
+    resolved = approval_worker._reconcile_feedback_categories(review)
+
+    assert resolved.categories == []
+
+
 def test_a_forward_looking_watermark_note_keeps_the_approval() -> None:
     """The note that exposed this: a rule for next time, not a defect now."""
 

@@ -18,6 +18,7 @@ from pydantic import Field, field_validator, model_validator
 
 from config import Settings, get_settings
 from models import (
+    MAX_FEEDBACK_CATEGORIES,
     MAX_FEEDBACK_TEXT_LENGTH,
     Platform,
     SourceVideoAsset,
@@ -32,7 +33,7 @@ from services.checkpoint_security import (
 from services.source_quality import source_content_score
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 _TELEGRAM_TOKEN_PATTERN = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b")
@@ -88,7 +89,7 @@ class TelegramReviewOutcome(StrictSchema):
     )
     categories: list[FeedbackCategory] = Field(
         default_factory=list,
-        max_length=8,
+        max_length=MAX_FEEDBACK_CATEGORIES,
         description="Deterministic quality categories extracted from the feedback.",
     )
     reason: FeedbackCategory | None = Field(
@@ -125,7 +126,18 @@ class ReviewerFeedback(StrictSchema):
     content_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     approved: bool
     feedback_text: str | None = Field(default=None, max_length=MAX_FEEDBACK_TEXT_LENGTH)
-    categories: list[FeedbackCategory] = Field(default_factory=list, max_length=8)
+    categories: list[FeedbackCategory] = Field(
+        default_factory=list, max_length=MAX_FEEDBACK_CATEGORIES
+    )
+    reason: FeedbackCategory | None = Field(
+        default=None,
+        description=(
+            "Reason the reviewer picked when rejecting, kept in its own column. "
+            "`categories` is a derived read view that refresh_classifications "
+            "rebuilds from prose, so a reason stored only there does not "
+            "survive the next store construction."
+        ),
+    )
     source_platform: Platform
     destination_platform: Platform
     origin_account: str | None = Field(default=None, max_length=200)
@@ -409,6 +421,28 @@ def sanitize_feedback_text(
     sanitized = _URL_PATTERN.sub(_sanitize_url_match, sanitized)
     sanitized = " ".join(sanitized.split())
     return sanitized[:max_length].strip()
+
+
+def _merge_categories(
+    *,
+    reason: FeedbackCategory | None,
+    explicit: list[FeedbackCategory],
+    classified: list[FeedbackCategory],
+) -> list[FeedbackCategory]:
+    """Build the derived category view, reason first.
+
+    Three sources, in descending authority: the reason the reviewer picked, any
+    category a caller settled deliberately, and whatever the classifier read in
+    the prose. Ordering matters beyond tidiness - the first category is the one
+    a revision is planned against, so it has to be the one the reviewer named
+    rather than whichever word the classifier happened to match.
+    """
+
+    merged: list[FeedbackCategory] = []
+    for category in (reason, *explicit, *classified):
+        if category is not None and category not in merged:
+            merged.append(category)
+    return merged[:MAX_FEEDBACK_CATEGORIES]
 
 
 def classify_feedback(value: str) -> list[FeedbackCategory]:
@@ -718,10 +752,20 @@ class FeedbackStore:
         cutoff = datetime.now(timezone.utc) - timedelta(days=self.retention_days)
         if created_at < cutoff:
             raise ValueError("review falls outside the configured retention window")
-        categories = (
+        # Classification is the fallback for a caller that passes raw text and
+        # nothing else, not an override. The approval worker has already put the
+        # reviewer's picked reason at the front of `categories`, and re-reading
+        # the note here used to discard it - so a Reject with a reason *and* a
+        # note about something else stored only what the prose happened to match.
+        classified = (
             classify_feedback(normalized.feedback_text)
             if normalized.feedback_text
-            else normalized.categories
+            else []
+        )
+        categories = _merge_categories(
+            reason=normalized.reason,
+            explicit=normalized.categories,
+            classified=classified,
         )
         categories_json = json.dumps(
             [category.value for category in categories],
@@ -734,14 +778,15 @@ class FeedbackStore:
                     """
                     INSERT INTO reviewer_feedback (
                         thread_id, render_id, content_sha256, approved,
-                        feedback_text, categories_json, source_platform,
+                        feedback_text, categories_json, reason, source_platform,
                         destination_platform, origin_account, source_id, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(thread_id, render_id) DO UPDATE SET
                         content_sha256 = excluded.content_sha256,
                         approved = excluded.approved,
                         feedback_text = excluded.feedback_text,
                         categories_json = excluded.categories_json,
+                        reason = excluded.reason,
                         source_platform = excluded.source_platform,
                         destination_platform = excluded.destination_platform,
                         origin_account = excluded.origin_account,
@@ -755,6 +800,7 @@ class FeedbackStore:
                         int(normalized.approved),
                         normalized.feedback_text,
                         categories_json,
+                        normalized.reason.value if normalized.reason else None,
                         normalized.source_platform.value,
                         normalized.destination_platform.value,
                         normalized.origin_account,
@@ -783,14 +829,26 @@ class FeedbackStore:
             try:
                 rows = connection.execute(
                     """
-                    SELECT id, feedback_text, categories_json
+                    SELECT id, feedback_text, categories_json, reason
                     FROM reviewer_feedback
                     WHERE feedback_text IS NOT NULL
                     """
                 ).fetchall()
                 changed = 0
                 for row in rows:
-                    categories = classify_feedback(str(row["feedback_text"]))
+                    # The prose is re-read, which is the point of this pass; the
+                    # reason is re-sourced from its column rather than re-derived,
+                    # because no classifier can recover a button press from text.
+                    stored_reason = row["reason"]
+                    categories = _merge_categories(
+                        reason=(
+                            FeedbackCategory(str(stored_reason))
+                            if stored_reason
+                            else None
+                        ),
+                        explicit=[],
+                        classified=classify_feedback(str(row["feedback_text"])),
+                    )
                     encoded = json.dumps(
                         [category.value for category in categories],
                         separators=(",", ":"),
@@ -1119,7 +1177,7 @@ class FeedbackStore:
         secure_private_file(self.path, category="feedback")
         with self._connection() as connection:
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise RuntimeError(f"unsupported reviewer feedback schema: {version}")
             connection.execute(
                 """
@@ -1131,6 +1189,7 @@ class FeedbackStore:
                     approved INTEGER NOT NULL CHECK (approved IN (0, 1)),
                     feedback_text TEXT,
                     categories_json TEXT NOT NULL,
+                    reason TEXT,
                     source_platform TEXT NOT NULL,
                     destination_platform TEXT NOT NULL,
                     origin_account TEXT,
@@ -1146,6 +1205,18 @@ class FeedbackStore:
                 ON reviewer_feedback (created_at DESC)
                 """
             )
+            # Additive, so a v1 file opens and keeps every row: the reason is
+            # simply unknown for reviews recorded before it had anywhere to live.
+            columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(reviewer_feedback)"
+                ).fetchall()
+            }
+            if "reason" not in columns:
+                connection.execute(
+                    "ALTER TABLE reviewer_feedback ADD COLUMN reason TEXT"
+                )
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
