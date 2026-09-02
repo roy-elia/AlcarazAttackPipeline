@@ -106,3 +106,55 @@ def test_every_global_the_renderer_references_is_actually_defined() -> None:
         f"only inspected {inspected} functions; the walk is missing whole "
         "categories and would pass without checking anything"
     )
+
+
+def test_every_rendered_asset_error_message_is_bounded() -> None:
+    """Every error_message a RenderedAsset is built with must be length-bounded.
+
+    The model caps error_message at 1,000 characters, and a Remotion failure
+    embeds a JS stack well past that. An unbounded construction site therefore
+    turns a failed render into a ValidationError that crashes the run recording
+    it - which is how every found-candidate run on 2026-09-01/02 died with
+    exit 21 instead of recording its delayRender timeout and moving on.
+    """
+
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(renderer_module.__file__).read_text(encoding="utf-8"))
+    offenders: list[str] = []
+    checked = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+        if name != "RenderedAsset":
+            continue
+        for keyword in node.keywords:
+            if keyword.arg != "error_message":
+                continue
+            checked += 1
+            value = keyword.value
+            if isinstance(value, ast.Constant) and (
+                value.value is None
+                or (isinstance(value.value, str) and len(value.value) <= 1_000)
+            ):
+                continue
+            if (
+                isinstance(value, ast.Subscript)
+                and isinstance(value.slice, ast.Slice)
+                and isinstance(value.slice.upper, ast.Constant)
+                and isinstance(value.slice.upper.value, int)
+                and value.slice.upper.value <= 1_000
+            ):
+                continue
+            offenders.append(f"line {value.lineno}: {ast.unparse(value)[:90]}")
+    assert checked >= 3, (
+        f"only found {checked} error_message construction sites; the walk is "
+        "missing the ones this test exists to bound"
+    )
+    assert not offenders, (
+        "RenderedAsset.error_message built without a [:1_000] bound "
+        "(the model rejects longer strings, crashing the failure path):\n"
+        + "\n".join(offenders)
+    )

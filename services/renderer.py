@@ -2052,7 +2052,10 @@ class VideoRenderService:
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
-                error_message=f"{type(exc).__name__}: {exc}",
+                # Bounded to the model cap: a Remotion failure embeds a JS
+                # stack, and an oversized message must record a failed render,
+                # not crash the run recording it.
+                error_message=f"{type(exc).__name__}: {exc}"[:1_000],
                 processing_notes=processing_notes,
                 source_mark_unrepairable=isinstance(exc, SourceMarkUnrepairable),
             )
@@ -2070,7 +2073,7 @@ class VideoRenderService:
                 render_id=render_id,
                 error_message=str(
                     result.get("message") or "Remotion render did not produce an output file"
-                ),
+                )[:1_000],
                 processing_notes=processing_notes,
             )
 
