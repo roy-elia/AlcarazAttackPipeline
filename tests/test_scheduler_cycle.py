@@ -537,6 +537,103 @@ def test_an_unmeasurable_machine_still_runs(tmp_path) -> None:
     assert decision.should_run is True
 
 
+def test_a_machine_on_battery_defers_before_spending_the_expensive_part(
+    tmp_path,
+) -> None:
+    """Every render attempted on battery on 2026-09-01/02 timed out throttled,
+    each one discarding a discovered candidate; the pre-gate is where an
+    unplugged box costs nothing.
+    """
+
+    from services.resource_preflight import MachineResources
+
+    budget = _budget(tmp_path)
+
+    decision = scheduler.evaluate_cycle(
+        _config(
+            tmp_path, resource_preflight_enabled=True, pause_on_battery=True
+        ),
+        budget,
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+        resources=lambda: MachineResources(
+            free_disk_gb=80.0, load_per_core=0.6, on_battery=True
+        ),
+    )
+
+    assert decision.should_run is False
+    assert decision.reason == "machine_saturated"
+    # The operator reads the cause from the message; it must name battery.
+    assert "battery" in decision.message
+    assert decision.exit_code == 0
+    assert decision.alert is False
+    assert budget.usage(NOW.date()).allocated == BudgetAmounts()
+
+
+def test_a_machine_on_ac_power_is_allowed_to_run(tmp_path) -> None:
+    from services.resource_preflight import MachineResources
+
+    decision = scheduler.evaluate_cycle(
+        _config(
+            tmp_path, resource_preflight_enabled=True, pause_on_battery=True
+        ),
+        _budget(tmp_path),
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+        resources=lambda: MachineResources(
+            free_disk_gb=80.0, load_per_core=0.6, on_battery=False
+        ),
+    )
+
+    assert decision.should_run is True
+
+
+def test_an_unknown_battery_state_still_runs(tmp_path) -> None:
+    """A missing or failing pmset must fail open, exactly like a failed probe."""
+
+    from services.resource_preflight import MachineResources
+
+    decision = scheduler.evaluate_cycle(
+        _config(
+            tmp_path, resource_preflight_enabled=True, pause_on_battery=True
+        ),
+        _budget(tmp_path),
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+        resources=lambda: MachineResources(
+            free_disk_gb=80.0, load_per_core=0.6, on_battery=None
+        ),
+    )
+
+    assert decision.should_run is True
+
+
+def test_the_battery_pause_can_be_disabled_for_deliberate_unplugged_runs(
+    tmp_path,
+) -> None:
+    from services.resource_preflight import MachineResources
+
+    decision = scheduler.evaluate_cycle(
+        _config(
+            tmp_path, resource_preflight_enabled=True, pause_on_battery=False
+        ),
+        _budget(tmp_path),
+        posts_today=lambda dest, since: 0,
+        now=NOW,
+        resources=lambda: MachineResources(
+            free_disk_gb=80.0, load_per_core=0.6, on_battery=True
+        ),
+    )
+
+    assert decision.should_run is True
+
+
+def test_the_battery_pause_ships_enabled_in_settings() -> None:
+    """main() forwards the Settings value; unplugged production must pause."""
+
+    assert Settings(mock_mode=True, _env_file=None).scheduler_pause_on_battery is True
+
+
 def test_audience_window_uses_timezone_dst_rules(tmp_path) -> None:
     config = _config(
         tmp_path,

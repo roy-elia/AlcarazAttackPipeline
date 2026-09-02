@@ -369,6 +369,15 @@ class Settings(BaseSettings):
             "the pipeline for most of the working day."
         ),
     )
+    scheduler_pause_on_battery: bool = Field(
+        default=True,
+        description=(
+            "Skip cycles while the machine draws from battery power. Every "
+            "render attempted on battery on 2026-09-01/02 timed out throttled, "
+            "each discarding a discovered candidate. Disable for a deliberate "
+            "unplugged run; non-darwin hosts and failed probes never pause."
+        ),
+    )
     scheduler_posting_window_enabled: bool = Field(
         default=False,
         description=(
