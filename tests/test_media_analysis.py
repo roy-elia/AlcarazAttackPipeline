@@ -9,9 +9,11 @@ import shutil
 
 import httpx
 import pytest
+from tenacity import wait_none
 
 import services.media_analysis as media_analysis_module
 from config import Settings
+from services.downloader import SourceDownloadService
 from models import Platform, SourceMediaAnalysis, SourceVideoAsset, SourceVisualAssessment
 from services.media_analysis import (
     CreatorTextConfirmation,
@@ -3635,3 +3637,120 @@ def test_a_surname_cut_by_the_frame_edge_is_still_read() -> None:
     )
 
     assert players == ["Djokovic", "Kyrgios"]
+
+
+_REHYDRATION_STDERR = (
+    b"ERROR: [TikTok] 7543212345678901234: Unable to extract universal data for "
+    b"rehydration; please report this issue on https://github.com/yt-dlp/yt-dlp"
+)
+
+
+class _FakeYtdlpProcess:
+    def __init__(self, returncode: int, stderr: bytes) -> None:
+        self.returncode = returncode
+        self.stderr_payload = stderr
+
+
+def _install_flaky_ytdlp(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    failures: int,
+) -> list[str]:
+    """Fake the yt-dlp subprocess seam: fail N times, then produce an MP4."""
+
+    attempts: list[str] = []
+
+    async def fake_spawn(command, *, runtime=None, cwd=None) -> _FakeYtdlpProcess:
+        attempts.append(command[-1])
+        if len(attempts) <= failures:
+            return _FakeYtdlpProcess(returncode=1, stderr=_REHYDRATION_STDERR)
+        template = command[command.index("--output") + 1]
+        Path(template.replace(".%(ext)s", ".mp4")).write_bytes(b"tiktok-video")
+        return _FakeYtdlpProcess(returncode=0, stderr=b"")
+
+    async def fake_communicate(process, *, timeout_seconds, timeout_message):
+        return b"", process.stderr_payload
+
+    monkeypatch.setattr("services.downloader.spawn_process", fake_spawn)
+    monkeypatch.setattr(
+        "services.downloader.communicate_with_cleanup", fake_communicate
+    )
+    retry_controller = getattr(SourceDownloadService._download_with_ytdlp, "retry", None)
+    if retry_controller is not None:
+        monkeypatch.setattr(retry_controller, "wait", wait_none())
+    return attempts
+
+
+def _flaky_download_settings(tmp_path) -> Settings:
+    return _preview_settings(tmp_path).model_copy(
+        update={
+            "source_preview_enabled": False,
+            "source_url_dns_validation_enabled": False,
+            "tiktok_source_host_suffixes": {"tiktok.com"},
+        }
+    )
+
+
+def _tiktok_source() -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="example_creator_e",
+        video_url="https://www.tiktok.com/@example_creator_e/video/7543212345678901234",
+        source_id="7543212345678901234",
+        duration_seconds=36,
+        view_count=500_000,
+        comment_count=1_000,
+        save_count=10,
+        audio_id="sound-1",
+        raw_transcript="Alcaraz return winner.",
+    )
+
+
+@pytest.mark.asyncio
+async def test_download_succeeding_on_second_attempt_yields_normal_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """One flaky rehydration failure must not cost the candidate its cycle."""
+
+    service = SourceMediaAnalysisService(settings=_flaky_download_settings(tmp_path))
+    attempts = _install_flaky_ytdlp(monkeypatch, failures=1)
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        return _analysis(active_point=True)
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([_tiktok_source()])
+    await service.aclose()
+
+    assert len(attempts) == 2
+    assert result.rejected == ()
+    assert len(result.accepted) == 1
+    assert result.accepted[0].media_analysis is not None
+    assert any("accepted source" in log for log in result.logs)
+
+
+@pytest.mark.asyncio
+async def test_exhausted_download_retries_reject_candidate_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    service = SourceMediaAnalysisService(settings=_flaky_download_settings(tmp_path))
+    attempts = _install_flaky_ytdlp(monkeypatch, failures=10)
+    analyze_calls: list[object] = []
+
+    async def fake_analyze(*args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        analyze_calls.append(args)
+        return _analysis(active_point=True)
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([_tiktok_source()])
+    await service.aclose()
+
+    assert len(attempts) == 3
+    assert result.accepted == ()
+    assert analyze_calls == []
+    assert len(result.rejected) == 1
+    assert result.rejected[0].reason == "local analysis failed (RuntimeError)"

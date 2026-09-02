@@ -49,6 +49,22 @@ def _is_retryable_exception(exc: BaseException) -> bool:
     return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
 
 
+# TikTok's extractor intermittently fails one request with "Unable to extract
+# universal data for rehydration" and serves the same video seconds later on a
+# fresh one; permanent states (removed, private, geo-blocked) word themselves
+# differently and must not burn retry attempts.
+TRANSIENT_YTDLP_ERROR_MARKERS = ("unable to extract",)
+
+
+def _is_transient_ytdlp_error(exc: BaseException) -> bool:
+    """Return True when a failed yt-dlp run is worth a fresh bounded attempt."""
+
+    if not isinstance(exc, RuntimeError):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in TRANSIENT_YTDLP_ERROR_MARKERS)
+
+
 def _raise_for_retryable_status(response: httpx.Response) -> None:
     """Raise only for status codes that tenacity should retry."""
 
@@ -381,6 +397,12 @@ class SourceDownloadService:
 
         return self._validate_downloaded_file(dest)
 
+    @retry(
+        retry=retry_if_exception(_is_transient_ytdlp_error),
+        wait=wait_exponential(multiplier=1, min=1, max=5),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
     async def _download_with_ytdlp(
         self,
         url: str,
