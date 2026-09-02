@@ -44,6 +44,7 @@ from services.reviewer_feedback import (
     feedback_requires_watermark_scan,
     load_feedback_watermarked_accounts,
     load_feedback_watermarked_source_keys,
+    sanitize_feedback_text,
 )
 from services.source_matcher import SameMomentMatcher, SameMomentProfile
 from services.subprocess_security import communicate_with_cleanup, spawn_process
@@ -129,6 +130,38 @@ class CandidateAnalysisResult:
 
 class VisionCandidateLimitReached(RuntimeError):
     """Raised when a cycle has consumed its uncached local-vision allowance."""
+
+
+class HardMediaRequirementError(ValueError):
+    """A deliberate hard quality gate rejected the source.
+
+    Still a ValueError for every existing caller, but the candidate loop can
+    tell this judgment apart from a genuine analysis failure and record the
+    gate's own message as the rejection reason instead of collapsing both
+    into "local analysis failed (ValueError)".
+    """
+
+
+# Enough for a yt-dlp extractor sentence; a provider stack dump is not a reason.
+_FAILURE_REASON_MESSAGE_LIMIT = 200
+
+
+def _local_analysis_failure_reason(exc: BaseException) -> str:
+    """Name a genuine analysis failure so the reasons ledger can be read.
+
+    The class name alone made a flaky download indistinguishable from a
+    config fault until someone re-ran the analysis. The message can embed
+    source URLs and provider tokens, so it passes through the same redaction
+    reviewer feedback does before it is recorded anywhere.
+    """
+
+    message = sanitize_feedback_text(
+        str(exc),
+        max_length=_FAILURE_REASON_MESSAGE_LIMIT,
+    )
+    if not message:
+        return f"local analysis failed ({exc.__class__.__name__})"
+    return f"local analysis failed ({exc.__class__.__name__}: {message})"
 
 
 class WatermarkConfirmation(StrictSchema):
@@ -456,11 +489,12 @@ class SourceMediaAnalysisService:
                         and not self._source_requires_watermark_cleanup(video)
                     ):
                         failure_reason = FOREIGN_WATERMARK_REJECTION_REASON
+                    elif isinstance(exc, HardMediaRequirementError):
+                        # A hard gate is a judgment about the source, not a
+                        # failure of the analysis; its message is the reason.
+                        failure_reason = str(exc)
                     else:
-                        failure_reason = (
-                            "local analysis failed "
-                            f"({exc.__class__.__name__})"
-                        )
+                        failure_reason = _local_analysis_failure_reason(exc)
                     rejected.append(
                         SourceCandidateRejection(
                             source=video,
@@ -2561,7 +2595,9 @@ class SourceMediaAnalysisService:
             <= duration
             <= maximum_duration + SOURCE_END_TOLERANCE_SECONDS
         ):
-            raise ValueError("probed source duration is outside configured bounds")
+            raise HardMediaRequirementError(
+                "probed source duration is outside configured bounds"
+            )
         short_edge, long_edge = sorted((width, height))
         minimum_short_edge = (
             180 if preview_mode else self.settings.source_min_short_edge_pixels
@@ -2570,11 +2606,15 @@ class SourceMediaAnalysisService:
             320 if preview_mode else self.settings.source_min_long_edge_pixels
         )
         if short_edge < minimum_short_edge:
-            raise ValueError("source resolution is too low on its short edge")
+            raise HardMediaRequirementError(
+                "source resolution is too low on its short edge"
+            )
         if long_edge < minimum_long_edge:
-            raise ValueError("source resolution is too low on its long edge")
+            raise HardMediaRequirementError(
+                "source resolution is too low on its long edge"
+            )
         if fps < self.settings.source_min_fps:
-            raise ValueError("source frame rate is too low")
+            raise HardMediaRequirementError("source frame rate is too low")
         # Resolution alone does not bound quality: the source pool is full of
         # 1080-tall re-uploads carrying under 1 Mbps, which clear every pixel
         # gate and still render as mush. Previews are fetched at 360p on
@@ -2587,7 +2627,9 @@ class SourceMediaAnalysisService:
             and bitrate_bps
             and bitrate_bps < minimum_bitrate
         ):
-            raise ValueError("source bitrate is too low to preserve detail")
+            raise HardMediaRequirementError(
+                "source bitrate is too low to preserve detail"
+            )
         # Clearing the pixel floors is not the same as being big enough to fill
         # the frame. A 720x900 source passes them and is then enlarged 1.5x by
         # the contain fit, which is how a 356 kbps clip reached YouTube looking
@@ -2607,7 +2649,7 @@ class SourceMediaAnalysisService:
                 VERTICAL_WIDTH / fitted_width, VERTICAL_HEIGHT / fitted_height
             )
             if contain_scale > maximum_upscale:
-                raise ValueError(
+                raise HardMediaRequirementError(
                     "the vertical fit would enlarge this source "
                     f"{contain_scale:.2f}x beyond its native resolution"
                 )
@@ -2618,7 +2660,7 @@ class SourceMediaAnalysisService:
             < aspect_ratio
             < self.settings.source_landscape_min_aspect_ratio
         ):
-            raise ValueError(
+            raise HardMediaRequirementError(
                 "source has an ambiguous pre-cropped aspect ratio instead of "
                 "clean vertical or landscape framing"
             )

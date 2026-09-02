@@ -46,9 +46,11 @@ from models import (
 )
 from services.renderer import VideoRenderService
 from services.brief_revision import plan_revision
+from services.discovery_diagnostics import count_discovery_failure_reasons
 from services.reviewer_feedback import (
     FeedbackCategory,
     learned_preference_instructions,
+    sanitize_feedback_text,
 )
 from services.scraper import ScraperService
 from services.publisher import (
@@ -86,6 +88,9 @@ from services.source_matcher import SameMomentMatcher
 
 SAFE_THREAD_ID_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
 SCOUT_NO_CANDIDATES_LOG = "Scout found no source videos that met the quality gates."
+# Enough of a provider message to name the fault in scout_failed payloads; a
+# stack dump or a full yt-dlp transcript is not a diagnostic.
+_SCOUT_FAILURE_MESSAGE_LIMIT = 200
 OPTIMIZED_TITLE_MAX_LENGTH = 100
 OPTIMIZED_CAPTION_MAX_LENGTH = 2_200
 # Keep the approval disclosure block small next to the metadata block, which
@@ -330,7 +335,18 @@ async def scout_node(state: PipelineState) -> dict:
                     f"Scout discovery failed with {exc.__class__.__name__}.",
                 ],
             }
-            _audit_transition("scout_failed", state, update)
+            _audit_transition(
+                "scout_failed",
+                state,
+                update,
+                {
+                    "failure_class": exc.__class__.__name__,
+                    "failure_message": sanitize_feedback_text(
+                        str(exc),
+                        max_length=_SCOUT_FAILURE_MESSAGE_LIMIT,
+                    ),
+                },
+            )
             return update
 
         search_logs: list[str] = []
@@ -784,7 +800,28 @@ async def scout_node(state: PipelineState) -> dict:
                 SCOUT_NO_CANDIDATES_LOG,
             ],
         }
-        _audit_transition("scout_failed", state, update)
+        _audit_transition(
+            "scout_failed",
+            state,
+            update,
+            {
+                # No exception here: the pool emptied. The funnel counts and
+                # the ledger's identifier-free reason codes say at which gate,
+                # so events.jsonl alone answers why the run died. The counts
+                # describe whichever pool ran last (replacement, backup or
+                # fallback searches reassign the selection), so the pool label
+                # rides along to keep them readable.
+                "failure_class": "no_candidates",
+                "failure_message": SCOUT_NO_CANDIDATES_LOG,
+                "source_pool": source_pool_label,
+                "discovered_count": len(discovered_videos),
+                "metadata_qualified_count": discovered_count,
+                "media_input_count": download_filter_count,
+                "reason_counts": dict(
+                    count_discovery_failure_reasons(update["logs"])
+                ),
+            },
+        )
         return update
 
     scouted_videos.sort(

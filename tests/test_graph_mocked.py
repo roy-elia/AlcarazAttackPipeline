@@ -31,6 +31,7 @@ from models import (
     VideoEditClip,
     YouTubePlaylist,
 )
+from services.audit import AuditService
 from services.publish_ledger import PublishLedger
 from services.source_quality import canonical_source_key
 from services.highlight_miner import HighlightWindow
@@ -4486,3 +4487,138 @@ async def test_a_silent_trend_reading_leaves_the_optimizer_prompt_unchanged(
     human_turn = "".join(str(part) for part in captured[0])
     assert "Recurring phrases" in human_turn or "No external trend profile" in human_turn
     assert "\n\n\n" not in human_turn
+
+
+def _scout_failed_payloads(settings: Settings) -> list[dict]:
+    """Read the scout_failed audit payloads a node run just wrote."""
+
+    events_path = AuditService(settings=settings).runs_dir / "local" / "events.jsonl"
+    events = [
+        json.loads(line)
+        for line in events_path.read_text(encoding="utf-8").splitlines()
+    ]
+    return [
+        event["payload"]
+        for event in events
+        if event["event_type"] == "scout_failed"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scout_discovery_failure_audit_names_class_and_message(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """scout_failed must carry a diagnostic payload, not {}.
+
+    13 of 25 runs died at discovery with an empty payload
+    (docs/SESSION_HANDOFF_2026-08-24.md section 5), so the audit trail could
+    not say whether the scraper broke or the pool was merely barren. The
+    message may embed provider URLs, so it is redacted before it is stored.
+    """
+
+    class ExplodingScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "ExplodingScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            raise RuntimeError(
+                "Unable to extract universal data for rehydration from "
+                "https://www.tiktok.com/@missingprofile/video/1?tok=abc123"
+            )
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_analysis_enabled": False,
+            "youtube_search_fallback_enabled": False,
+            "audit_enabled": True,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", ExplodingScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            target_accounts=["missingprofile"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    payloads = _scout_failed_payloads(settings)
+    assert len(payloads) == 1
+    payload = payloads[0]
+    assert payload["failure_class"] == "RuntimeError"
+    assert "Unable to extract universal data" in payload["failure_message"]
+    assert "tok=abc123" not in payload["failure_message"]
+
+
+@pytest.mark.asyncio
+async def test_scout_no_candidates_audit_reports_the_funnel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A barren pool is the other scout_failed, and it has no exception.
+
+    Its payload names the outcome and the funnel counts instead, plus the
+    same identifier-free reason codes the discovery ledger bills runs to, so
+    events.jsonl alone can say which gate emptied the pool.
+    """
+
+    class EmptyScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "EmptyScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_analysis_enabled": False,
+            "youtube_search_fallback_enabled": False,
+            "audit_enabled": True,
+        }
+    )
+    monkeypatch.setattr(pipeline_graph, "ScraperService", EmptyScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            target_accounts=["missingprofile"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    payloads = _scout_failed_payloads(settings)
+    assert len(payloads) == 1
+    payload = payloads[0]
+    assert payload["failure_class"] == "no_candidates"
+    assert payload["failure_message"] == pipeline_graph.SCOUT_NO_CANDIDATES_LOG
+    assert payload["source_pool"] == "profiles"
+    assert payload["discovered_count"] == 0
+    assert payload["metadata_qualified_count"] == 0
+    assert payload["media_input_count"] == 0
+    assert payload["reason_counts"] == {"no_sources_returned": 1}

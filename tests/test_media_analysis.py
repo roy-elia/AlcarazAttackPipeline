@@ -17,6 +17,7 @@ from services.media_analysis import (
     CreatorTextConfirmation,
     FOREIGN_WATERMARK_REJECTION_REASON,
     FramingConfirmation,
+    HardMediaRequirementError,
     HighlightWindowSelection,
     PointPayoffConfirmation,
     SourceMediaAnalysisService,
@@ -3635,3 +3636,156 @@ def test_a_surname_cut_by_the_frame_edge_is_still_read() -> None:
     )
 
     assert players == ["Djokovic", "Kyrgios"]
+
+
+def test_hard_media_gate_raises_its_dedicated_rejection_type() -> None:
+    """The bitrate floor is a judgment about the source, not a failure.
+
+    It used to raise a bare ValueError, which the candidate loop collapsed
+    into "local analysis failed (ValueError)" - the same reason a genuine
+    fault produced. The dedicated type keeps it a ValueError for existing
+    callers while letting the loop record the gate's own message.
+    """
+
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_segment_mining_enabled=True,
+        source_min_video_bitrate_bps=1_800_000,
+        _env_file=None,
+    )
+
+    with pytest.raises(HardMediaRequirementError, match="bitrate is too low"):
+        service._validate_hard_media_requirements(
+            180,
+            1080,
+            1920,
+            60,
+            bitrate_bps=900_000,
+        )
+    assert issubclass(HardMediaRequirementError, ValueError)
+
+
+@pytest.mark.asyncio
+async def test_hard_gate_rejection_records_the_gates_own_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A quality-gate rejection must be readable without re-running analysis.
+
+    Until 2026-09-01 the reasons ledger showed "local analysis failed
+    (ValueError)" for every source the bitrate floor rejected, which is
+    indistinguishable from a real fault until someone reproduces the run.
+    """
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def gate_reject(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        raise HardMediaRequirementError(
+            "source bitrate is too low to preserve detail"
+        )
+
+    monkeypatch.setattr(service, "analyze_file", gate_reject)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert result.accepted == ()
+    assert result.rejected[0].reason == (
+        "source bitrate is too low to preserve detail"
+    )
+    assert any(
+        "Rejected source longpreview: source bitrate is too low to preserve "
+        "detail." in log
+        for log in result.logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_analysis_failure_reason_names_class_and_sanitized_message(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A genuine failure names its cause, with credentials and queries gone.
+
+    "local analysis failed (RuntimeError)" forced a manual reproduction to
+    learn that yt-dlp had hiccuped. The message carries the answer, but it can
+    embed the source URL and whatever tokens a provider stuffed into it, so it
+    goes through the same redaction reviewer feedback does.
+    """
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def flaky_download(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        raise RuntimeError(
+            "Unable to extract universal data for rehydration from "
+            "https://www.tiktok.com/@example_creator_i/video/7301?checksum=abc123 "
+            "with token sk-proj-FAKEFAKEFAKE1234"
+        )
+
+    monkeypatch.setattr(service, "analyze_file", flaky_download)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert result.accepted == ()
+    reason = result.rejected[0].reason
+    assert reason.startswith("local analysis failed (RuntimeError: ")
+    assert "Unable to extract universal data for rehydration" in reason
+    assert "checksum" not in reason
+    assert "sk-proj" not in reason
+    assert "[redacted-token]" in reason
+    assert any(
+        "Rejected source longpreview: local analysis failed (RuntimeError:"
+        in log
+        for log in result.logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_analysis_failure_without_a_message_keeps_the_class_only_form(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """An exception with no text must not leave a dangling "ClassName: )"."""
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def opaque_failure(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        raise RuntimeError()
+
+    monkeypatch.setattr(service, "analyze_file", opaque_failure)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert result.rejected[0].reason == "local analysis failed (RuntimeError)"
+
+
+def test_analysis_failure_reason_is_bounded_even_for_provider_dumps() -> None:
+    """A provider can raise with a transcript; a reason line is not the place.
+
+    The audit layer redacts but never truncates payload strings, and the
+    reasons snapshot keeps whole lines (the Telegram alert clips its display
+    to 200 characters), so this cap is what keeps a yt-dlp dump out of the
+    ledger itself.
+    """
+
+    reason = media_analysis_module._local_analysis_failure_reason(
+        RuntimeError("x" * 1_000)
+    )
+
+    limit = media_analysis_module._FAILURE_REASON_MESSAGE_LIMIT
+    assert reason == f"local analysis failed (RuntimeError: {'x' * limit})"

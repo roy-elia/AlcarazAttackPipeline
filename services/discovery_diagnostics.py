@@ -99,6 +99,17 @@ _REASON_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "younger than",
             "weighted engagement threshold",
             "during local media validation",
+            # The hard-requirement gates reject under their own messages now
+            # instead of "local analysis failed (ValueError)". They are media
+            # judgments, so they bill to the same code as the other quality
+            # gates; unmatched, their rejections would vanish from the funnel
+            # ledger, the reasons snapshot and scout_failed reason counts.
+            "duration is outside configured bounds",
+            "resolution is too low",
+            "frame rate is too low",
+            "bitrate is too low",
+            "beyond its native resolution",
+            "ambiguous pre-cropped aspect ratio",
         ),
     ),
     (
