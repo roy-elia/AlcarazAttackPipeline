@@ -2096,14 +2096,18 @@ class VideoRenderService:
         except Exception as exc:  # noqa: BLE001 - returned as a typed render failure
             output_path.unlink(missing_ok=True)
             unrepairable = isinstance(exc, SourceMarkUnrepairable)
-            # The guard's own message names the account and the exact seconds the
-            # mark is still on screen. Collapsing every failure to a class name
-            # threw that away and left the operator reading "Rendered media
-            # validation failed: RuntimeError", so this class keeps its text.
+            # Every class keeps its text: validate_rendered_media alone raises
+            # ValueError with eight different meanings (duration, resolution,
+            # fps, codec, audio, decodability...), and a class name cannot say
+            # which check refused the file. The unrepairable guard drops the
+            # prefix too - its message already names the account and seconds.
             detail = (
                 f"{exc}"
                 if unrepairable
-                else f"Rendered media validation failed: {exc.__class__.__name__}"
+                else (
+                    "Rendered media validation failed: "
+                    f"{exc.__class__.__name__}: {exc}"
+                )
             )
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
