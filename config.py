@@ -26,6 +26,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
+    RENDER_DURATION_TOLERANCE_SECONDS,
     Platform,
     RenderProvider,
     TikTokPrivacyLevel,
@@ -1594,13 +1595,18 @@ class Settings(BaseSettings):
         ),
     )
     source_mark_trim_min_seconds: float = Field(
-        default=12.0,
+        default=MIN_TARGET_RENDER_SECONDS - RENDER_DURATION_TOLERANCE_SECONDS,
         ge=0.0,
         description=(
             "Shortest edit worth trimming to when a source mark cannot be shifted "
             "off. Below this the trim is refused and the ladder falls through to "
-            "repairing instead, because a clip too short to post is not an "
-            "improvement on a marked one. Zero disables trimming entirely."
+            "repairing instead. Zero disables trimming entirely.\n\n"
+            "The default is the publishable floor, not a taste judgement, and it has "
+            "to be: `validate_rendered_media` rejects any render outside 30-45s, so a "
+            "trim below it produces a video the pipeline then throws away. Set to 12 "
+            "at first, it trimmed a 30s edit to 13s and the render died on "
+            "'rendered video duration is outside the 30-45 second target' - the "
+            "watermark was handled correctly and the candidate was lost anyway."
         ),
     )
     clean_plate_max_guessed_share: float = Field(
