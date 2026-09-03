@@ -214,3 +214,44 @@ def test_the_trim_still_fires_when_only_a_shorter_run_exists() -> None:
         clips=clips, marked=marked, scanned=scanned, minimum_seconds=12.0
     )
     assert trimmed is not None and trimmed[1] - trimmed[0] < 30.0
+
+
+def test_the_trim_floor_cannot_produce_an_unpublishable_render() -> None:
+    """The two numbers have to agree, and once they did not.
+
+    `validate_rendered_media` rejects any render outside 30-45s. The trim floor
+    was set to 12s as a judgement about what is worth posting, which meant the
+    ladder would happily trim a 30s edit to 13s, hand it to the renderer, and
+    have the render thrown away by a check nobody had connected it to. The
+    watermark was handled correctly and the candidate was lost anyway.
+
+    The floor is now derived from the publishable minimum rather than chosen, so
+    this asserts the relationship holds for whatever the operator sets.
+    """
+
+    from config import Settings
+    from models import MIN_TARGET_RENDER_SECONDS, RENDER_DURATION_TOLERANCE_SECONDS
+
+    floor = Settings(_env_file=None).source_mark_trim_min_seconds
+    publishable = MIN_TARGET_RENDER_SECONDS - RENDER_DURATION_TOLERANCE_SECONDS
+    assert floor >= publishable, (
+        f"a trim to {floor}s renders a video that validate_rendered_media "
+        f"rejects (needs >= {publishable}s)"
+    )
+
+
+def test_a_trim_is_refused_when_no_clean_run_is_publishable() -> None:
+    """The real @example_creator_b_0 case: clean runs of 11.25s and 14.07s, both too short.
+
+    Refusing here is the point. The ladder still has the repair below it, and a
+    render that cannot be published is worse than one that was never made.
+    """
+
+    from services.watermark_avoidance import clean_window_trim
+
+    assert clean_window_trim(
+        clips=[(3.0, 33.0)],
+        marked=[(14.25, 20.0)],
+        scanned=(0.0, 34.07),
+        minimum_seconds=29.4,
+    ) is None

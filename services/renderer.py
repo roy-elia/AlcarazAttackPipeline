@@ -2052,7 +2052,10 @@ class VideoRenderService:
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
-                error_message=f"{type(exc).__name__}: {exc}",
+                # Bounded to the model cap: a Remotion failure embeds a JS
+                # stack, and an oversized message must record a failed render,
+                # not crash the run recording it.
+                error_message=f"{type(exc).__name__}: {exc}"[:1_000],
                 processing_notes=processing_notes,
                 source_mark_unrepairable=isinstance(exc, SourceMarkUnrepairable),
             )
@@ -2070,7 +2073,7 @@ class VideoRenderService:
                 render_id=render_id,
                 error_message=str(
                     result.get("message") or "Remotion render did not produce an output file"
-                ),
+                )[:1_000],
                 processing_notes=processing_notes,
             )
 
@@ -2093,14 +2096,18 @@ class VideoRenderService:
         except Exception as exc:  # noqa: BLE001 - returned as a typed render failure
             output_path.unlink(missing_ok=True)
             unrepairable = isinstance(exc, SourceMarkUnrepairable)
-            # The guard's own message names the account and the exact seconds the
-            # mark is still on screen. Collapsing every failure to a class name
-            # threw that away and left the operator reading "Rendered media
-            # validation failed: RuntimeError", so this class keeps its text.
+            # Every class keeps its text: validate_rendered_media alone raises
+            # ValueError with eight different meanings (duration, resolution,
+            # fps, codec, audio, decodability...), and a class name cannot say
+            # which check refused the file. The unrepairable guard drops the
+            # prefix too - its message already names the account and seconds.
             detail = (
                 f"{exc}"
                 if unrepairable
-                else f"Rendered media validation failed: {exc.__class__.__name__}"
+                else (
+                    "Rendered media validation failed: "
+                    f"{exc.__class__.__name__}: {exc}"
+                )
             )
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,

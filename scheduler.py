@@ -145,6 +145,10 @@ class SchedulerConfig:
     #: pipeline for most of the operator's working day.
     resource_min_free_disk_gb: float = 4.0
     resource_max_load_per_core: float = 4.0
+    #: Off here and on in Settings, for the same reason as the preflight flag
+    #: above: `main()` passes the Settings value, so unplugged production
+    #: pauses, while a config built directly opts in on purpose.
+    pause_on_battery: bool = False
 
 
 @dataclass(frozen=True)
@@ -416,6 +420,7 @@ def evaluate_cycle(
             read(),
             min_free_disk_gb=config.resource_min_free_disk_gb,
             max_load_per_core=config.resource_max_load_per_core,
+            pause_on_battery=config.pause_on_battery,
         )
         if saturated is not None:
             # First, so a saturated box costs nothing: the expensive stages die
@@ -1277,6 +1282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resource_preflight_enabled=settings.resource_preflight_enabled,
         resource_min_free_disk_gb=settings.resource_min_free_disk_gb,
         resource_max_load_per_core=settings.resource_max_load_per_core,
+        pause_on_battery=settings.scheduler_pause_on_battery,
         posting_window_enabled=settings.scheduler_posting_window_enabled,
         posting_timezone=settings.scheduler_timezone,
         posting_timezone_after_transition=(

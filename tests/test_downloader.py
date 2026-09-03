@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import stat
+from pathlib import Path
 
 import httpx
 import pytest
+from tenacity import wait_none
 
 from config import Settings
 from models import Platform, SourceVideoAsset
@@ -265,3 +267,100 @@ async def test_failed_preview_download_leaves_no_media_payload(
     await service.aclose()
 
     assert not service._preview_cache_path(source).exists()
+
+
+_REHYDRATION_STDERR = (
+    b"ERROR: [TikTok] 7543212345678901234: Unable to extract universal data for "
+    b"rehydration; please report this issue on https://github.com/yt-dlp/yt-dlp"
+)
+
+
+class _FakeYtdlpProcess:
+    def __init__(self, returncode: int, stderr: bytes) -> None:
+        self.returncode = returncode
+        self.stderr_payload = stderr
+
+
+def _install_flaky_ytdlp(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    failures: int,
+    stderr: bytes = _REHYDRATION_STDERR,
+) -> list[str]:
+    """Fake the yt-dlp subprocess seam: fail N times, then produce an MP4."""
+
+    attempts: list[str] = []
+
+    async def fake_spawn(command, *, runtime=None, cwd=None) -> _FakeYtdlpProcess:
+        attempts.append(command[-1])
+        if len(attempts) <= failures:
+            return _FakeYtdlpProcess(returncode=1, stderr=stderr)
+        template = command[command.index("--output") + 1]
+        Path(template.replace(".%(ext)s", ".mp4")).write_bytes(b"tiktok-video")
+        return _FakeYtdlpProcess(returncode=0, stderr=b"")
+
+    async def fake_communicate(process, *, timeout_seconds, timeout_message):
+        return b"", process.stderr_payload
+
+    monkeypatch.setattr("services.downloader.spawn_process", fake_spawn)
+    monkeypatch.setattr(
+        "services.downloader.communicate_with_cleanup", fake_communicate
+    )
+    retry_controller = getattr(SourceDownloadService._download_with_ytdlp, "retry", None)
+    if retry_controller is not None:
+        monkeypatch.setattr(retry_controller, "wait", wait_none())
+    return attempts
+
+
+@pytest.mark.asyncio
+async def test_transient_extractor_failure_retries_and_caches(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+    attempts = _install_flaky_ytdlp(monkeypatch, failures=1)
+    source = _source("https://www.tiktok.com/@example_creator_e/video/flaky123")
+
+    cached = await service.download_to_cache(source)
+    await service.aclose()
+
+    assert len(attempts) == 2
+    assert cached == service._cache_path(source)
+    assert cached.read_bytes() == b"tiktok-video"
+
+
+@pytest.mark.asyncio
+async def test_exhausted_extractor_retries_raise_after_bounded_attempts(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+    attempts = _install_flaky_ytdlp(monkeypatch, failures=10)
+    source = _source("https://www.tiktok.com/@example_creator_e/video/dead123")
+
+    with pytest.raises(RuntimeError, match="Unable to extract universal data"):
+        await service.download_to_cache(source)
+    await service.aclose()
+
+    assert len(attempts) == 3
+    assert not service._cache_path(source).exists()
+
+
+@pytest.mark.asyncio
+async def test_permanent_extractor_failure_is_not_retried(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+    attempts = _install_flaky_ytdlp(
+        monkeypatch,
+        failures=10,
+        stderr=b"ERROR: [TikTok] 123: Video unavailable",
+    )
+    source = _source("https://www.tiktok.com/@example_creator_e/video/gone123")
+
+    with pytest.raises(RuntimeError, match="Video unavailable"):
+        await service.download_to_cache(source)
+    await service.aclose()
+
+    assert len(attempts) == 1
