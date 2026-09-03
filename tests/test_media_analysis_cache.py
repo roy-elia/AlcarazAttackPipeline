@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import stat
 
+import pytest
+
 from config import Settings
 from models import Platform, SourceMediaAnalysis, SourceVideoAsset
 from services.media_analysis_cache import (
@@ -153,6 +155,33 @@ def test_rejection_skip_list_reopens_a_source_after_a_gate_change(tmp_path) -> N
     relaxed = SourceRejectionCache(_settings(tmp_path, source_analysis_min_score=1))
 
     assert relaxed.is_rejected(_source()) is False
+
+
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("source_min_video_bitrate_bps", 0),
+        ("source_min_fps", 1.0),
+        ("source_min_short_edge_pixels", 240),
+        ("source_max_upscale_factor", 0.0),
+        ("source_reject_ambiguous_aspect_ratios", True),
+    ],
+)
+def test_rejection_skip_list_reopens_a_source_after_a_hard_gate_change(
+    tmp_path,
+    field: str,
+    changed: object,
+) -> None:
+    """Hard-gate verdicts are recorded now, so their thresholds must fingerprint."""
+
+    SourceRejectionCache(_settings(tmp_path)).record(
+        _source(),
+        reason="source bitrate is too low to preserve detail",
+    )
+
+    retuned = SourceRejectionCache(_settings(tmp_path, **{field: changed}))
+
+    assert retuned.is_rejected(_source()) is False
 
 
 def test_rejection_skip_list_expires_with_the_analysis_cache_ttl(tmp_path) -> None:

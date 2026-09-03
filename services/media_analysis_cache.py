@@ -237,5 +237,29 @@ class SourceRejectionCache:
                 "clean_plate_max_guessed_share": (
                     self.settings.clean_plate_max_guessed_share
                 ),
+                # Hard-gate raises are recorded here too, so every threshold
+                # that gate reads must reopen its verdicts when retuned -
+                # lowering the bitrate floor to widen the candidate pool must
+                # not leave the widened tier suppressed for a TTL.
+                "min_duration": self.settings.min_source_duration_seconds,
+                "max_duration": self.settings.max_source_duration_seconds,
+                "min_short_edge": self.settings.source_min_short_edge_pixels,
+                "min_long_edge": self.settings.source_min_long_edge_pixels,
+                "min_fps": self.settings.source_min_fps,
+                "min_bitrate": self.settings.source_min_video_bitrate_bps,
+                "max_upscale": self.settings.source_max_upscale_factor,
+                "upscale_rescue": self.settings.source_upscale_rescue_enabled,
+                "upscale_target_width": (
+                    self.settings.source_upscale_target_width
+                ),
+                "reject_ambiguous_aspect": (
+                    self.settings.source_reject_ambiguous_aspect_ratios
+                ),
+                "vertical_max_aspect": (
+                    self.settings.source_vertical_max_aspect_ratio
+                ),
+                "landscape_min_aspect": (
+                    self.settings.source_landscape_min_aspect_ratio
+                ),
             }
         )

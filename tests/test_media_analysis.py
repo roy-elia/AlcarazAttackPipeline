@@ -1022,6 +1022,142 @@ async def test_branded_rejection_stays_out_of_the_skip_list(
     assert SourceRejectionCache(settings).is_rejected(_long_source()) is False
 
 
+@pytest.mark.asyncio
+async def test_full_quality_hard_gate_raise_lands_in_the_skip_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A hard gate verdict is deterministic; the next cycle must not re-download."""
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        raise HardMediaRequirementError(
+            "source bitrate is too low to preserve detail"
+        )
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert [rejection.reason for rejection in result.rejected] == [
+        "source bitrate is too low to preserve detail"
+    ]
+    assert SourceRejectionCache(settings).rejection_reason(_long_source()) == (
+        "source bitrate is too low to preserve detail"
+    )
+
+
+@pytest.mark.asyncio
+async def test_preview_hard_gate_raise_stays_out_of_the_skip_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """Preview floors judge the extractor's <=360p rendition, not the source.
+
+    A ladder whose only rung under the preview cap is tiny or low-fps fails
+    the reduced gate while the full-quality format would pass the real one,
+    so a preview raise is not a verdict the skip list may hold for a week.
+    """
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path)
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def fake_analyze(
+        _path,
+        _source,
+        *,
+        preview_mode: bool = False,
+        preferred_window: HighlightWindow | None = None,
+    ) -> SourceMediaAnalysis:
+        assert preview_mode is True
+        raise HardMediaRequirementError(
+            "source resolution is too low on its short edge"
+        )
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert [rejection.reason for rejection in result.rejected] == [
+        "source resolution is too low on its short edge"
+    ]
+    assert downloader.full_downloads == 0
+    assert SourceRejectionCache(settings).is_rejected(_long_source()) is False
+
+
+@pytest.mark.asyncio
+async def test_full_quality_gate_raise_after_passing_preview_is_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """The bitrate floor only fires on the full file; that verdict must stick."""
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path)
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def fake_analyze(
+        _path,
+        _source,
+        *,
+        preview_mode: bool = False,
+        preferred_window: HighlightWindow | None = None,
+    ) -> SourceMediaAnalysis:
+        if preview_mode:
+            return _window_analysis(active_point=True, start_time=40.0)
+        raise HardMediaRequirementError(
+            "source bitrate is too low to preserve detail"
+        )
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert [rejection.reason for rejection in result.rejected] == [
+        "source bitrate is too low to preserve detail"
+    ]
+    assert downloader.full_downloads == 1
+    assert downloader.full_discards == 1
+    assert SourceRejectionCache(settings).rejection_reason(_long_source()) == (
+        "source bitrate is too low to preserve detail"
+    )
+
+
+@pytest.mark.asyncio
+async def test_genuine_analysis_failure_stays_out_of_the_skip_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A flaky download is transient; the next cycle must retry it."""
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        raise RuntimeError("provider closed the connection mid-download")
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert len(result.rejected) == 1
+    assert result.rejected[0].reason.startswith("local analysis failed (RuntimeError")
+    assert SourceRejectionCache(settings).is_rejected(_long_source()) is False
+
+
 def _vision_budget_settings(tmp_path) -> Settings:
     """Reproduce the shipped budget: four analysed candidates, two vision slots."""
 

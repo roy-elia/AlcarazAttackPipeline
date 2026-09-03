@@ -493,6 +493,16 @@ class SourceMediaAnalysisService:
                         # A hard gate is a judgment about the source, not a
                         # failure of the analysis; its message is the reason.
                         failure_reason = str(exc)
+                        # Persist the verdict only when the full-quality file
+                        # raised it. The preview gate judges whatever <=360p
+                        # rendition the extractor served, whose resolution and
+                        # frame rate say nothing about the best format, so its
+                        # raise may not condemn the source for a whole TTL.
+                        # full_cache_acquired flips right before the
+                        # full-quality analyze_file, and nothing else in the
+                        # try block raises this type.
+                        if full_cache_acquired:
+                            self._record_negative_verdict(video, failure_reason)
                     else:
                         failure_reason = _local_analysis_failure_reason(exc)
                     rejected.append(
