@@ -44,14 +44,19 @@ if you want to wire it into something.
 
 The one legitimate exception is a session deliberately merging or deploying.
 
-## 2. `main` is empty. Branch from `claude/review-fixes`
+## 2. Branch from `claude/review-fixes`. `main` is still empty
 
-`origin/main` is a single "Initial commit" holding one README. A worktree cut
-from it contains no project at all — no `graph.py`, no `services/`, nothing.
-Three worktrees were sitting in exactly that state.
+`claude/review-fixes` is the live branch, the one that gets deployed, and — since
+2026-09-05 — the repository's **default branch** on GitHub. A fresh clone now
+lands on it correctly.
 
-`claude/review-fixes` is the live branch and the one that gets deployed. The main
-checkout is checked out on it.
+`main` was not deleted and has not moved. It is still a single "Initial commit"
+holding one README, so a worktree or clone that explicitly asks for `main`
+contains no project at all — no `graph.py`, no `services/`, nothing. Three
+worktrees were sitting in exactly that state.
+
+`new-worktree.sh` hardcodes `claude/review-fixes` as its base, so it was never
+affected.
 
 ## 3. `runs/` and `.env` resolve against the current directory
 

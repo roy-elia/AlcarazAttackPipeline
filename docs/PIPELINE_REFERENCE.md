@@ -1100,11 +1100,13 @@ duplicated commit doing the same thing twice, one session committing another's
 half-finished files, and a merge conflict on a file both had edited.
 
 ### Branch from `claude/review-fixes`, never `main`
-`origin/main` is a single "Initial commit" holding one README. A worktree cut
-from it contains no project at all — no `graph.py`, no `services/`. Three
-worktrees were sitting in exactly that state. `claude/review-fixes` is the live
-branch and the one that gets deployed. `claude/pipeline-errors-27f749` is
-currently 2 commits ahead of it.
+`claude/review-fixes` is the live branch, the one that gets deployed, and the
+GitHub default branch since 2026-09-05 — so a fresh clone lands on it correctly.
+
+`main` still exists and still holds a single "Initial commit" with one README, so
+anything that explicitly asks for `main` gets no project at all — no `graph.py`,
+no `services/`. Three worktrees were sitting in exactly that state.
+`claude/pipeline-errors-27f749` is currently 2 commits ahead of review-fixes.
 
 ### `runs/` and `.env` resolve against the current directory
 - A worktree gets its own `runs/`. Ledgers and audit logs written there do not

@@ -116,7 +116,7 @@ These are not in the repo anywhere else.
 | Thing | Value |
 |---|---|
 | Main checkout | `~/AlcarazAttackPipeline` |
-| Live branch | `claude/review-fixes` — `main` is an empty initial commit |
+| Live branch | `claude/review-fixes` — also the GitHub default branch since 2026-09-05. `main` still exists and is still an empty initial commit. |
 | Runtime Python | `~/AlcarazAttackPipeline/.venv/bin/python` (3.11.0) |
 | Shell Python | pyenv 3.10.14 — **7 tests fail under it**, see `AGENTS.md` §5 |
 | Inpainting Python | `.venv-vsr` — this is the one with cv2 and torch |
