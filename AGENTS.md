@@ -13,6 +13,9 @@ Deeper material, in the order you are likely to need it:
   reference names which.
 - [`README.md`](README.md) — feature-level documentation.
 - [`GO_LIVE.md`](GO_LIVE.md) — the staged mock-to-live canary ladder.
+- [`docs/CODEX_MIGRATION.md`](docs/CODEX_MIGRATION.md) — host paths, which Python
+  is which, and what the previous assistant harness provided that no longer
+  exists. Read it once on a new machine or a new tool.
 
 ---
 
