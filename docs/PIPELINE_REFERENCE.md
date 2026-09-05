@@ -1101,12 +1101,14 @@ half-finished files, and a merge conflict on a file both had edited.
 
 ### Branch from `claude/review-fixes`, never `main`
 `claude/review-fixes` is the live branch, the one that gets deployed, and the
-GitHub default branch since 2026-09-05 — so a fresh clone lands on it correctly.
+GitHub default branch since 2026-09-05.
 
-`main` still exists and still holds a single "Initial commit" with one README, so
-anything that explicitly asks for `main` gets no project at all — no `graph.py`,
-no `services/`. Three worktrees were sitting in exactly that state.
-`claude/pipeline-errors-27f749` is currently 2 commits ahead of review-fixes.
+`main` was an empty "Initial commit" until 2026-09-05, when it was
+fast-forwarded to the same commit. Three worktrees had been cut from the empty
+version and contained no project at all. Nothing keeps `main` in sync now, so it
+is a snapshot that drifts behind — which fails more quietly than the empty
+version did. `claude/pipeline-errors-27f749` is 2 commits ahead of
+review-fixes.
 
 ### `runs/` and `.env` resolve against the current directory
 - A worktree gets its own `runs/`. Ledgers and audit logs written there do not
