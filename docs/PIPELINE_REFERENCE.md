@@ -3,7 +3,8 @@
 Everything the project is, how it works, what it runs on, what is broken, what is
 next, and how to pick it up cold.
 
-Written 2026-09-05 against `claude/review-fixes` at `f4fc321` (301 commits).
+Written 2026-09-05 against the trunk at `f4fc321` (301 commits) — then named
+`claude/review-fixes`, renamed to `main` the same day.
 Two newer commits sit on `claude/pipeline-errors-27f749` and are noted where
 they matter. Every production number below was read out of the live ledgers in
 `~/AlcarazAttackPipeline/runs/` on 2026-09-05, not copied from an
@@ -874,7 +875,7 @@ identical and causeless; the actual cause was
 `required local Ollama model is not installed: qwen2.5:7b`, because the
 2026-09-03 disk-full remediation emptied `~/.ollama/models`. Ollama itself was
 running and healthy, returning `{"models":[]}`. Commit `fda536d` on
-`claude/pipeline-errors-27f749` fixes this; it is not yet on `review-fixes`.
+`claude/pipeline-errors-27f749` fixes this; it is not yet on the trunk.
 
 **8. `scout_failed` payloads were empty too** — 34 of the 40. Commit `d3de5c3`
 (2026-09-02) fixed it going forward; the historical rows stay opaque.
@@ -960,8 +961,8 @@ Ordered by measured effect on visible output.
 3. **Alert on a failed render** (§13.6). A render-failure count in the operations
    snapshot would have surfaced the 25 % loss on day one instead of day six.
    Cheap, and it makes everything below measurable.
-4. **Merge `fda536d`** (preflight reason in the audit payload) into
-   `review-fixes`. One commit, already written and tested.
+4. **Merge `fda536d`** (preflight reason in the audit payload) into `main`. One
+   commit, already written and tested.
 5. **Attack the watermark scan timeout properly.** The narrowing retry recovers
    part of it; the rest is machine contention. The honest options are: fewer
    things running at once, a persistent scan cache
@@ -1099,16 +1100,15 @@ Two sessions sharing the main checkout on 2026-08-17 produced, in one hour: a
 duplicated commit doing the same thing twice, one session committing another's
 half-finished files, and a merge conflict on a file both had edited.
 
-### Branch from `claude/review-fixes`, never `main`
-`claude/review-fixes` is the live branch, the one that gets deployed, and the
-GitHub default branch since 2026-09-05.
+### Branch from `main`
+`main` is the trunk, the deployed branch and the GitHub default.
+`new-worktree.sh` branches from it.
 
-`main` was an empty "Initial commit" until 2026-09-05, when it was
-fast-forwarded to the same commit. Three worktrees had been cut from the empty
-version and contained no project at all. Nothing keeps `main` in sync now, so it
-is a snapshot that drifts behind — which fails more quietly than the empty
-version did. `claude/pipeline-errors-27f749` is 2 commits ahead of
-review-fixes.
+It was an empty "Initial commit" until 2026-09-05 — three worktrees had been cut
+from that version and contained no project at all — when it was fast-forwarded to
+`claude/review-fixes` and the workflow moved onto it. That branch is retired.
+Older documents still name it; read it as `main`.
+`claude/pipeline-errors-27f749` is 2 commits ahead of the trunk.
 
 ### `runs/` and `.env` resolve against the current directory
 - A worktree gets its own `runs/`. Ledgers and audit logs written there do not

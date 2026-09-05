@@ -27,7 +27,7 @@ Start every session with:
 ./new-worktree.sh <short-name>
 ```
 
-That branches from `claude/review-fixes`, creates the worktree under
+That branches from `main`, creates the worktree under
 `.claude/worktrees/<short-name>`, and symlinks `.env`.
 
 Two sessions sharing the main checkout on 2026-08-17 produced, in one hour: a
@@ -44,27 +44,24 @@ if you want to wire it into something.
 
 The one legitimate exception is a session deliberately merging or deploying.
 
-## 2. Branch from `claude/review-fixes`
+## 2. `main` is the trunk
 
-`claude/review-fixes` is the live branch, the one that gets deployed, and — since
-2026-09-05 — the repository's **default branch** on GitHub.
+`main` is the live branch, the one that gets deployed, the GitHub default, and
+what the main checkout is on. `new-worktree.sh` branches from it. Merge finished
+work back into it.
 
-`main` used to be a single empty "Initial commit", and a worktree cut from it
-contained no project at all. Three worktrees were sitting in exactly that state.
-On 2026-09-05 `main` was fast-forwarded to `claude/review-fixes`, so that
-particular trap is gone.
+This was not always true and the old state is still written into older documents,
+so it is worth knowing what changed. Until 2026-09-05 the trunk was
+`claude/review-fixes` and `main` was a single empty "Initial commit" holding one
+README — a worktree cut from `main` contained no project at all, and three
+worktrees were sitting in exactly that state. On 2026-09-05 `main` was
+fast-forwarded to that branch, the workflow moved onto it, and
+`claude/review-fixes` was retired.
 
-**What replaces it: `main` is a snapshot, not a trunk.** Nothing keeps it in
-sync. The deployment, all worktrees and `new-worktree.sh` track
-`claude/review-fixes`, so `main` drifts behind the moment the next commit lands
-there. A stale-but-plausible `main` fails more quietly than an obviously-empty
-one did, so branch from `claude/review-fixes` and let `new-worktree.sh` do it for
-you — it hardcodes the right base.
-
-Either re-sync `main` when you push (`git push origin claude/review-fixes:main`)
-or move the workflow onto `main` properly, which means changing `BASE_BRANCH` in
-`new-worktree.sh`, this file, and the deployment's expectations. Do not leave it
-half-done indefinitely.
+`docs/NEXT_STEPS.md`, `docs/SESSION_HANDOFF_2026-08-24.md` and the plans under
+`docs/superpowers/` still name `claude/review-fixes`. They are dated records of
+what was true when they were written and were deliberately left alone; read
+`claude/review-fixes` as `main` in them.
 
 ## 3. `runs/` and `.env` resolve against the current directory
 

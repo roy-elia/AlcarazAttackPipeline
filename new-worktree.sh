@@ -3,9 +3,11 @@
 #
 # Two mistakes this exists to prevent, both of which have cost real time:
 #
-#   1. Branching from `main`. origin/main is an empty "Initial commit" holding
-#      only a README, so a worktree cut from it has no project in it at all.
-#      The live branch is claude/review-fixes.
+#   1. Branching from the wrong base. Until 2026-09-05 the trunk was
+#      `claude/review-fixes` and `main` was an empty "Initial commit" holding
+#      only a README, so a worktree cut from `main` had no project in it at
+#      all. `main` is the trunk now; this script tracks whatever BASE_BRANCH
+#      says, so change it here rather than in anyone's habits.
 #   2. Editing the main checkout. launchd runs both supervisors from there, and
 #      two sessions sharing it have already produced a duplicated commit, one
 #      session committing another's half-finished files, and a merge conflict.
@@ -14,7 +16,7 @@
 
 set -euo pipefail
 
-BASE_BRANCH="claude/review-fixes"
+BASE_BRANCH="main"
 
 mode="create"
 if [ "${1:-}" = "--done" ]; then
