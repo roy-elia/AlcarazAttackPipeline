@@ -1085,11 +1085,15 @@ Ordered by measured effect on visible output.
 ```
 
 `~/AlcarazAttackPipeline` is **not a workspace** — launchd runs both
-supervisors from it, so editing there changes code that is executing. A
-`PreToolUse` hook at `.claude/hooks/block-main-checkout-edits.sh` denies
-Edit/Write against the main checkout and passes anything under
-`.claude/worktrees/`. It fails open. Set `ALCARAZ_ALLOW_MAIN_EDIT=1` only when
-you are deliberately the session merging or deploying.
+supervisors from it, so editing there changes code that is executing.
+
+This was enforced mechanically under Claude Code by a `PreToolUse` hook at
+`.claude/hooks/block-main-checkout-edits.sh`, which denied Edit/Write against the
+main checkout and passed anything under `.claude/worktrees/`. **Under Codex there
+is no equivalent, so the rule is a convention again** — see
+[`docs/CODEX_MIGRATION.md`](CODEX_MIGRATION.md) §3.1 for what to put in its place.
+The simplest substitute is to start the session inside the worktree, so the
+sandbox's writable root excludes the main checkout.
 
 Two sessions sharing the main checkout on 2026-08-17 produced, in one hour: a
 duplicated commit doing the same thing twice, one session committing another's
@@ -1118,9 +1122,10 @@ posts. Use targeted test files during pipeline hours; save full runs for when
 (3.11).
 
 ### Before claiming anything is fixed
-`ruff check .` and the full suite both green. Then check the memory directory
-before re-deriving a measurement — several expensive findings live there,
-including which watermark timeout actually fires and why raising it is wrong.
+`ruff check .` and the full suite both green. Then check
+[`docs/FIELD_NOTES.md`](FIELD_NOTES.md) before re-deriving a measurement —
+several expensive findings live there, including which watermark timeout actually
+fires and why raising it is wrong.
 
 ### Reading the system when something is wrong
 1. `manage_launch_agent.py status` — are the agents up?
@@ -1218,8 +1223,13 @@ Each of these has produced at least one wrong conclusion.
 
 ## Related documents
 
+- [`AGENTS.md`](../AGENTS.md) — working rules for this repository, canonical
+  (`CLAUDE.md` points at it)
+- [`docs/FIELD_NOTES.md`](FIELD_NOTES.md) — measured findings that are expensive
+  to re-derive; check before investigating anything
+- [`docs/CODEX_MIGRATION.md`](CODEX_MIGRATION.md) — what the assistant harness
+  provided and what replaces it
 - [`README.md`](../README.md) — feature-level user documentation
-- [`CLAUDE.md`](../CLAUDE.md) — working rules for this repository
 - [`GO_LIVE.md`](../GO_LIVE.md) — the staged mock-to-live canary ladder
 - [`docs/NEXT_STEPS.md`](NEXT_STEPS.md) — open work with full measurement notes
 - [`docs/GROWTH_OPTIMIZATION_PLAN.md`](GROWTH_OPTIMIZATION_PLAN.md) — supply,
@@ -1227,5 +1237,6 @@ Each of these has produced at least one wrong conclusion.
 - [`docs/SESSION_HANDOFF_2026-08-24.md`](SESSION_HANDOFF_2026-08-24.md) — the
   remote-session handoff that set the current LaunchAgent configuration
 - [`docs/PRIVATE_BACKUPS.md`](PRIVATE_BACKUPS.md) — encrypted backup recovery
-- `~/.claude/projects/-Users-royelia-AlcarazAttackPipeline/memory/` — 29
-  measurement records that this document draws on
+The measurement records this document draws on were moved into
+[`docs/FIELD_NOTES.md`](FIELD_NOTES.md) on 2026-09-05; they previously lived in an
+assistant-specific store outside the repository.

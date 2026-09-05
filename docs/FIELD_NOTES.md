@@ -1,0 +1,1349 @@
+# Field notes
+
+Measurements and findings that are expensive to re-derive, and wrong conclusions
+that were reached first. Check here before investigating anything in these areas.
+
+These lived in an assistant-specific memory store outside the repository until
+2026-09-05, which meant they were invisible to the repo, to CI, and to any other
+tool. They are in Git now. **Keep them here.** When you measure something that
+cost more than an hour, or when you eliminate a plausible hypothesis, add it.
+
+Each entry says what was measured, when, and what to do about it. Dates matter:
+several of these describe a pipeline that has since changed, and they say so.
+
+---
+
+## Contents
+
+- [Host and environment](#host-and-environment)
+- [Reading the instruments](#reading-the-instruments)
+- [Renders](#renders)
+- [Watermarks: detection](#watermarks-detection)
+- [Watermarks: removal](#watermarks-removal)
+- [The sign-off asset](#the-sign-off-asset)
+- [Discovery and sources](#discovery-and-sources)
+- [Review, feedback and Telegram](#review-feedback-and-telegram)
+- [Publishing](#publishing)
+- [Channel performance](#channel-performance)
+- [External blockers](#external-blockers)
+
+---
+
+## Host and environment
+
+### The whole system runs on one laptop
+
+M1 MacBook Pro, 16 GB, as two user LaunchAgents
+(`com.alcarazattack.pipeline.youtube-to-tiktok` and `...tiktok-to-youtube`), both
+`supervisor.py --interval 900 --jitter 60`. Ollama, Remotion, yt-dlp and all
+state are local, so **nothing runs when the laptop is off**.
+
+Checked 2026-08-16:
+
+- Battery at 1,164 cycles, 74 % maximum capacity, condition **Service
+  Recommended**. Permanent AC operation is the plan, which makes replacement the
+  sensible move first — heat plus high charge on a worn cell is the swelling case.
+- FileVault is **on**, so auto-login is impossible and any reboot stops
+  everything at the unlock screen until someone is physically there.
+- `AutomaticallyInstallMacOSUpdates` was `1`. Self-installing updates that reboot
+  overnight are the most likely cause of a silent multi-day outage.
+- `displaysleep` was `0`. Idle and disk sleep are already handled in code:
+  `supervisor.py` holds `caffeinate -i -m -w` for its lifetime, tied to its pid.
+- NordVPN and Cisco AnyConnect are login items. If either auto-connects, yt-dlp
+  exits via a datacenter IP and hits the bot checks.
+
+A sleep guard was added after `pmset` showed the Mac slept unbroken from
+2026-08-09 23:48 to 2026-08-11 14:38 — **39 hours**, on battery. That assertion
+cannot cover a closed lid or a machine on battery, so the gap is also *reported*:
+no alert can be sent from inside an outage, and the first cycle after a wake is
+the one moment it becomes reportable. A daily heartbeat covers the case where the
+machine never comes back.
+
+### Two Pythons, one truth
+
+The shell's `python` is pyenv 3.10.14 against Apple SQLite 3.51.0. The pipeline
+deploys on `.venv/bin/python` — Python 3.11.0 with bundled SQLite 3.38.4. Seven
+tests fail under the former and pass under the latter (`asyncio.timeout`,
+`rmtree(dir_fd=)` and langgraph `interrupt()` need 3.11; two ledger tests break on
+Apple SQLite's WAL behaviour). A 14-agent verified diagnosis on 2026-08-18
+established every one of them. A conftest guard has enforced it since.
+
+### There is no cv2, numpy or Pillow, by design
+
+Neither `opencv-python` nor `numpy` is in `requirements.txt` or installed in
+`.venv`. Every video operation in `services/video_inpainting.py` and
+`services/renderer.py` runs as an FFmpeg subprocess or is handed to the VSR / GPU
+inpainting service.
+
+This is architectural. `config.py` on `vsr_clean_plate_enabled` says that without
+a clean plate "the fill is cv2 diffusion and looks like a blur" — the stack
+deliberately moved off cv2-style fills toward plate-plus-homography recovery.
+
+Do not write cv2/numpy code intended to run inside this pipeline, and do not
+propose it as a fix; it cannot import. For ad-hoc analysis *outside* the
+pipeline, `~/.pyenv/shims/python3` (3.10) has cv2 4.10 + numpy 2.2.
+
+### FFmpeg is not one decision
+
+Measured 2026-08-12 while capturing watermark templates:
+
+- `npx remotion ffmpeg` handles ordinary work — frame extraction, cropping,
+  probing — and is the default for those.
+- It **cannot** run the pipeline's own watermark prefilter: that build is
+  configured `--disable-filters`, so it has no `fps` or `geq` filter and no
+  rawvideo muxer.
+- `/opt/homebrew/bin/ffmpeg` (8.1.1) does run that chain, via `FFMPEG_BIN=`.
+- `manage_watermark_templates.py capture` worked from the repo venv with **no**
+  `FFMPEG_BIN` override, so the tool resolves a working binary on its own. Do not
+  add the override reflexively.
+
+### Uptime monitoring
+
+Two healthchecks.io checks since 2026-08-16, `youtube-to-tiktok` and
+`tiktok-to-youtube`, named after the last component of each LaunchAgent label.
+`UPTIME_PING_BASE_URL` in `.env` holds the project **ping key** — not a check
+UUID and not an API key; both were dead ends. Delivery was verified by forcing a
+`/fail` and watching the notification arrive.
+
+The secondary agent must run with `--no-sidecars`. Without it both agents fight
+over port 8787 and the loser respawns a dying dashboard every cycle.
+
+### Disk pressure: check snapshots before deleting anything
+
+`resource_min_free_disk_gb` defaults to 4.0 with no `.env` override, and the
+preflight skips the cycle below it. One render transiently takes 3–4 GB of
+scratch.
+
+The 2026-08-18 reading that `tmutil listlocalsnapshots /` was empty **does not
+generalise.** On 2026-09-03 the host had three `com.apple.os.update-*` snapshots
+and a staged macOS Tahoe 26.6.2 update; Preboot had grown to 18 GB and free space
+was 1.8 GB. Roy had deleted ~5 GB the previous day and it did not stay freed,
+because deleting files a snapshot still references reclaims nothing. Installing
+the update cleared all three snapshots and Preboot together and returned 77 GB.
+
+So when disk is the binding gate, check in this order:
+
+```bash
+tmutil listlocalsnapshots /
+diskutil apfs list            # Preboot over ~2 GB is the tell
+softwareupdate --list
+```
+
+Only then ask anyone to delete their own files. The pipeline tree is 2.5 GB and
+`runs/` about 300 MB, so cache eviction is working; `League of Legends.app` alone
+is 38 GB.
+
+### Migration to always-on hosting: assessed and declined
+
+2026-08-16. Oracle Cloud Always Free (4 ARM cores / 24 GB) is the only viable
+free host, but it is CPU-only, needs a cookie workaround for yt-dlp bot checks
+from a datacenter IP, and output is capped by external blockers rather than by
+uptime. Revisit if those clear.
+
+### macOS screen recordings cannot be read
+
+Files attached from `/var/folders/.../TemporaryItems/NSIRD_screencaptureui_*/`
+are TCC-protected. `cp`, ffprobe/ffmpeg (even unsandboxed) and Finder AppleScript
+all fail with "Operation not permitted". No CLI route works. Ask for the
+recording to be saved to `~/Desktop` or the project folder first.
+
+---
+
+## Reading the instruments
+
+### The audit store mixes test and production data
+
+Per-thread `events.jsonl` files live in
+`runs/.alcaraz-attack-pipeline-audit/<thread_id>/`. The top-level
+`runs/audit.sqlite` is empty — a decoy.
+
+**The test suite writes to the same store under `thread_id = "local"`, and it
+dominates the counts.** On 2026-08-18 `revision_planned` showed 210 events, which
+reads as a busy revision loop. All 210 were `thread_id = "local"`, evenly spread
+across reasons (36/36/36/34/34/34) — that even spread is the giveaway that it is
+parametrised test data rather than a human rejecting videos. Production had zero.
+
+As of 2026-09-05 the same trap is still live at scale: 403 of 425
+`revision_planned` rows are test data. `docs/NEXT_STEPS.md` and the 2026-08-24
+handoff both describe a "revision treadmill" derived from unfiltered counts. It
+does not exist.
+
+**Always filter `thread_id != "local"` before drawing any conclusion.**
+Timestamps are UTC under the key `timestamp`, not `created_at`.
+
+`approval_worker_decision` carries `approved`, `requested_approval`,
+`feedback_categories` and `feedback_length` — but **not** the rejection `reason`,
+so a missing revision cannot be diagnosed from it alone. Pair it with whether
+`revision_planned` followed.
+
+### Exit 21 is not a diagnosis
+
+`EXIT_PIPELINE_ERROR` is the fallback in `_terminal_exit_code` for any run that
+ends `FAILED` without `SCOUT_NO_CANDIDATES_LOG` in its logs. Reconstructed from
+the per-thread audit, one code has covered: render failures, TikTok
+unaudited-preflight refusals, YouTube OAuth refresh rejections, scout
+`RuntimeError`s, and preflight failures with an empty reason.
+
+`_record_discovery_funnel` derives `found_candidate` from that exit code, so the
+funnel inherits whatever the exit code got wrong.
+
+### `preflight_failed` carries an empty payload
+
+`preflight_node` catches every exception and emits an audit event whose payload
+is `{}`. The actual reason is written only to the state's `logs` array, so it
+appears in `latest_state.json`, never in `events.jsonl`. Reading only the event
+stream makes 40+ dead cycles look identical and causeless.
+
+Preflight hard-requires two local Ollama models: `OLLAMA_MODEL` (`qwen2.5:7b`)
+and `SOURCE_VISION_MODEL` (`qwen2.5vl:3b`), about 8 GB together. If either is
+absent the cycle dies ~0.3 s in, before scout, and the supervisor reports exit 21
+with no other signal.
+
+This happened on 2026-09-04: the 2026-09-03 disk-full remediation emptied
+`~/.ollama/models` (blobs at 20:44, manifests at 20:55) and all 43 cycles that
+day failed with `required local Ollama model is not installed: qwen2.5:7b`.
+Ollama itself was running and healthy — `/api/tags` returned `{"models":[]}`.
+
+**When cycles exit 21 with no stage events, read `latest_state.json` `logs[-1]`
+first, then `ollama list`.** Commit `fda536d` puts the reason in the payload.
+
+### `pipeline_completed` has two writers with different meanings
+
+`run_pipeline.py` writes it with payload `completed_without_interrupt` — the run
+finished without ever reaching approval. `approval_worker.py` writes it with
+payload `approved` — the worker resumed the graph and it ran to the end. Reading
+the event type alone will mislead.
+
+### `render_completed` fires on failure
+
+It is not a success count. Read `error_message` on the payload.
+
+### The audit trail is not at the configured path
+
+It lives at `runs/.alcaraz-attack-pipeline-audit/<thread>/`, relocated by
+`dedicated_storage_path`, not at the configured `runs/` path. A diagnostic that
+checks the un-redirected path reports things missing that are present. That
+produced one false "MISSING ledger" conclusion.
+
+### The discovery funnel works — do not re-diagnose it as broken
+
+On 2026-08-12 the real `scout_node` was driven end to end with twelve below-floor
+candidates and `_record_discovery_funnel` recorded `view_floor: 12` correctly.
+
+Two traps that already caused one wrong diagnosis:
+
+- **`runs/last_discovery_reasons.json` is not evidence about the funnel.** Its
+  filter keeps only lines containing `"ejected"` or `"no "`, so it drops every
+  `Filtered N …` line by construction and can never show them.
+- **Check deployment timing before reading the ledger.** The corrected recorder
+  only reached the live tree at 13:02:38 UTC on 2026-08-12, and the newest reason
+  row was 11:56:54 UTC. Every row predated the fix. Compare file mtimes against
+  `observed_at` before concluding anything.
+
+Fixed 2026-08-12: three filter lines matched no pattern and were silently
+discarded — the negative-verdict cache (now `previously_rejected`), the Telegram
+same-day rejection (`reviewer_rejected`), and local media validation (folded into
+`technical_quality`). The first matters most: it runs on every repeat cycle and
+can remove most of the pool, so while it went uncounted whichever small live gate
+survived read as the binding one.
+
+All 32 pre-fix reason rows were deleted (backup beside the ledger as
+`discovery_funnel.sqlite.bak-prefix-rows-20260812`). The 24 `discovery_runs` rows
+were kept so barren-share history stays honest.
+
+**Reasons are only written on a barren run (`exit 20`)**, so the table fills
+slowly and an empty one is not a fault.
+
+### Decoding `local analysis failed (ClassName)` rows
+
+Pre-2026-09-02 rows record only the exception class. Verified by reproduction
+2026-09-01:
+
+- `(RuntimeError)` — a flaky yt-dlp TikTok download, "Unable to extract universal
+  data for rehydration". Intermittent per request; the same video failed one URL
+  and downloaded via another seconds later. **Not** fixable by updating: 2026.8.19
+  was already the latest release that day. Since commit `012ae80` (2026-09-02)
+  `_download_with_ytdlp` makes up to 3 attempts with ~2 s/4 s backoff when the
+  extractor output matches "unable to extract", so a `(RuntimeError)` row written
+  after that merge means all three attempts failed, not one unlucky request.
+- `(ValueError)` — the deliberate hard gate, "source bitrate is too low to
+  preserve detail".
+
+Rows written after the 2026-09-02 merge describe themselves; the decode ring is
+only needed for older ones.
+
+---
+
+## Renders
+
+### Render loss is the largest measured leak, and it is invisible to the funnel
+
+As of 2026-09-05: **66 of 131 render attempts carried an error.** Each one
+discards a candidate that had already passed preflight, discovery, the quality
+gates, rights, vision and the strategist — the whole expensive part of a cycle.
+Median failure burns ~17 minutes of the only machine in the system; the worst
+burned 302.
+
+41 of the 66 are `TimeoutError: source watermark timing analysis timed out`.
+
+The discovery funnel cannot see this class of loss by construction. **When output
+is low, count render failures from the audit directory before instrumenting
+discovery further.**
+
+### Two timeout knobs, and the obvious one is wrong
+
+The timeout that actually fires on a watermark scan is
+`SOURCE_ANALYSIS_TIMEOUT_SECONDS` (default 120, raised to 600 live) — the wall
+clock on the ffmpeg pass. `SOURCE_WATERMARK_DETECTION_BUDGET_SECONDS` (default
+30) governs how much *footage* is scanned, so **raising it makes a timeout
+strictly more likely.**
+
+Measured 2026-08-17 on a real source: the whole-frame mask pass costs 5 s for 10 s
+of footage and 13 s for 30 s when it runs alone. A 13-second scan does not blow a
+120-second cap; when it does, the box is contended. That is why the
+`machine_saturated` pre-gate is the fix and raising the timeout is not.
+
+### The mask pass costs the same whatever the source is
+
+Measured, so nobody re-derives it. Decode is ~5 % of the cost:
+
+| | 24 s of footage | full mask pass |
+|---|---|---|
+| 1080×1920 decode only | 0.5 s | |
+| 2160×3840 decode only | 1.7 s | |
+| 1080×1920 full pass | | 9.6 s |
+| 2160×3840 full pass | | 10.9 s |
+
+Over a 72-second window, H.264 took 31.6 s against HEVC's 31.6 s. The per-pixel
+`geq` threshold dominates and runs *after* the `scale` to 1080×1920, so neither
+source codec nor resolution meaningfully changes the bill.
+`_WATERMARK_SCAN_REALTIME_FACTOR = 2.4` is a good constant.
+
+The natural reading of two failing HEVC sources is that HEVC decodes too slowly
+for the budget. It is false, and it is an expensive day to spend.
+
+### Hypotheses eliminated by measurement
+
+| Hypothesis | Verdict |
+|---|---|
+| `geq` after full-frame `scale` is slow; reorder `fps=4` first | **Wrong.** 1.85 s → 1.28 s. 1.4×, not 10×. |
+| Raw-video `pipe:1` deadlocks the reader | **Wrong.** `communicate()` drains both pipes concurrently. |
+| Wrong ffmpeg binary / stripped env via `_resolve_runtime_executable` | **Wrong.** Production path: 1.58 s, rc=0, 10.3 MB read. |
+| CPU contention with a concurrent Remotion render | **Wrong** for the sequential await — it runs before any render. **Right** for machine-wide load. |
+| HEVC decode cost | **Wrong**, see above. |
+
+Three benchmarks all landed at ~1.6 s and **every one used the wrong input** — a
+finished 1080×1920 render or a cleanplate, never a real cached download. That
+mistake was made three times. Do not repeat it. Note the source cache TTL is 24
+hours, so run `diagnose_watermark.py` immediately after a `render_failed`, not
+days later.
+
+### The 60 fps change was a live regression
+
+Median wall-clock for a *successful* render went **3.3 min (30 fps, n=37) to
+23.0 min (60 fps, n=8)** — 7× against a 1200 s timeout, so the median render
+exceeded the limit and the survivors were the lucky tail. Failure rate went ~23 %
+to **53 %**.
+
+Reverted 2026-08-17. The 1200 s timeout was deliberately kept, giving ~6× the
+30 fps median.
+
+**The frame rate is declared twice** — `_RENDER_FPS` in `services/renderer.py`
+and `ALCARAZ_EDIT_FPS` in `watermark/src/AlcarazEdit.tsx` — and they are pinned
+together by `tests/test_render_fps_coupling.py`. Changing one alone puts the
+sign-off at the wrong moment on every video without failing anything else.
+
+Raise it again only when renders are not the constraint.
+
+### Render temp dirs leak to /tmp
+
+Every Remotion render writes frames to `/tmp/react-motion-render<rand>/` — one
+`element-NNNN.jpeg` per frame, ~800 KB each at 1080p — plus
+`/tmp/remotion-v4.0.486-assets<rand>/` and
+`/tmp/puppeteer_dev_chrome_profile-<rand>/`.
+
+When the render is killed these survive: `terminate_process_tree` SIGKILLs every
+descendant immediately and gives the direct child a 1.0 s grace, which is neither
+catchable nor long enough to unlink ~2,000 JPEGs. Measured 2026-08-18: **6
+orphans from 11 render attempts over 14–18 Aug, 3.3 GB**, ~0.66 GB/day.
+
+**They are evidence, not just garbage.** The frame count says where the render
+died: 1,950 frames is a complete 30 s/60 fps render killed during stitch or
+cleanup; 128 and 245 frames are deaths in the first seconds. Two distinct failure
+shapes. Read the counts before deleting them.
+
+Swept since 2026-08-18 by `CacheMaintenanceService` before every run. Three
+things that cost a round each:
+
+- `lsof +D` reports zero open descriptors on a *live* render's directory, because
+  Remotion writes each JPEG and closes it. Use the process table.
+- Matching `renderEdit.mjs` as a substring of the process table is too loose —
+  the shell you use to check for a render matches too, so the sweep silently
+  never runs. Require a whole argument ending `/renderEdit.mjs`.
+- Under launchd there is no `TMPDIR` (the LaunchAgent passes only HOME, LANG,
+  PATH) so everything lands in `/tmp`, but an interactive shell *does* set one —
+  so the same code run by hand looks elsewhere and reports zero, which looks
+  exactly like a clean machine.
+
+**The general lesson, which is not about Remotion:** a function that resolves real
+filesystem paths on its own is unsafe to call from a test. Two tests here called
+maintenance with only a `runs_dir`, so when the service resolved `/tmp` itself,
+one full `pytest` run deleted the orphans off the live machine.
+
+### Video quality is capped by the sources, not the encoder
+
+Measured 2026-08-13 across 12 real candidates:
+
+- All active sources are TikTok → YouTube Shorts. The pipeline re-downloads other
+  people's TikTok edits, already 2–3 generations from broadcast.
+- Best formats TikTok serves: **399 k–1597 k**, h265. `@example_creator_d` is the worst
+  of the pool (720×900, 399–560 k across every recent post); `@example_creator_k` and
+  `@example_creator_l` post 1440×1080 / 1080×1080 at ~750–1600 k.
+- yt-dlp is already picking the best available format, verified per video with the
+  pipeline's own selector. There is no better stream being missed.
+- The final encode was never the problem: output runs 5.5–10.4 Mbps at CRF ~18.
+  Raising bitrate only spends bits preserving mush.
+
+**Do not tune encoder settings hoping for sharper output.** The only change that
+raises the quality floor is sourcing better footage.
+
+Fixed 2026-08-13, all verified by a full render: Remotion was tagging output
+BT.601 full-range (`yuvj420p`/`pc`/`bt470bg`) against limited-range BT.709
+sources, causing real colour and contrast shift — fixed with
+`colorSpace: "bt709"` in `watermark/scripts/renderEdit.mjs`. Also
+`jpegQuality: 100`, because the default 80 cost ~43 dB PSNR.
+
+The 2026-08-13 14:36 UTC upload (`youtube.com/shorts/AEhvJRy_ITc`, the one that
+looked worst) came from `@example_creator_d` at 720×900 / 356 kbps, which the contain
+fit then **enlarged 1.5×**. It got in because `.env` sets
+`SOURCE_MIN_LONG_EDGE_PIXELS=880`, well under the 1280 default — 900 clears it by
+20 px. `source_min_video_bitrate_bps` (default 600 k) and
+`source_max_upscale_factor` now both reject that exact file.
+
+`source_max_upscale_factor` gates on the enlargement the composition will
+actually apply rather than a raw pixel count. At 1.0 it drops every
+`@example_creator_d` post (all 720×900) and leaves `@example_creator_k` and `@example_creator_l`
+untouched — one of six healthy accounts, and the one matching the channel name,
+so that is a supply trade to revisit.
+
+### ML upscaling: measured, so nobody re-runs it blind
+
+2026-08-16, on the real 356 kbps source. Real-ESRGAN `realesr-general-x4v3`
+(4.7 MB), hand-written SRVGGNetCompact against the existing torch 2.13 + MPS in
+`.venv-vsr` — no `basicsr` install, which does not build against torch 2.x.
+Weights are not vendored.
+
+- **Throughput 1.14 fps end to end** — ~800 ms/frame fp32, 650 ms fp16. That is
+  ~12 min per 30 s source, ~10 min at fp16. fp16 is only a 1.23× win.
+- **Quality is good where it matters and bad in one place.** Court lines, net mesh
+  and banner text resolve properly; a player close-up sharpens with no waxiness,
+  because a large subject gives the model real signal. Distant crowd faces smear
+  into featureless blobs — the one visible cost.
+
+`SOURCE_UPSCALE_RESCUE_ENABLED` is currently `false`.
+
+### Do not delete `watermark/`
+
+A cleanup on 2026-08-20 deleted the whole Remotion project from the main
+checkout — `src/`, `package.json`, `node_modules/`, `out/` — while following the
+watermark notes' instruction to trash a `_to_delete/` folder. launchd renders from
+there, so every render would have failed once the posting window opened. Restored
+with `git restore -- watermark` plus `npm ci`; the Trash had already been emptied,
+so the extracted frames were only recoverable because the `.mov` survived.
+
+**If the pipeline ever starts failing at the render step for no code reason,
+check that `watermark/src` and `watermark/node_modules` still exist.**
+
+---
+
+## Watermarks: detection
+
+### Detection is template-matched, and templates are per account
+
+Nothing happens until the operator captures one template per source account, from
+a clip where the mark is fully drawn:
+
+```bash
+python manage_watermark_templates.py capture --account <handle> \
+  --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H --dry-run
+```
+
+An account with no installed template is never scanned and never edited. A
+drifted template means silent no-ops, not false positives.
+
+### The capture box is in fit coordinates, not source pixels
+
+`--box X:Y:W:H` takes coordinates in the **normalised 1080×1920 contain-fit**,
+not the video's own pixels. For a 2160×2880 source: `x_fit = x_src/2`,
+`y_fit = y_src/2 + 240` (the pad). Getting this wrong captures background instead
+of the mark.
+
+Real population limits are `_WATERMARK_TEMPLATE_MIN_PIXELS = 300` and
+`(1080*1920)//20 = 103680`. Densities on verified templates run 0.09–0.37; a thin
+serif mark legitimately sits near the bottom.
+
+**Two mistakes that look like success:**
+
+1. A low-resolution download. A 360×640 file reported as 1080×1920 yields a box
+   that dry-runs at 227 px and is rejected. Always download with
+   `-f 'bestvideo[height>=1080]+bestaudio/best'` and confirm dimensions by ffprobe
+   on the file before deriving any coordinate.
+2. A box that clips the glyphs. If the captured bbox matches the requested box on
+   all four sides, the box is cutting the mark rather than the mark defining the
+   mask — widen it until the reported rows self-terminate inside the box.
+
+Always `--dry-run` first, then open the generated `*.preview.png` and confirm it
+shows only the wordmark. Court paint or a scoreboard left in the mask gets matched
+as if it were part of the mark.
+
+### These marks are transient and semi-transparent
+
+Typically ~3 seconds, once per clip, often past the 17-second mark. **A
+single-video check cannot establish "no watermark"** — one three-second mark past
+17 s is invisible to a clip that ends at 13 s. Four accounts previously cleared as
+unmarked turned out to carry marks.
+
+Because they are semi-transparent, the pixel under one is
+`alpha*mark + (1-alpha)*moving background` and is never frozen. Freeze-based and
+median-difference detectors miss them entirely while firing on slow motion.
+**Persistent-edge lift works**, because edges survive alpha blending.
+
+**Validate a detector by injecting a synthetic mark**, not only against a known
+one. A gate tuned to thin outlined text silently dropped bold text while the
+known-mark control still passed.
+
+Whole-clip persistence misses transient marks; a sliding-window version is too
+noisy to use as a detector (34 components on one example_creator_b clip). What actually
+worked was eyeballing a contact sheet at several timestamps, then confirming with
+a per-pixel min-stack over frames.
+
+### The blob run split — why templates "found nothing"
+
+`_watermark_residue_blobs` in `services/renderer.py` grouped residue by giving
+each row a single interval spanning its leftmost and rightmost lit pixel. Anything
+sharing a scanline with the mark fused into one blob however far away, the blob's
+origin windows blew `_WATERMARK_ANCHOR_BLOB_BUDGET = 1024`, and the windows
+holding the true origin were dropped — so the scorer was never offered the right
+placement and the account's own installed template "found nothing".
+
+Fix: `_watermark_row_runs` splits a row into runs by walking set bits (cost
+proportional to run count, not width), merging runs closer than
+`_WATERMARK_ROW_RUN_GAP`. `_watermark_residue_blobs` then places one interval per
+run instead of one per row.
+
+**The gap is a two-sided constraint and 24 is too small.** It must exceed the
+widest gap *inside* one mark — these marks have detached parts (the travelling
+bar; the synthetic mark in `tests/test_renderer_watermark.py` hangs a rule 50 px
+off its strokes) and a detached part is what holds a blob open across the row gaps
+between strokes. Split it off and every piece falls under
+`_WATERMARK_ANCHOR_MIN_BLOB_SHARE = 0.30` and nothing seeds. It must also stay
+under the distance to unrelated residue (341 px measured). **64** clears both;
+55–300 behaves identically. At 24 the whole suite passes except
+`test_a_second_variant_finds_a_mark_the_first_one_misses`, which is the canary.
+
+Verified on `@example_creator_b` / `IJ0QdWpuazI` with the stored template and stock
+constants: 0 regions before, `1 region 17.25–22.25 s box=(401,1438,282,112)`
+after, in 23 s wall — within 12 px and 0.25 s of a box that took four hand-tuning
+runs to find.
+
+### Which accounts actually carry a mark
+
+Audited across 17+ clips with a detector validated against both a known mark and
+synthetic injected marks.
+
+| Account | What is on screen | Verdict |
+|---|---|---|
+| `@example_creator_b` | MADE BY example_creator_b | mark, ~3 s at t≈19–21 s, 2 of 4 clips |
+| `@example_creator_n` | TENNISPULSE | mark, 4 of 4 |
+| `@example_creator_k` | example_creator_k | mark, 4 of 4 |
+| `@example_creator_l` | ACETENNIS | mark, 4 of 4 |
+| `@example_creator_p` | Tennis$G | mark, persistent — the only always-on one found |
+| `@example_creator_d` | NATIONAL BANK, ATP TOUR, tournament scorebug | broadcast only, nothing to remove |
+| `@example_creator_a` | narrative captions + BNP Paribas + emoji stickers | nothing to remove |
+| `@example_creator_q` | centred caption text | nothing to remove |
+| `@example_creator_i` | real handle "PRO4TEIN", box (256,492,64,11) in 576×576, every frame | mark exists, undetectable — see below |
+
+`example_creator_d` and `example_creator_a` were checked across seventeen distinct clips and
+found nothing. That bounds the marked fraction at 15 % of the catalogue at 95 %
+confidence; a rate like `@example_creator_b`'s is excluded at P = 2e-6. Ruling out 5 % would
+need 49 clean clips, not worth the runtime while every video passes a human gate.
+
+**`example_creator_i`'s mark is too dim for `_watermark_mask_filter`.** That filter lights
+a pixel on `lum>170` with neutral chroma, or `lum>60` with strong chroma.
+PRO4TEIN is neutral grey peaking at **luma 73–104** against a surround of 19–57 —
+genuinely light-on-dark, but nowhere near 170, so zero qualifying pixels on almost
+every frame. It also inverts polarity: on bright scenes it is *darker* than its
+surroundings (205 vs 224). Neither capture nor detection can work without lowering
+the brightness floor or adding a local-contrast term, which changes behaviour for
+every account and risks firing on broadcast furniture. Not done.
+
+**Do not capture templates for the accounts marked "nothing to remove".** Their
+persistent screen-fixed content is the broadcaster's graphics or the edit's own
+captions. A template there teaches the pipeline to erase content it must not
+touch.
+
+Template audit, 2026-08-31, one clip each through the production scan:
+
+| Account | Mark on the clip? | Detector | Note |
+|---|---|---|---|
+| `example_creator_p` | yes | 2 regions | healthy |
+| `example_creator_c` | yes, bright | was 0 → fixed | template was stale; recaptured |
+| `example_creator_k` | none (caption edit) | 0 | correct |
+| `example_creator_n` | none (caption + broadcast) | 0 | correct |
+
+### Captioned narrative edits should be rejected, not repaired
+
+Confirmed for `example_creator_a`, YouTube Short `eir3qs5BZU8`, 2026-08-16. Some
+discovery-target creators publish **fully captioned narrative edits**, not raw
+match footage: player-name cards, story captions, red-circle annotations, emoji
+stickers and flash transitions running continuously across the whole clip. There
+is no clean 30-second window anywhere in such a source.
+
+The vision gate samples only `SOURCE_VISION_FRAME_COUNT=4` frames and on this
+source returned `large_obstructive_text=false`,
+`persistent_decorative_text=false`, `foreign_watermark_visible=false` — all three
+wrong. That is where the run was lost.
+
+Advancing the clip start past one graphic just lands on the next one. **The
+correct disposition is rejection.**
+
+Before adding a creator to `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, check whether
+their edits are captioned narratives — adding them *suppresses* the
+foreign-watermark rejection and admits sources that should be rejected. `scdet`
+cannot see these cards (first scene change was 11.2 s); the in-repo
+`services/macos_vision_ocr.swift` resolves them to ~0.1 s.
+
+### The OCR engine is tesseract, and the Vision path is dead here
+
+`MediaAnalyzer._native_ocr_text` tries **tesseract first** and only falls through
+to `services/macos_vision_ocr.swift` if tesseract is absent. `outputs` is appended
+even when stdout is empty, so any successful tesseract invocation returns and the
+Vision block never runs. tesseract is installed at `/opt/homebrew/bin/tesseract`,
+so the macOS Vision path is dead code on this host.
+
+The two engines do not agree. Measured 2026-08-16 on the probe frames of source
+`eir3qs5BZU8`: macOS Vision reads the burned-in cards and sponsor boards cleanly
+("ČILIĆ", "RADO", "Emirates"); tesseract (`--psm 6` + `--psm 11`) returns pure
+noise on the same frames — none of those strings, plus junk tokens like "pose"
+that differ frame to frame.
+
+This killed a proposed OCR-based clip-start guard. Measured with Vision it looked
+precise to ~0.1 s; run through the engine the pipeline actually uses it shifted
+the start only 0.5 s, leaving the graphic fully on screen, and because the noise
+tokens vary per frame it would have fired spurious shifts on essentially every
+source.
+
+**Never validate an OCR-driven feature with the Vision script and then ship it
+against `_native_ocr_text`.** Either call the Vision script directly at that site,
+pinning the engine, or drop the OCR approach. Anything built on `_native_ocr_text`
+also flips on a `brew uninstall tesseract`.
+
+---
+
+## Watermarks: removal
+
+### There is no neural inpainting model installed
+
+Measured 2026-08-18. `third_party/.../models/` holds only a README, there are no
+`.pth`/`.ckpt`/`.onnx` weights anywhere, and `onnxruntime` is not installed in
+`.venv-vsr`. The mode names mislead:
+
+- `sttn` → `STTNInpainter`, which is **not STTN**. Its own docstring says
+  "Temporal Background Exposure… falls back to cv2.inpaint only for pixels masked
+  in every frame". TBE copies the background from *other frames*.
+- `lama` → `LAMAInpainter`, four-tier: ONNX > OpenCV5 DNN > PyTorch > cv2. With no
+  weights it lands on per-frame `cv2.inpaint`.
+- `propainter` exists in the backend registry but `config.vsr_mode` is
+  `Literal["sttn","lama"]`, so it is unreachable without widening that.
+
+**Why the repair once looked worse than the watermark.** The mark sits on a
+broadcast scoreboard whose digits change, so TBE's "background from another frame"
+is a *different scoreboard*. Measured in the wordmark band at 13.075 s, TBE
+introduced 1,815 near-black pixels not in the source (5,795 vs 3,980) — the black
+blobs eating the "15". `lama` introduced none (3,962 vs 3,980) and is visually
+equivalent on plain court. `VSR_MODE` switched sttn → lama on 2026-08-18. Note
+`VSR_LICENSE_REFERENCE` still says "STTN-TBE" and no longer describes what runs.
+
+The remaining artifact is a soft blur band where the mark was, from cv2 on pixels
+no frame ever exposes. Only a real model fixes that. MPS is available (torch 2.13,
+`mps.is_available()` True) so a GPU path exists — but GPU is irrelevant while
+there is nothing to run on it. **Adding LaMa weights is a licence decision, not
+just a download.**
+
+### The answer was to stop filling at all
+
+Resolved 2026-08-18 (`ba45809`). Three ranked routes, cheapest and safest first:
+
+1. **Move the edit window off the mark** (`_clean_window_shift`) — already
+   existed, free and perfect, fails when the clean stretch is shorter than the
+   clip needs.
+2. **Frame it out** (`frame_crop_clearing`) — the mark sat in the bottom 15.7 % of
+   the reference frame, so cropping removes it with no fill to judge. Bounded by
+   `source_mark_max_crop_share` = 0.2.
+3. **Repair**, gated at `vsr_max_introduced_darkness` = 0.02.
+
+This is *not* the cut the renderer already rejects in a comment there — that one
+removes the mark's **span**, this removes a strip of **frame**, and the render
+letterboxes anyway.
+
+Two traps found building it:
+
+- H.264 refuses odd dimensions and silently rounded a 1213 px crop to 1212. Safe
+  that time, but the other direction leaves a row of the mark in frame, and the
+  detector never runs again after the crop. **Round toward the mark yourself.**
+- The gate must compare **every frame**, not samples. The blob artefact is a spike
+  lasting about a quarter second, and four spread samples reported 0.3 % for a
+  repair that peaks at 8.0 %.
+
+**The post-render verifier only asks "is the stored wordmark shape still
+matchable".** A black blob is not the wordmark, so it passes, and bad repairs
+ship. Any quality gate here has to measure plausibility — dark pixels introduced
+that no neighbouring footage contains — not template absence.
+
+### The noleaep mark is a wipe bar, and masking is the wrong tool for it
+
+Measured 2026-08-18. A vertical bar sweeps the band **three times** — left to
+right, back, then right again — replacing the broadcast "MONTRÉAL" with
+"NOLEAEP", then a return sweep brings in "MADE BY". Tracked at 20 fps over source
+x 310–770: median 120 px/s, **peak 940 px/s**. The 4 fps scan therefore samples it
+30 px apart typically and up to 235 px apart at speed, against a bar about 10 px
+wide. It cannot be tracked by per-scan-frame masking, and raising the scan to the
+render's frame rate is 15× the cost of the heaviest step in the chain.
+
+### Where the remaining repair damage comes from
+
+Re-ran the real path 2026-08-18 against `example_creator_c` source `fb5b0674…mp4`
+(1080×1540, 60 fps). Detection is healthy: region 4.750–10.500, box
+(320,1331,440,134), 20 footprint spans whose areas rise 11626 → 20880 → 7377,
+which is the wipe animation typing in and erasing itself.
+
+Three defects remain, and they are not the ones from the day before:
+
+1. **At the animation's tail the match latches onto the venue's own lettering.**
+   By 9.50 s the mark's glyphs are gone from the source, yet the footprint still
+   claims 7,942 px — tracing the letters of the broadcast "MONTRÉAL" banner. Same
+   band, same white, same weight. VSR erases them, so the output reads "MOṆṚÉAL"
+   with smears. ~10 % of the box changes by >16 luma at times when there is
+   nothing left to remove; baseline outside the region is 0.5 %.
+2. **The wipe bar is outside the template shape**, so with
+   `SOURCE_MARK_REFINE_PER_FRAME=false` it survives the repair intact.
+3. **Per-frame lit-pixel union covers the bar and then swallows the banner.** With
+   refine on: 345 spans merged to 42 adds, 689 KB. The bar is correctly inside the
+   mask at 7.75 s, but at 9.50 s the mask is a slab over the whole MONTRÉAL banner
+   — 30,312 px against 7,942 unrefined. The gate refuses it. "Lit pixels in the
+   band" cannot separate bar from banner when the background is itself bright text
+   in that band.
+
+The clean plate is not the damage source: with `VSR_CLEAN_PLATE_ENABLED=false` the
+tail damage is the same size (mean |d| 7.02 vs 7.39, 4.2 % vs 4.1 % of pixels
+changed) — the plate only changes *what* replaces the erased text, restoring real
+"TRÉAL" instead of cv2.inpaint mush. Keep it on.
+
+### The clean-plate backend, and every knob it derives
+
+Deployed 2026-08-23 (`c4dcdf8`, merge `9a01b2f`).
+`VIDEO_INPAINTING_BACKEND=clean_plate_local`, `CLEAN_PLATE_PYTHON_BIN` pointing at
+`.venv-vsr`.
+
+`CleanPlateLocalAdapter(ProPainterAdapter)` shells `tools/clean_plate.py` into
+`CLEAN_PLATE_PYTHON_BIN`, which **must be absolute** — a bare name resolves to the
+pipeline's own python, which has no cv2 by design.
+
+**Coverage is only some of the live discovery accounts.** Repair needs the account
+in `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` *and* a captured template. Check this
+before concluding the backend is broken on some clip.
+
+**Every clean_plate knob is derived, not configured.** Box and window come from the
+detected region; frame-count knobs are held in seconds and resolved against the
+probed fps (persistence 0.2 s, hold 0.67 s); `--max-core-component` comes from the
+widest *timeline span*. Derived values landed within 12 px and 0.25 s of four runs
+of hand tuning.
+
+Two traps found by measurement, both counter-intuitive:
+
+- **Do not widen `--start/--end` by the hold as well as passing `--hold-frames`.**
+  Donors are drawn from outside the working window, so widening pushes the pool
+  away from every target. It took the worst frame's guessed share from **0.00 % to
+  16.2 %** — pixels no donor saw, diffused instead of recovered.
+- **Derive the component cap from one span, not the union footprint.** The union
+  covers the travelling bar's whole path: 10,321 px against a widest span of 7,967
+  and a real peak core of 4,633. Using the union gives 20,642, high enough for a
+  player's kit to fit under.
+
+**The subject tolerance is deliberately 0** (`CLEAN_PLATE_MAX_SUBJECT_PIXELS`). It
+cannot be inferred: on `IJ0QdWpuazI` a *sound* repair peaks at 1,665 px across 20
+frames because the mark genuinely sits on a sliding scoreboard, while the erasure
+the gate exists to catch peaked at 1,560 px across 5. Same magnitude, opposite
+meaning. At the default this clip is refused and falls back.
+
+**The darkness bar does not apply to this backend and was removed from its path.**
+`introduced_darkness` counts pixels the repair turned dark against a source that
+still contains the mark, so removing bright lettering scores high *for working*:
+56 % measured, and still 43 % with the mark's own footprint masked out because the
+glow reaches past it. Replaced by a gate on the tool's own `worst_guessed_pct`
+(`CLEAN_PLATE_MAX_GUESSED_SHARE`, default 0.05) — the share of a frame that was
+invented rather than recovered, which is what that bar was reaching for. A sound
+repair reports 0.00 %.
+
+Measured cost, M1/16 GB, 1080×1440@60, 5 s region: repair ~301 frames in ~9 min,
+verify ~3 min, **~12 min total** — against an 1800 s scheduler SIGKILL for the
+whole cycle. `CLEAN_PLATE_TIMEOUT_SECONDS` defaults to 900 per pass.
+
+### Clean-plate defaults assume 30 fps and a small mark
+
+Measured 2026-08-22 on `example_creator_b` / `IJ0QdWpuazI` (1080×1440, **60 fps**), mark box
+`393,1186,288,124`, on screen 17.55–22.18 s. Three defaults are scale-dependent
+and silently leave the mark behind:
+
+- **`--max-core-component 2500`** drops a connected bright blob bigger than this
+  as "scene content, not lettering". On this clip the *solid single-line*
+  "example_creator_b" state is one ~4,500 px blob — glow bridges the glyphs — so the whole
+  wordmark was dropped and that phase came out **untouched** while every other
+  phase was removed to `mark_after = 0`. The symptom is a clean removal with one
+  contiguous stretch of total failure, not a uniformly weak result.
+- **`--core-persistence 12`** (default 5) — the unit is *frames*, so at 60 fps the
+  default is a 0.083 s window and a moving white shoe holds still inside it and is
+  accepted as mark. Scale it: 5 frames at 30 fps = 12 at 60 fps.
+- **`--hold-frames`** — also frames. At 60 fps the default 6 is 0.1 s, far too
+  short for a mark that fades in and out over ~0.5 s; the fade tail is undetected
+  and leaks. 40 frames (0.67 s) bracketed it here.
+
+**`--shadow-reach` is a two-sided knob, not a safety valve.** Lowering it from 70
+to 22 to stop a player's leg being swallowed cost more than it bought: it also
+narrows the exposure ring (inner 1.3×, outer 2.5× of it), so the fill stopped
+matching the surrounding court and left a visible rounded-rectangle outline. Fix
+subject bleed with `core-persistence` instead and leave reach near 40–50.
+
+**How to localise a failure:** run the repair, then read
+`per_frame[].mark_before` / `mark_after` out of `verify_removal.py --report`. That
+column localises the failure to a frame range in one pass; the summary percentage
+does not. A "55 % removed" verdict here meant "one animation phase completely
+missed", not "everything half-done".
+
+### A `source_watermark` revision rides entirely on the template scan
+
+Diagnosed 2026-08-18 from run `1dbdfded83b94e57924076b34539d5f6`.
+
+`plan_revision` returns `route="render", brief=None` for `SOURCE_WATERMARK` — it
+is the one reason that **edits nothing**. So the only thing that can make the
+re-render differ is the renderer's own template scan finding the mark. When the
+stored template does not match, both renders are byte-identical (measured: same
+46,789,515 bytes, same `content_sha256 0ff1ae24…`), the fingerprint guard fires,
+and ~17 minutes of render is spent to hand back the same file.
+
+**Reviewer-named seconds cannot rescue it.** "seconds 2-6" parses correctly and
+persists to the feedback store, but
+`_extend_detected_regions_with_learned_intervals` only *widens a region the scan
+already found* — deliberately, per its docstring. Timing says *when* the mark is
+up; a repair needs *where*.
+
+Note the gates that were **not** the problem: `example_creator_c` *is* in
+`SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, and
+`feedback_requires_clean_source_substitution` was False, which also means
+watermarked sources are not excluded from re-selection — the same source and
+identical render came back on a later thread. The pipeline believes it can repair,
+so it keeps picking the source.
+
+Fixed 2026-08-18: `repair_ineffective` now threads from the approval worker
+through the resume payload into `plan_revision`, which retires the footage and
+routes to `strategy` instead of ending the run. The fallback render is charged
+under a separate `purpose="fallback"` reservation key.
+
+As of 2026-09-05 this is still where the revision loop goes: 20 of the 22
+production `revision_planned` events are `source_watermark`.
+
+---
+
+## The sign-off asset
+
+Since 2026-08-20 the mark every video carries is
+`watermark/AlcarazAttack_watermark_ALPHA.mov` — ProRes 4444 + alpha, 1215×2160,
+60 fps, 286 frames (4.767 s), built in DaVinci Resolve/Fusion. Orange, oblique,
+Orbitron Black. `AlcarazAttack_watermark.comp`, `READ_ME_watermark.md` and a
+VP9/alpha cut at `watermark/assets/channel-mark.webm` are all tracked; `awm4/`
+(286 RGBA stills) is gitignored and re-extractable from the master with one ffmpeg
+call.
+
+**`AlcarazMadeBy.tsx` is no longer on the delivery path.** Root still renders it
+as standalone black/green/alpha files for hand-editing, and that is all. Do not
+spend time matching its type to a competitor's — that question is settled in
+Fusion now.
+
+**Placement is Resolve Transform zoom 0.62**, meaning the asset's canvas is drawn
+at 62 % of the delivery width. The mark itself is only an 805×175 band inside
+1215×2160, so at 1080 wide the visible band is ~444 px, about 41 % of frame width.
+The asset's notes also say "42–45 % of frame width" and pair a 31 % floor with zoom
+0.58; those two cannot both be right and the zoom is the figure that was checked
+on screen.
+
+**The expensive gotcha: `<OffthreadVideo>` takes the width of whatever encloses
+it, whatever `style.width` says.** Setting an explicit pixel width on the video
+silently drew the mark at 0.63 of its intended size — and off-centre, because it
+was the wrong size inside a box built for the right one. Nothing errors. Size the
+*parent* and give the video `width: "100%", height: "100%"`.
+
+Also: `transparent` is required or the alpha composites on black, and Remotion's
+alpha path is WebM/VP9 — ffmpeg needs `-pix_fmt yuva420p -auto-alt-ref 0` to write
+it and an explicit `-c:v libvpx-vp9` to read the alpha back for verification.
+
+The asset is imported (`import src from "../assets/channel-mark.webm"`) rather
+than fetched with `staticFile()`. It has to be: the renderer points `publicDir` at
+the per-run work directory so the staged source video can be found, so anything
+reached through `staticFile()` would have to be copied in every run. Remotion's
+bundler treats `.webm` as an asset module, so an import travels with the bundle.
+
+**Two constants mirror across languages**: `_CHANNEL_MARK_SECONDS` in
+`services/renderer.py` must equal `MARK_ASSET_FRAMES / MARK_ASSET_FPS`, pinned by
+`tests/test_channel_mark_duration_coupling.py`. `channelMarkFrameScale` has a 0.75
+floor because the cover path hands the mark whatever window the source's mark
+occupied, which can be longer than the asset.
+
+---
+
+## Discovery and sources
+
+### Handle drift is per platform
+
+`example_creator_d` is a live TikTok handle that 404s on YouTube, where the channel is
+`example_creator_a`. On TikTok the creator moved from `example_creator_a` to `example_creator_d` and
+from `example_creator_b` to `example_creator_b_0`. The alias map in `run_pipeline.py` exists for exactly
+this and had no entry for months.
+
+Measured on the live route, primary tier, after adding it: **12 fetched and 0
+usable before, 24 fetched and 11 through both the quality and rights gates
+after**, between 500 k and 4 M views apiece.
+
+### Do not edit the LaunchAgents with uninstall + install
+
+That regenerates the plists from defaults and previously pointed both agents at
+dead handles. Use `manage_launch_agent.py install` with explicit `--route`,
+`--discovery-mode`, `--accounts`, and `--no-sidecars` for the second route, then
+confirm with:
+
+```bash
+plutil -extract ProgramArguments json -o - <plist>
+```
+
+### The view floor binds, and it binds unevenly
+
+`MIN_SOURCE_VIEW_COUNT=15000` is the largest single discovery rejection bucket.
+Every one of `example_creator_b_0`'s 12 YouTube uploads is below it — that channel's YouTube
+presence is far smaller than its TikTok one — while on `example_creator_a` it costs
+nothing. **Tune it per route; do not lower it globally on one route's evidence.**
+
+### The exhaustion guards were computed from the wrong end
+
+Two guards decide the primary tier was blocked for a reason that forbids widening
+the search. Both were computed from the candidates left at the *end* of the chain
+rather than from what did the rejecting.
+
+"Excluded only by reuse-rights" counted the candidates that reached the rights
+filter — already past every quality gate — so whenever the last survivor happened
+to be unlicensed, the whole pool read as rights-only. "Held only by age" had the
+same shape.
+
+The live log that exposed it: 12 below the view floor, 3 below the engagement
+floor, 6 past the age ceiling, 2 inside the min-age hold, and one Wimbledon clip
+without a grant. **One rights rejection in 24**, and the backup tier — which holds
+rights and yields 7 usable candidates when queried directly — was never tried, nor
+was the fallback search. No TikTok post had been proposed since 5 August.
+
+The intent of both guards is unchanged and right: a rights rejection must never
+widen the search, and a scheduling hold is not exhaustion. Each now requires that
+the reason it names accounts for **everything** that went.
+
+### Tournament identity: three lists had drifted
+
+The OCR was working perfectly. Courts spell out the **title sponsor**, not the
+tournament: a real cached clip reads "Western & Southern" in four frames of four,
+and the event list held neither that sponsor nor Cincinnati.
+
+There turned out to be **three** independently maintained lists of tournaments,
+all drifted: the grounding check could not recognise Toronto, so a correctly read
+tournament was dropped as ungrounded, and the same-moment search vocabulary had
+never heard of Cincinnati, so the tournament was discarded before reaching the one
+query that most needs it. All three now derive from one list in
+`services/tennis_calendar.py`, which depends on nothing and already owns
+tournament identity.
+
+This was **not** a grounding problem, so nobody re-derives that dead end: the
+grounding check governs players, events and outcome terms only, so a bare year was
+never what got rejected. The missing tournament was.
+
+### The pre-edited-format gates missed a finished third-party edit
+
+On 2026-08-12 a Kyrgios vs Čilić clip from Queen's reached the TikTok upload page
+carrying a third party's burned-in captions — *"LOOKING INTO HIS BOX…"*,
+*"ANOTHER MESSAGE TO HIS BOX"*, *"BRO'S PLANNING SOMETHING."* Two gates should
+have stopped it:
+
+- `REJECT_PREEDITED_SOURCE_FORMATS=true`, but `source_looks_preedited` reads title
+  and description metadata, and the source was titled "Bro forgot he was in a real
+  match 💀" — nothing about a compilation.
+- Vision reported `large_obstructive_text: False` and
+  `persistent_decorative_text: False`. The second pass,
+  `_request_creator_text_confirmation`, exists to clear those flags when text is
+  just broadcast furniture, and it cleared genuine creator captions.
+
+The promising signal is that burned-in captions **OCR cleanly** — large, level,
+high contrast — while broadcast noise OCRs as garbage. A deterministic check on
+the OCR text could refuse to let the confirmation pass clear the flags. Not built,
+deliberately: separating a creator caption from a sponsor board needs calibration
+against more than the one contaminated example, and an over-eager rule starves
+discovery. Collect known-bad and known-good clips first. See also the OCR-engine
+note above — the engine that actually runs is not the one that reads these
+cleanly.
+
+### The negative fixture set has to be rebuilt
+
+`scratchpad/wf/neg/N3_1.mp4` was byte-identical to a example_creator_i TikTok post and
+served as clean footage in the detection gate. The clips are gone from disk and
+were never committed, so the set cannot be re-scored — it has to be recaptured.
+
+It did not disturb the calibration: the 0.346 margin came from `N2_4` against
+example_creator_h, and `N3_1` was only ever scored against `example_creator_b_0` and `example_creator_c`,
+whose marks it genuinely does not carry. What was overstated is the claim that
+0.346 held "against any installed template" across eight clean negatives. **It
+rests on seven.**
+
+---
+
+## Review, feedback and Telegram
+
+### One bot token is one exactly-once update stream
+
+Telegram `getUpdates` delivers each update **once**: passing an offset permanently
+deletes everything below it. Two consumers over one bot token cannot hold private
+cursors.
+
+**The wrong hypothesis, so nobody spends a night on it again.** It looks like
+`feedback_worker.py` steals approval button callbacks, because it calls
+`registry.advance_cursor(update_id + 1)` for every update including
+`callback_query` ones it does not handle. It cannot do that during an approval:
+`_poller_lock` (a blocking `flock`, no `LOCK_NB`) is taken in `services/telegram.py`
+and wraps the **entire** approval flow — the video send and `_wait_for_review` — so
+the feedback worker is blocked for the whole approval window. Verify the lock's
+*scope* before blaming the other consumer.
+
+**The actual bug, fixed 2026-08-18.** `_wait_for_review` seeded a private
+`offset = None` and never persisted it. So it swallowed the whole unacknowledged
+backlog on its first poll and acknowledged it, and left `registry.cursor()`
+pointing before the approval window at updates Telegram had already deleted.
+Reviewer feedback typed outside its own prompt replies was lost permanently.
+
+Fix: `HumanApprovalService` takes an optional `cursor_store` (structural
+`UpdateCursorStore`, lazily defaulting to `TelegramReviewRegistry`), seeds from
+the shared cursor and persists each advance; `advance_cursor` clamps with `MAX(…)`
+in SQL so neither consumer can rewind.
+
+**A late tap is unusable, not merely late.** Each dispatch mints a fresh
+`approval_id = uuid4().hex` and `_wait_for_review` only matches
+`approve:{approval_id}`. After a timeout and re-dispatch, only the **newest**
+message's buttons do anything — tapping the older one is silently ignored.
+
+**Tests driving `_wait_for_review` must set `telegram_review_registry_path`.** It
+opens the registry now, so an unset path writes the *production* store — the
+`Settings(extra="ignore")` trap. `test_telegram_feedback.py` and
+`test_telegram_video.py` were both missing it.
+
+### The original "renders used up, no video processed" complaint
+
+Reported as renders consumed by failures. They were not — they were spent on
+videos that rendered successfully, went to Telegram, and were discarded when
+nobody pressed the button inside the then-1-hour window. Six
+`approval_worker_timeout` events on 2026-08-22 alone. Two compounding bugs, both
+closed: the worker gave up after `telegram_approval_timeout_seconds` and exited
+while Telegram's buttons stayed on screen forever; and the feedback worker
+advanced the shared cursor past every update, destroying the late tap.
+
+Zero `approval_worker_timeout` since 2026-08-22 17:51.
+`TELEGRAM_APPROVAL_TIMEOUT_SECONDS` is now 21600 (6 h).
+
+### The feedback classifier is polarity-blind
+
+`classify_feedback` in `services/reviewer_feedback.py` is a regex keyword matcher.
+`SOURCE_WATERMARK` fires on `\bwater\s*mark(?:ed|ing|s)?\b` alone, so "the
+watermark is gone now" and "usually we shouldn't crop to hide the watermark"
+classify identically to "there is a watermark bottom right".
+
+**What that cost, 2026-08-18.** `_reject_blocking_feedback` in
+`approval_worker.py` used to flip any approval whose text classified as
+`SOURCE_WATERMARK` into a rejection. The note "For this video it was acceptable to
+crop it to hide the watermark but usually we shouldn't do that" — written while
+*approving* the video — silently discarded a finished render. Fixed by making the
+Approve press authoritative (`_reconcile_feedback_categories`) and downgrading the
+veto to a chat warning (`_watermark_warning`).
+
+**Still live, and usually harmless.** Categories feed
+`learned_preference_instructions`, which activates a rule on `count > 0`
+regardless of whether the review was approved or rejected. So a purely positive
+mention still switches its standing rule on. For watermarks that rule is worth
+having on anyway; be wary of it for categories where it is not.
+
+**Do not try to fix this with negation regexes** — polarity and tense in free prose
+will not survive that. If a category ever needs to gate an action, gate it on a
+tapped button, not on classified prose.
+
+### The reject reason has its own column now
+
+Resolved 2026-09-01. `reviewer_feedback` has a nullable `reason` TEXT column
+written by `_record_review_feedback`, and `categories_json` is built reason-first
+by `_merge_categories` (reason > caller-settled > classified).
+
+Hardening added on review, all pinned by tests:
+
+- A reason-less upsert (the feedback worker writes every late reply with
+  `reason=None`) keeps the stored reason instead of nulling it.
+- An unrecognised stored reason degrades to no-reason instead of failing every
+  `FeedbackStore` construction.
+- **The schema stamp stays `user_version = 1`.** The column is additive and
+  detected by name; 2 is accepted and healed back to 1. Never re-introduce a stamp
+  bump for additive columns: the 2026-08-26 partial deploy that stamped 2 broke the
+  still-running v1 feedback sidecar for five days, logged only as
+  `telegram_request_failed` RuntimeErrors.
+
+Still true and load-bearing:
+
+- `categories_json` is a **derived view**: `refresh_classifications` rebuilds
+  text-bearing rows from reason + prose with `explicit=[]`, so a caller-settled
+  category that is neither the reason nor prose-derivable dies on the next store
+  construction. Latent — no current producer.
+- Historical `[]` rows are recoverable with `tools/backfill_reject_reasons.py`,
+  run from the main checkout (`--repo` defaults to the script's own checkout, i.e.
+  a worktree if run there). Last run 2026-08-24 against production.
+- A reason-categorized row's prose is no longer guaranteed to be about that
+  reason, so `watermark_intervals` can mine second-ranges from unrelated notes;
+  contained today only because the renderer's detectors are template-gated.
+
+**Read the reviewer's stated reason from the `reason` column, never from
+`categories_json` order alone.** Historical rows may still carry `reason NULL`.
+
+---
+
+## Publishing
+
+### The TikTok "draft" route lands in the Inbox, not Drafts
+
+The route `/v2/post/publish/inbox/video/init/`, terminal status
+`SEND_TO_USER_INBOX`, publish ids prefixed `v_inbox_file~`, does **not** write to
+the TikTok app's Drafts folder. TikTok stores the file and sends the creator an
+in-app **notification in the Inbox tab**; they tap it to open the editor and
+finish the post. Profile → ☰ → Drafts stays empty forever — that folder is local
+to the phone and no API writes to it.
+
+TikTok's own reference says it outright: creators "must click on inbox
+notifications to continue the editing flow in TikTok and complete the post."
+
+On 2026-08-24 a missing TikTok post was reported. Nothing had failed — ledger row
+17 (thread `1d9faaa7…`, 2026-08-16, publish id
+`v_inbox_file~v2.7674675737374509078`) recorded a clean `drafted` and the audit
+`publish_completed` confirmed it. The pipeline's own wording sent them to the
+wrong screen: the approval prompt, the review card, the digest nudge, the
+docstrings and `docs/NEXT_STEPS.md` all said "drafts". Fixed in `a159d94`.
+
+**Never call this route's destination "drafts" in anything a human reads** — say
+Inbox, and say it will not appear under Drafts. The internal state name
+`PublicationState.DRAFTED` and the ledger's `'drafted'` status keep their names on
+purpose; the SQLite CHECK constraint and stored rows depend on them, so rename the
+prose, not the state.
+
+Retention: TikTok documents a 1-hour expiry on `upload_url` but none for the
+notification. On 2026-08-24 the user's System Notifications still listed both
+uploads, including the 08-16 one, 8 days unactioned. The notification reads "Your
+content from Alcaraz Attack Pipeline is ready / Edit your video before sharing to
+TikTok."
+
+Note the account also holds drafts the pipeline has no record of at all (an Aug-12
+Kyrgios clip), so **the ledger cannot answer "what is actually in TikTok"** — ask
+the operator.
+
+### YouTube performance collection was never broken
+
+The store held 6 snapshots, not 2, and `{"collected": 0, "due": 0}` was the correct
+reading at the moment it was sampled: no window was open. The real defect was that
+a window closing unpolled was lost permanently, which cost 2 of 8 possible
+snapshots.
+
+Collection now stays open 48 hours past a window, and scoring is normalised by a
+snapshot's actual observed age so a late reading cannot outrank a punctual one on
+raw view growth.
+
+Windowed metrics come from the Analytics **day series**, which is historical, so a
+window opens once its days settle and never closes. Downtime delays a measurement
+instead of destroying it.
+
+**The Analytics API had never been enabled for the Cloud project**, so every
+analytics column in every snapshot was null since the first run. 403 sat in the
+optional-status set, which is right for one video and wrong for a project-wide
+outage. `_snapshot_quality_score` weights retention and subscribers gained, so both
+terms had always been zero and the learned instructions were ranking on view count
+alone. A project-wide 403 now raises and alerts.
+
+---
+
+## Channel performance
+
+Measured 2026-09-05 across the 14 published Shorts with mature 72-hour windows
+(91,372 views). Supersedes the 2026-08-17 reading of 8 videos / 27,571 views.
+
+### Subscriber conversion is the constraint, not views
+
+29 subs from 91,372 views = **0.032 %**, against 0.5–1.0 % for a healthy Shorts
+channel. Subs gate *both* monetization tiers (500 for fan funding, 1,000 for ads).
+At 0.032 % that is ~3.1 M views; at 0.5 % it is 200 k — roughly three years versus
+two months at current output. **Nothing else available is worth 17×.**
+
+A subscribe cue landed 2026-08-17 (`watermark/src/subscribeCue.ts`, on the
+delivery path). The five videos since run 0.0348 % against 0.0282 % before — a
+23 % lift on n=5, which is not yet evidence. Re-measure at n≥10.
+
+### Source account is worth ~5×
+
+| Account | Videos | Mean views | Best |
+|---|---|---|---|
+| `example_creator_b_0` | 4 | 15,716 | 23,306 |
+| `example_creator_d` | 9 | 3,148 | 9,528 |
+| `example_creator_c` | 1 | 173 | 173 |
+
+Nearly controlled for channel growth: 12 Aug `example_creator_b_0` 7,522 vs 13 Aug
+`example_creator_d` 2,267.
+
+`example_creator_d` is also the worst source in the pool on quality and the only one
+that needed the 12-minute upscale rescue, so `SOURCE_MAX_UPSCALE_FACTOR=1.0` would
+drop the weakest performer and the rescue cost together — weigh that against thin
+supply and the name match.
+
+### Two-player hooks are worth ~4×
+
+Two named players: 23,306 / 19,845 / 12,190 / 9,528 / 7,522 / 2,267 / 2,117.
+One named player: 3,930 / 3,302 / 3,000 / 1,932 / 1,263 / 997.
+
+A rivalry framing with an action verb beats "<player> rally" every time in this
+sample. The top four all name two.
+
+### Retention rose sharply in late August
+
+64.6 % mean average-view-percentage before 2026-08-19 (n=9) against 83.9 % after
+(n=5). Too small to attribute; recorded so the next reading has a baseline.
+
+### How to apply
+
+Treat subscriber conversion as the monetization metric, not views. Recompute from
+`youtube_performance_snapshots` before acting — the channel changed character
+between 12 and 17 August (best video 1,933 → 11,300, retention 45–66 % → 74–82 %),
+so any figure older than that is stale.
+
+### The YouTube title rule is measured, not chosen
+
+Across 40 videos from the two reference accounts: the median title is 4–5 words,
+18 of 20 name a player, 40 of 40 end in a single trailing emoji, and none asks a
+question. An earlier draft of the growth plan described the optimizer as asking a
+question; the measurement replaced that, and the prompt has said "never ask a
+question" since.
+
+**Do not hardcode a trend finding into the platform rules.** On 2026-08-24 the
+trends argued for 9-plus-word titles and for asking a question, against this rule.
+The trend sample was 21 recent uploads for the length claim and 4 for the question,
+drawn from other channels; the prompt rule was measured on the accounts being
+modelled. Cross-channel movement is a reason to offer the model a choice, not a
+reason to overwrite a first-party measurement.
+
+### The digest proposes, it never applies
+
+The scout's account list is *pooled* before ranking, so reordering `--accounts`
+applies nothing. `PREFERRED_SOURCE_ACCOUNTS` is the knob that acts on a
+per-account finding. It sits in `source_quality_sort_key` below every per-video
+signal and above the engagement tail: it separates candidates the per-clip signals
+already called equal, and never promotes a visibly worse clip.
+
+If a future digest argues the account effect should outrank clip quality, move the
+term above `source_viral_potential_score` — deliberately, and with the reason
+written down, because that is the placement that can cost a render on a weaker
+source.
+
+---
+
+## External blockers
+
+Three things cap output that no code change can fix. **Check these before
+proposing engineering work to raise output; they dominate anything in the
+codebase.**
+
+### TikTok Content Posting API audit — not submitted
+
+Publishing no longer degrades to a private post; it is refused outright:
+
+```
+HTTP 403 Forbidden (unaudited_client_can_only_post_to_private_accounts)
+```
+
+The error requires the **account** be private, not the post, so
+`TIKTOK_PRIVACY_LEVEL=SELF_ONLY` does not satisfy it. Nine July posts went up
+forced-private; 5 and 11 August failed outright. **The channel's lifetime visible
+TikTok output is zero.** Credentials are healthy; only the audit is missing.
+
+Everything else on the route is verified working: a live `creator_info` query
+returns `alcarazattack` with `PUBLIC_TO_EVERYONE` among its privacy options,
+preflight passes, discovery finds candidates, the render completes and the Telegram
+approval arrives. The 403 is the last step and the only failing one.
+
+The route no longer burns a cycle to rediscover this — preflight reads the last
+refusal and stops before discovery. It reads the *refusal* rather than inferring
+one from `TIKTOK_CLIENT_AUDITED`, because an unaudited client posting to a private
+account is evidently fine, and presuming from the flag would take that setup dark.
+The block clears when the client is marked audited, or when a post succeeds.
+
+**The audit is no longer the only route, verified 2026-08-14.** The draft (inbox)
+endpoint returned HTTP 200 with a real `upload_url` and `publish_id` from this
+*unaudited* client, so drafts are open while Direct Post stays refused.
+`video.upload` was added to the grant that day; scopes are now `user.info.basic`,
+`video.upload`, `video.publish`, refresh valid to 2027-08-14. It completed
+end-to-end on 2026-08-16.
+
+Note that `docs/tiktok-audit/APP_REVIEW_PAYLOAD.md` judges the *full* audit blocked
+on product grounds — cross-platform copying, and being a private operator tool —
+which no paperwork or domain purchase fixes. **The draft route is the realistic
+path to TikTok output.**
+
+A draft is not a publication: it lands as `drafted`, never `success`, so it counts
+as *spent* for source dedup but not toward any visible-post total.
+
+### Google OAuth consent screen still in *Testing*
+
+Testing-mode refresh tokens expire every 7 days. When it lapses, all YouTube
+publishing stops — and YouTube is the only channel producing visible posts.
+
+This has fired twice. Once on 2026-08-12, costing one cycle
+(`Preflight failed: youtube OAuth refresh was rejected (HTTP 400)`), recovering by
+itself. And once as a **full week-long outage**: the last successful refresh was
+2026-08-24 18:39 EDT (token store mtime matches the last healthy verdict to the
+second); every check after returned `oauth_refresh_rejected` and both supervisors
+skipped every cycle at the OAuth pre-gate. No run dirs, no budget writes.
+
+The durable fix is publishing the consent screen to Production.
+
+### Relocation — resolved
+
+Roy moved and lives on Montreal time as of 2026-08-26. The `.env` transition
+(`Asia/Nicosia` → `America/Toronto` at 2026-08-25T04:00:00Z) was real and fired
+cleanly: live settings resolve `scheduler_timezone_at(now) = America/Toronto`, the
+Mac is on America/Toronto, and both supervisors started with the transition lines
+already in `.env`, so no restart was needed. Posting window is 17:00–20:00 Eastern
+(21:00–00:00 UTC in summer). Montreal and Toronto share the IANA zone.
+
+Two footnotes:
+
+1. `.env` still reads base = Nicosia plus the transition pair — functionally
+   permanent-Toronto, cosmetic only. Folding it means setting
+   `SCHEDULER_TIMEZONE=America/Toronto` and deleting **both** transition lines; the
+   validator rejects `after == base`.
+2. When EST starts 2026-11-01 the window becomes 22:00–01:00 UTC, so the
+   scheduler's UTC-day discovery budget and cadence counters reset mid-window at
+   19:00 EST. The post cap counts from *local* midnight so visible posting stays
+   1/day; worst case is extra discovery spend in the 19:00–20:00 EST hour.
+
+### Do not conclude the codebase has nothing left to give
+
+That inference was wrong on 2026-08-13, and it is still wrong. Half of all render
+attempts fail, each discarding a candidate that had already passed every gate. See
+[Renders](#renders).
