@@ -37,6 +37,7 @@ def _config(tmp_path, **overrides) -> scheduler.SchedulerConfig:
         timeout_seconds=10.0,
         terminate_grace_seconds=1.0,
         lock_path=tmp_path / "scheduler.lock",
+        runs_dir=tmp_path,
         pipeline_args=("--accounts", "example_creator_a"),
         reservation=BudgetAmounts(scraper_usd="0.05", scraper_runs=1, renders=1),
         runs_per_day=1,

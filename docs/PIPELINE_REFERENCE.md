@@ -81,7 +81,7 @@ README says so on purpose.
 | Render success rate, all time | 65 of 131 attempts (**50 %**) |
 | Tests | 1,817 passed, 2 skipped across 119 files; `ruff check .` green |
 | Config surface | 374 settings in `config.py` |
-| Python LOC | 60,823 (repo, excl. tests) + 49,061 (tests) |
+| Python LOC | 60,823 (repo, excl. tests) + 49,062 (tests) |
 
 At the 2026-09-06 deployment validation, the named-profile
 TikTok-to-YouTube supervisor owned the shared sidecars, the weekly digest was
