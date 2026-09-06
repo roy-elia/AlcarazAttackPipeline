@@ -1700,11 +1700,19 @@ class Settings(BaseSettings):
         default=900.0,
         gt=0,
         description=(
-            "Ceiling for one clean-plate repair or verification pass. Measured on an "
-            "M1/16GB: about 85s of fixed cost plus 1.27s per repaired frame, so a "
-            "five-second mark at 60fps lands near 480s. Kept under the 1800s process "
-            "cap the scheduler enforces, so an overrun is reported as a repair "
-            "failure instead of taking the whole run down with it."
+            "Ceiling for one clean-plate repair or verification pass. A bounded, "
+            "four-worker production replay repaired 301 frames in about 210s on the "
+            "M1/16GB host. Kept under the 1800s scheduler cap so an overrun is reported "
+            "as a repair failure instead of taking the whole run down with it."
+        ),
+    )
+    clean_plate_workers: int = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description=(
+            "Target frames reconstructed concurrently by the clean-plate tool. "
+            "OpenCV's nested worker pool is disabled during this bounded parallel loop."
         ),
     )
     vsr_python_bin: str = Field(

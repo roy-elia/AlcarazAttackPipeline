@@ -47,7 +47,7 @@ async def main() -> None:
             target_accounts=["example_creator_e"],
         )
         interrupted = await app.ainvoke(initial_state.model_dump(mode="json"), config=config)
-        interrupt_payload = interrupted["__interrupt__"][0].value
+        interrupt_payload = _approval_interrupt_payload(interrupted)
         result = await app.ainvoke(
             Command(
                 resume={
@@ -87,6 +87,10 @@ def _force_isolated_mock_environment(root: Path, *, local_llm: bool) -> None:
             "MOCK_TELEGRAM": "true",
             "MOCK_OPTIMIZER": "false" if local_llm else "true",
             "MOCK_PUBLISHER": "true",
+            # Production holds very recent sources for a later cycle. The mock
+            # fixture is intentionally timeless, so that moving calendar must
+            # not turn an end-to-end simulator into a no-candidate run.
+            "SOURCE_MIN_AGE_DAYS": "0",
             "PUBLISH_LEDGER_PATH": str(root / "publish-ledger.sqlite"),
             "RENDER_OUTPUT_DIR": str(root / "runs"),
             "SCRAPER_CACHE_DIR": str(root / "scraper-cache"),
@@ -94,6 +98,21 @@ def _force_isolated_mock_environment(root: Path, *, local_llm: bool) -> None:
             "TELEGRAM_POLL_LOCK_PATH": str(root / "telegram.lock"),
         }
     )
+
+
+def _approval_interrupt_payload(result: dict[str, object]) -> dict[str, object]:
+    interrupts = result.get("__interrupt__")
+    if not isinstance(interrupts, (list, tuple)) or not interrupts:
+        logs = result.get("logs")
+        last_log = logs[-1] if isinstance(logs, list) and logs else "no diagnostic log"
+        raise RuntimeError(
+            "isolated simulation stopped before approval at "
+            f"{result.get('current_stage', 'unknown')}: {last_log}"
+        )
+    payload = getattr(interrupts[0], "value", None)
+    if not isinstance(payload, dict):
+        raise RuntimeError("isolated simulation returned an invalid approval payload")
+    return payload
 
 
 if __name__ == "__main__":

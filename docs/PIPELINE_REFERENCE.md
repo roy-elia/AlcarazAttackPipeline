@@ -79,9 +79,9 @@ README says so on purpose.
 | Subscribers gained across those | 29 → **0.032 % conversion** |
 | Mean retention | 71.5 % average-view-percentage |
 | Render success rate, all time | 65 of 131 attempts (**50 %**) |
-| Tests | 1,814 passed, 2 skipped across 118 files; `ruff check .` green |
-| Config surface | 372 settings in `config.py` |
-| Python LOC | 60,718 (repo, excl. tests) + 49,017 (tests) |
+| Tests | 1,817 passed, 2 skipped across 119 files; `ruff check .` green |
+| Config surface | 373 settings in `config.py` |
+| Python LOC | 60,812 (repo, excl. tests) + 49,060 (tests) |
 
 At the 2026-09-06 deployment validation, the named-profile
 TikTok-to-YouTube supervisor owned the shared sidecars, the weekly digest was
@@ -386,8 +386,11 @@ requested and fallback windows, and detector version. The cache is checked befor
 and after the shared render lock. A timeout is never cached.
 
 The local clean-plate repair decodes only the marked window plus its donor
-margins. Before 2026-09-06 it calculated those bounds but still decoded the full
-source to PNG; a measured 5.75-second repair dumped 1.7 GB before reconstruction.
+margins and reconstructs independent target frames across four bounded workers.
+Before 2026-09-06 it calculated the decode bounds but still decoded the full
+source to PNG; a measured 5.75-second repair dumped 2.2 GB before reconstruction.
+The corrected production replay repaired all 301 target frames in about 210
+seconds with 14 donors, minimum donor depth 10, and 0.0% guessed pixels.
 
 Marks on these accounts are typically **transient** — around 3 seconds, once per
 clip, often past the 17-second mark — and semi-transparent, so the pixel beneath
@@ -582,7 +585,7 @@ longer on the delivery path — the sign-off is a rendered Fusion asset now. Als
 `scripts/renderEdit.mjs` is the render entry; `scripts/measureMark.mjs` measures
 the mark's lockup instead of trusting constants.
 
-### `tests/` — 118 files, 1,814 passing tests and 2 skips
+### `tests/` — 119 files, 1,817 passing tests and 2 skips
 Two opt-in integration suites that render real frames:
 `RUN_RENDER_INTEGRATION=1` (900 frames) and `RUN_PROPAINTER_INTEGRATION=1`
 (5-second synthetic fixture, no network).
