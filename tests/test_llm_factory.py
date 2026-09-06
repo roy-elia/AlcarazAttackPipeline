@@ -28,6 +28,7 @@ def test_create_chat_model_selects_ollama(monkeypatch: pytest.MonkeyPatch) -> No
     assert calls["model"] == "qwen2.5:7b"
     assert calls["base_url"] == "http://localhost:11434"
     assert calls["temperature"] == 0.2
+    assert calls["client_kwargs"] == {"timeout": 300.0}
 
 
 def test_create_chat_model_requires_openai_key() -> None:

@@ -127,6 +127,9 @@ The 2026-09-05 remediation closed the code-owned backlog:
    a 5.75-second live repair produced 2.2 GB before this correction. The exact
    production replay now repairs all 301 target frames in about 210 seconds,
    retains 14 donors with minimum depth 10, and guesses 0.0% of repaired pixels.
+10. Local Ollama text requests have a 300-second transport deadline. A server
+    that stops producing without closing the response now fails inside the
+    scheduler's hard cycle ceiling instead of consuming the rest of that window.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use

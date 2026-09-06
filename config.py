@@ -459,6 +459,15 @@ class Settings(BaseSettings):
         default="http://localhost:11434",
         description="Base URL for the local Ollama server.",
     )
+    ollama_request_timeout_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            "Read/connect/write deadline for strategist and optimizer requests to "
+            "the local Ollama server. This bounds a server that stops producing "
+            "without closing its response."
+        ),
+    )
 
     scraper_api_key: SecretStr | None = Field(
         default=None,

@@ -37,6 +37,9 @@ def create_chat_model(settings: Settings | None = None) -> BaseChatModel:
             model=resolved_settings.ollama_model,
             base_url=str(resolved_settings.ollama_base_url).rstrip("/"),
             temperature=resolved_settings.openai_temperature,
+            client_kwargs={
+                "timeout": resolved_settings.ollama_request_timeout_seconds,
+            },
         )
 
     raise ValueError(f"Unsupported LLM_PROVIDER={resolved_settings.llm_provider!r}")

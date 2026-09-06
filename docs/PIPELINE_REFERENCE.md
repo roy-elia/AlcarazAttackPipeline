@@ -80,8 +80,8 @@ README says so on purpose.
 | Mean retention | 71.5 % average-view-percentage |
 | Render success rate, all time | 65 of 131 attempts (**50 %**) |
 | Tests | 1,817 passed, 2 skipped across 119 files; `ruff check .` green |
-| Config surface | 373 settings in `config.py` |
-| Python LOC | 60,812 (repo, excl. tests) + 49,060 (tests) |
+| Config surface | 374 settings in `config.py` |
+| Python LOC | 60,823 (repo, excl. tests) + 49,061 (tests) |
 
 At the 2026-09-06 deployment validation, the named-profile
 TikTok-to-YouTube supervisor owned the shared sidecars, the weekly digest was
@@ -332,7 +332,9 @@ would auto-approve the entire pipeline.
   measured at ~12 minutes per source.
 
 ### Metadata and learning
-- Grounded hook and metadata generation via local Ollama `qwen2.5:7b`.
+- Grounded hook and metadata generation via local Ollama `qwen2.5:7b`; text
+  requests use a 300-second transport deadline so a stalled response cannot
+  occupy the 30-minute scheduler budget indefinitely.
 - Trend intelligence agent, advisory, bounded, sanitized.
 - Owned-post performance collection at 24 h and 72 h from the YouTube Analytics
   **day series** (historical, so a window never closes unmeasured).
