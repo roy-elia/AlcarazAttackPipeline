@@ -55,8 +55,8 @@ target path and returns a `deny` decision when it lands inside
 `~/AlcarazAttackPipeline` but outside `.claude/worktrees/`. It fails
 open: a malformed payload or a missing path never blocks.
 
-It exists because launchd runs both supervisors from the main checkout, so an edit
-there changes code that is executing. Two sessions sharing it on 2026-08-17
+It exists because launchd runs production supervisors from the main checkout, so
+an edit there changes code that is executing. Two sessions sharing it on 2026-08-17
 produced a duplicated commit, one session committing another's half-finished
 files, and a merge conflict — inside one hour.
 
@@ -122,7 +122,7 @@ These are not in the repo anywhere else.
 | Inpainting Python | `.venv-vsr` — this is the one with cv2 and torch |
 | Ad-hoc cv2/numpy | `~/.pyenv/shims/python3` (3.10, cv2 4.10, numpy 2.2) |
 | FFmpeg for the watermark prefilter | `/opt/homebrew/bin/ffmpeg` — `npx remotion ffmpeg` cannot do it |
-| OCR | `/opt/homebrew/bin/tesseract` |
+| OCR | macOS Vision via `services/macos_vision_ocr.swift` (Tesseract is explicit fallback only) |
 | Local models | Ollama: `qwen2.5:7b`, `qwen2.5vl:3b` — both hard preflight requirements |
 | Secrets | `.env` in the main checkout, symlinked into each worktree. Not in Git. |
 | OAuth tokens | private `0600` token store under `runs/`, not in `.env` |
@@ -130,19 +130,19 @@ These are not in the repo anywhere else.
 | LaunchAgent plists | `~/Library/LaunchAgents/com.alcarazattack.*.plist` |
 | Uptime | two healthchecks.io checks, `youtube-to-tiktok` and `tiktok-to-youtube` |
 
-The two supervisor labels are misleading:
-`com.alcarazattack.pipeline.youtube-to-tiktok` actually runs
-`--route tiktok_to_youtube --discovery-mode search`. The label was kept
-deliberately — reinstalling under a new one would leave the old plist loaded as an
-orphan. See `docs/PIPELINE_REFERENCE.md` §13.4; that agent's discovery mode is
-also currently broken.
+The invalid search-mode supervisor was removed on 2026-09-05. The active
+`com.alcarazattack.pipeline.tiktok-to-youtube` supervisor uses named-profile
+discovery and owns the shared sidecars while YouTube-to-TikTok Direct Post is
+blocked. `manage_launch_agent.py` now rejects either production label when it is
+paired with the wrong route, defaults to profile discovery, and never invents
+account names. See `docs/PIPELINE_REFERENCE.md` §13.4.
 
 ## 5. If you want to rename `.claude/worktrees/`
 
 Not required, and it costs more than it looks. You would need to update
 `new-worktree.sh` (the `path` construction and the guard installer),
 `.claude/hooks/block-main-checkout-edits.sh` (the `WORKTREES` constant),
-`CLAUDE.md`/`AGENTS.md`, and then move all 23 existing worktrees with
+`CLAUDE.md`/`AGENTS.md`, and then move every registered worktree with
 `git worktree move`, each of which rewrites its `.git` pointer file. A stale
 worktree registration is a confusing failure mode.
 
@@ -184,7 +184,7 @@ cd ~/AlcarazAttackPipeline
   `.env` change does nothing until
   `manage_launch_agent.py --label <label> restart`. Note `--label` precedes the
   subcommand.
-- **The git stash stack is shared across all 23 worktrees.** Never bare
+- **The git stash stack is shared across all worktrees.** Never bare
   `git stash` / `git stash pop`.
 - **`Settings(extra="ignore")` silently drops a mistyped field** and falls back to
   the *production* default path, so a careless test reads and writes live data.

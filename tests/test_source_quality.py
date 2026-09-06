@@ -70,6 +70,25 @@ def test_filter_source_quality_rejects_low_view_and_short_known_sources() -> Non
     ]
 
 
+def test_view_floor_is_route_specific_with_global_fallback() -> None:
+    settings = _settings(
+        tiktok_to_youtube_min_source_view_count=15_000,
+        youtube_to_tiktok_min_source_view_count=0,
+    )
+    youtube = _source(url_id="youtube", views=10_000)
+    tiktok = _source(url_id="tiktok", views=10_000).model_copy(
+        update={
+            "platform": Platform.TIKTOK,
+            "video_url": "https://www.tiktok.com/@example_creator_f/video/123456",
+        }
+    )
+
+    filtered, logs = filter_source_quality([youtube, tiktok], settings=settings)
+
+    assert filtered == [youtube]
+    assert logs == ["Filtered 1 candidates below 15,000 views."]
+
+
 def test_source_quality_sort_key_prefers_edit_friendly_duration() -> None:
     settings = _settings()
     unknown_duration = _source(

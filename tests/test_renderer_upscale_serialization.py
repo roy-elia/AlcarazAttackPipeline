@@ -33,6 +33,16 @@ def _render_video() -> ast.AsyncFunctionDef:
     raise AssertionError("render_video not found in services/renderer.py")
 
 
+def _scan_source_watermark_regions() -> ast.AsyncFunctionDef:
+    for node in ast.walk(_TREE):
+        if (
+            isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "_scan_source_watermark_regions"
+        ):
+            return node
+    raise AssertionError("_scan_source_watermark_regions not found")
+
+
 def _is_remotion_lock(item: ast.withitem) -> bool:
     call = item.context_expr
     return (
@@ -79,16 +89,18 @@ def test_the_watermark_scan_runs_inside_the_render_lock() -> None:
     at once, both timing out, twice each.
     """
 
-    function = _render_video()
-    scan_lines = _call_lines(function, "_scan_source_watermark_regions")
+    render_function = _render_video()
+    scan_lines = _call_lines(render_function, "_scan_source_watermark_regions")
     assert scan_lines, "no watermark scan call found inside render_video"
 
+    function = _scan_source_watermark_regions()
+    expensive_scan_lines = _call_lines(function, "_run_source_watermark_scan")
     lock_ranges = _lock_line_ranges(function)
-    assert lock_ranges, "render_video takes no _remotion_lock at all"
+    assert lock_ranges, "the watermark scan takes no _remotion_lock at all"
 
-    for line in scan_lines:
+    for line in expensive_scan_lines:
         assert any(line in span for span in lock_ranges), (
-            f"the watermark scan at services/renderer.py:{line} runs outside "
+            f"the expensive watermark scan at services/renderer.py:{line} runs outside "
             "_remotion_lock, so two routes can blow its budget at each other"
         )
 

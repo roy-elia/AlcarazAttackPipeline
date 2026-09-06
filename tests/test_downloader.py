@@ -249,6 +249,51 @@ async def test_full_cache_is_reusable_only_after_success_marker(
 
 
 @pytest.mark.asyncio
+async def test_fresh_cache_does_not_depend_on_live_dns(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+    source = _source("https://www.tiktok.com/@example_creator_e/video/cached123")
+
+    async def download(_url: str, dest: Path) -> Path:
+        dest.write_bytes(b"cached-video")
+        return dest
+
+    monkeypatch.setattr(service, "_download_uncached", download)
+    cached = await service.download_to_cache(source)
+
+    async def dns_is_down(_source: SourceVideoAsset) -> None:
+        raise ValueError("source URL hostname could not be resolved")
+
+    monkeypatch.setattr(service, "_validate_source_url", dns_is_down)
+    assert await service.download_to_cache(source) == cached
+    await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cache_miss_still_validates_before_download(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SourceDownloadService(settings=_settings(tmp_path))
+    source = _source("https://www.tiktok.com/@example_creator_e/video/missing123")
+
+    async def reject(_source: SourceVideoAsset) -> None:
+        raise ValueError("blocked source URL")
+
+    async def unreachable(_url: str, _dest: Path) -> Path:
+        raise AssertionError("download must not run before URL validation")
+
+    monkeypatch.setattr(service, "_validate_source_url", reject)
+    monkeypatch.setattr(service, "_download_uncached", unreachable)
+
+    with pytest.raises(ValueError, match="blocked source URL"):
+        await service.download_to_cache(source)
+    await service.aclose()
+
+
+@pytest.mark.asyncio
 async def test_failed_preview_download_leaves_no_media_payload(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,

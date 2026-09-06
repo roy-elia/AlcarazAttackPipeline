@@ -1229,6 +1229,13 @@ async def render_node(state: PipelineState) -> dict:
             )
             if not _render_produced_nothing(rendered_asset) or attempts >= max_attempts:
                 break
+            if rendered_asset.failure_kind == "source_access":
+                retry_logs.append(
+                    f"Render attempt {attempts} of {max_attempts} could not acquire "
+                    f"the source ({_render_failure_summary(rendered_asset)}); "
+                    "not repeating the same source request."
+                )
+                break
             if rendered_asset.source_mark_unrepairable:
                 # The reasoning above holds for contention, not for this. The
                 # mark either comes out of this footage or it does not, and a
@@ -1266,7 +1273,30 @@ async def render_node(state: PipelineState) -> dict:
             "Retired this source for the cache TTL: its watermark cannot be "
             "removed under the current thresholds."
         )
-    current_stage = PipelineStage.FAILED if failed else PipelineStage.RENDERING
+    source_key = canonical_source_key(state.active_brief.source)
+    excluded_source_keys = list(state.excluded_source_keys)
+    has_alternate_source = any(
+        canonical_source_key(video) != source_key
+        and canonical_source_key(video) not in excluded_source_keys
+        for video in state.scouted_videos
+    )
+    source_failover = bool(
+        failed
+        and rendered_asset.failure_kind == "source_access"
+        and has_alternate_source
+        and state.render_source_failovers < settings.render_max_source_failovers
+    )
+    if source_failover and source_key not in excluded_source_keys:
+        excluded_source_keys.append(source_key)
+        retry_logs.append(
+            "Returning to strategy with the next qualified source after the active "
+            "source could not be acquired."
+        )
+    current_stage = (
+        PipelineStage.STRATEGY
+        if source_failover
+        else PipelineStage.FAILED if failed else PipelineStage.RENDERING
+    )
     # Only the renderer knows what it actually altered, so only the renderer
     # reports it. This used to append "cleaned the configured center-bottom
     # source mark" whenever the account merely appeared in the cleanup
@@ -1286,6 +1316,12 @@ async def render_node(state: PipelineState) -> dict:
     update = {
         "render_output": render_output,
         "current_stage": current_stage.value,
+        "excluded_source_keys": excluded_source_keys,
+        "render_source_failovers": (
+            state.render_source_failovers + 1
+            if source_failover
+            else state.render_source_failovers
+        ),
         "logs": [
             *state.logs,
             f"Renderer submitted job {rendered_asset.render_id} via "
@@ -1316,6 +1352,8 @@ async def render_node(state: PipelineState) -> dict:
             "provider": rendered_asset.provider.value,
             "error_message": rendered_asset.error_message,
             "attempts": attempts,
+            "failure_kind": rendered_asset.failure_kind,
+            "source_failover": source_failover,
             "source_mark_unrepairable": rendered_asset.source_mark_unrepairable,
         },
     )
@@ -2148,15 +2186,28 @@ def _with_required_attribution(
     """
 
     attribution = _required_attribution_text(state, settings)
+    source_credit = None
+    if (
+        state.destination_platform == Platform.YOUTUBE_SHORTS
+        and state.active_brief is not None
+    ):
+        source = state.active_brief.source
+        handle = source.origin_account.casefold().lstrip("@")
+        platform_name = (
+            "TikTok" if source.platform == Platform.TIKTOK else "YouTube"
+        )
+        source_credit = f"Source: @{handle} on {platform_name}"
     if attribution is None:
         # No grant asks for a credit, so any attribution here came from the
         # optimizer inventing one. That is model output being published as a
         # licence term, and on the draft route it is text the creator would
         # paste by hand without knowing it was never required. Drop it.
-        if metadata.attribution is None:
-            return metadata
-        return metadata.model_copy(update={"attribution": None})
-    return metadata.model_copy(update={"attribution": attribution})
+        return metadata.model_copy(
+            update={"attribution": None, "source_credit": source_credit}
+        )
+    return metadata.model_copy(
+        update={"attribution": attribution, "source_credit": source_credit}
+    )
 
 
 def _attribution_satisfied(
@@ -2889,6 +2940,7 @@ def build_graph(checkpointer: Any | None = None):
         "render",
         _route_after_render,
         {
+            "strategy": "strategy",
             "trend_intelligence": "trend_intelligence",
             "end": END,
         },
@@ -2937,6 +2989,8 @@ def _route_after_render(state: PipelineState) -> str:
     """Run trend analysis only when the renderer produced a valid asset."""
 
     state = PipelineState.model_validate(state)
+    if state.current_stage == PipelineStage.STRATEGY:
+        return "strategy"
     if state.current_stage == PipelineStage.FAILED:
         return "end"
     if state.render_output is not None and state.render_output.error_message:
@@ -3182,12 +3236,16 @@ def _metadata_summary(state: PipelineState) -> str:
     attribution = (
         f"\nAttribution: {metadata.attribution}" if metadata.attribution else ""
     )
+    source_credit = (
+        f"\nSource credit: {metadata.source_credit}" if metadata.source_credit else ""
+    )
     return (
         "\n\n"
         f"Title: {metadata.title}\n"
         f"Caption: {metadata.caption}\n"
         f"Hashtags: {hashtags}\n"
         f"Tags: {tags}"
+        f"{source_credit}"
         f"{attribution}"
     )
 

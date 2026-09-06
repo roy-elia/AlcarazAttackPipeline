@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1615,6 +1616,57 @@ def test_an_odd_offset_crop_rounds_away_from_the_mark() -> None:
     x, y, width, height = crop
     assert y % 2 == 0 and height % 2 == 0
     assert y >= 111, "the crop must still start below the mark"
+
+
+def test_persistent_pass_reads_temporal_minimum_instead_of_brightness() -> None:
+    persistent = renderer_module._watermark_mask_filter(
+        fit_vertical=True,
+        whole_frame=True,
+        persist_radius=24,
+    )
+    animated = renderer_module._watermark_mask_filter(
+        fit_vertical=True,
+        whole_frame=True,
+    )
+
+    assert "tmedian=radius=24:percentile=0" in persistent
+    assert "cb(X,Y)" not in persistent
+    assert str(renderer_module._WATERMARK_PERSIST_LUMA_MIN) in persistent
+    assert "tmedian" not in animated
+
+
+def test_persistent_mark_produces_whole_source_region_with_exact_footprint() -> None:
+    template = replace(
+        _template(),
+        x=renderer_module._WATERMARK_SCAN_X + 100,
+        y=renderer_module._WATERMARK_SCAN_Y + 100,
+    )
+    regions = VideoRenderService._persistent_regions_for_templates(
+        _payload([_wordmark()] * 5),
+        templates=[template],
+        duration_seconds=42.0,
+    )
+
+    assert len(regions) == 1
+    region = regions[0]
+    assert (region.start, region.end) == (0.0, 42.0)
+    assert region.footprint is not None
+    assert sum(sum(row) for row in region.footprint) == template.population
+
+
+def test_mark_absent_from_most_frames_is_not_persistent() -> None:
+    template = replace(
+        _template(),
+        x=renderer_module._WATERMARK_SCAN_X + 100,
+        y=renderer_module._WATERMARK_SCAN_Y + 100,
+    )
+    regions = VideoRenderService._persistent_regions_for_templates(
+        _payload([_wordmark(), *[_blank() for _ in range(9)]]),
+        templates=[template],
+        duration_seconds=30.0,
+    )
+
+    assert regions == ()
 
 
 @pytest.mark.asyncio

@@ -296,6 +296,52 @@ async def test_local_profile_batch_keeps_success_when_another_profile_fails(
 
 
 @pytest.mark.asyncio
+async def test_local_profile_batch_recovers_one_transient_provider_failure(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScraperService(settings=_settings(tmp_path))
+    calls = 0
+
+    async def fetch(account: str) -> list[SourceVideoAsset]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TikTokProfileDiscoveryError("provider unavailable")
+        return [_asset(account, "7663519571013340429")]
+
+    monkeypatch.setattr(service, "_fetch_local_tiktok_cached", fetch)
+
+    videos = await service._fetch_local_tiktok_profiles(["example_creator_c"])
+    await service.aclose()
+
+    assert calls == 2
+    assert [video.origin_account for video in videos] == ["example_creator_c"]
+
+
+@pytest.mark.asyncio
+async def test_local_profile_batch_does_not_retry_permanent_profile_state(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScraperService(settings=_settings(tmp_path))
+    calls = 0
+
+    async def fetch(_account: str) -> list[SourceVideoAsset]:
+        nonlocal calls
+        calls += 1
+        raise TikTokProfileRestrictedError("profile restricted")
+
+    monkeypatch.setattr(service, "_fetch_local_tiktok_cached", fetch)
+
+    with pytest.raises(TikTokProfileRestrictedError):
+        await service._fetch_local_tiktok_profiles(["restricted"])
+    await service.aclose()
+
+    assert calls == 1
+
+
+@pytest.mark.asyncio
 async def test_local_tiktok_mode_never_falls_back_to_paid_search(tmp_path) -> None:
     service = ScraperService(settings=_settings(tmp_path))
 

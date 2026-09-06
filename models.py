@@ -805,6 +805,19 @@ class RenderedAsset(StrictSchema):
         max_length=1_000,
         description="Provider error details when rendering fails.",
     )
+    failure_kind: Literal[
+        "source_access",
+        "source_processing",
+        "watermark_removal",
+        "render",
+        "output_validation",
+    ] | None = Field(
+        default=None,
+        description=(
+            "Stable failure class used by orchestration to choose between retrying "
+            "the same work and selecting another source."
+        ),
+    )
     processing_notes: list[str] = Field(
         default_factory=list,
         max_length=20,
@@ -884,6 +897,14 @@ class OptimizedMetadata(StrictSchema):
             "the permission requires attribution."
         ),
     )
+    source_credit: str | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "Deterministic courtesy credit derived from the selected source, "
+            "separate from any rights-grant condition."
+        ),
+    )
     playlist: YouTubePlaylist | None = Field(
         default=None,
         description=(
@@ -918,6 +939,15 @@ class OptimizedMetadata(StrictSchema):
             return None
         if not value.strip() or any(ord(character) < 32 for character in value):
             raise ValueError("attribution must be a nonblank single-line credit")
+        return value
+
+    @field_validator("source_credit")
+    @classmethod
+    def source_credit_must_be_one_line(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip() or any(ord(character) < 32 for character in value):
+            raise ValueError("source_credit must be a nonblank single-line credit")
         return value
 
     @field_validator("tags")
@@ -1228,6 +1258,12 @@ class PipelineState(StrictSchema):
         default_factory=list,
         max_length=50,
         description="Source keys the reviewer rejected outright during this run.",
+    )
+    render_source_failovers: int = Field(
+        default=0,
+        ge=0,
+        le=5,
+        description="Source replacements already spent on acquisition failures this run.",
     )
     revision_fingerprint: str | None = Field(
         default=None,

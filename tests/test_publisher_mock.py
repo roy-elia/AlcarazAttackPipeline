@@ -96,6 +96,7 @@ async def test_youtube_description_separates_copy_hashtags_and_credit() -> None:
             "From three games in 2021 to dethroning him in 2022."
         ),
         hashtags=["#Alcaraz", "#Nadal", "#tennis", "#MadridOpen", "#shorts"],
+        source_credit="Source: @example_creator_d on TikTok",
     )
     publisher = YouTubeShortsPublisher(settings=Settings(mock_mode=True, _env_file=None))
 
@@ -107,17 +108,18 @@ async def test_youtube_description_separates_copy_hashtags_and_credit() -> None:
         "From three games in 2021 to dethroning him in 2022.\n"
         "\n"
         "#Alcaraz #Nadal #tennis #MadridOpen #shorts\n"
-        "\U0001f4f8: @TennisTV @ATPTour"
+        "Source: @example_creator_d on TikTok"
     )
 
 
 @pytest.mark.asyncio
-async def test_youtube_description_keeps_a_grant_credit_beside_the_fixed_one() -> None:
+async def test_youtube_description_keeps_grant_credit_beside_source_credit() -> None:
     metadata = OptimizedMetadata(
         platform=Platform.YOUTUBE_SHORTS,
         title="Alcaraz return winner #shorts",
         caption="Clean baseline timing.",
         hashtags=["#tennis"],
+        source_credit="Source: @example_creator_a on YouTube",
         attribution="Clip via @example_creator_a",
     )
     publisher = YouTubeShortsPublisher(settings=Settings(mock_mode=True, _env_file=None))
@@ -125,10 +127,10 @@ async def test_youtube_description_keeps_a_grant_credit_beside_the_fixed_one() -
     _title, description = publisher._ensure_shorts_marker(metadata)
     await publisher.aclose()
 
-    # The grant credit is a licence condition; the channel line is a courtesy.
+    # The grant credit is a licence condition; the source line is a courtesy.
     # Neither replaces the other.
     assert description.endswith(
-        "#tennis\n\U0001f4f8: @TennisTV @ATPTour\nClip via @example_creator_a"
+        "#tennis\nSource: @example_creator_a on YouTube\nClip via @example_creator_a"
     )
 
 

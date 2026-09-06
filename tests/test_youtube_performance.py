@@ -874,3 +874,50 @@ def test_a_column_from_another_branch_does_not_make_rows_unreadable(
     recovered = YouTubePerformanceStore(settings=settings).snapshots()
 
     assert [snapshot.video_id for snapshot in recovered] == ["VideoZ12345"]
+
+
+def test_subscribe_cue_measurement_waits_for_minimum_then_reports_lift(
+    tmp_path: Path,
+) -> None:
+    rollout = datetime(2026, 8, 17, tzinfo=timezone.utc)
+    settings = _settings(
+        tmp_path,
+        youtube_subscribe_cue_enabled_at=rollout,
+        youtube_subscribe_cue_minimum_posts=3,
+    )
+    store = YouTubePerformanceStore(settings=settings)
+
+    def record(index: int, *, after: bool, subscribers: int) -> None:
+        published_at = rollout + timedelta(days=1 if after else -1, minutes=index)
+        store.record(
+            YouTubePerformanceSnapshot(
+                video_id=f"VideoCue{index:04d}",
+                thread_id=f"cue-{index}",
+                source_platform=Platform.TIKTOK,
+                source_key=f"tiktok:cue-{index}",
+                origin_account="creator",
+                source_id=f"source-{index}",
+                window_hours=72,
+                published_at=published_at,
+                fetched_at=published_at + timedelta(hours=72),
+                views=1_000,
+                subscribers_gained=subscribers,
+                metrics_source="analytics_window",
+            )
+        )
+
+    record(1, after=False, subscribers=1)
+    record(2, after=True, subscribers=2)
+    collecting = store.subscribe_cue_measurement()
+    assert collecting.status == "collecting"
+    assert collecting.relative_lift is None
+
+    record(3, after=True, subscribers=2)
+    record(4, after=True, subscribers=2)
+    ready = store.subscribe_cue_measurement()
+
+    assert ready.status == "ready"
+    assert ready.after_posts == 3
+    assert ready.before_conversion_rate == 0.001
+    assert ready.after_conversion_rate == 0.002
+    assert ready.relative_lift == 1.0

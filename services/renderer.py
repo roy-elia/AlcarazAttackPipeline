@@ -8,6 +8,7 @@ content-hashed local RenderedAsset.
 from __future__ import annotations
 
 import asyncio
+import base64
 import fcntl
 import json
 import math
@@ -63,6 +64,7 @@ from services.video_inpainting import (
     ProPainterAdapter,
     VsrLocalAdapter,
 )
+from services.watermark_scan_cache import WatermarkScanCache, WatermarkScanCacheKey
 
 
 # The only source codec the renderer is trusted to decode frame-for-frame.
@@ -147,6 +149,11 @@ _WATERMARK_MASK_TABLE = bytes(1 if value > 127 else 0 for value in range(256))
 # ``Settings.source_watermark_template_dir``, one file per source account.  No
 # template means no detection: the scan is skipped entirely and nothing is ever
 # edited.
+_WATERMARK_PERSIST_SUFFIX = ".wmpersist.pgm"
+_WATERMARK_PERSIST_PREVIEW_SUFFIX = ".wmpersist.preview.png"
+_WATERMARK_PERSIST_RADIUS_FRAMES = 24
+_WATERMARK_PERSIST_LUMA_MIN = 50
+_WATERMARK_PERSIST_MIN_SHARE = 0.60
 _WATERMARK_TEMPLATE_SUFFIX = ".wmtemplate.pgm"
 _WATERMARK_TEMPLATE_PREVIEW_SUFFIX = ".wmtemplate.preview.png"
 _WATERMARK_TEMPLATE_HANDLE_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
@@ -264,6 +271,7 @@ _WATERMARK_TEMPLATE_BOUNDARY_PAD_SECONDS = 2 / _WATERMARK_SCAN_FPS
 # Like the fade bar, this can only widen a window a full-strength core already
 # justified; it can never create one, which is what keeps the weaker bar safe.
 _WATERMARK_TAIL_MIN_PIXELS = 16
+_WATERMARK_SCAN_CACHE_VERSION = "source-watermark-v3-persistent-template"
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +345,7 @@ def _watermark_mask_filter(
     fit_vertical: bool,
     whole_frame: bool = False,
     packed: bool = True,
+    persist_radius: int | None = None,
 ) -> str:
     """Build the ffmpeg prefilter that reduces a frame to a 1-bit mask.
 
@@ -378,6 +387,15 @@ def _watermark_mask_filter(
     # monob packs the detection output to one bit per pixel - verified
     # byte-identical to thresholding the gray output, at an eighth of the
     # payload, which is what makes a whole-frame scan affordable.
+    if persist_radius is not None:
+        return (
+            f"fps={_WATERMARK_SCAN_FPS},"
+            f"{fit}"
+            "format=gray,"
+            f"tmedian=radius={persist_radius}:percentile=0,"
+            f"geq=lum='if(gt(lum(X,Y),{_WATERMARK_PERSIST_LUMA_MIN}),255,0)',"
+            "format=gray" + (",format=monob" if packed else "")
+        )
     if whole_frame:
         return (
             f"fps={_WATERMARK_SCAN_FPS},"
@@ -1684,6 +1702,7 @@ class VideoRenderService:
         render_clips = tuple(brief.clips)
         render_duration_seconds = sum(clip.duration_seconds for clip in render_clips)
         processing_notes: list[str] = []
+        failure_kind = "source_access"
 
         try:
             downloader = SourceDownloadService(
@@ -1691,6 +1710,7 @@ class VideoRenderService:
                 client=self._client,
             )
             await downloader.download_source_video(brief.source, source_path)
+            failure_kind = "source_processing"
             source_media = await probe_media_file(source_path, self.settings)
             render_source_path = source_path
             if source_media.video_codec != _RENDERABLE_SOURCE_CODEC:
@@ -1726,15 +1746,14 @@ class VideoRenderService:
                 # timing out, against 8 for the Remotion render it was mistaken
                 # for. Held around the spawn as well as the wait, so the budget
                 # measures the scan rather than the queue in front of it.
-                async with self._remotion_lock():
-                    source_regions, narrowed_scan_note = (
-                        await self._scan_source_watermark_regions(
-                            source_path,
-                            brief=brief,
-                            source_account=brief.source.origin_account,
-                            duration_seconds=source_media.duration_seconds,
-                        )
+                source_regions, narrowed_scan_note = (
+                    await self._scan_source_watermark_regions(
+                        source_path,
+                        brief=brief,
+                        source_account=brief.source.origin_account,
+                        duration_seconds=source_media.duration_seconds,
                     )
+                )
                 if narrowed_scan_note is not None:
                     processing_notes.append(narrowed_scan_note)
 
@@ -2046,9 +2065,12 @@ class VideoRenderService:
             self.persist_render_job(
                 job, self.render_job_path(work_dir, render_id)
             )
+            failure_kind = "render"
             async with self._remotion_lock():
                 result = await self._invoke_remotion(job, job_path)
         except Exception as exc:  # noqa: BLE001 - surfaced as a RenderedAsset error
+            if isinstance(exc, SourceMarkUnrepairable):
+                failure_kind = "watermark_removal"
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
@@ -2056,6 +2078,7 @@ class VideoRenderService:
                 # stack, and an oversized message must record a failed render,
                 # not crash the run recording it.
                 error_message=f"{type(exc).__name__}: {exc}"[:1_000],
+                failure_kind=failure_kind,
                 processing_notes=processing_notes,
                 source_mark_unrepairable=isinstance(exc, SourceMarkUnrepairable),
             )
@@ -2074,6 +2097,7 @@ class VideoRenderService:
                 error_message=str(
                     result.get("message") or "Remotion render did not produce an output file"
                 )[:1_000],
+                failure_kind="render",
                 processing_notes=processing_notes,
             )
 
@@ -2113,6 +2137,9 @@ class VideoRenderService:
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
                 error_message=detail[:1_000],
+                failure_kind=(
+                    "watermark_removal" if unrepairable else "output_validation"
+                ),
                 processing_notes=processing_notes,
                 source_mark_unrepairable=unrepairable,
             )
@@ -2246,7 +2273,12 @@ class VideoRenderService:
                 bounded.append((safe_start, safe_end))
         return tuple(bounded[:4])
 
-    def _watermark_template_paths(self, source_account: str) -> tuple[Path, ...]:
+    def _watermark_template_paths(
+        self,
+        source_account: str,
+        *,
+        suffix: str = _WATERMARK_TEMPLATE_SUFFIX,
+    ) -> tuple[Path, ...]:
         """Return every installed template file for a source account.
 
         One creator can stamp more than one mark. Measured on the reference
@@ -2272,8 +2304,8 @@ class VideoRenderService:
             return ()
         resolved_root = root.resolve()
         found: list[Path] = []
-        for candidate in sorted(root.glob(f"*{_WATERMARK_TEMPLATE_SUFFIX}")):
-            stem = candidate.name[: -len(_WATERMARK_TEMPLATE_SUFFIX)]
+        for candidate in sorted(root.glob(f"*{suffix}")):
+            stem = candidate.name[: -len(suffix)]
             file_handle, _, variant = stem.partition("@")
             if file_handle != handle:
                 continue
@@ -2292,6 +2324,8 @@ class VideoRenderService:
     def _load_watermark_templates(
         self,
         source_account: str,
+        *,
+        suffix: str = _WATERMARK_TEMPLATE_SUFFIX,
     ) -> tuple[_WatermarkTemplate, ...]:
         """Load every stored mark for a source account.
 
@@ -2301,7 +2335,7 @@ class VideoRenderService:
         """
 
         handle = normalize_watermark_template_handle(source_account)
-        paths = self._watermark_template_paths(source_account)
+        paths = self._watermark_template_paths(source_account, suffix=suffix)
         if not paths:
             return ()
         assert handle is not None  # guaranteed by a non-empty path list
@@ -2564,6 +2598,46 @@ class VideoRenderService:
             brief,
             duration_seconds=duration_seconds,
         )
+        narrowed_window = self._approved_scan_window(
+            brief,
+            duration_seconds=duration_seconds,
+        )
+        cache = WatermarkScanCache(self.settings)
+        key = cache.build_key(
+            source_path,
+            source_account=source_account,
+            scan_window=(scan_start, scan_end),
+            fallback_window=narrowed_window,
+            detector_version=_WATERMARK_SCAN_CACHE_VERSION,
+        )
+        cached = self._load_cached_watermark_scan(cache, key)
+        if cached is not None:
+            return cached
+
+        async with self._remotion_lock():
+            cached = self._load_cached_watermark_scan(cache, key)
+            if cached is not None:
+                return cached
+            result = await self._run_source_watermark_scan(
+                source_path,
+                source_account=source_account,
+                duration_seconds=duration_seconds,
+                scan_window=(scan_start, scan_end),
+                narrowed_window=narrowed_window,
+            )
+            cache.store(key, self._serialize_watermark_scan(*result))
+            return result
+
+    async def _run_source_watermark_scan(
+        self,
+        source_path: Path,
+        *,
+        source_account: str,
+        duration_seconds: float,
+        scan_window: tuple[float, float],
+        narrowed_window: tuple[float, float],
+    ) -> tuple[tuple[_WatermarkCleanupRegion, ...], str | None]:
+        scan_start, scan_end = scan_window
         try:
             regions = await self._detect_source_watermark_regions(
                 source_path,
@@ -2573,10 +2647,7 @@ class VideoRenderService:
                 scan_end=scan_end,
             )
         except TimeoutError:
-            narrowed_start, narrowed_end = self._approved_scan_window(
-                brief,
-                duration_seconds=duration_seconds,
-            )
+            narrowed_start, narrowed_end = narrowed_window
             if (narrowed_end - narrowed_start) >= (scan_end - scan_start):
                 raise
             regions = await self._detect_source_watermark_regions(
@@ -2593,6 +2664,100 @@ class VideoRenderService:
             )
         return regions, None
 
+    @staticmethod
+    def _serialize_watermark_scan(
+        regions: tuple[_WatermarkCleanupRegion, ...],
+        note: str | None,
+    ) -> dict[str, Any]:
+        def encode_rows(rows: tuple[bytes, ...] | None) -> list[str] | None:
+            if rows is None:
+                return None
+            return [base64.b64encode(row).decode("ascii") for row in rows]
+
+        return {
+            "note": note,
+            "regions": [
+                {
+                    "start": region.start,
+                    "end": region.end,
+                    "y_position": region.y_position,
+                    "x_position": region.x_position,
+                    "width": region.width,
+                    "height": region.height,
+                    "footprint": encode_rows(region.footprint),
+                    "footprint_timeline": (
+                        [
+                            {
+                                "start": span.start,
+                                "end": span.end,
+                                "rows": encode_rows(span.rows),
+                            }
+                            for span in region.footprint_timeline
+                        ]
+                        if region.footprint_timeline is not None
+                        else None
+                    ),
+                }
+                for region in regions
+            ],
+        }
+
+    @staticmethod
+    def _deserialize_watermark_scan(
+        payload: dict[str, Any],
+    ) -> tuple[tuple[_WatermarkCleanupRegion, ...], str | None]:
+        def decode_rows(rows: Any) -> tuple[bytes, ...] | None:
+            if rows is None:
+                return None
+            if not isinstance(rows, list):
+                raise ValueError("cached watermark rows must be a list")
+            return tuple(base64.b64decode(row, validate=True) for row in rows)
+
+        regions = []
+        for raw in payload["regions"]:
+            timeline = raw.get("footprint_timeline")
+            regions.append(
+                _WatermarkCleanupRegion(
+                    start=float(raw["start"]),
+                    end=float(raw["end"]),
+                    y_position=int(raw["y_position"]),
+                    x_position=int(raw["x_position"]),
+                    width=int(raw["width"]),
+                    height=int(raw["height"]),
+                    footprint=decode_rows(raw.get("footprint")),
+                    footprint_timeline=(
+                        tuple(
+                            FootprintSpan(
+                                start=float(span["start"]),
+                                end=float(span["end"]),
+                                rows=decode_rows(span["rows"]) or (),
+                            )
+                            for span in timeline
+                        )
+                        if timeline is not None
+                        else None
+                    ),
+                )
+            )
+        note = payload.get("note")
+        if note is not None and not isinstance(note, str):
+            raise ValueError("cached watermark note must be text")
+        return tuple(regions), note
+
+    @classmethod
+    def _load_cached_watermark_scan(
+        cls,
+        cache: WatermarkScanCache,
+        key: WatermarkScanCacheKey | None,
+    ) -> tuple[tuple[_WatermarkCleanupRegion, ...], str | None] | None:
+        payload = cache.load(key)
+        if payload is None:
+            return None
+        try:
+            return cls._deserialize_watermark_scan(payload)
+        except (KeyError, TypeError, ValueError):
+            return None
+
     async def _detect_source_watermark_regions(
         self,
         source_path: Path,
@@ -2607,10 +2772,6 @@ class VideoRenderService:
         # No installed template means no detection at all: the scan is skipped
         # before ffmpeg is even launched, so an unconfigured account costs
         # nothing and can never produce a destructive edit.
-        templates = self._load_watermark_templates(source_account)
-        if not templates:
-            return ()
-
         window_start = max(0.0, min(scan_start, max(0.0, duration_seconds)))
         window_end = (
             max(0.0, duration_seconds)
@@ -2618,6 +2779,16 @@ class VideoRenderService:
             else max(window_start, min(scan_end, max(0.0, duration_seconds)))
         )
         window_duration = window_end - window_start
+        persistent = await self._detect_persistent_watermark_regions(
+            source_path,
+            source_account=source_account,
+            duration_seconds=duration_seconds,
+            scan_start=window_start,
+            scan_end=window_end,
+        )
+        templates = self._load_watermark_templates(source_account)
+        if not templates:
+            return persistent
 
         max_frames = math.ceil(window_duration * _WATERMARK_SCAN_FPS) + 1
         command = [
@@ -2656,12 +2827,158 @@ class VideoRenderService:
             templates=templates,
             duration_seconds=window_duration,
         )
-        if not window_start:
-            return regions
-        return VideoRenderService._shift_watermark_regions(
-            regions,
-            window_start=window_start,
+        shifted = (
+            regions
+            if not window_start
+            else VideoRenderService._shift_watermark_regions(
+                regions,
+                window_start=window_start,
+            )
         )
+        return self._merge_watermark_cleanup_regions(
+            (*persistent, *shifted),
+            duration_seconds=duration_seconds,
+        )
+
+    async def _detect_persistent_watermark_regions(
+        self,
+        source_path: Path,
+        *,
+        source_account: str,
+        duration_seconds: float,
+        scan_start: float,
+        scan_end: float,
+    ) -> tuple[_WatermarkCleanupRegion, ...]:
+        templates = self._load_watermark_templates(
+            source_account,
+            suffix=_WATERMARK_PERSIST_SUFFIX,
+        )
+        if not templates:
+            return ()
+        window_duration = max(0.0, scan_end - scan_start)
+        available = int(window_duration * _WATERMARK_SCAN_FPS)
+        radius = min(_WATERMARK_PERSIST_RADIUS_FRAMES, (available - 1) // 2)
+        if radius < 1:
+            return ()
+        max_frames = available - 2 * radius
+        command = [
+            self.settings.ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{scan_start:.3f}",
+            "-i",
+            str(source_path),
+            "-vf",
+            _watermark_mask_filter(
+                fit_vertical=True,
+                whole_frame=True,
+                persist_radius=radius,
+            ),
+            "-an",
+            "-frames:v",
+            str(max_frames),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "monob",
+            "pipe:1",
+        ]
+        process = await spawn_process(command)
+        stdout, _stderr = await communicate_with_cleanup(
+            process,
+            timeout_seconds=self.settings.source_analysis_timeout_seconds,
+            timeout_message="persistent watermark analysis timed out",
+        )
+        if process.returncode != 0:
+            raise RuntimeError("persistent watermark analysis failed")
+        if len(stdout) > max_frames * _WATERMARK_MASK_FRAME_BYTES:
+            raise RuntimeError("persistent watermark analysis exceeded its frame bound")
+        return await asyncio.to_thread(
+            self._persistent_regions_for_templates,
+            stdout,
+            templates=templates,
+            duration_seconds=duration_seconds,
+        )
+
+    @staticmethod
+    def _persistent_regions_for_templates(
+        payload: bytes,
+        *,
+        templates: Sequence[_WatermarkTemplate],
+        duration_seconds: float,
+    ) -> tuple[_WatermarkCleanupRegion, ...]:
+        if len(payload) % _WATERMARK_MASK_FRAME_BYTES:
+            raise RuntimeError("persistent watermark detector returned malformed frames")
+        frame_count = len(payload) // _WATERMARK_MASK_FRAME_BYTES
+        if not frame_count:
+            return ()
+        required = max(1, math.ceil(_WATERMARK_PERSIST_MIN_SHARE * frame_count))
+        regions: list[_WatermarkCleanupRegion] = []
+        for template in templates:
+            home_x = max(0, min(template.x, VERTICAL_WIDTH - template.width))
+            home_y = max(0, min(template.y, VERTICAL_HEIGHT - template.height))
+            hits = 0
+            best_at: tuple[int, int] | None = None
+            best_score = 0.0
+            for index in range(frame_count):
+                rows = _watermark_frame_rows(payload, index)
+                frame_best = 0.0
+                frame_at: tuple[int, int] | None = None
+                for delta_y in range(
+                    -_WATERMARK_TEMPLATE_SEARCH_RADIUS,
+                    _WATERMARK_TEMPLATE_SEARCH_RADIUS + 1,
+                ):
+                    for delta_x in range(
+                        -_WATERMARK_TEMPLATE_SEARCH_RADIUS,
+                        _WATERMARK_TEMPLATE_SEARCH_RADIUS + 1,
+                    ):
+                        score = _watermark_iou_at(
+                            rows,
+                            template,
+                            home_x + delta_x,
+                            home_y + delta_y,
+                        )
+                        if score > frame_best:
+                            frame_best = score
+                            frame_at = (home_x + delta_x, home_y + delta_y)
+                if frame_best >= _WATERMARK_TEMPLATE_MIN_IOU:
+                    hits += 1
+                    if frame_best > best_score:
+                        best_score = frame_best
+                        best_at = frame_at
+            if hits < required or best_at is None:
+                continue
+            left = max(0, best_at[0] - _WATERMARK_CLEANUP_SIDE_PADDING)
+            top = max(0, best_at[1] - _WATERMARK_CLEANUP_TOP_PADDING)
+            right = min(
+                VERTICAL_WIDTH,
+                best_at[0] + template.width + _WATERMARK_CLEANUP_SIDE_PADDING,
+            )
+            bottom = min(
+                VERTICAL_HEIGHT,
+                best_at[1] + template.height + _WATERMARK_CLEANUP_TOP_PADDING,
+            )
+            footprint = [bytearray(right - left) for _ in range(bottom - top)]
+            row_offset = best_at[1] - top
+            column_offset = best_at[0] - left
+            for row_index, row in enumerate(template.rows):
+                footprint[row_offset + row_index][
+                    column_offset : column_offset + template.width
+                ] = row
+            regions.append(
+                _WatermarkCleanupRegion(
+                    start=0.0,
+                    end=max(0.0, duration_seconds),
+                    y_position=top,
+                    x_position=left,
+                    width=right - left,
+                    height=bottom - top,
+                    footprint=tuple(bytes(row) for row in footprint),
+                )
+            )
+        return tuple(regions)
 
     def _source_inpainting_grant(
         self,

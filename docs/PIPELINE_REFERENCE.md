@@ -72,19 +72,20 @@ README says so on purpose.
 |---|---|
 | Live since | 2026-07-19 (first publication) |
 | Host | one M1 MacBook Pro, 16 GB, macOS 25.6 |
-| Deployment | 3 user LaunchAgents (2 supervisors + weekly digest) |
+| Deployment | 2 user LaunchAgents (1 supervisor + weekly digest) |
 | Lifetime publications | **26** — 15 YouTube Shorts (success), 9 TikTok (success, July, all forced private), 2 TikTok (`drafted`) |
 | Visible TikTok output | **zero**, lifetime |
 | Tracked YouTube views (72 h windows, 14 videos) | 91,372 |
 | Subscribers gained across those | 29 → **0.032 % conversion** |
 | Mean retention | 71.5 % average-view-percentage |
 | Render success rate, all time | 65 of 131 attempts (**50 %**) |
-| Tests | 1,670 across 118 files; `ruff check .` green |
-| Config surface | 360 settings in `config.py` |
-| Python LOC | 59,342 (repo, excl. tests) + 47,923 (tests) |
+| Tests | 1,814 passed, 2 skipped across 118 files; `ruff check .` green |
+| Config surface | 372 settings in `config.py` |
+| Python LOC | 60,718 (repo, excl. tests) + 49,017 (tests) |
 
-At the snapshot time, both supervisors were running (`launchctl` PIDs 8188 and
-8199) and the pipeline had published a Short at 2026-09-05T22:19Z.
+At the 2026-09-06 deployment validation, the named-profile
+TikTok-to-YouTube supervisor owned the shared sidecars, the weekly digest was
+installed, and the invalid search-mode supervisor was absent.
 
 ---
 
@@ -375,6 +376,15 @@ own pixels. An account with no installed template is never scanned and never
 edited. Detection asks "is this THAT creator's wordmark?", so a stale template
 means silent no-ops rather than false positives.
 
+Always-on low-contrast marks use a separate `.wmpersist.pgm` template captured
+with `manage_watermark_templates.py capture --persistent`. That pass matches the
+creator shape against a temporal-minimum image and requires it across a majority
+of samples; it does not weaken the animated detector's IoU policy.
+
+Successful scans, including clean results, are cached by source SHA-256, account,
+requested and fallback windows, and detector version. The cache is checked before
+and after the shared render lock. A timeout is never cached.
+
 Marks on these accounts are typically **transient** — around 3 seconds, once per
 clip, often past the 17-second mark — and semi-transparent, so the pixel beneath
 one is never frozen. Freeze-based and median-difference detectors miss them
@@ -568,7 +578,7 @@ longer on the delivery path — the sign-off is a rendered Fusion asset now. Als
 `scripts/renderEdit.mjs` is the render entry; `scripts/measureMark.mjs` measures
 the mark's lockup instead of trusting constants.
 
-### `tests/` — 118 files, 1,670 tests
+### `tests/` — 118 files, 1,814 passing tests and 2 skips
 Two opt-in integration suites that render real frames:
 `RUN_RENDER_INTEGRATION=1` (900 frames) and `RUN_PROPAINTER_INTEGRATION=1`
 (5-second synthetic fixture, no network).
@@ -576,7 +586,7 @@ Two opt-in integration suites that render real frames:
 ### `docs/`
 `NEXT_STEPS.md` (short current operational queue) · `GROWTH_OPTIMIZATION_PLAN.md` ·
 `SESSION_HANDOFF_2026-08-24.md` · `PRIVATE_BACKUPS.md` · `PRIVACY_POLICY.md` ·
-`TERMS_OF_SERVICE.md` · `tiktok-audit/APP_REVIEW_PAYLOAD.md` ·
+`TERMS_OF_SERVICE.md` · `docs/tiktok-audit/APP_REVIEW_PAYLOAD.md` ·
 `superpowers/{plans,specs}/` — TDD plans and designs written before the work.
 
 ---
@@ -812,14 +822,17 @@ note carefully: that endpoint does **not** write to the app's Drafts folder. It
 sends an in-app notification in the **Inbox** tab which the creator taps to
 finish. Profile → Drafts stays empty forever. Two drafts are sitting unactioned.
 
-**2. Google OAuth consent screen still in *Testing*.** Refresh tokens expire
-every 7 days. This has already caused one lost cycle (2026-08-12) and one
+**2. ~~Google OAuth consent screen still in Testing~~ — resolved 2026-09-06.**
+Testing-mode refresh tokens expired every 7 days. This caused one lost cycle
+(2026-08-12) and one
 **week-long outage** (last successful refresh 2026-08-24; every check after
 returned `oauth_refresh_rejected` and both supervisors skipped every cycle).
-YouTube is the only channel producing visible posts. The operations snapshot
-now keeps this separate from token health through the operator attestation
-`YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION`; set it only after publishing the consent
-screen and reauthorizing.
+The Google Auth audience now reports `In production`; Branding uses the existing
+public policy site at `https://roy-elia.github.io/alcaraz-attack-policies/`, and
+`YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true` is deployed. The current token remains
+healthy. A fresh authorization was stopped at Google's unverified-app warning,
+so scope verification remains necessary before future authorizations can avoid
+that warning, but the consent screen is no longer in Testing.
 
 **3. ~~`example_creator_h` is a dead handle~~ — resolved.** `docs/NEXT_STEPS.md` item 4
 still lists it. It has since been removed from both `APPROVED_SOURCE_ACCOUNTS`
@@ -830,8 +843,7 @@ grant is still in the ledger but nothing can reach it. Nothing to do; the
 
 ### Broken at the production snapshot
 
-**4. ~~One LaunchAgent cannot discover anything, ever~~ — guarded in code;
-production reinstall required.**
+**4. ~~One LaunchAgent cannot discover anything, ever~~ — resolved 2026-09-05.**
 `com.alcarazattack.pipeline.youtube-to-tiktok` runs
 `--route tiktok_to_youtube --discovery-mode search`. With
 `TIKTOK_DISCOVERY_PROVIDER=yt_dlp`, `ScraperService.search_recent_videos` raises
@@ -850,8 +862,8 @@ mode with a different account set, or give it a genuinely different job.
 This was introduced by the 2026-08-24 remote session, which set the route without
 being able to test it locally. `manage_launch_agent.py` now binds both production
 labels to their matching routes, defaults discovery to profiles, requires
-explicit profile accounts, and never invents cross-platform handles. The plist
-still has to be deliberately reinstalled or disabled after this change is merged.
+explicit profile accounts, and never invents cross-platform handles. The invalid
+plist was removed; the supported named-profile supervisor owns the sidecars.
 
 **5. Renders fail half the time.** 66 of 131 attempts carried an error. 41 are
 `source watermark timing analysis timed out`. The obvious diagnoses were all
@@ -930,25 +942,21 @@ row outside `success`/`drafted`, and the candidate queue holds only one `expired
 and one `published` YouTube row. They were reconciled. The `NEXT_STEPS` entry is
 stale.
 
-**13. `YOUTUBE_CREDIT_LINE` is a fixed `📸: @TennisTV @ATPTour`** on every
-description, while the source roster is now eleven accounts. A clip from
-`@example_creator_l` carries a credit to a broadcaster with no connection to it.
+**13. ~~YouTube credit was fixed to unrelated accounts~~ — resolved 2026-09-05.**
+The optimizer now binds `source_credit` to the selected account and source
+platform. A rights-grant attribution remains a separate licence line.
 
-**14. macOS Vision OCR is dead code on this host.** `_native_ocr_text` tries
-tesseract first and appends output even when stdout is empty, so the Vision block
-never runs. The two engines disagree completely: Vision reads burned-in cards and
-sponsor boards cleanly; tesseract returns pure noise on the same frames. Never
-validate an OCR feature with the Vision script and then ship it against
-`_native_ocr_text`.
+**14. ~~macOS Vision OCR was dead code on this host~~ — resolved 2026-09-05.**
+`SOURCE_CREATOR_TEXT_OCR_ENGINE` now pins the engine; production defaults to
+macOS Vision and never changes behavior because Tesseract happens to be installed.
 
-**15. Another creator's finished edit reached the upload page** (2026-08-12, a
+**15. ~~Another creator's finished edit reached the upload page~~ — guarded 2026-09-05.** (2026-08-12, a
 Kyrgios/Čilić clip with third-party burned-in captions). Two gates missed it:
 `source_looks_preedited` reads title/description metadata and the title said
 nothing about a compilation; and `_request_creator_text_confirmation` cleared
 genuine creator captions as broadcast furniture. The vision gate samples only
-`SOURCE_VISION_FRAME_COUNT=4` frames. The promising signal is that burned-in
-captions OCR cleanly while broadcast noise OCRs as garbage — but see item 14 for
-which engine actually runs.
+`SOURCE_VISION_FRAME_COUNT=4` frames. Positive caption OCR now prevents the
+focused confirmation pass from clearing creator text as broadcast furniture.
 
 **16. Video quality is capped by the sources, not the encoder.** All active
 sources are TikTok re-uploads, 2–3 generations from broadcast, best formats
@@ -957,73 +965,38 @@ runs 5.5–10.4 Mbps at CRF ~18. Raising bitrate only spends bits preserving mus
 `SOURCE_MIN_LONG_EDGE_PIXELS=880` in `.env` is well under the 1280 default and is
 how a 720×900 / 356 kbps source got in and was then enlarged 1.5×.
 
-**17. 23 live worktrees** under `.claude/worktrees/`, each a full checkout
-including the 47 MB watermark asset. They pollute every recursive grep, and most
-are finished work.
+**17. ~~23 live worktrees~~ — pruned 2026-09-06.** Nine clean worktrees whose
+heads were already ancestors of `main` were removed. Ten registrations remain
+after the remediation worktree is removed: the main checkout, four dirty
+worktrees, and five clean worktrees with unmerged commits. None of the latter
+groups was discarded.
 
 ---
 
-## 14. What needs fixing, ranked
+## 14. What still needs operator action
 
-Ordered by measured effect on visible output.
+The guarded LaunchAgent topology and code-owned review findings were remediated
+on 2026-09-05, and Google OAuth moved to Production on 2026-09-06. One external
+account-state task remains:
 
-1. **Reconcile the live LaunchAgents with the guarded topology** (§13.4).
-   Disable the impossible search agent while TikTok publication preflight is
-   blocked, or reinstall it as the matching YouTube-to-TikTok profile route
-   after the external blocker clears. Keep exactly one sidecar owner.
-2. **Publish the Google OAuth consent screen to Production** (§13.2). Prevents a
-   total outage of the only working channel; it has already caused one week-long
-   outage. Reauthorize, then set the new operator attestation.
-3. **Resolve the TikTok publication path** (§13.1): obtain Direct Post audit
+1. **Resolve the TikTok publication path** (§13.1): obtain Direct Post audit
    approval, or operate the verified inbox/draft flow and finish each post in
    TikTok.
-4. **Attack the watermark scan timeout properly.** The narrowing retry recovers
-   part of it; the rest is machine contention. The honest options are: fewer
-   things running at once, a persistent scan cache
-   (`docs/superpowers/specs/2026-08-18-watermark-scan-cache-design.md` exists),
-   or accepting a narrower scan by default.
-5. **Derive `YOUTUBE_CREDIT_LINE` from the source account, or empty it**
-   (§13.13). Currently a factually wrong credit on every description.
-6. **Work the subscribe conversion, which is the monetization constraint.**
-   0.032 % against 0.5–1.0 % for a healthy Shorts channel, and subs gate both YPP
-   tiers. At the current rate 1,000 subs needs ~3.1 M views; at 0.5 % it needs
-   200 k. Nothing else available is worth 17×. A subscribe cue *was* added on
-   2026-08-17 (`watermark/src/subscribeCue.ts`, on the delivery path), and the
-   five videos since then run 0.0348 % against 0.0282 % before — a 23 % lift on
-   n=5, which is not yet evidence of anything. Measure it again at n≥10 before
-   concluding either way, and treat the cue as a first attempt rather than a
-   solved problem.
-7. **Tune `MIN_SOURCE_VIEW_COUNT` per route.** It is the binding metadata gate
-   (181 candidates in 14 days) but it rejects all 12 of `example_creator_b_0`'s YouTube
-   uploads while costing nothing on `example_creator_a`. Do not lower it globally on one
-   route's evidence.
-8. **Sweep the stale worktrees** (§13.17).
-9. **Decide the parked `claude/persistent-watermark` branch.** It holds a
-    working temporal-minimum detector for always-on low-contrast marks, validated
-    end to end, but 10 tests are red and one is a genuine design conflict between
-    `test_a_single_matching_frame_never_becomes_a_region` and the solo-frame rule
-    from `8c65276`. One has to give; which is a judgement about false-positive
-    appetite, and it matters more now that a failed repair fails the render.
-10. **Rebuild the negative fixture set** (§18). `scratchpad/wf/neg/N3_1.mp4` was
-    byte-identical to a example_creator_i post and served as clean footage in the
-    detection gate. The 0.346 margin rests on seven negatives, not eight.
+
+Before changing animated-detector margins, rebuild the private real-media
+negative set (§18) and verify every clip digest against known marked sources.
+This is calibration evidence, not a reason to weaken the current tested policy.
 
 ---
 
 ## 15. What is coming
 
 ### Designed, not built
-- **A deterministic OCR gate on burned-in creator captions** (§13.15). Explicitly
-  deferred: separating a creator caption from a sponsor board needs calibration
-  against more than the one contaminated example, and an over-eager rule starves
-  discovery. Collect known-bad and known-good clips first.
 - **Borderline-content salvage** (`GROWTH_OPTIMIZATION_PLAN.md`): crop away
   peripheral editorial text when local analysis proves it does not overlap court,
   players, ball, score or payoff. Bounded at 8 % from one outer edge, re-verified
   on a cropped preview, bound to the approval digest. A creator watermark is
   explicitly *not* salvageable this way.
-- **Watermark scan cache** —
-  `docs/superpowers/specs/2026-08-18-watermark-scan-cache-design.md`.
 - **A `scout_failed` payload** worth reading. Partly landed in `d3de5c3`.
 
 ### Strategic, further out

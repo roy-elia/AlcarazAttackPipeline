@@ -78,6 +78,7 @@ def test_optimized_metadata_defaults_to_no_attribution() -> None:
     )
 
     assert metadata.attribution is None
+    assert metadata.source_credit is None
 
 
 @pytest.mark.parametrize("attribution", ["   ", "Clip via\n@example_creator_a"])

@@ -17,9 +17,10 @@ from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.source_registry import SourceRegistry
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
+from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -138,6 +139,9 @@ class OperationsStatusService:
         queue_depth = queue.queued_count(Platform.YOUTUBE_SHORTS)
         discovery_failure_reasons = self._latest_discovery_failure_reasons()
         render_outcomes = self._render_outcomes(now=instant)
+        subscribe_cue = YouTubePerformanceStore(
+            self.settings
+        ).subscribe_cue_measurement().as_dict()
         blockers = operator_blockers(self.settings)
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
@@ -278,6 +282,7 @@ class OperationsStatusService:
             # gate has passed is the most expensive loss in the pipeline, and it
             # appears in neither the funnel nor the publish ledger.
             "render": render_outcomes,
+            "subscribe_cue": subscribe_cue,
             "operator_blockers": blockers,
             "recent_runs": self._recent_runs(limit=12),
             "alerts": alerts,
@@ -295,7 +300,13 @@ class OperationsStatusService:
         root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir
         cutoff = now - timedelta(days=RENDER_OUTCOME_WINDOW_DAYS)
         done = failed = 0
-        failure_categories = {"render": 0, "watermark_removal": 0}
+        failure_categories = {
+            "source_access": 0,
+            "source_processing": 0,
+            "watermark_removal": 0,
+            "render": 0,
+            "output_validation": 0,
+        }
         latest_failure: dict[str, str] | None = None
         latest_failure_at: datetime | None = None
         try:
@@ -354,7 +365,14 @@ class OperationsStatusService:
                         "sourcemarkunrepairable" in reason.casefold()
                         or "watermark" in reason.casefold()
                     )
-                    category = "watermark_removal" if is_watermark else "render"
+                    reported_category = str(payload.get("failure_kind") or "")
+                    category = (
+                        reported_category
+                        if reported_category in failure_categories
+                        else "watermark_removal"
+                        if is_watermark
+                        else "render"
+                    )
                     failure_categories[category] += 1
                     if latest_failure_at is None or observed_at > latest_failure_at:
                         latest_failure_at = observed_at

@@ -1299,6 +1299,7 @@ class SourceMediaAnalysisService:
         images: list[str] = []
         candidate_images: dict[int, list[str]] = {}
         candidate_contact_images: dict[int, list[str]] = {}
+        candidate_frame_paths: dict[int, list[Path]] = {}
         candidate_groups: list[dict[str, object]] = []
         frames_per_candidate = self.settings.source_vision_frame_count // len(windows)
         try:
@@ -1312,6 +1313,7 @@ class SourceMediaAnalysisService:
                     window.end_time,
                     frame_count=frames_per_candidate,
                 )
+                candidate_frame_paths[candidate_index] = frame_paths
                 first_image_position = len(images) + 1
                 encoded_images = [
                     base64.b64encode(frame_path.read_bytes()).decode("ascii")
@@ -1445,6 +1447,13 @@ class SourceMediaAnalysisService:
                             self.settings.source_vision_min_viral_moment_score
                         ),
                     )
+            ocr_caption_visible = await self._burned_in_caption_visible(
+                candidate_frame_paths[selected_index]
+            )
+            if ocr_caption_visible:
+                assessment = assessment.model_copy(
+                    update={"persistent_decorative_text": True}
+                )
             if self._assessment_needs_text_confirmation(assessment):
                 try:
                     text_confirmation = await self._request_creator_text_confirmation(
@@ -1456,6 +1465,7 @@ class SourceMediaAnalysisService:
                     assessment = self._apply_creator_text_confirmation(
                         assessment,
                         text_confirmation,
+                        ocr_caption_visible=ocr_caption_visible,
                     )
             return selected_window, assessment
         finally:
@@ -1733,6 +1743,11 @@ class SourceMediaAnalysisService:
                             self.settings.source_vision_min_viral_moment_score
                         ),
                     )
+            ocr_caption_visible = await self._burned_in_caption_visible(frame_paths)
+            if ocr_caption_visible:
+                assessment = assessment.model_copy(
+                    update={"persistent_decorative_text": True}
+                )
             if self._assessment_needs_text_confirmation(assessment):
                 try:
                     text_confirmation = await self._request_creator_text_confirmation(
@@ -1744,6 +1759,7 @@ class SourceMediaAnalysisService:
                     assessment = self._apply_creator_text_confirmation(
                         assessment,
                         text_confirmation,
+                        ocr_caption_visible=ocr_caption_visible,
                     )
             focused_watermark_scan = feedback_requires_watermark_scan(self.settings)
             if assessment.foreign_watermark_visible or focused_watermark_scan:
@@ -1933,9 +1949,13 @@ class SourceMediaAnalysisService:
     def _apply_creator_text_confirmation(
         assessment: SourceVisualAssessment,
         confirmation: CreatorTextConfirmation,
+        *,
+        ocr_caption_visible: bool = False,
     ) -> SourceVisualAssessment:
         """Clear text flags only after a dedicated normal-broadcast confirmation."""
 
+        if ocr_caption_visible:
+            return assessment.model_copy(update={"persistent_decorative_text": True})
         if not confirmation.only_normal_broadcast_graphics:
             return assessment
         if (
@@ -2134,10 +2154,25 @@ class SourceMediaAnalysisService:
         )
 
     async def _native_ocr_text(self, frame_paths: Sequence[Path]) -> str:
-        """Return bounded local OCR text, preferring the installed CLI engine."""
+        """Return bounded local OCR text from the explicitly configured engine."""
+
+        if self.settings.source_creator_text_ocr_engine == "macos_vision":
+            if sys.platform != "darwin":
+                return ""
+            swift = Path("/usr/bin/swift")
+            script = Path(__file__).with_name("macos_vision_ocr.swift").resolve()
+            if not swift.is_file() or not script.is_file():
+                return ""
+            try:
+                stdout, _stderr = await self._run_process(
+                    [str(swift), str(script), *(str(path) for path in frame_paths)]
+                )
+            except ValueError:
+                return ""
+            return stdout[: 64 * 1024].decode("utf-8", errors="replace")
 
         tesseract = shutil.which("tesseract")
-        if tesseract:
+        if tesseract is not None:
             outputs: list[str] = []
             for frame_path in frame_paths:
                 for page_mode in ("6", "11"):
@@ -2150,20 +2185,47 @@ class SourceMediaAnalysisService:
                     outputs.append(stdout.decode("utf-8", errors="replace"))
             if outputs:
                 return "\n".join(outputs)[: 64 * 1024]
-
-        if sys.platform == "darwin":
-            swift = Path("/usr/bin/swift")
-            script = Path(__file__).with_name("macos_vision_ocr.swift").resolve()
-            if swift.is_file() and script.is_file():
-                try:
-                    stdout, _stderr = await self._run_process(
-                        [str(swift), str(script), *(str(path) for path in frame_paths)]
-                    )
-                except ValueError:
-                    pass
-                else:
-                    return stdout[: 64 * 1024].decode("utf-8", errors="replace")
         return ""
+
+    async def _burned_in_caption_visible(self, frame_paths: Sequence[Path]) -> bool:
+        if not self.settings.source_burned_in_caption_gate_enabled:
+            return False
+        return self._ocr_text_has_burned_in_caption(
+            await self._native_ocr_text(frame_paths)
+        )
+
+    @staticmethod
+    def _ocr_text_has_burned_in_caption(text: str) -> bool:
+        """Recognize prose-like creator captions without flagging broadcast labels."""
+
+        prose_terms = {
+            "another",
+            "bro",
+            "bros",
+            "did",
+            "does",
+            "his",
+            "her",
+            "how",
+            "into",
+            "looking",
+            "message",
+            "planning",
+            "something",
+            "that",
+            "their",
+            "this",
+            "what",
+            "when",
+            "why",
+            "you",
+            "your",
+        }
+        for line in text.splitlines():
+            words = re.findall(r"[a-z]+", line.casefold())
+            if 3 <= len(words) <= 16 and len(set(words) & prose_terms) >= 2:
+                return True
+        return False
 
     async def _extract_visible_match_context(
         self,

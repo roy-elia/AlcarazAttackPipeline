@@ -3962,6 +3962,47 @@ async def test_optimizer_adds_no_attribution_without_the_grant_condition(
     )
 
 
+def test_youtube_source_credit_is_derived_from_the_selected_source(tmp_path) -> None:
+    source = SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="@example_creator_b_0",
+        video_url="https://www.tiktok.com/@example_creator_b_0/video/123456",
+        source_id="123456",
+        view_count=100_000,
+        comment_count=100,
+        save_count=50,
+        audio_id="sound",
+        raw_transcript="Alcaraz wins the rally.",
+    )
+    brief = CreativeBrief(
+        source=source,
+        hook_text="Alcaraz wins the rally",
+        clips=[VideoEditClip(start_time=0, end_time=30)],
+        fact_checks=[],
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_b_0"],
+        scouted_videos=[source],
+        active_brief=brief,
+    )
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz wins the rally",
+        caption="A complete point.",
+    )
+
+    credited = pipeline_graph._with_required_attribution(
+        metadata,
+        state,
+        _attribution_settings(tmp_path),
+    )
+
+    assert credited.source_credit == "Source: @example_creator_b_0 on TikTok"
+    assert "TennisTV" not in credited.source_credit
+
+
 @pytest.mark.asyncio
 async def test_publish_fails_closed_when_required_attribution_is_missing(
     monkeypatch: pytest.MonkeyPatch,

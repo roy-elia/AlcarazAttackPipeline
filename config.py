@@ -139,6 +139,15 @@ class Settings(BaseSettings):
         le=3650,
         description="Age after which run artifact directories may be pruned at startup.",
     )
+    audit_stale_run_grace_seconds: int = Field(
+        default=3_600,
+        ge=300,
+        le=7 * 24 * 60 * 60,
+        description=(
+            "Age after which a non-terminal audit run without a live worker is "
+            "reconciled to failed."
+        ),
+    )
     publish_ledger_path: Path = Field(
         default=Path("runs/publish_ledger.sqlite"),
         description="Private SQLite ledger used for atomic publish and source deduplication claims.",
@@ -527,6 +536,15 @@ class Settings(BaseSettings):
         le=4,
         description="Maximum concurrent free TikTok profile metadata requests.",
     )
+    tiktok_local_profile_attempts: int = Field(
+        default=2,
+        ge=1,
+        le=3,
+        description=(
+            "Bounded attempts for transient local TikTok provider failures. Empty "
+            "and restricted profiles are never retried."
+        ),
+    )
     tiktok_local_cache_ttl_seconds: int = Field(
         default=10 * 60,
         ge=60,
@@ -858,6 +876,22 @@ class Settings(BaseSettings):
         description=(
             "Minimum view count required before local quality analysis; the vision "
             "gate remains authoritative for final selection."
+        ),
+    )
+    tiktok_to_youtube_min_source_view_count: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "TikTok-source view floor for TikTok-to-YouTube. Unset uses "
+            "MIN_SOURCE_VIEW_COUNT."
+        ),
+    )
+    youtube_to_tiktok_min_source_view_count: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "YouTube-source view floor for YouTube-to-TikTok. Unset uses "
+            "MIN_SOURCE_VIEW_COUNT."
         ),
     )
     preferred_source_view_count: int = Field(
@@ -1308,6 +1342,20 @@ class Settings(BaseSettings):
         gt=0,
         description="Maximum time allowed for one local Ollama vision assessment.",
     )
+    source_creator_text_ocr_engine: Literal["macos_vision", "tesseract"] = Field(
+        default="macos_vision",
+        description=(
+            "Deterministic local OCR engine used by creator-caption and watermark "
+            "checks. Production Macs use Vision; Tesseract remains an explicit fallback."
+        ),
+    )
+    source_burned_in_caption_gate_enabled: bool = Field(
+        default=True,
+        description=(
+            "Keep creator-text rejection active when local OCR finds sentence-like "
+            "burned-in captions in sampled frames."
+        ),
+    )
     source_vision_context_tokens: int = Field(
         default=4096,
         ge=4096,
@@ -1381,6 +1429,15 @@ class Settings(BaseSettings):
             "discovery, the quality gates, rights, vision and the strategist, so "
             "one retry is far cheaper than the run it saves. Set to 1 to restore "
             "the previous discard-on-first-failure behaviour."
+        ),
+    )
+    render_max_source_failovers: int = Field(
+        default=1,
+        ge=0,
+        le=5,
+        description=(
+            "Maximum alternate scouted sources selected after a source URL or media "
+            "download cannot be acquired."
         ),
     )
     remotion_render_timeout_seconds: float = Field(
@@ -1466,6 +1523,20 @@ class Settings(BaseSettings):
             "no template installed, source-watermark detection returns nothing and no "
             "footage is edited."
         ),
+    )
+    source_watermark_scan_cache_enabled: bool = Field(
+        default=True,
+        description="Reuse completed watermark scans for identical source bytes and policy.",
+    )
+    source_watermark_scan_cache_dir: Path = Field(
+        default=Path("runs/.cache/watermark-scans"),
+        description="Owner-only content-addressed source-watermark scan cache.",
+    )
+    source_watermark_scan_cache_ttl_seconds: int = Field(
+        default=7 * 24 * 60 * 60,
+        ge=60,
+        le=90 * 24 * 60 * 60,
+        description="Freshness window for successful source-watermark scans.",
     )
     video_inpainting_backend: Literal[
         "disabled",
@@ -2088,6 +2159,19 @@ class Settings(BaseSettings):
             "YouTube Shorts."
         ),
     )
+    youtube_subscribe_cue_enabled_at: datetime | None = Field(
+        default=datetime(2026, 8, 17, tzinfo=timezone.utc),
+        description=(
+            "UTC rollout instant used to compare 72-hour subscriber conversion "
+            "before and after the subscribe cue. None disables the cohort readout."
+        ),
+    )
+    youtube_subscribe_cue_minimum_posts: int = Field(
+        default=10,
+        ge=2,
+        le=100,
+        description="Post-change 72-hour observations required before reporting a result.",
+    )
     youtube_performance_ledger_path: Path = Field(
         default=Path("runs/youtube_performance.sqlite"),
         description="Private SQLite store for owned-post performance snapshots.",
@@ -2126,9 +2210,8 @@ class Settings(BaseSettings):
         default="📸: @TennisTV @ATPTour",
         max_length=200,
         description=(
-            "Fixed credit line closing every YouTube description. A rights grant "
-            "that requires its own attribution still adds that line separately, "
-            "because the grant is a licence condition and this is a courtesy."
+            "Deprecated compatibility setting. YouTube courtesy credit is now "
+            "derived from the selected source and grant attribution stays separate."
         ),
     )
     youtube_default_language: str = Field(
@@ -3169,10 +3252,17 @@ class Settings(BaseSettings):
         if self.youtube_chunk_size_bytes % (256 * 1024) != 0:
             raise ValueError("YOUTUBE_CHUNK_SIZE_BYTES must be a multiple of 256 KiB")
 
-        if self.preferred_source_view_count < self.min_source_view_count:
+        route_view_floors = (
+            self.min_source_view_count,
+            self.tiktok_to_youtube_min_source_view_count,
+            self.youtube_to_tiktok_min_source_view_count,
+        )
+        if self.preferred_source_view_count < max(
+            floor for floor in route_view_floors if floor is not None
+        ):
             raise ValueError(
-                "PREFERRED_SOURCE_VIEW_COUNT must be greater than or equal to "
-                "MIN_SOURCE_VIEW_COUNT"
+                "PREFERRED_SOURCE_VIEW_COUNT must be greater than or equal to every "
+                "configured source view floor"
             )
 
         if self.max_source_duration_seconds <= self.min_source_duration_seconds:

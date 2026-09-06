@@ -428,12 +428,16 @@ def test_watermark_feedback_overrides_cleanup_account_for_known_mark() -> None:
 
 
 @pytest.mark.asyncio
-async def test_native_ocr_prefers_installed_tesseract(
+async def test_native_ocr_uses_tesseract_only_when_configured(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     service = object.__new__(SourceMediaAnalysisService)
-    service.settings = Settings(mock_mode=True, _env_file=None)
+    service.settings = Settings(
+        mock_mode=True,
+        source_creator_text_ocr_engine="tesseract",
+        _env_file=None,
+    )
     commands: list[list[str]] = []
 
     async def fake_run(command: list[str]) -> tuple[bytes, bytes]:
@@ -2702,6 +2706,54 @@ def test_normal_broadcast_graphics_can_receive_focused_confirmation() -> None:
     assert updated.large_obstructive_text is False
     assert updated.ranking_or_list_format is False
     assert updated.persistent_decorative_text is False
+
+
+@pytest.mark.parametrize(
+    "ocr_text",
+    [
+        "LOOKING INTO HIS BOX",
+        "ANOTHER MESSAGE TO HIS BOX",
+        "BRO'S PLANNING SOMETHING",
+    ],
+)
+def test_ocr_caption_gate_detects_representative_creator_captions(
+    ocr_text: str,
+) -> None:
+    assert SourceMediaAnalysisService._ocr_text_has_burned_in_caption(ocr_text)
+
+
+@pytest.mark.parametrize(
+    "ocr_text",
+    [
+        "BNP PARIBAS OPEN",
+        "TENNIS TV\nATP TOUR",
+        "ALCARAZ 40\nSINNER 30",
+        "EMIRATES FLY BETTER",
+    ],
+)
+def test_ocr_caption_gate_ignores_representative_broadcast_text(
+    ocr_text: str,
+) -> None:
+    assert not SourceMediaAnalysisService._ocr_text_has_burned_in_caption(ocr_text)
+
+
+def test_native_ocr_caption_cannot_be_cleared_as_broadcast_graphics() -> None:
+    assessment = _visual_assessment(persistent_decorative_text=True)
+    confirmation = CreatorTextConfirmation(
+        large_creator_text_obstructs_action=False,
+        ranking_or_list_visible=False,
+        persistent_decorative_creator_text=False,
+        only_normal_broadcast_graphics=True,
+        evidence_text="Only normal broadcast text is visible.",
+    )
+
+    updated = SourceMediaAnalysisService._apply_creator_text_confirmation(
+        assessment,
+        confirmation,
+        ocr_caption_visible=True,
+    )
+
+    assert updated.persistent_decorative_text is True
 
 
 def test_creator_overlay_confirmation_remains_fail_closed() -> None:

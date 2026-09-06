@@ -56,6 +56,16 @@ def _timed_out() -> RenderedAsset:
     )
 
 
+def _source_unavailable() -> RenderedAsset:
+    return RenderedAsset(
+        provider=RenderProvider.REMOTION,
+        render_id="render-source-unavailable",
+        output_path=None,
+        error_message="ValueError: source URL hostname could not be resolved",
+        failure_kind="source_access",
+    )
+
+
 def _rendered(tmp_path) -> RenderedAsset:
     return RenderedAsset(
         provider=RenderProvider.REMOTION,
@@ -235,6 +245,47 @@ async def test_a_timeout_is_still_retried_after_the_watermark_carve_out(
 
     assert len(attempts) == 2
     assert update["current_stage"] == PipelineStage.RENDERING.value
+
+
+@pytest.mark.asyncio
+async def test_source_access_failure_selects_next_qualified_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    brief = _brief()
+    alternate = brief.source.model_copy(
+        update={
+            "source_id": "alternate123",
+            "video_url": "https://www.youtube.com/shorts/alternate123",
+        }
+    )
+    state = _state(brief).model_copy(
+        update={"scouted_videos": [brief.source, alternate]}
+    )
+    attempts = _install(monkeypatch, tmp_path, [_source_unavailable()])
+    events = _capture_events(monkeypatch)
+
+    update = await pipeline_graph.render_node(state)
+
+    assert len(attempts) == 1
+    assert update["current_stage"] == PipelineStage.STRATEGY.value
+    assert update["render_source_failovers"] == 1
+    assert update["excluded_source_keys"] == ["youtube_shorts:example123"]
+    assert events[0][1]["source_failover"] is True
+    assert pipeline_graph._route_after_render(
+        state.model_copy(update=update)
+    ) == "strategy"
+
+
+@pytest.mark.asyncio
+async def test_source_access_failure_without_alternative_fails_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    attempts = _install(monkeypatch, tmp_path, [_source_unavailable()])
+
+    update = await pipeline_graph.render_node(_state(_brief()))
+
+    assert len(attempts) == 1
+    assert update["current_stage"] == PipelineStage.FAILED.value
 
 
 @pytest.mark.asyncio

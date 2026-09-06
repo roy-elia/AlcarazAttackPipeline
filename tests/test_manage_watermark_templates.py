@@ -458,3 +458,21 @@ def test_box_argument_must_stay_inside_the_capture_frame() -> None:
                 "0:0:1200:2000",
             ]
         )
+
+
+def test_persistent_capture_mode_is_explicit() -> None:
+    namespace = cli.parse_args(
+        [
+            "capture",
+            "--account",
+            "synth_account",
+            "--video",
+            "clip.mp4",
+            "--timestamp",
+            "4",
+            "--persistent",
+            "--dry-run",
+        ]
+    )
+
+    assert namespace.persistent is True

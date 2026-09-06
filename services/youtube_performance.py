@@ -161,6 +161,38 @@ class CollectionSummary:
     repaired: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class SubscribeCueMeasurement:
+    status: Literal["disabled", "collecting", "ready"]
+    enabled_at: datetime | None
+    minimum_posts: int
+    before_posts: int
+    after_posts: int
+    before_views: int
+    after_views: int
+    before_subscribers: int
+    after_subscribers: int
+    before_conversion_rate: float | None
+    after_conversion_rate: float | None
+    relative_lift: float | None
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "enabled_at": self.enabled_at.isoformat() if self.enabled_at else None,
+            "minimum_posts": self.minimum_posts,
+            "before_posts": self.before_posts,
+            "after_posts": self.after_posts,
+            "before_views": self.before_views,
+            "after_views": self.after_views,
+            "before_subscribers": self.before_subscribers,
+            "after_subscribers": self.after_subscribers,
+            "before_conversion_rate": self.before_conversion_rate,
+            "after_conversion_rate": self.after_conversion_rate,
+            "relative_lift": self.relative_lift,
+        }
+
+
 class AnalyticsNotEnabledError(RuntimeError):
     """The Analytics API is switched off for the Cloud project.
 
@@ -343,6 +375,62 @@ class YouTubePerformanceStore:
             payload.pop("id", None)
             snapshots.append(YouTubePerformanceSnapshot.model_validate(payload))
         return snapshots
+
+    def subscribe_cue_measurement(self) -> SubscribeCueMeasurement:
+        """Compare settled 72-hour subscriber conversion around the cue rollout."""
+
+        enabled_at = self.settings.youtube_subscribe_cue_enabled_at
+        minimum = self.settings.youtube_subscribe_cue_minimum_posts
+        if enabled_at is None:
+            return SubscribeCueMeasurement(
+                "disabled", None, minimum, 0, 0, 0, 0, 0, 0, None, None, None
+            )
+        if enabled_at.tzinfo is None:
+            enabled_at = enabled_at.replace(tzinfo=timezone.utc)
+        samples = [
+            snapshot
+            for snapshot in self.snapshots(window_hours=72)
+            if snapshot.metrics_source == "analytics_window"
+            and snapshot.subscribers_gained is not None
+        ]
+        before = [sample for sample in samples if sample.published_at < enabled_at]
+        after = [sample for sample in samples if sample.published_at >= enabled_at]
+
+        def totals(rows: list[YouTubePerformanceSnapshot]) -> tuple[int, int]:
+            return (
+                sum(row.views for row in rows),
+                sum(row.subscribers_gained or 0 for row in rows),
+            )
+
+        before_views, before_subscribers = totals(before)
+        after_views, after_subscribers = totals(after)
+        before_rate = (
+            before_subscribers / before_views if before_views > 0 else None
+        )
+        after_rate = after_subscribers / after_views if after_views > 0 else None
+        ready = len(after) >= minimum
+        lift = (
+            (after_rate / before_rate) - 1
+            if ready
+            and before_rate is not None
+            and before_rate > 0
+            and after_rate is not None
+            else None
+        )
+        return SubscribeCueMeasurement(
+            status="ready" if ready else "collecting",
+            enabled_at=enabled_at,
+            minimum_posts=minimum,
+            before_posts=len(before),
+            after_posts=len(after),
+            before_views=before_views,
+            after_views=after_views,
+            before_subscribers=before_subscribers,
+            after_subscribers=after_subscribers,
+            before_conversion_rate=before_rate,
+            after_conversion_rate=after_rate,
+            relative_lift=lift,
+        )
 
     def account_scores(self) -> dict[str, float]:
         """Return small, relative source-account bonuses from mature snapshots."""

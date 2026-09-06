@@ -462,7 +462,14 @@ class ScraperService:
 
         async def fetch_one(account: str) -> list[SourceVideoAsset]:
             async with semaphore:
-                return await self._fetch_local_tiktok_cached(account)
+                attempts = self.settings.tiktok_local_profile_attempts
+                for attempt in range(1, attempts + 1):
+                    try:
+                        return await self._fetch_local_tiktok_cached(account)
+                    except TikTokProfileDiscoveryError as exc:
+                        if exc.reason_code != "provider_unavailable" or attempt >= attempts:
+                            raise
+                raise AssertionError("TikTok profile retry loop exhausted")
 
         results = await asyncio.gather(
             *(fetch_one(account) for account in accounts),
@@ -474,8 +481,9 @@ class ScraperService:
             if isinstance(result, list)
             for video in result
         ]
-        if not videos and any(not isinstance(result, list) for result in results):
-            raise RuntimeError("local TikTok profile discovery failed")
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if not videos and failures:
+            raise failures[0]
         return videos
 
     async def _fetch_local_tiktok_cached(

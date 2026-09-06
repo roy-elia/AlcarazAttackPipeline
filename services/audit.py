@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -41,6 +42,10 @@ URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 WORKER_LOG_SUFFIX = ".log"
 ROTATED_LOG_SUFFIX = ".1"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_THREAD_ID_ARGUMENT_PATTERN = re.compile(
+    r"(?:^|\s)--thread-id(?:=|\s+)([A-Za-z0-9_.-]+)(?:\s|$)"
+)
+_TERMINAL_RUN_STAGES = frozenset({"published", "failed", "rejected"})
 
 
 def safe_thread_component(thread_id: str) -> str:
@@ -48,6 +53,25 @@ def safe_thread_component(thread_id: str) -> str:
 
     safe_thread_id = SAFE_THREAD_ID_PATTERN.sub("_", thread_id).strip("._")
     return safe_thread_id or "unknown"
+
+
+def active_pipeline_thread_ids() -> frozenset[str] | None:
+    """Return thread ids present in live process arguments, or None if unknown."""
+
+    try:
+        completed = subprocess.run(
+            ["/bin/ps", "-axo", "command="],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return frozenset(
+        match.group(1)
+        for match in _THREAD_ID_ARGUMENT_PATTERN.finditer(completed.stdout)
+    )
 
 
 class AuditService:
@@ -161,6 +185,75 @@ class AuditService:
             return removed
         finally:
             os.close(root_fd)
+
+    def reconcile_stale_runs(
+        self,
+        *,
+        active_thread_ids: frozenset[str],
+        now: float | None = None,
+    ) -> int:
+        """Mark abandoned non-terminal snapshots failed without touching live runs."""
+
+        if not self.settings.audit_enabled:
+            return 0
+        root = self.runs_dir
+        try:
+            names = os.listdir(root)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return 0
+        cutoff = (time.time() if now is None else now) - (
+            self.settings.audit_stale_run_grace_seconds
+        )
+        active_components = {
+            safe_thread_component(thread_id) for thread_id in active_thread_ids
+        }
+        reconciled = 0
+        for name in names:
+            if name.startswith(".") or name in active_components or os.sep in name:
+                continue
+            run_dir = root / name
+            latest_path = run_dir / "latest_state.json"
+            events_path = run_dir / "events.jsonl"
+            if latest_path.is_symlink() or not latest_path.is_file():
+                continue
+            try:
+                newest_activity = max(
+                    latest_path.stat().st_mtime,
+                    events_path.stat().st_mtime if events_path.is_file() else 0.0,
+                )
+                if newest_activity >= cutoff:
+                    continue
+                with self._run_lock(run_dir):
+                    newest_activity = max(
+                        latest_path.stat().st_mtime,
+                        events_path.stat().st_mtime if events_path.is_file() else 0.0,
+                    )
+                    if newest_activity >= cutoff:
+                        continue
+                    state = json.loads(latest_path.read_text(encoding="utf-8"))
+                    prior_stage = str(state.get("current_stage", ""))
+                    if prior_stage in _TERMINAL_RUN_STAGES:
+                        continue
+                    logs = state.get("logs")
+                    if not isinstance(logs, list):
+                        logs = []
+                    state["current_stage"] = "failed"
+                    state["logs"] = [
+                        *logs[-499:],
+                        "Run reconciled as failed after its worker exited without "
+                        "recording a terminal state.",
+                    ]
+                    self._write_private_json(latest_path, self._json_safe(state))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+            self.record_event(
+                thread_id=name,
+                event_type="stale_run_reconciled",
+                stage="failed",
+                payload={"prior_stage": prior_stage},
+            )
+            reconciled += 1
+        return reconciled
 
     def rotate_worker_logs(self) -> int:
         """Bound the supervisor and LaunchAgent logs that no writer rotates itself.

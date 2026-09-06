@@ -44,6 +44,9 @@ from services.renderer import (
     VERTICAL_WIDTH,
     _WATERMARK_FRAME_ROW_BYTES,
     _WATERMARK_MASK_FRAME_BYTES,
+    _WATERMARK_PERSIST_PREVIEW_SUFFIX,
+    _WATERMARK_PERSIST_RADIUS_FRAMES,
+    _WATERMARK_PERSIST_SUFFIX,
     _WATERMARK_SCAN_FPS,
     _WATERMARK_TEMPLATE_MAX_FILL_DENSITY,
     _WATERMARK_TEMPLATE_MIN_IOU,
@@ -84,6 +87,7 @@ def _grab_masks(
     timestamp: float,
     frames: int,
     ffmpeg_bin: str,
+    persist_radius: int | None = None,
 ) -> list[bytes]:
     """Return ``frames`` consecutive scan masks centred on ``timestamp``.
 
@@ -106,6 +110,8 @@ def _grab_masks(
 
     center = int(round(timestamp * _WATERMARK_SCAN_FPS))
     first = max(0, center - frames // 2)
+    if persist_radius is not None:
+        first = max(0, first - persist_radius)
     command = [
         resolve_executable(ffmpeg_bin),
         "-hide_banner",
@@ -114,7 +120,11 @@ def _grab_masks(
         "-i",
         str(video_path),
         "-vf",
-        _watermark_mask_filter(fit_vertical=True, whole_frame=True),
+        _watermark_mask_filter(
+            fit_vertical=True,
+            whole_frame=True,
+            persist_radius=persist_radius,
+        ),
         "-an",
         "-frames:v",
         str(first + frames),
@@ -367,11 +377,15 @@ def capture(namespace: argparse.Namespace) -> int:
         return 2
 
     settings = get_settings()
+    persist_radius = (
+        _WATERMARK_PERSIST_RADIUS_FRAMES if namespace.persistent else None
+    )
     masks = _grab_masks(
         video_path,
         timestamp=namespace.timestamp,
         frames=namespace.frames,
         ffmpeg_bin=settings.ffmpeg_bin,
+        persist_radius=persist_radius,
     )
     print(
         f"sampled {len(masks)} scan frame(s) around t={namespace.timestamp:.3f}s "
@@ -412,8 +426,18 @@ def capture(namespace: argparse.Namespace) -> int:
     root = _template_dir(namespace)
     root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o700)
-    template_path = root / f"{stem}{_WATERMARK_TEMPLATE_SUFFIX}"
-    preview_path = root / f"{stem}{_WATERMARK_TEMPLATE_PREVIEW_SUFFIX}"
+    suffix = (
+        _WATERMARK_PERSIST_SUFFIX
+        if namespace.persistent
+        else _WATERMARK_TEMPLATE_SUFFIX
+    )
+    preview_suffix = (
+        _WATERMARK_PERSIST_PREVIEW_SUFFIX
+        if namespace.persistent
+        else _WATERMARK_TEMPLATE_PREVIEW_SUFFIX
+    )
+    template_path = root / f"{stem}{suffix}"
+    preview_path = root / f"{stem}{preview_suffix}"
     if template_path.exists() and not namespace.force:
         print(
             f"{template_path} already exists; pass --force to replace it",
@@ -445,7 +469,12 @@ def show(namespace: argparse.Namespace) -> int:
     if stem is None:
         print(f"invalid variant: {namespace.variant}", file=sys.stderr)
         return 2
-    path = _template_dir(namespace) / f"{stem}{_WATERMARK_TEMPLATE_SUFFIX}"
+    suffix = (
+        _WATERMARK_PERSIST_SUFFIX
+        if namespace.persistent
+        else _WATERMARK_TEMPLATE_SUFFIX
+    )
+    path = _template_dir(namespace) / f"{stem}{suffix}"
     if not path.is_file():
         print(f"no template installed for @{handle} at {path}", file=sys.stderr)
         return 1
@@ -465,15 +494,21 @@ def list_templates(namespace: argparse.Namespace) -> int:
     if not root.is_dir():
         print(f"no template directory at {root}")
         return 0
-    paths = sorted(root.glob(f"*{_WATERMARK_TEMPLATE_SUFFIX}"))
+    paths = sorted(
+        (*root.glob(f"*{_WATERMARK_TEMPLATE_SUFFIX}"), *root.glob(f"*{_WATERMARK_PERSIST_SUFFIX}"))
+    )
     if not paths:
         print(f"no templates installed in {root}")
         return 0
     print(f"{len(paths)} template(s) in {root}")
     for path in paths:
-        stem = path.name[: -len(_WATERMARK_TEMPLATE_SUFFIX)]
+        persistent = path.name.endswith(_WATERMARK_PERSIST_SUFFIX)
+        suffix = _WATERMARK_PERSIST_SUFFIX if persistent else _WATERMARK_TEMPLATE_SUFFIX
+        stem = path.name[: -len(suffix)]
         handle, _, variant = stem.partition("@")
         label = f"@{handle}" + (f" [{variant}]" if variant else "")
+        if persistent:
+            label += " [persistent]"
         try:
             template = build_watermark_template(
                 handle,
@@ -555,6 +590,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Replace an existing template for this account.",
     )
+    capture_parser.add_argument(
+        "--persistent",
+        action="store_true",
+        help=(
+            "Capture a mark composited into every frame using a temporal-minimum "
+            "mask and install it for the persistent detector."
+        ),
+    )
     capture_parser.set_defaults(handler=capture)
 
     show_parser = subparsers.add_parser(
@@ -563,6 +606,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     show_parser.add_argument("--account", required=True)
     show_parser.add_argument("--variant", default=None)
+    show_parser.add_argument("--persistent", action="store_true")
     show_parser.set_defaults(handler=show)
 
     list_parser = subparsers.add_parser("list", help="List installed templates.")

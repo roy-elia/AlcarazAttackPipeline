@@ -624,9 +624,9 @@ foreign-watermark rejection and admits sources that should be rejected. `scdet`
 cannot see these cards (first scene change was 11.2 s); the in-repo
 `services/macos_vision_ocr.swift` resolves them to ~0.1 s.
 
-### The OCR engine is tesseract, and the Vision path is dead here
+### ~~The OCR engine is tesseract, and the Vision path is dead here~~ — fixed 2026-09-05
 
-`MediaAnalyzer._native_ocr_text` tries **tesseract first** and only falls through
+Historically, `MediaAnalyzer._native_ocr_text` tried **tesseract first** and only fell through
 to `services/macos_vision_ocr.swift` if tesseract is absent. `outputs` is appended
 even when stdout is empty, so any successful tesseract invocation returns and the
 Vision block never runs. tesseract is installed at `/opt/homebrew/bin/tesseract`,
@@ -644,10 +644,12 @@ the start only 0.5 s, leaving the graphic fully on screen, and because the noise
 tokens vary per frame it would have fired spurious shifts on essentially every
 source.
 
-**Never validate an OCR-driven feature with the Vision script and then ship it
-against `_native_ocr_text`.** Either call the Vision script directly at that site,
-pinning the engine, or drop the OCR approach. Anything built on `_native_ocr_text`
-also flips on a `brew uninstall tesseract`.
+The production path now pins `SOURCE_CREATOR_TEXT_OCR_ENGINE=macos_vision` and
+does not change engines based on installed binaries. Tesseract is available only
+when explicitly configured. The burned-in-caption gate is calibrated against
+known creator-caption strings and representative scoreboard, sponsor, and
+broadcaster text fixtures; OCR-positive caption evidence cannot be cleared by
+the model's broadcast-graphics confirmation.
 
 ---
 
@@ -996,14 +998,11 @@ have stopped it:
   `_request_creator_text_confirmation`, exists to clear those flags when text is
   just broadcast furniture, and it cleared genuine creator captions.
 
-The promising signal is that burned-in captions **OCR cleanly** — large, level,
-high contrast — while broadcast noise OCRs as garbage. A deterministic check on
-the OCR text could refuse to let the confirmation pass clear the flags. Not built,
-deliberately: separating a creator caption from a sponsor board needs calibration
-against more than the one contaminated example, and an over-eager rule starves
-discovery. Collect known-bad and known-good clips first. See also the OCR-engine
-note above — the engine that actually runs is not the one that reads these
-cleanly.
+The 2026-09-05 gate uses the fact that burned-in captions **OCR cleanly** — large,
+level, high contrast — while broadcast noise OCRs as labels or garbage. Its rule
+requires sentence-like prose cues and is covered by creator-caption positives
+and broadcaster, scoreboard, sponsor, and tournament negatives. It is narrower
+than a general word-count heuristic so sponsor boards do not starve discovery.
 
 ### The negative fixture set has to be rebuilt
 
@@ -1319,7 +1318,7 @@ path to TikTok output.**
 A draft is not a publication: it lands as `drafted`, never `success`, so it counts
 as *spent* for source dedup but not toward any visible-post total.
 
-### Google OAuth consent screen still in *Testing*
+### ~~Google OAuth consent screen still in Testing~~ — resolved 2026-09-06
 
 Testing-mode refresh tokens expire every 7 days. When it lapses, all YouTube
 publishing stops — and YouTube is the only channel producing visible posts.
@@ -1331,7 +1330,17 @@ itself. And once as a **full week-long outage**: the last successful refresh was
 second); every check after returned `oauth_refresh_rejected` and both supervisors
 skipped every cycle at the OAuth pre-gate. No run dirs, no budget writes.
 
-The durable fix is publishing the consent screen to Production.
+The consent screen moved to `In production` on 2026-09-06. The missing Branding
+fields were completed with the existing public policy site at
+`https://roy-elia.github.io/alcaraz-attack-policies/`, and the operator
+attestation was then enabled in the deployed environment. The existing token
+remained healthy.
+
+A fresh authorization was attempted after the transition and stopped at
+Google's unverified-app warning. That safety screen was not bypassed, so the
+working token was left intact. Scope verification is still needed to remove the
+warning from future authorization flows; it is distinct from the now-resolved
+Testing-mode expiry risk.
 
 Added in the 2026-09-05 review: token health and consent-screen state are now
 reported separately. `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION` is an operator

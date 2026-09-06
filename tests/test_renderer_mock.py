@@ -771,6 +771,85 @@ async def test_an_overrun_on_the_approved_window_still_fails_the_render(
 
 
 @pytest.mark.asyncio
+async def test_successful_source_watermark_scan_is_reused(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    source_path = tmp_path / "source.mp4"
+    source_path.write_bytes(b"identical-source")
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_scan_cache_dir=tmp_path / "scan-cache",
+        remotion_render_lock_path=tmp_path / "render.lock",
+        _env_file=None,
+    )
+    calls = 0
+
+    async def detect(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return ()
+
+    renderer = VideoRenderService(settings=settings)
+    monkeypatch.setattr(renderer, "_detect_source_watermark_regions", detect)
+
+    first = await renderer._scan_source_watermark_regions(
+        source_path,
+        brief=_sixty_four_second_brief(),
+        source_account="example_creator_e",
+        duration_seconds=64.0,
+    )
+    second = await renderer._scan_source_watermark_regions(
+        source_path,
+        brief=_sixty_four_second_brief(),
+        source_account="example_creator_e",
+        duration_seconds=64.0,
+    )
+
+    assert first == second == ((), None)
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_timed_out_source_watermark_scan_is_not_cached(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    source_path = tmp_path / "source.mp4"
+    source_path.write_bytes(b"identical-source")
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_watermark_max_scan_seconds=30.0,
+        source_watermark_scan_cache_dir=tmp_path / "scan-cache",
+        remotion_render_lock_path=tmp_path / "render.lock",
+        _env_file=None,
+    )
+    calls = 0
+
+    async def timeout(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise TimeoutError("source watermark timing analysis timed out")
+
+    renderer = VideoRenderService(settings=settings)
+    monkeypatch.setattr(renderer, "_detect_source_watermark_regions", timeout)
+
+    for _attempt in range(2):
+        with pytest.raises(TimeoutError):
+            await renderer._scan_source_watermark_regions(
+                source_path,
+                brief=_sixty_four_second_brief(),
+                source_account="example_creator_e",
+                duration_seconds=64.0,
+            )
+
+    assert calls == 2
+    assert list((tmp_path / "scan-cache").glob("*.json")) == []
+
+
+@pytest.mark.asyncio
 async def test_bounded_source_scan_reports_absolute_source_times(
     tmp_path,
     monkeypatch,

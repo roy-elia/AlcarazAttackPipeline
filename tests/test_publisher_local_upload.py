@@ -951,6 +951,7 @@ async def test_youtube_description_carries_the_grant_attribution(tmp_path) -> No
         title="Alcaraz",
         caption="clean return",
         hashtags=["#tennis"],
+        source_credit="Source: @example_creator_a on YouTube",
         attribution="Clip via @example_creator_a",
     )
     publisher = YouTubeShortsPublisher(settings=settings, client=client)
@@ -963,6 +964,7 @@ async def test_youtube_description_carries_the_grant_attribution(tmp_path) -> No
     await publisher.aclose()
 
     assert str(result.share_url) == "https://youtube.com/shorts/vid-attribution"
+    assert "Source: @example_creator_a on YouTube" in snippets[0]["description"]
     assert "Clip via @example_creator_a" in snippets[0]["description"]
 
 

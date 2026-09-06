@@ -417,10 +417,13 @@ class YouTubeShortsPublisher:
         )
         hashtag_line = " ".join(dict.fromkeys(metadata.hashtags))
 
-        credit_lines = [self.settings.youtube_credit_line.strip()]
+        credit_lines = []
+        source_credit = (metadata.source_credit or "").strip()
+        if source_credit:
+            credit_lines.append(source_credit)
         # A grant-required credit is a licence condition rather than a courtesy,
-        # so it is carried in addition to the channel's fixed line, not instead
-        # of it. Identical text is not repeated.
+        # so it is carried in addition to the source-derived courtesy line.
+        # Identical text is not repeated.
         attribution = (metadata.attribution or "").strip()
         if attribution and attribution not in credit_lines:
             credit_lines.append(attribution)

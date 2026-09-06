@@ -30,7 +30,7 @@ from models import (
     PipelineState,
     Platform,
 )
-from services.audit import AuditService
+from services.audit import AuditService, active_pipeline_thread_ids
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.cache_maintenance import (
     CacheMaintenanceService,
@@ -363,7 +363,13 @@ def _startup_maintenance(
     """
 
     cache = CacheMaintenanceService(settings=settings)
+    active_threads = active_pipeline_thread_ids()
     return {
+        "stale_runs_reconciled": (
+            audit.reconcile_stale_runs(active_thread_ids=active_threads)
+            if active_threads is not None
+            else 0
+        ),
         "expired_run_directories": audit.prune_expired_runs(),
         "rotated_worker_logs": audit.rotate_worker_logs(),
         **cache.prune_expired(),

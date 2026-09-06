@@ -88,7 +88,7 @@ uncertain and are never retried automatically.
 | AI-generated-content disclosure | Not represented | Missing |
 | Public creator-facing product | Private operator tool | Blocked |
 | Original/eligible creator content use case | Cross-platform repurposing is supported | Blocked |
-| Public website with active policy links | Local Markdown only | Missing |
+| Public website with active policy links | `https://roy-elia.github.io/alcaraz-attack-policies/` | Implemented |
 
 ## Required product changes before submission
 
@@ -105,10 +105,10 @@ but the screen must:
 8. Store reviewer identity, decision time, consent-text version,
    creator-info timestamp/log ID, and append-only status history.
 
-The public site must expose a privacy policy and terms, describe a broad
-creator-facing use case, and provide a review demo using creator-supplied
-original content. Request `video.list` wherever post-query verification is
-used. Until these blockers are resolved, keep:
+The public site and active policy links are deployed. It must still be expanded
+to describe a broad creator-facing use case and provide a review demo using
+creator-supplied original content. Request `video.list` wherever post-query
+verification is used. Until these blockers are resolved, keep:
 
 ```dotenv
 TIKTOK_CLIENT_AUDITED=false

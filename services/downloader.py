@@ -122,20 +122,19 @@ class SourceDownloadService:
     async def download_to_cache(self, source: SourceVideoAsset) -> Path:
         """Acquire a source once and return its private, reusable cache path."""
 
-        await self._validate_source_url(source)
         return await self._download_cached(
             source,
             cache_path=self._cache_path(source),
             ttl_seconds=self.settings.source_cache_ttl_seconds,
             max_bytes=self.settings.publisher_max_video_bytes,
             download=self._download_uncached,
+            validate_source=self._validate_source_url,
             approval_marker=self._approval_marker_path(source),
         )
 
     async def download_preview_to_cache(self, source: SourceVideoAsset) -> Path:
         """Acquire a bounded low-resolution preview without touching the source cache."""
 
-        await self._validate_source_url(source)
         if self._looks_like_direct_media_url(str(source.video_url)):
             raise ValueError("source previews require an extractor page URL")
         try:
@@ -145,6 +144,7 @@ class SourceDownloadService:
                 ttl_seconds=self.settings.source_preview_cache_ttl_seconds,
                 max_bytes=self.settings.source_preview_max_bytes,
                 download=self._download_preview_uncached,
+                validate_source=self._validate_source_url,
             )
         except Exception:
             await self.discard_preview(source)
@@ -228,6 +228,7 @@ class SourceDownloadService:
         ttl_seconds: int,
         max_bytes: int,
         download: Callable[[str, Path], Awaitable[Path]],
+        validate_source: Callable[[SourceVideoAsset], Awaitable[None]] | None = None,
         approval_marker: Path | None = None,
     ) -> Path:
         """Atomically acquire one private cache payload under process and file locks."""
@@ -247,6 +248,8 @@ class SourceDownloadService:
                         max_bytes=max_bytes,
                     )
 
+                if validate_source is not None:
+                    await validate_source(source)
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.parent.chmod(0o700)
                 if approval_marker is not None:

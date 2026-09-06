@@ -119,6 +119,8 @@ def _analysis_settings_fingerprint(settings: Settings) -> str:
         "vision_frame_count": settings.source_vision_frame_count,
         "vision_frame_width": settings.source_vision_frame_width,
         "vision_context_tokens": settings.source_vision_context_tokens,
+        "creator_text_ocr_engine": settings.source_creator_text_ocr_engine,
+        "burned_in_caption_gate": settings.source_burned_in_caption_gate_enabled,
         "vision_min_vertical_fit": settings.source_vision_min_vertical_fit_score,
         "motion_sample_fps": settings.source_motion_sample_fps,
         "max_scene_changes": settings.source_max_scene_change_count,

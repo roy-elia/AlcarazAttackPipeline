@@ -390,7 +390,8 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 3
+    assert snapshot["schema_version"] == 4
+    assert snapshot["subscribe_cue"]["status"] == "collecting"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
     assert "youtube_oauth_consent_not_in_production" in snapshot["alerts"]
     assert "tiktok_content_posting_audit_required" in snapshot["alerts"]
@@ -577,8 +578,11 @@ def test_render_status_names_the_latest_watermark_failure(
     snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
 
     assert snapshot["render"]["failure_categories"] == {
+        "source_access": 0,
+        "source_processing": 0,
         "render": 0,
         "watermark_removal": 1,
+        "output_validation": 0,
     }
     assert snapshot["render"]["latest_failure"]["category"] == "watermark_removal"
 
@@ -612,6 +616,43 @@ def test_render_status_counts_legacy_completed_event_with_error_as_failure(
     assert snapshot["render"]["attempts"] == 1
     assert snapshot["render"]["failed"] == 1
     assert snapshot["render"]["failure_categories"] == {
+        "source_access": 0,
+        "source_processing": 0,
         "render": 1,
         "watermark_removal": 0,
+        "output_validation": 0,
     }
+
+
+def test_render_status_preserves_reported_failure_kind(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    AuditService(settings, runs_dir=runs_dir).record_event(
+        "production-run",
+        "render_failed",
+        stage="failed",
+        payload={
+            "error_message": "Source host did not resolve",
+            "failure_kind": "source_access",
+        },
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
+
+    assert snapshot["render"]["failure_categories"]["source_access"] == 1
+    assert snapshot["render"]["failure_categories"]["render"] == 0
+    assert snapshot["render"]["latest_failure"]["category"] == "source_access"

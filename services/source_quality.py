@@ -11,6 +11,7 @@ from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_ACCEPTABLE_SOURCE_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
+    Platform,
     SOURCE_END_TOLERANCE_SECONDS,
     SourceVideoAsset,
 )
@@ -21,6 +22,18 @@ FUTURE_DATING_TOLERANCE_SECONDS = 86_400.0
 _AGE_OK = "ok"
 _AGE_TOO_YOUNG = "too_young"
 _AGE_TOO_OLD = "too_old"
+
+
+def minimum_source_view_count(platform: Platform, settings: Any) -> int:
+    """Return the source-platform floor for the route represented by a candidate."""
+
+    override_name = (
+        "tiktok_to_youtube_min_source_view_count"
+        if platform == Platform.TIKTOK
+        else "youtube_to_tiktok_min_source_view_count"
+    )
+    override = getattr(settings, override_name, None)
+    return int(settings.min_source_view_count if override is None else override)
 
 
 PLAYER_TERMS = (
@@ -193,15 +206,24 @@ def filter_source_quality(
     if duplicate_count:
         logs.append(f"Filtered {duplicate_count} duplicate source candidates.")
 
-    min_views = int(settings.min_source_view_count)
-    if min_views > 0:
-        before_count = len(filtered)
-        filtered = [video for video in filtered if video.view_count >= min_views]
-        if before_count != len(filtered):
-            logs.append(
-                f"Filtered {before_count - len(filtered)} candidates below "
-                f"{min_views:,} views."
-            )
+    view_rejections: dict[tuple[Platform, int], int] = {}
+    view_qualified: list[SourceVideoAsset] = []
+    for video in filtered:
+        min_views = minimum_source_view_count(video.platform, settings)
+        if min_views > 0 and video.view_count < min_views:
+            key = (video.platform, min_views)
+            view_rejections[key] = view_rejections.get(key, 0) + 1
+        else:
+            view_qualified.append(video)
+    filtered = view_qualified
+    grouped_rejections = sorted(
+        view_rejections.items(), key=lambda item: item[0][0].value
+    )
+    for (platform, min_views), count in grouped_rejections:
+        platform_label = f" {platform.value}" if len(grouped_rejections) > 1 else ""
+        logs.append(
+            f"Filtered {count}{platform_label} candidates below {min_views:,} views."
+        )
 
     # Sparse social titles are weak evidence. When frame-level vision is required,
     # let that hard gate decide instead of discarding valid points by title alone.
