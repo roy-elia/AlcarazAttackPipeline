@@ -385,6 +385,10 @@ Successful scans, including clean results, are cached by source SHA-256, account
 requested and fallback windows, and detector version. The cache is checked before
 and after the shared render lock. A timeout is never cached.
 
+The local clean-plate repair decodes only the marked window plus its donor
+margins. Before 2026-09-06 it calculated those bounds but still decoded the full
+source to PNG; a measured 5.75-second repair dumped 1.7 GB before reconstruction.
+
 Marks on these accounts are typically **transient** — around 3 seconds, once per
 clip, often past the 17-second mark — and semi-transparent, so the pixel beneath
 one is never frozen. Freeze-based and median-difference detectors miss them

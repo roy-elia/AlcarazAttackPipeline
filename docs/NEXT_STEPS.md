@@ -121,6 +121,9 @@ The 2026-09-05 remediation closed the code-owned backlog:
    at startup unless a live scheduler or approval process owns their thread id.
 8. The operations snapshot reports the subscribe-cue before/after cohort and
    stays `collecting` until ten settled post-change 72-hour observations exist.
+9. The clean-plate backend decodes only the repair window plus donor margins.
+   The old path computed those bounds but still dumped the entire source to PNG;
+   a 5.75-second live repair produced 1.7 GB before this correction.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use
