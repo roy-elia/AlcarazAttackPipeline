@@ -188,6 +188,7 @@ async def test_exhausting_the_attempts_reports_every_one_of_them(
     assert len(attempts) == 2
     assert [name for name, _ in events] == ["render_failed"]
     assert events[0][1]["attempts"] == 2
+    assert len(events[0][1]["repair_policy_fingerprint"]) == 64
     assert update["current_stage"] == PipelineStage.FAILED.value
 
 

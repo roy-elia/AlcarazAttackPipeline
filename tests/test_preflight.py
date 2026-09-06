@@ -603,6 +603,7 @@ def _live_tiktok_publisher_settings(tmp_path, *, token_path) -> Settings:
         # these tests read the developer's real ledger and fail on its history.
         publish_ledger_path=tmp_path / "publish.sqlite",
         tiktok_publish_enabled=True,
+        tiktok_draft_route_enabled=True,
         tiktok_post_options_confirmed=True,
         tiktok_client_key="client-key",
         tiktok_client_secret="client-secret",
@@ -826,7 +827,7 @@ def _record_tiktok_failure(settings: Settings, error_message: str) -> None:
     )
 
 
-def test_a_repeat_of_the_unaudited_403_is_refused_before_a_render(tmp_path) -> None:
+def test_cross_platform_direct_post_is_refused_before_a_render(tmp_path) -> None:
     """One 403 is TikTok's answer; a second costs a whole cycle to hear it again.
 
     Observed 2026-08-11: discovery, download, vision, render and a human
@@ -839,12 +840,12 @@ def test_a_repeat_of_the_unaudited_403_is_refused_before_a_render(tmp_path) -> N
     settings = _tiktok_publisher_settings(tmp_path)
     _record_tiktok_failure(settings, UNAUDITED_403)
 
-    with pytest.raises(ValueError, match="audit"):
+    with pytest.raises(ValueError, match="cross-platform repurposing"):
         PreflightService(settings=settings)._validate_publisher(_state())
 
 
-def test_the_same_403_stops_blocking_once_the_client_is_audited(tmp_path) -> None:
-    """The operator flipping the flag is what clears it; the old row is history."""
+def test_audited_flag_does_not_override_direct_post_product_eligibility(tmp_path) -> None:
+    """An account-state flag cannot make a cross-platform product eligible."""
 
     settings = _tiktok_publisher_settings(
         tmp_path,
@@ -854,24 +855,29 @@ def test_the_same_403_stops_blocking_once_the_client_is_audited(tmp_path) -> Non
     )
     _record_tiktok_failure(settings, UNAUDITED_403)
 
-    PreflightService(settings=settings)._validate_publisher(_state())
+    with pytest.raises(ValueError, match="creator-original"):
+        PreflightService(settings=settings)._validate_publisher(_state())
 
 
-def test_an_unrelated_publish_failure_does_not_block_the_route(tmp_path) -> None:
-    """Only TikTok's own audit verdict is permanent. A timeout is worth retrying."""
+def test_an_unrelated_failure_does_not_override_direct_post_product_policy(
+    tmp_path,
+) -> None:
+    """A transient provider failure does not make this product eligible."""
 
     settings = _tiktok_publisher_settings(tmp_path)
     _record_tiktok_failure(settings, "HTTPStatusError HTTP 503 Service Unavailable")
 
-    PreflightService(settings=settings)._validate_publisher(_state())
+    with pytest.raises(ValueError, match="cross-platform repurposing"):
+        PreflightService(settings=settings)._validate_publisher(_state())
 
 
-def test_an_unaudited_client_with_no_such_failure_is_left_alone(tmp_path) -> None:
-    """A private account may well post fine unaudited, so do not presume."""
+def test_direct_post_without_prior_failure_is_still_product_blocked(tmp_path) -> None:
+    """Provider history is not the product-eligibility decision."""
 
     settings = _tiktok_publisher_settings(tmp_path)
 
-    PreflightService(settings=settings)._validate_publisher(_state())
+    with pytest.raises(ValueError, match="Inbox handoff"):
+        PreflightService(settings=settings)._validate_publisher(_state())
 
 
 def test_the_403_stops_blocking_when_the_draft_route_is_on(tmp_path) -> None:
@@ -882,7 +888,11 @@ def test_the_403_stops_blocking_when_the_draft_route_is_on(tmp_path) -> None:
     route blocked would then be refusing work TikTok is willing to accept.
     """
 
-    settings = _tiktok_publisher_settings(tmp_path, tiktok_draft_route_enabled=True)
+    settings = _tiktok_publisher_settings(
+        tmp_path,
+        tiktok_draft_route_enabled=True,
+        tiktok_post_options_confirmed=False,
+    )
     _record_tiktok_failure(settings, UNAUDITED_403)
 
     PreflightService(settings=settings)._validate_publisher(_state())

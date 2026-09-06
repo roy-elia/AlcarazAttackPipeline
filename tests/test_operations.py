@@ -310,16 +310,11 @@ def test_dashboard_script_escapes_every_interpolated_value() -> None:
         assert interpolation in script
 
 
-def test_status_warns_while_tiktok_posts_can_only_be_private(
+def test_status_never_treats_an_audit_flag_as_product_eligibility(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """An unaudited TikTok client publishes successfully but invisibly.
-
-    TikTok forces posts from an unaudited client into private mode, so the route
-    reports success while nothing it uploads is ever seen. The dashboard has to
-    say that plainly or the silence reads as "TikTok is not posting at all".
-    """
+    """Cross-platform Direct Post stays blocked regardless of account flags."""
 
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()
@@ -344,10 +339,9 @@ def test_status_warns_while_tiktok_posts_can_only_be_private(
     snapshot = OperationsStatusService(unaudited, runs_dir=runs_dir).snapshot()
 
     assert snapshot["safety"]["tiktok_public_ready"] is False
-    assert "tiktok_posts_are_private" in snapshot["alerts"]
+    assert snapshot["safety"]["tiktok_delivery_mode"] == "direct_blocked"
+    assert "tiktok_direct_post_product_ineligible" in snapshot["alerts"]
 
-    # Once TikTok audits the client and public visibility is selected, the
-    # warning has to clear or it becomes noise the operator learns to ignore.
     audited = unaudited.model_copy(
         update={
             "tiktok_client_audited": True,
@@ -356,8 +350,8 @@ def test_status_warns_while_tiktok_posts_can_only_be_private(
     )
     ready = OperationsStatusService(audited, runs_dir=runs_dir).snapshot()
 
-    assert ready["safety"]["tiktok_public_ready"] is True
-    assert "tiktok_posts_are_private" not in ready["alerts"]
+    assert ready["safety"]["tiktok_public_ready"] is False
+    assert "tiktok_direct_post_product_ineligible" in ready["alerts"]
 
 
 def test_status_exposes_external_oauth_and_tiktok_operator_actions(
@@ -390,24 +384,25 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 5
+    assert snapshot["schema_version"] == 7
     assert snapshot["subscribe_cue"]["status"] == "collecting"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
+    assert snapshot["safety"]["youtube_oauth_scope_verification_complete"] is False
     assert "youtube_oauth_consent_not_in_production" in snapshot["alerts"]
-    assert "tiktok_content_posting_audit_required" in snapshot["alerts"]
+    assert "tiktok_direct_post_product_ineligible" in snapshot["alerts"]
     assert set(blockers) == {
         "youtube_oauth_consent_not_in_production",
-        "tiktok_content_posting_audit_required",
+        "tiktok_direct_post_product_ineligible",
     }
     assert "Google Cloud Console" in blockers[
         "youtube_oauth_consent_not_in_production"
     ]["action"]
     assert "Content Posting API audit" in blockers[
-        "tiktok_content_posting_audit_required"
+        "tiktok_direct_post_product_ineligible"
     ]["action"]
 
 
-def test_operator_blockers_clear_only_after_attested_public_configuration(
+def test_direct_post_blocker_does_not_clear_from_account_flags(
     tmp_path: Path,
 ) -> None:
     ready = _settings(tmp_path).model_copy(
@@ -415,6 +410,7 @@ def test_operator_blockers_clear_only_after_attested_public_configuration(
             "mock_publisher": False,
             "oauth_refresh_enabled": True,
             "youtube_oauth_consent_in_production": True,
+            "youtube_oauth_scope_verification_complete": True,
             "tiktok_publish_enabled": True,
             "tiktok_client_audited": True,
             "allow_public_posts": True,
@@ -422,7 +418,28 @@ def test_operator_blockers_clear_only_after_attested_public_configuration(
         }
     )
 
-    assert operations_status.operator_blockers(ready) == []
+    assert [item["code"] for item in operations_status.operator_blockers(ready)] == [
+        "tiktok_direct_post_product_ineligible"
+    ]
+
+
+def test_scope_verification_is_distinct_from_google_production_status(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "youtube_oauth_consent_in_production": True,
+            "youtube_oauth_scope_verification_complete": False,
+        }
+    )
+
+    blockers = operations_status.operator_blockers(settings)
+
+    assert [item["code"] for item in blockers] == [
+        "youtube_oauth_scope_verification_required"
+    ]
+    assert "docs/google-oauth-verification.md" in blockers[0]["action"]
 
 
 def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
@@ -456,6 +473,11 @@ def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
         "checked_at": None,
         "elapsed_seconds": None,
         "source_mark_resolution": None,
+        "policy_current": False,
+        "fixture_count": None,
+        "full_path_count": None,
+        "detection_count": None,
+        "negative_count": None,
     }
     assert "watermark_canary_not_ready" in missing["alerts"]
 
@@ -467,9 +489,19 @@ def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
             "checked_at": "2026-09-06T12:00:00+00:00",
             "elapsed_seconds": 212.5,
             "source_mark_resolution": "repaired",
+            "policy_fingerprint": "current-policy",
+            "fixture_count": 3,
+            "full_path_count": 1,
+            "detection_count": 1,
+            "negative_count": 1,
             "source_sha256": "private-hash",
             "reason": "private detail",
         },
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "watermark_repair_policy_fingerprint",
+        lambda settings: "current-policy",
     )
     passed = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
 
@@ -479,10 +511,98 @@ def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
         "checked_at": "2026-09-06T12:00:00+00:00",
         "elapsed_seconds": 212.5,
         "source_mark_resolution": "repaired",
+        "policy_current": True,
+        "fixture_count": 3,
+        "full_path_count": 1,
+        "detection_count": 1,
+        "negative_count": 1,
     }
     assert "watermark_canary_not_ready" not in passed["alerts"]
     assert "private-hash" not in json.dumps(passed)
     assert "private detail" not in json.dumps(passed)
+
+
+def test_render_alert_uses_only_events_from_the_current_canary_policy(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={
+            "source_watermark_canary_enabled": True,
+            "source_watermark_canary_dir": tmp_path / "watermark-canary",
+        }
+    )
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    audit = AuditService(settings, runs_dir=runs_dir)
+    for index in range(3):
+        audit.record_event(
+            f"old-{index}",
+            "render_failed",
+            stage="failed",
+            payload={"error_message": "old renderer failure"},
+        )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "watermark_repair_policy_fingerprint",
+        lambda settings: "current-policy",
+    )
+    epoch = datetime.now(timezone.utc) + timedelta(seconds=1)
+    monkeypatch.setattr(
+        operations_status,
+        "load_watermark_canary_result",
+        lambda settings: {
+            "status": "passed",
+            "checked_at": epoch.isoformat(),
+            "policy_fingerprint": "current-policy",
+        },
+    )
+
+    historical = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=epoch + timedelta(seconds=1)
+    )
+
+    assert historical["render"]["attempts"] == 3
+    assert historical["render"]["active_attempts"] == 0
+    assert historical["render"]["historical_attempts"] == 3
+    assert "renders_failing" not in historical["alerts"]
+
+    for index in range(2):
+        event_dir = audit.runs_dir / f"current-{index}"
+        event_dir.mkdir(mode=0o700)
+        (event_dir / "events.jsonl").write_text(
+            json.dumps(
+                {
+                    "timestamp": (epoch + timedelta(seconds=2 + index)).isoformat(),
+                    "thread_id": f"current-{index}",
+                    "event_type": "render_failed",
+                    "stage": "failed",
+                    "payload": {
+                        "error_message": "current renderer failure",
+                        "repair_policy_fingerprint": "current-policy",
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    current = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=epoch + timedelta(seconds=10)
+    )
+    assert current["render"]["active_attempts"] == 2
+    assert current["render"]["active_failed"] == 2
+    assert current["render"]["historical_attempts"] == 3
+    assert "renders_failing" in current["alerts"]
 
 
 def test_draft_route_reports_inbox_completion_instead_of_audit(

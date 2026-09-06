@@ -1085,6 +1085,7 @@ class TikTokPublisher:
             ),
             "brand_organic_toggle": consent.brand_organic_toggle,
             "brand_content_toggle": consent.brand_content_toggle,
+            "is_aigc": consent.ai_generated_content,
         }
 
     @retry(

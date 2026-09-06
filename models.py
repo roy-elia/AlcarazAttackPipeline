@@ -1113,6 +1113,7 @@ class TikTokPostConsent(StrictSchema):
     commercial_content_disclosure: bool = False
     brand_organic_toggle: bool = False
     brand_content_toggle: bool = False
+    ai_generated_content: bool = False
 
     @model_validator(mode="after")
     def validate_commercial_declaration(self) -> "TikTokPostConsent":

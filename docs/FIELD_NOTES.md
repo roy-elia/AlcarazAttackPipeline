@@ -1290,18 +1290,20 @@ HTTP 403 Forbidden (unaudited_client_can_only_post_to_private_accounts)
 The error requires the **account** be private, not the post, so
 `TIKTOK_PRIVACY_LEVEL=SELF_ONLY` does not satisfy it. Nine July posts went up
 forced-private; 5 and 11 August failed outright. **The channel's lifetime visible
-TikTok output is zero.** Credentials are healthy; only the audit is missing.
+TikTok output is zero.** Credentials are healthy, but an audit alone is not the
+missing piece: TikTok's current guidelines also exclude this cross-platform,
+private-operator product shape.
 
 Everything else on the route is verified working: a live `creator_info` query
 returns `alcarazattack` with `PUBLIC_TO_EVERYONE` among its privacy options,
 preflight passes, discovery finds candidates, the render completes and the Telegram
 approval arrives. The 403 is the last step and the only failing one.
 
-The route no longer burns a cycle to rediscover this — preflight reads the last
-refusal and stops before discovery. It reads the *refusal* rather than inferring
-one from `TIKTOK_CLIENT_AUDITED`, because an unaudited client posting to a private
-account is evidently fine, and presuming from the flag would take that setup dark.
-The block clears when the client is marked audited, or when a post succeeds.
+The route no longer burns a cycle to rediscover this. Since 2026-09-06 preflight
+refuses Direct Post for every TikTok destination in this graph, regardless of
+`TIKTOK_CLIENT_AUDITED`, because account state cannot make a cross-platform
+repurposing product eligible. The lower-level publisher remains available for a
+future separate creator-original product.
 
 **The audit is no longer the only route, verified 2026-08-14.** The draft (inbox)
 endpoint returned HTTP 200 with a real `upload_url` and `publish_id` from this
@@ -1342,14 +1344,13 @@ working token was left intact. Scope verification is still needed to remove the
 warning from future authorization flows; it is distinct from the now-resolved
 Testing-mode expiry risk.
 
-Added in the 2026-09-05 review: token health and consent-screen state are now
-reported separately. `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION` is an operator
-attestation because Google's token response does not expose the console state.
-`operations.py status`, the loopback dashboard, `diagnose.py`, and
-`authorize_youtube.py` all keep the action visible until that attestation is
-truthfully set. The same surfaces report TikTok audit/public-visibility blockers;
-`authorize_tiktok.py` prints whether the authorized client is ready for public
-Direct Post.
+Token health, consent-screen state, and scope-verification state are reported
+separately. Both console states are operator attestations because Google's token
+response exposes neither. `operations.py status`, the loopback dashboard, and
+`authorize_youtube.py` keep the remaining scope action visible through
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE`; the exact submission package is in
+`docs/google-oauth-verification.md`. The same surfaces report TikTok Inbox
+completion or Direct Post product ineligibility.
 
 ### Relocation — resolved
 

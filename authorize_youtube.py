@@ -67,11 +67,18 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 "consent_screen_in_production": (
                     settings.youtube_oauth_consent_in_production
                 ),
+                "scope_verification_complete": (
+                    settings.youtube_oauth_scope_verification_complete
+                ),
                 "operator_action": (
-                    None
-                    if settings.youtube_oauth_consent_in_production
-                    else "Publish the Google OAuth consent screen to Production, "
+                    "Publish the Google OAuth consent screen to Production, "
                     "then set YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true."
+                    if not settings.youtube_oauth_consent_in_production
+                    else "Complete Google OAuth scope verification before the next "
+                    "authorization, then set "
+                    "YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true."
+                    if not settings.youtube_oauth_scope_verification_complete
+                    else None
                 ),
             },
             indent=2,

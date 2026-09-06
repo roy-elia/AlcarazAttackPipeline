@@ -24,7 +24,6 @@ from services.publisher import (
     is_safe_visibility,
 )
 from services.youtube_performance import REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
-from services.publish_ledger import UNAUDITED_CLIENT_MARKER, PublishLedger
 from services.rights_ledger import RightsLedger
 from services.gpu_tunnel import GpuTunnelError, GpuTunnelService
 
@@ -317,56 +316,18 @@ class PreflightService:
             return None
         if not self.settings.tiktok_publish_enabled:
             raise ValueError("live TikTok publishing requires TIKTOK_PUBLISH_ENABLED=true")
-        if not self.settings.tiktok_post_options_confirmed:
-            raise ValueError("live TikTok publishing requires explicit post-option confirmation")
+        if not self.settings.tiktok_draft_route_enabled:
+            raise ValueError(
+                "TikTok Direct Post is disabled for this cross-platform "
+                "repurposing route; use the verified Inbox handoff or build a "
+                "separate creator-original publishing product"
+            )
         if not self._provider_token_ready("tiktok"):
             raise ValueError(
                 "live TikTok publishing requires TIKTOK_ACCESS_TOKEN or a "
                 "bootstrapped OAuth refresh token"
             )
-        self._refuse_repeat_of_the_unaudited_refusal()
         return self._tiktok_refresh_window()
-
-    def _refuse_repeat_of_the_unaudited_refusal(self) -> None:
-        """Stop before a render TikTok has already said it will not accept.
-
-        On 2026-08-11 a cycle discovered, downloaded, analysed, rendered and
-        collected a human approval, and TikTok then refused the post outright
-        with HTTP 403 unaudited_client_can_only_post_to_private_accounts. That
-        verdict is about the client, not the clip, so nothing a later cycle can
-        do will change it: repeating the cycle spends the render again and asks
-        for an approval that cannot be honoured.
-
-        The check reads the last refusal rather than inferring one from
-        TIKTOK_CLIENT_AUDITED, because the error asks for a private *account*
-        and an unaudited client posting to one is evidently fine. Presuming
-        would take that setup dark. Marking the client audited clears the block:
-        the operator saying the audit passed is what makes the old row history.
-        """
-
-        if self.settings.tiktok_client_audited:
-            return
-        if self.settings.tiktok_draft_route_enabled:
-            # The 403 is Direct Post's answer, and the inbox endpoint is not
-            # gated behind the same audit - confirmed live on 2026-08-14, when
-            # inbox init returned 200 while Direct Post was still refusing.
-            # Blocking the route on this row would refuse work TikTok accepts.
-            return
-        try:
-            last_error = PublishLedger(
-                settings=self.settings
-            ).last_terminal_error(destination_platform=Platform.TIKTOK)
-        except Exception:  # noqa: BLE001 - a ledger fault must not fail the route
-            return
-        if last_error is None or UNAUDITED_CLIENT_MARKER not in last_error:
-            return
-        raise ValueError(
-            "TikTok refused the last post because this client is unaudited "
-            "(unaudited_client_can_only_post_to_private_accounts), so a cycle "
-            "would render and request approval for a post it cannot make. "
-            "Submit the Content Posting API audit and set "
-            "TIKTOK_CLIENT_AUDITED=true, or stop the route until it clears"
-        )
 
     def _tiktok_refresh_window(self) -> str | None:
         """Fail on an expired TikTok refresh token and warn before it expires.

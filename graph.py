@@ -77,6 +77,7 @@ from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
 from services.candidate_queue import CandidateQueue
 from services.telegram_review_registry import TelegramReviewRegistry
+from services.watermark_policy import watermark_repair_policy_fingerprint
 from services.youtube_performance import learned_youtube_performance_instructions
 from services.source_quality import (
     canonical_source_key,
@@ -1355,6 +1356,9 @@ async def render_node(state: PipelineState) -> dict:
             "failure_kind": rendered_asset.failure_kind,
             "source_failover": source_failover,
             "source_mark_unrepairable": rendered_asset.source_mark_unrepairable,
+            "repair_policy_fingerprint": watermark_repair_policy_fingerprint(
+                settings
+            ),
         },
     )
     return update
@@ -2579,6 +2583,7 @@ async def publication_options_node(state: PipelineState) -> dict:
         commercial_content_disclosure=settings.tiktok_commercial_content_disclosure,
         brand_organic_toggle=settings.tiktok_brand_organic_toggle,
         brand_content_toggle=settings.tiktok_brand_content_toggle,
+        ai_generated_content=settings.tiktok_ai_generated_content,
     )
     if not settings.use_mock_publisher and not consent.confirmed:
         update = {
@@ -3319,6 +3324,7 @@ def _destination_options_summary(state: PipelineState) -> str:
         f"{'yes' if consent.commercial_content_disclosure else 'no'}\n"
         f"Own-brand promotion: {'yes' if consent.brand_organic_toggle else 'no'}\n"
         f"Third-party branded content: {'yes' if consent.brand_content_toggle else 'no'}\n"
+        f"AI-generated content: {'yes' if consent.ai_generated_content else 'no'}\n"
         "Approval confirms TikTok's Music Usage Confirmation and the exact "
         "digest-bound post settings shown above."
     )

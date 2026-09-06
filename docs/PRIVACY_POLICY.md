@@ -1,6 +1,6 @@
 # Alcaraz Attack Pipeline Privacy Policy
 
-Effective date: July 29, 2026
+Effective date: September 6, 2026
 
 Alcaraz Attack Pipeline is a private content-management and publishing tool run
 by a single operator on their own machine. This policy explains the information
@@ -13,9 +13,11 @@ material the pipeline reads.
 account identifier returned by the platform, OAuth access and refresh tokens, the
 videos and captions selected for publishing, and publishing results.
 
-The service requests only the permissions needed for account connection and
-content posting. It does not sell personal information or use connected account
-data for targeted advertising.
+The service requests permissions for account connection, content posting,
+channel identity checks, playlist filing, and read-only analytics for posts it
+owns. The exact Google scopes and their uses are listed in
+`google-oauth-verification.md`. It does not sell personal information or use
+connected account data for targeted advertising.
 
 **Third-party creators.** The pipeline reads publicly listed videos from source
 accounts the operator has named. It records the creator's public account handle,
@@ -58,9 +60,10 @@ maintain the security and reliability of the pipeline.
 
 Everything above is stored locally, on the operator's own machine. The ledgers are
 private SQLite databases under the project's `runs/` directory, created with
-owner-only file permissions; credentials live in a `.env` file that is excluded
-from the source-code repository. There is no hosted backend and no shared
-database.
+owner-only file permissions. Refreshable OAuth tokens live in an owner-only
+token vault under `runs/.secrets/`; client credentials live in a `.env` file.
+Both locations are excluded from the source-code repository. There is no hosted
+backend and no shared database.
 
 Information is shared with TikTok or YouTube only as needed to authenticate the
 account and perform requested publishing operations, and with Telegram to deliver

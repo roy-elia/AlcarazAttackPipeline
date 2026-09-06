@@ -1,0 +1,61 @@
+# Google OAuth scope verification
+
+Current as of 2026-09-06. The OAuth audience is in Production, but Google has
+not verified the requested YouTube scopes. The existing token is healthy; do
+not revoke or replace it merely to test the warning screen.
+
+## Exact scopes
+
+Submit exactly the defaults in `services/youtube_oauth.py`:
+
+| Scope | Why the pipeline needs it | Evidence to show |
+| --- | --- | --- |
+| `https://www.googleapis.com/auth/youtube.upload` | Upload the exact human-approved MP4 to the operator's channel. | Telegram approval, content digest, resumable upload, processing poll. |
+| `https://www.googleapis.com/auth/youtube.readonly` | Confirm the authenticated channel before upload and read public statistics for pipeline-owned posts. | Expected-channel mismatch refusal and bounded `channels.list`/`videos.list` requests. |
+| `https://www.googleapis.com/auth/yt-analytics.readonly` | Read 24-hour and 72-hour retention and subscriber metrics for pipeline-owned posts. | Performance worker query and local aggregate report. |
+| `https://www.googleapis.com/auth/youtube` | Insert a successfully published Short into one configured channel playlist; `youtube.upload` does not authorize `playlistItems.insert`. | Playlist classification, configured playlist IDs, and the post-upload insert request. |
+
+The broad `youtube` scope is used only for playlist insertion. If automatic
+playlist filing is removed, remove this scope from the authorization defaults
+before submitting rather than justifying access the product no longer uses.
+
+## Console submission
+
+1. Verify ownership of the production domain used by the OAuth homepage,
+   privacy-policy URL, and terms URL. All three must be public and linked from
+   the homepage.
+2. In Google Auth Platform, keep the app name, support email, developer contact,
+   authorized domain, and exact scopes aligned with the deployed pages and this
+   repository.
+3. Provide a concise justification for each scope from the table above. State
+   that the app operates one owner-controlled channel and does not sell, share,
+   or advertise from Google user data.
+4. Record one continuous demo: sign in, select the account, show the channel
+   identity check, review the exact video in Telegram, approve it, upload it,
+   show provider completion, show playlist filing, then show the bounded
+   performance report. Redact client secrets and tokens, but leave scope names,
+   channel identity, and the approval-to-upload sequence visible.
+5. Submit for verification. Set
+   `YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true` only after Google reports
+   approval for the exact active scopes.
+6. Run `authorize_youtube.py` only when a replacement token is actually needed.
+   Then run `youtube_oauth_health_worker.py --once` and `operations.py status`.
+
+## Evidence manifest
+
+Attach or retain these items with the submission:
+
+- OAuth client type and authorized loopback redirect URI.
+- Commit hash used in the demo.
+- Redacted authorization URL showing the exact scopes and PKCE parameters.
+- Test output for `tests/test_youtube_oauth.py`, `tests/test_oauth_tokens.py`,
+  `tests/test_publisher_local_upload.py`, and `tests/test_youtube_performance.py`.
+- Public homepage, privacy-policy, and terms links.
+- A redacted audit event sequence showing the render digest, explicit approval,
+  channel recheck, upload, playlist filing, and terminal publication ID.
+
+Google's current verification overview and sensitive-scope requirements are:
+
+- https://support.google.com/cloud/answer/13464321
+- https://support.google.com/cloud/answer/13461325
+- https://support.google.com/cloud/answer/7454865

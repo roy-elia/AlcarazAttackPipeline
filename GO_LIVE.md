@@ -332,7 +332,7 @@ nor a preview is ever committed. An account with no installed template is never
 scanned and never edited, whichever inpainting backend is configured.
 
 Before enabling a watermark-capable production supervisor, install one private,
-rights-cleared marked fixture and prove the complete detector-to-render path:
+rights-cleared full-path fixture and prove the complete detector-to-render path:
 
 ```bash
 .venv/bin/python watermark_canary.py install \
@@ -344,15 +344,37 @@ rights-cleared marked fixture and prove the complete detector-to-render path:
 .venv/bin/python watermark_canary.py run --force
 ```
 
+Add short detector controls without paying for another full render:
+
+```bash
+.venv/bin/python watermark_canary.py install \
+  --fixture-id <handle>-variant-2 --check-mode detection \
+  --source /private/path/to/marked-source.mp4 --account <handle> \
+  --source-platform tiktok --destination-platform youtube_shorts \
+  --clip-start <seconds> --clip-end <seconds> \
+  --expected-start <seconds> --expected-end <seconds> \
+  --expected-box X,Y,WIDTH,HEIGHT
+.venv/bin/python watermark_canary.py install \
+  --fixture-id <handle>-clean --check-mode negative \
+  --source /private/path/to/verified-clean-source.mp4 --account <handle> \
+  --source-platform tiktok --destination-platform youtube_shorts \
+  --clip-start <seconds> --clip-end <seconds>
+.venv/bin/python watermark_canary.py inventory
+.venv/bin/python watermark_canary.py run --force
+```
+
 The expected box uses the same normalised 1080x1920 coordinates as template
-capture. The fixture, manifest, and failure reports are mode 0600 beneath a mode
-0700 directory and remain gitignored. After the first pass, set
+capture. A negative fixture must be manually verified clean and must belong to
+the account whose templates it tests. The fixtures, manifest, and failure
+reports are mode 0600 beneath a mode 0700 directory and remain gitignored.
+Replacing or removing any fixture invalidates the last result. After a pass, set
 `SOURCE_WATERMARK_CANARY_ENABLED=true`. `manage_launch_agent.py install` and
 `restart` then run cold detection, repair, Remotion, final-media validation, and
 a clean post-render rescan before they write or unload anything; a failed gate
 leaves the currently running service alone. Check the allowlisted result with
-`watermark_canary.py status` or
-`operations.py status`.
+`watermark_canary.py status` or `operations.py status`. A repair code, template,
+backend, or threshold change also makes the old result stale; render-failure
+alerts then start a fresh active epoch only after the matching canary passes.
 
 #### Local VSR/STTN alternative
 
@@ -506,7 +528,7 @@ TIKTOK_CLIENT_SECRET=...
 TIKTOK_OAUTH_REDIRECT_URI=http://127.0.0.1:3455/callback/
 OAUTH_REFRESH_ENABLED=true
 TIKTOK_PUBLISH_ENABLED=true
-TIKTOK_POST_OPTIONS_CONFIRMED=true
+TIKTOK_DRAFT_ROUTE_ENABLED=true
 TIKTOK_PRIVACY_LEVEL=SELF_ONLY
 ```
 
@@ -516,8 +538,10 @@ the optional owned-post learning loop and do not grant monetary-report access.
 Before unattended use, publish the Google OAuth consent screen to Production,
 reauthorize once, and only then set
 `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true`. Token health cannot infer the
-consent-screen state; leaving the attestation false keeps the operator blocker
-visible.
+consent-screen state. Scope verification is separate: follow
+`docs/google-oauth-verification.md` and keep
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false` until Google approves the
+exact active scopes.
 After authorization succeeds, enable it with:
 
 ```dotenv
@@ -541,15 +565,15 @@ access and refresh tokens in the private `0600` token store; do not paste those
 tokens into `.env`.
 
 Keep the first authorized post private for a new destination. Public visibility
-additionally requires `ALLOW_PUBLIC_POSTS=true`; TikTok also requires an audited
-client and a provider-returned public privacy option. Set
-`TIKTOK_CLIENT_AUDITED=true` only after TikTok confirms approval. Until then,
-use the inbox/draft route or expect Direct Post preflight to remain blocked.
-Only an established,
-separately verified destination may set
+additionally requires `ALLOW_PUBLIC_POSTS=true`. TikTok Direct Post remains
+blocked for this cross-platform repurposing product regardless of audit flags;
+the configured Inbox route leaves caption, privacy, disclosure, and publication
+to the creator in TikTok. A separate creator-original product would need its own
+review UI and Content Posting API audit. Only an established, separately
+verified destination may set
 `PUBLISHER_REQUIRE_PRIVATE_FIRST_POST=false`. Commercial-content and brand
-toggles must truthfully match the exact post and are included in the approval
-digest.
+toggles, plus the `is_aigc` declaration on any future eligible Direct Post,
+must truthfully match the exact post and are included in the approval digest.
 
 Only list accounts for which you have documented permission covering the video,
 audio, commentary, graphics, territory, and redistribution. Approval does not

@@ -215,12 +215,16 @@ creators' own graphics, so the directory is gitignored, and neither a template
 nor a preview is ever committed. An account with no installed template is never
 scanned and never edited.
 
-Production deployments can additionally require a private marked-source canary.
-`watermark_canary.py install` binds an owner-only fixture to its known mark region;
-once `SOURCE_WATERMARK_CANARY_ENABLED=true`, every LaunchAgent install or restart
-must pass cold detection, real repair, Remotion rendering, and final media
-validation before the running service is touched. See [GO_LIVE.md](GO_LIVE.md)
-for the installation command.
+Production deployments can additionally require a private watermark canary
+inventory. Keep at least one 30-45 second `full` fixture to exercise cold
+detection, real repair, Remotion, final media validation, and a clean output
+rescan. Add short `detection` fixtures for other marked profiles/variants and
+`negative` fixtures to catch false positives. Fixtures are immutable,
+hash-bound, owner-only, and never committed. `watermark_canary.py inventory`
+lists sanitized coverage; `remove` refuses to delete the final full-path
+fixture. Once `SOURCE_WATERMARK_CANARY_ENABLED=true`, every LaunchAgent install
+or restart must pass the whole inventory against the current repair-policy
+fingerprint before the running service is touched. See [GO_LIVE.md](GO_LIVE.md).
 
 The VSR adapter extracts only the configured watermark crop and temporal
 context, writes a timed manual mask, invokes `python -m backend.processor`, and
@@ -468,10 +472,10 @@ MAX_SOURCE_AGE_DAYS=90
   the Scout excludes every already-published or already-queued source key before
   selection, so the guarantee survives process restarts and checkpoint resumes.
 
-The TikTok daily goal requires `PUBLIC_TO_EVERYONE` privacy, explicit public-post
-opt-in, enabled publishing, and a TikTok-approved Direct Post client. Both routes
-share the cost and publication ledgers but use distinct process locks, allowing
-one successful post per destination during the same audience window.
+The legacy TikTok daily goal remains disabled. This graph's TikTok destination
+is cross-platform repurposing and is not eligible for Direct Post under TikTok's
+current product rules. The supported TikTok path is an Inbox handoff that the
+creator completes in the app; it records `drafted`, not a visible publication.
 
 Enable the approved-candidate queue to prepare videos before that window:
 
@@ -546,13 +550,16 @@ OAuth health verdict. It periodically verifies known scopes and the immutable
 destination channel, while the publisher continues to revalidate channel identity
 immediately before upload. Tokens and provider response bodies are never written
 to the health cache. This does not reveal whether Google still has the consent
-screen in Testing. Publish it to Production, reauthorize once, and only then set
-`YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true`.
+screen in Testing or whether Google verified the scopes. Keep the two operator
+attestations separate: `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true` only after the
+audience is published, and `YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true` only
+after Google approves the exact active scopes. See
+[`docs/google-oauth-verification.md`](docs/google-oauth-verification.md).
 
-Public TikTok Direct Post separately requires TikTok Content Posting API audit
-approval. Set `TIKTOK_CLIENT_AUDITED=true` only after approval; until then the
-operations snapshot reports the blocker and the inbox/draft route is the viable
-unaudited path.
+TikTok Direct Post is disabled in route preflight because this product
+repurposes cross-platform sources. The operations snapshot reports either the
+supported Inbox-completion action or the Direct Post product-policy blocker; an
+audit flag alone cannot clear it.
 
 Run the isolated queue canary and inspect the local operations projection:
 

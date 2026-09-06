@@ -2114,6 +2114,14 @@ class Settings(BaseSettings):
             "seven days."
         ),
     )
+    youtube_oauth_scope_verification_complete: bool = Field(
+        default=False,
+        description=(
+            "Operator attestation that Google approved the app's requested "
+            "YouTube scopes. Production audience state alone does not remove "
+            "the unverified-app warning during a new authorization."
+        ),
+    )
     discovery_funnel_path: Path = Field(
         default=Path("runs/discovery_funnel.sqlite"),
         description=(
@@ -2403,6 +2411,13 @@ class Settings(BaseSettings):
     tiktok_brand_content_toggle: bool = Field(
         default=False,
         description="Declare paid third-party branded content.",
+    )
+    tiktok_ai_generated_content: bool = Field(
+        default=False,
+        description=(
+            "Declare AI-generated video content in TikTok post_info; this must "
+            "match the creator's per-run review choice."
+        ),
     )
     source_rights_confirmed: bool = Field(
         default=False,
@@ -3213,7 +3228,11 @@ class Settings(BaseSettings):
                 "TELEGRAM_ALLOWED_USER_IDS is required when Telegram approval is live"
             )
 
-        if self.tiktok_publish_enabled and not self.tiktok_post_options_confirmed:
+        if (
+            self.tiktok_publish_enabled
+            and not self.tiktok_draft_route_enabled
+            and not self.tiktok_post_options_confirmed
+        ):
             raise ValueError(
                 "TIKTOK_POST_OPTIONS_CONFIRMED=true is required for live Direct Post"
             )

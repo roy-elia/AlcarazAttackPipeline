@@ -79,9 +79,9 @@ README says so on purpose.
 | Subscribers gained across those | 29 → **0.032 % conversion** |
 | Mean retention | 71.5 % average-view-percentage |
 | Render success rate, all time | 65 of 131 attempts (**50 %**) |
-| Tests | 1,835 passed, 2 skipped across 121 files; `ruff check .` green |
-| Config surface | 376 settings in `config.py` |
-| Python LOC | 61,796 (repo, excl. tests) + 49,601 (tests) |
+| Tests | 1,840 passed, 2 skipped across 121 files; `ruff check .` green |
+| Config surface | 378 settings in `config.py` |
+| Python LOC | 62,213 (repo, excl. tests) + 49,903 (tests) |
 
 At the 2026-09-06 deployment validation, the named-profile
 TikTok-to-YouTube supervisor owned the shared sidecars, the weekly digest was
@@ -94,17 +94,12 @@ installed, and the invalid search-mode supervisor was absent.
 ```
 Supported launchd topology (macOS user LaunchAgents)
   │
-  ├── com.alcarazattack.pipeline.youtube-to-tiktok
-  │     supervisor.py --interval 900 --jitter 60
-  │       └── route youtube_to_tiktok, --discovery-mode profiles
-  │             --accounts example_creator_a example_creator_b
-  │       └── owns the sidecars: feedback worker + operations dashboard
-  │
   ├── com.alcarazattack.pipeline.tiktok-to-youtube
-  │     supervisor.py --interval 900 --jitter 60 --no-sidecars
+  │     supervisor.py --interval 900 --jitter 60
   │       └── route tiktok_to_youtube, --discovery-mode profiles
   │             --accounts example_creator_d example_creator_b_0
   │             --backup-accounts example_creator_c
+  │       └── owns the sidecars: feedback worker + operations dashboard
   │
   └── com.alcarazattack.digest.weekly
         digest_worker.py --send
@@ -434,9 +429,11 @@ Only step 5 produces something a reviewer must judge, which is exactly why steps
 1–4 can auto-approve and step 5 cannot.
 
 ### Private deployment canary
-Production keeps one owner-only, rights-cleared marked clip under
-`SOURCE_WATERMARK_CANARY_DIR`. Install it with a known animated-mark interval and
-box in normalised 1080x1920 detector coordinates:
+Production keeps a versioned, owner-only fixture inventory under
+`SOURCE_WATERMARK_CANARY_DIR`. At least one 30-45 second `full` fixture is
+required. Add short `detection` controls for other marked profiles or template
+variants and `negative` controls for manually verified clean clips from those
+same accounts:
 
 ```bash
 .venv/bin/python watermark_canary.py install \
@@ -446,17 +443,22 @@ box in normalised 1080x1920 detector coordinates:
   --expected-start 26.75 --expected-end 31.75 \
   --expected-box 394,1391,289,94
 .venv/bin/python watermark_canary.py run --force
+.venv/bin/python watermark_canary.py inventory
 ```
 
-The run bypasses the scan cache, requires temporal and spatial overlap with the
-known mark, loads the fixture through the normal renderer, requires the
-`repaired` ladder outcome, validates the final 1080x1920 video and audio, and
-rescans that final MP4 to prove the source template no longer matches.
+The run bypasses the scan cache for every fixture. Marked controls require
+temporal and spatial overlap with the expected mark; negative controls require
+zero matches. The full control additionally loads through the normal renderer,
+requires the `repaired` ladder outcome, validates the final 1080x1920 video and
+audio, and rescans that final MP4 to prove the source template no longer matches.
 Only a small result JSON remains; rendered media is removed. With
 `SOURCE_WATERMARK_CANARY_ENABLED=true`, LaunchAgent install and restart run this
 gate before writing or unloading anything. A failure leaves the current service
 running. `operations.py status` reports the latest allowlisted result and alerts
-with `watermark_canary_not_ready` when an enabled gate is missing or failed.
+with `watermark_canary_not_ready` when an enabled gate is missing, failed, or
+stale against the current repair-policy fingerprint. Render-failure alerts use
+the latest matching pass as their active epoch while retaining older outcomes as
+historical context.
 
 ### Repair backends
 | Backend | What it is | Status |
@@ -622,7 +624,7 @@ longer on the delivery path — the sign-off is a rendered Fusion asset now. Als
 `scripts/renderEdit.mjs` is the render entry; `scripts/measureMark.mjs` measures
 the mark's lockup instead of trusting constants.
 
-### `tests/` — 121 files, 1,835 passing tests and 2 skips
+### `tests/` — 121 files, 1,840 passing tests and 2 skips
 Two opt-in integration suites that render real frames:
 `RUN_RENDER_INTEGRATION=1` (900 frames) and `RUN_PROPAINTER_INTEGRATION=1`
 (5-second synthetic fixture, no network).
@@ -852,13 +854,14 @@ ever), `example_creator_i` (`irrelevant`).
 
 ### Blocked on the operator — no code change fixes these
 
-**1. TikTok Content Posting API audit, not submitted.** Direct Post is refused
-outright with `HTTP 403 unaudited_client_can_only_post_to_private_accounts`. The
-error requires the *account* be private, not the post, so
-`TIKTOK_PRIVACY_LEVEL=SELF_ONLY` does not satisfy it. Lifetime visible TikTok
-output is **zero**. `docs/tiktok-audit/APP_REVIEW_PAYLOAD.md` judges the full
-audit blocked on product grounds — cross-platform copying, private operator tool
-— which no paperwork fixes.
+**1. TikTok Direct Post is ineligible for this product.** The historical API
+failure was `HTTP 403 unaudited_client_can_only_post_to_private_accounts`, but an
+audit submission alone is not the remedy. TikTok's current Content Sharing
+Guidelines exclude arbitrary cross-platform copying and private operator tools;
+every TikTok destination in this graph is cross-platform repurposing. Preflight
+therefore refuses Direct Post even if `TIKTOK_CLIENT_AUDITED=true`. A separate
+creator-facing product for creator-supplied eligible content would need its own
+review UI and audit. Lifetime visible TikTok output is **zero**.
 
 The **inbox draft route is the realistic path** and it works end to end: run
 `1d9faaa7…` put a real draft in the account on 2026-08-16
@@ -877,7 +880,10 @@ public policy site at `https://roy-elia.github.io/alcaraz-attack-policies/`, and
 `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true` is deployed. The current token remains
 healthy. A fresh authorization was stopped at Google's unverified-app warning,
 so scope verification remains necessary before future authorizations can avoid
-that warning, but the consent screen is no longer in Testing.
+that warning, but the consent screen is no longer in Testing. The exact scope
+justifications and submission evidence are in
+`docs/google-oauth-verification.md`; keep
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false` until approval.
 
 **3. ~~`example_creator_h` is a dead handle~~ — resolved.** `docs/NEXT_STEPS.md` item 4
 still lists it. It has since been removed from both `APPROVED_SOURCE_ACCOUNTS`
@@ -1021,12 +1027,14 @@ groups was discarded.
 ## 14. What still needs operator action
 
 The guarded LaunchAgent topology and code-owned review findings were remediated
-on 2026-09-05, and Google OAuth moved to Production on 2026-09-06. One external
-account-state task remains:
+on 2026-09-05/06. Two human actions remain:
 
-1. **Resolve the TikTok publication path** (§13.1): obtain Direct Post audit
-   approval, or operate the verified inbox/draft flow and finish each post in
-   TikTok.
+1. **Finish Inbox handoffs in TikTok** (§13.1). This is the supported live path
+   for the current repurposing product; each upload requires final caption,
+   visibility, and publication choices in the TikTok app.
+2. **Submit Google OAuth scope verification** using
+   `docs/google-oauth-verification.md`. The current token is healthy and should
+   not be replaced just to revisit the warning screen.
 
 Before changing animated-detector margins, rebuild the private real-media
 negative set (§18) and verify every clip digest against known marked sources.

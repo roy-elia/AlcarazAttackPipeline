@@ -18,10 +18,16 @@ and satisfies every UI requirement below.
 
 Official references:
 
-- https://developers.tiktok.com/doc/content-sharing-guidelines/
+- https://developers.tiktok.com/docs/en/content-sharing-guidelines
 - https://developers.tiktok.com/doc/app-review-guidelines/
 - https://developers.tiktok.com/doc/content-posting-api-get-started/
-- https://developers.tiktok.com/doc/content-posting-api-reference-direct-post/
+- https://developers.tiktok.com/docs/en/content-posting-api-reference-direct-post
+
+The pipeline now enforces this conclusion in preflight: every TikTok destination
+in this graph is cross-platform repurposing, so Direct Post is refused even if
+`TIKTOK_CLIENT_AUDITED=true`. The verified Inbox handoff remains available. A
+future Direct Post product must be a separate creator-original workflow; an
+environment flag cannot reclassify this route.
 
 ## Technical architecture
 
@@ -85,7 +91,7 @@ uncertain and are never retried automatically.
 | Interactions initially unchecked | Environment-selected | Missing |
 | Unavailable options visibly disabled | Summary only | Missing |
 | Commercial-content controls/declarations | Values shown, not interactively selected | Partial |
-| AI-generated-content disclosure | Not represented | Missing |
+| AI-generated-content disclosure | `is_aigc` is approval-bound and sent in `post_info` | Implemented |
 | Public creator-facing product | Private operator tool | Blocked |
 | Original/eligible creator content use case | Cross-platform repurposing is supported | Blocked |
 | Public website with active policy links | `https://roy-elia.github.io/alcaraz-attack-policies/` | Implemented |
@@ -108,12 +114,13 @@ but the screen must:
 The public site and active policy links are deployed. It must still be expanded
 to describe a broad creator-facing use case and provide a review demo using
 creator-supplied original content. Request `video.list` wherever post-query
-verification is used. Until these blockers are resolved, keep:
+verification is used. Until a separate eligible product exists, keep:
 
 ```dotenv
 TIKTOK_CLIENT_AUDITED=false
 TIKTOK_PRIVACY_LEVEL=SELF_ONLY
 ALLOW_PUBLIC_POSTS=false
+TIKTOK_DRAFT_ROUTE_ENABLED=true
 ```
 
 ## Suggested review demonstration

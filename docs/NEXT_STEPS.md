@@ -19,21 +19,20 @@ not bypassed and the working token was left intact. Verification is required to
 remove that warning for future authorizations, but it does not put the current
 single-operator token back into Testing mode.
 
+The exact scope justifications, evidence manifest, and console checklist are in
+`docs/google-oauth-verification.md`. Keep
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false` until Google approves the
+active scopes; Production audience status and scope verification are separate.
+
 ### TikTok publication path — operator action remains
 
-Public Direct Post remains blocked until TikTok approves the Content Posting API
-audit. `SELF_ONLY` is not a substitute for an audited client when TikTok requires
-the destination account itself to be private.
-
-For public Direct Post:
-
-1. Resolve the product-policy concerns documented in
-   `docs/tiktok-audit/APP_REVIEW_PAYLOAD.md` and submit the audit.
-2. After approval, set `TIKTOK_CLIENT_AUDITED=true`,
-   `ALLOW_PUBLIC_POSTS=true`, and
-   `TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE`.
-3. Reauthorize only if TikTok changed the approved scopes, then rerun route
-   preflight.
+Direct Post is not an eligible path for this graph: every TikTok destination is
+cross-platform repurposing, one of the product patterns TikTok's current Content
+Sharing Guidelines exclude. Preflight now refuses Direct Post regardless of
+`TIKTOK_CLIENT_AUDITED`; account audit state cannot change the product use case.
+A public creator-facing, creator-original workflow would be a separate product
+with its own review UI and audit submission. The requirements remain documented
+in `docs/tiktok-audit/APP_REVIEW_PAYLOAD.md`.
 
 The current deployment has the already-built inbox/draft route enabled. It is
 the viable unaudited path: it requires `video.upload`, leaves final publication
@@ -48,28 +47,21 @@ the paid search fallback is disabled by the zero-dollar scraper budget. Never
 install an unattended TikTok route with `--discovery-mode search` under the
 current deployment.
 
-Desired supervisors after both destinations pass preflight:
+The supported production topology is one named-profile TikTok-to-YouTube
+supervisor, which also owns the shared sidecars:
 
 ```bash
-.venv/bin/python manage_launch_agent.py \
-  --label com.alcarazattack.pipeline.youtube-to-tiktok \
-  install --route youtube_to_tiktok --discovery-mode profiles \
-  --accounts example_creator_a example_creator_b --interval 900 --jitter 60
-
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.tiktok-to-youtube \
   install --route tiktok_to_youtube --discovery-mode profiles \
   --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c \
-  --interval 900 --jitter 60 --no-sidecars
+  --interval 900 --jitter 60
 ```
-
-The first supervisor owns the shared sidecars. If it is intentionally disabled
-while TikTok publication is blocked, install the TikTok-to-YouTube supervisor
-without `--no-sidecars` so the feedback worker, queue workers, OAuth health
-worker, and operations dashboard continue to run.
 
 `manage_launch_agent.py` rejects either production label when paired with the
 wrong route, defaults to profile discovery, and never invents account names.
+The old `youtube-to-tiktok` label must remain unloaded unless a separate eligible
+creator-original product replaces that route.
 
 ## Failure triage
 
@@ -135,10 +127,20 @@ The 2026-09-05 remediation closed the code-owned backlog:
     fingerprint. Changes to renderer/inpainting/verifier code, templates, backend,
     clean-plate thresholds, worker count, or timeout automatically reopen a stale
     `watermark_repair_unavailable` retirement.
-12. The private marked-source canary exercises cold detection, clean-plate repair,
-    Remotion, and final media validation. When enabled, LaunchAgent install/restart
-    runs it before bootout; a failure leaves the current supervisor untouched and
-    appears as `watermark_canary_not_ready` in operations status.
+12. The private watermark canary is a versioned multi-fixture inventory. One
+    `full` fixture exercises cold detection, clean-plate repair, Remotion, final
+    media validation, and output rescan; short `detection` and `negative`
+    controls cover additional templates and false positives. Install/restart
+    runs the whole inventory before bootout.
+13. Canary results and render audit events carry the exact repair-policy
+    fingerprint. Operations reports pre-canary failures as historical, starts a
+    fresh active failure epoch only after a matching canary pass, and marks an
+    old pass stale after any relevant code, template, backend, or threshold
+    change.
+14. TikTok Direct Post now includes the `is_aigc` declaration in its
+    approval-bound request shape, but pipeline preflight rejects Direct Post for
+    this cross-platform product. The live Inbox handoff remains the supported
+    route.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use
@@ -159,9 +161,9 @@ npm test --prefix watermark
 
 Do not run the full suite while `renderEdit.mjs` is active. Always run route
 preflight with the exact accounts and destination configuration before installing
-or restarting a production supervisor. Keep the private fixture current with
-`watermark_canary.py install`; deployment runs it automatically once
-`SOURCE_WATERMARK_CANARY_ENABLED=true`.
+or restarting a production supervisor. Keep the private inventory current with
+`watermark_canary.py inventory` and `install`; deployment runs it automatically
+once `SOURCE_WATERMARK_CANARY_ENABLED=true`.
 
 ## Sources of truth
 

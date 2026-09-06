@@ -418,6 +418,7 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
             allow_stitch=True,
             commercial_content_disclosure=True,
             brand_organic_toggle=True,
+            ai_generated_content=True,
         ),
         is_first_post=False,
     )
@@ -432,6 +433,7 @@ async def test_tiktok_file_upload_init_and_put(tmp_path) -> None:
     assert post_info["disable_stitch"] is False
     assert post_info["brand_organic_toggle"] is True
     assert post_info["brand_content_toggle"] is False
+    assert post_info["is_aigc"] is True
     assert source_info["source"] == "FILE_UPLOAD"
     assert source_info["video_size"] == 10_000
     assert source_info["total_chunk_count"] == 1

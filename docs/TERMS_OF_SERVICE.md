@@ -1,6 +1,6 @@
 # Alcaraz Attack Pipeline Terms of Service
 
-Effective date: July 19, 2026
+Effective date: September 6, 2026
 
 Alcaraz Attack Pipeline is a private content-management and publishing tool used
 to prepare and publish authorized short-form video content to connected social
@@ -12,6 +12,11 @@ media accounts.
 Connecting a TikTok account authorizes the service to use the permissions shown
 on TikTok's authorization screen. You may revoke that access through TikTok or
 by removing the locally stored authorization used by the service.
+
+The current TikTok integration uploads an approved video to the connected
+creator's Inbox. The creator must complete caption, visibility, disclosure, and
+publication choices in TikTok. This service does not offer Direct Post for its
+cross-platform repurposing workflow.
 
 ## Availability and responsibility
 

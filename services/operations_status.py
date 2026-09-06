@@ -17,11 +17,12 @@ from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.source_registry import SourceRegistry
 from services.watermark_canary import load_watermark_canary_result
+from services.watermark_policy import watermark_repair_policy_fingerprint
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -51,6 +52,25 @@ def operator_blockers(settings: Settings) -> list[dict[str, str]]:
                 ),
             }
         )
+    elif (
+        not settings.use_mock_publisher
+        and not settings.youtube_oauth_scope_verification_complete
+    ):
+        blockers.append(
+            {
+                "code": "youtube_oauth_scope_verification_required",
+                "platform": "youtube",
+                "summary": (
+                    "Google OAuth scope verification is incomplete; new "
+                    "authorizations still show an unverified-app warning."
+                ),
+                "action": (
+                    "Submit the exact scopes and evidence in "
+                    "docs/google-oauth-verification.md, then set "
+                    "YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true only after approval."
+                ),
+            }
+        )
     if settings.tiktok_publish_enabled and settings.tiktok_draft_route_enabled:
         blockers.append(
             {
@@ -63,31 +83,19 @@ def operator_blockers(settings: Settings) -> list[dict[str, str]]:
                 ),
             }
         )
-    elif settings.tiktok_publish_enabled and not settings.tiktok_client_audited:
+    elif settings.tiktok_publish_enabled:
         blockers.append(
             {
-                "code": "tiktok_content_posting_audit_required",
+                "code": "tiktok_direct_post_product_ineligible",
                 "platform": "tiktok",
-                "summary": "TikTok has not approved this client for public Direct Post.",
-                "action": (
-                    "Submit the Content Posting API audit; only after approval set "
-                    "TIKTOK_CLIENT_AUDITED=true and "
-                    "TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE, then rerun preflight."
+                "summary": (
+                    "TikTok Direct Post is not eligible for this cross-platform "
+                    "repurposing product."
                 ),
-            }
-        )
-    elif settings.tiktok_publish_enabled and (
-        not settings.allow_public_posts
-        or settings.tiktok_privacy_level != "PUBLIC_TO_EVERYONE"
-    ):
-        blockers.append(
-            {
-                "code": "tiktok_public_visibility_not_enabled",
-                "platform": "tiktok",
-                "summary": "TikTok publishing is still configured for private visibility.",
                 "action": (
-                    "After audit approval, set ALLOW_PUBLIC_POSTS=true and "
-                    "TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE, then rerun preflight."
+                    "Use the verified Inbox handoff, or build a separate "
+                    "creator-facing product for creator-supplied eligible content "
+                    "before requesting a Content Posting API audit."
                 ),
             }
         )
@@ -139,12 +147,18 @@ class OperationsStatusService:
         )
         queue_depth = queue.queued_count(Platform.YOUTUBE_SHORTS)
         discovery_failure_reasons = self._latest_discovery_failure_reasons()
-        render_outcomes = self._render_outcomes(now=instant)
+        watermark_canary, render_epoch, repair_policy_fingerprint = (
+            self._watermark_canary_status()
+        )
+        render_outcomes = self._render_outcomes(
+            now=instant,
+            active_since=render_epoch,
+            repair_policy_fingerprint=repair_policy_fingerprint,
+        )
         subscribe_cue = YouTubePerformanceStore(
             self.settings
         ).subscribe_cue_measurement().as_dict()
         blockers = operator_blockers(self.settings)
-        watermark_canary = self._watermark_canary_status()
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
@@ -160,24 +174,15 @@ class OperationsStatusService:
             alerts.extend(
                 f"discovery_{reason}" for reason in discovery_failure_reasons[:3]
             )
-        tiktok_public_ready = bool(
-            self.settings.tiktok_publish_enabled
-            and self.settings.allow_public_posts
-            and self.settings.tiktok_client_audited
-            and self.settings.tiktok_privacy_level == "PUBLIC_TO_EVERYONE"
-        )
-        if (
-            self.settings.tiktok_publish_enabled
-            and not self.settings.tiktok_draft_route_enabled
-            and not tiktok_public_ready
-        ):
-            # TikTok forces posts from an unaudited client into private mode, so
-            # the route can look healthy while nothing it publishes is visible.
-            alerts.append("tiktok_posts_are_private")
+        # This graph's TikTok destination always repurposes another platform's
+        # source. Account audit state cannot make that Direct Post use case
+        # eligible, so the only supported live delivery mode is Inbox handoff.
+        tiktok_public_ready = False
         alerts.extend(blocker["code"] for blocker in blockers)
         if (
-            render_outcomes["failed"] >= RENDER_FAILURE_ALERT_MINIMUM
-            and render_outcomes["failure_share"] >= RENDER_FAILURE_ALERT_SHARE
+            render_outcomes["active_failed"] >= RENDER_FAILURE_ALERT_MINIMUM
+            and render_outcomes["active_failure_share"]
+            >= RENDER_FAILURE_ALERT_SHARE
         ):
             alerts.append("renders_failing")
         if (
@@ -205,8 +210,19 @@ class OperationsStatusService:
                 "candidate_queue_enabled": self.settings.candidate_queue_enabled,
                 "source_registry_enabled": self.settings.source_registry_enabled,
                 "tiktok_public_ready": tiktok_public_ready,
+                "tiktok_delivery_mode": (
+                    "inbox"
+                    if self.settings.tiktok_publish_enabled
+                    and self.settings.tiktok_draft_route_enabled
+                    else "direct_blocked"
+                    if self.settings.tiktok_publish_enabled
+                    else "disabled"
+                ),
                 "youtube_oauth_consent_in_production": (
                     self.settings.youtube_oauth_consent_in_production
+                ),
+                "youtube_oauth_scope_verification_complete": (
+                    self.settings.youtube_oauth_scope_verification_complete
                 ),
             },
             "schedule": {
@@ -296,25 +312,51 @@ class OperationsStatusService:
             "alerts": alerts,
         }
 
-    def _watermark_canary_status(self) -> dict[str, object]:
+    def _watermark_canary_status(
+        self,
+    ) -> tuple[dict[str, object], datetime | None, str]:
         """Expose only deployment-relevant fields from the private canary result."""
 
         enabled = self.settings.source_watermark_canary_enabled
         result = load_watermark_canary_result(self.settings) if enabled else None
-        status = str(result.get("status")) if result else (
+        current_fingerprint = watermark_repair_policy_fingerprint(self.settings)
+        recorded_fingerprint = str(result.get("policy_fingerprint") or "") if result else ""
+        policy_current = bool(
+            enabled
+            and result
+            and result.get("status") == "passed"
+            and recorded_fingerprint == current_fingerprint
+        )
+        reported_status = str(result.get("status")) if result else (
             "missing" if enabled else "disabled"
         )
-        return {
+        if reported_status == "passed" and not policy_current:
+            reported_status = "stale"
+        checked_at = result.get("checked_at") if result else None
+        epoch = self._event_timestamp(checked_at) if policy_current else None
+        public = {
             "enabled": enabled,
-            "status": status,
-            "checked_at": result.get("checked_at") if result else None,
+            "status": reported_status,
+            "checked_at": checked_at,
             "elapsed_seconds": result.get("elapsed_seconds") if result else None,
             "source_mark_resolution": (
                 result.get("source_mark_resolution") if result else None
             ),
+            "policy_current": policy_current,
+            "fixture_count": result.get("fixture_count") if result else None,
+            "full_path_count": result.get("full_path_count") if result else None,
+            "detection_count": result.get("detection_count") if result else None,
+            "negative_count": result.get("negative_count") if result else None,
         }
+        return public, epoch, current_fingerprint
 
-    def _render_outcomes(self, *, now: datetime) -> dict[str, object]:
+    def _render_outcomes(
+        self,
+        *,
+        now: datetime,
+        active_since: datetime | None,
+        repair_policy_fingerprint: str,
+    ) -> dict[str, object]:
         """Count recent production renders that produced a file or failed.
 
         Read from the audit event stream rather than a ledger because a render
@@ -325,7 +367,7 @@ class OperationsStatusService:
 
         root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir
         cutoff = now - timedelta(days=RENDER_OUTCOME_WINDOW_DAYS)
-        done = failed = 0
+        done = failed = active_done = active_failed = 0
         failure_categories = {
             "source_access": 0,
             "source_processing": 0,
@@ -335,6 +377,9 @@ class OperationsStatusService:
         }
         latest_failure: dict[str, str] | None = None
         latest_failure_at: datetime | None = None
+        active_failure_categories = dict.fromkeys(failure_categories, 0)
+        active_latest_failure: dict[str, str] | None = None
+        active_latest_failure_at: datetime | None = None
         try:
             run_dirs = [
                 path
@@ -351,6 +396,13 @@ class OperationsStatusService:
                 "window_days": RENDER_OUTCOME_WINDOW_DAYS,
                 "failure_categories": failure_categories,
                 "latest_failure": None,
+                "active_since": active_since.isoformat() if active_since else None,
+                "active_attempts": 0,
+                "active_failed": 0,
+                "active_failure_share": 0.0,
+                "active_failure_categories": active_failure_categories,
+                "active_latest_failure": None,
+                "historical_attempts": 0,
             }
         for run_dir in run_dirs:
             try:
@@ -377,6 +429,11 @@ class OperationsStatusService:
                 payload = event.get("payload")
                 payload = payload if isinstance(payload, dict) else {}
                 reason = str(payload.get("error_message") or "").strip()
+                is_active_policy = active_since is None or (
+                    observed_at >= active_since
+                    and payload.get("repair_policy_fingerprint")
+                    == repair_policy_fingerprint
+                )
                 # Before render_failed existed, failures were emitted as
                 # render_completed with an error payload. Keep the rolling
                 # window honest while those legacy rows age out.
@@ -385,6 +442,8 @@ class OperationsStatusService:
                 )
                 if event_type == "render_completed" and not is_failure:
                     done += 1
+                    if is_active_policy:
+                        active_done += 1
                 elif is_failure:
                     failed += 1
                     is_watermark = bool(payload.get("source_mark_unrepairable")) or (
@@ -400,6 +459,9 @@ class OperationsStatusService:
                         else "render"
                     )
                     failure_categories[category] += 1
+                    if is_active_policy:
+                        active_failed += 1
+                        active_failure_categories[category] += 1
                     if latest_failure_at is None or observed_at > latest_failure_at:
                         latest_failure_at = observed_at
                         latest_failure = {
@@ -407,7 +469,18 @@ class OperationsStatusService:
                             "category": category,
                             "reason": reason[:500] or "No reason was recorded.",
                         }
+                    if is_active_policy and (
+                        active_latest_failure_at is None
+                        or observed_at > active_latest_failure_at
+                    ):
+                        active_latest_failure_at = observed_at
+                        active_latest_failure = {
+                            "timestamp": observed_at.isoformat(),
+                            "category": category,
+                            "reason": reason[:500] or "No reason was recorded.",
+                        }
         attempts = done + failed
+        active_attempts = active_done + active_failed
         return {
             "attempts": attempts,
             "failed": failed,
@@ -415,6 +488,15 @@ class OperationsStatusService:
             "window_days": RENDER_OUTCOME_WINDOW_DAYS,
             "failure_categories": failure_categories,
             "latest_failure": latest_failure,
+            "active_since": active_since.isoformat() if active_since else None,
+            "active_attempts": active_attempts,
+            "active_failed": active_failed,
+            "active_failure_share": (
+                round(active_failed / active_attempts, 3) if active_attempts else 0.0
+            ),
+            "active_failure_categories": active_failure_categories,
+            "active_latest_failure": active_latest_failure,
+            "historical_attempts": attempts - active_attempts,
         }
 
     def _funnel(self, *, days: int) -> dict[str, object]:
