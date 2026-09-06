@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -359,6 +360,89 @@ def test_status_warns_while_tiktok_posts_can_only_be_private(
     assert "tiktok_posts_are_private" not in ready["alerts"]
 
 
+def test_status_exposes_external_oauth_and_tiktok_operator_actions(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+    blocked = _settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "oauth_refresh_enabled": True,
+            "youtube_oauth_consent_in_production": False,
+            "tiktok_publish_enabled": True,
+            "tiktok_client_audited": False,
+            "allow_public_posts": True,
+        }
+    )
+
+    snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
+    blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
+
+    assert snapshot["schema_version"] == 3
+    assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
+    assert "youtube_oauth_consent_not_in_production" in snapshot["alerts"]
+    assert "tiktok_content_posting_audit_required" in snapshot["alerts"]
+    assert set(blockers) == {
+        "youtube_oauth_consent_not_in_production",
+        "tiktok_content_posting_audit_required",
+    }
+    assert "Google Cloud Console" in blockers[
+        "youtube_oauth_consent_not_in_production"
+    ]["action"]
+    assert "Content Posting API audit" in blockers[
+        "tiktok_content_posting_audit_required"
+    ]["action"]
+
+
+def test_operator_blockers_clear_only_after_attested_public_configuration(
+    tmp_path: Path,
+) -> None:
+    ready = _settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "oauth_refresh_enabled": True,
+            "youtube_oauth_consent_in_production": True,
+            "tiktok_publish_enabled": True,
+            "tiktok_client_audited": True,
+            "allow_public_posts": True,
+            "tiktok_privacy_level": "PUBLIC_TO_EVERYONE",
+        }
+    )
+
+    assert operations_status.operator_blockers(ready) == []
+
+
+def test_draft_route_reports_inbox_completion_instead_of_audit(
+    tmp_path: Path,
+) -> None:
+    draft = _settings(tmp_path).model_copy(
+        update={
+            "tiktok_publish_enabled": True,
+            "tiktok_draft_route_enabled": True,
+            "tiktok_client_audited": False,
+        }
+    )
+
+    blockers = operations_status.operator_blockers(draft)
+
+    assert [item["code"] for item in blockers] == [
+        "tiktok_inbox_completion_required"
+    ]
+    assert "Inbox notifications" in blockers[0]["action"]
+
+
 def test_status_reports_renders_that_are_failing(
     tmp_path: Path,
     monkeypatch,
@@ -418,3 +502,116 @@ def test_status_stays_quiet_when_renders_are_landing(
 
     assert snapshot["render"]["failed"] == 1
     assert "renders_failing" not in snapshot["alerts"]
+
+
+def test_render_status_excludes_test_events_and_old_history(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    audit = AuditService(settings, runs_dir=runs_dir)
+    audit.record_event("local", "render_failed", stage="failed")
+    audit.record_event("current", "render_completed", stage="rendering")
+    old_dir = audit.runs_dir / "old-production-run"
+    old_dir.mkdir(mode=0o700)
+    (old_dir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "timestamp": (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),
+                "thread_id": "old-production-run",
+                "event_type": "render_failed",
+                "stage": "failed",
+                "payload": {},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
+
+    assert snapshot["render"]["attempts"] == 1
+    assert snapshot["render"]["failed"] == 0
+    assert snapshot["render"]["window_days"] == 7
+
+
+def test_render_status_names_the_latest_watermark_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    AuditService(settings, runs_dir=runs_dir).record_event(
+        "production-run",
+        "render_failed",
+        stage="failed",
+        payload={
+            "error_message": "clean-plate could not repair the source watermark",
+            "source_mark_unrepairable": True,
+        },
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
+
+    assert snapshot["render"]["failure_categories"] == {
+        "render": 0,
+        "watermark_removal": 1,
+    }
+    assert snapshot["render"]["latest_failure"]["category"] == "watermark_removal"
+
+
+def test_render_status_counts_legacy_completed_event_with_error_as_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    AuditService(settings, runs_dir=runs_dir).record_event(
+        "legacy-production-run",
+        "render_completed",
+        stage="failed",
+        payload={"error_message": "Remotion render timed out"},
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
+
+    assert snapshot["render"]["attempts"] == 1
+    assert snapshot["render"]["failed"] == 1
+    assert snapshot["render"]["failure_categories"] == {
+        "render": 1,
+        "watermark_removal": 0,
+    }

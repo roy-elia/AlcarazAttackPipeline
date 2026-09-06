@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import time
@@ -358,3 +359,87 @@ def test_startup_maintenance_never_resolves_the_real_temp_directories(
     )
 
     assert maintenance["orphaned_render_scratch"] == 0
+
+
+def test_terminal_failure_classifies_watermark_removal() -> None:
+    failure = run_pipeline._terminal_failure(
+        {
+            "current_stage": "failed",
+            "render_output": {
+                "error_message": "clean-plate could not repair the watermark",
+                "source_mark_unrepairable": True,
+            },
+        },
+        exit_code=run_pipeline.EXIT_PIPELINE_ERROR,
+    )
+
+    assert failure == {
+        "category": "watermark_removal",
+        "summary": "clean-plate could not repair the watermark",
+    }
+
+
+def test_terminal_failure_classifies_preflight_and_redacts_secrets() -> None:
+    failure = run_pipeline._terminal_failure(
+        {
+            "current_stage": "failed",
+            "logs": [
+                "Preflight failed: required model while calling Bearer secret-token"
+            ],
+        },
+        exit_code=run_pipeline.EXIT_PIPELINE_ERROR,
+    )
+
+    assert failure is not None
+    assert failure["category"] == "preflight"
+    assert "secret-token" not in failure["summary"]
+
+
+def test_failure_handoff_carries_thread_route_and_category(tmp_path) -> None:
+    result = {
+        "current_stage": "failed",
+        "render_output": {
+            "error_message": "source watermark timing analysis timed out",
+            "source_mark_unrepairable": False,
+        },
+        "logs": ["Render failed after 2 attempts."],
+    }
+
+    run_pipeline._record_discovery_reasons(
+        tmp_path,
+        run_pipeline.EXIT_PIPELINE_ERROR,
+        result,
+        thread_id="thread-one",
+        route="tiktok_to_youtube",
+    )
+
+    payload = json.loads(
+        (tmp_path / run_pipeline.DISCOVERY_REASONS_FILENAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["thread_id"] == "thread-one"
+    assert payload["route"] == "tiktok_to_youtube"
+    assert payload["category"] == "watermark_removal"
+
+
+def test_failure_handoff_sanitizes_every_reason(tmp_path) -> None:
+    result = {
+        "current_stage": "failed",
+        "logs": ["Pipeline failed while calling Bearer secret-token"],
+    }
+
+    run_pipeline._record_discovery_reasons(
+        tmp_path,
+        run_pipeline.EXIT_PIPELINE_ERROR,
+        result,
+        thread_id="thread-one",
+        route="tiktok_to_youtube",
+    )
+
+    payload = json.loads(
+        (tmp_path / run_pipeline.DISCOVERY_REASONS_FILENAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "secret-token" not in json.dumps(payload)

@@ -156,6 +156,10 @@ def render_event(event: NotificationEvent) -> RenderedMessage:
 #: producer never has to register before it can page the operator.
 _KIND_EVENTS: dict[str, tuple[Severity, str]] = {
     "error": (Severity.FAILURE, "Pipeline error"),
+    "preflight_failed": (Severity.FAILURE, "Preflight failed"),
+    "discovery_failed": (Severity.FAILURE, "Discovery failed"),
+    "render_failed": (Severity.FAILURE, "Render failed"),
+    "watermark_failed": (Severity.FAILURE, "Watermark processing failed"),
     "budget_exhausted": (Severity.WARNING, "Daily ceiling reached"),
     "frequency_capped": (Severity.INFO, "Frequency cap"),
     "posting_window_closed": (Severity.INFO, "Outside posting window"),

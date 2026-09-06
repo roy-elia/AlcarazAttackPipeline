@@ -91,6 +91,8 @@ SCOUT_NO_CANDIDATES_LOG = "Scout found no source videos that met the quality gat
 # Enough of a provider message to name the fault in scout_failed payloads; a
 # stack dump or a full yt-dlp transcript is not a diagnostic.
 _SCOUT_FAILURE_MESSAGE_LIMIT = 200
+# Keep the event payload and state log aligned on one bounded preflight reason.
+_PREFLIGHT_FAILURE_MESSAGE_LIMIT = 500
 OPTIMIZED_TITLE_MAX_LENGTH = 100
 OPTIMIZED_CAPTION_MAX_LENGTH = 2_200
 # Keep the approval disclosure block small next to the metadata block, which
@@ -260,7 +262,18 @@ async def preflight_node(state: PipelineState) -> dict:
                 f"Preflight failed: {str(exc)[:500]}",
             ],
         }
-        _audit_transition("preflight_failed", state, update)
+        _audit_transition(
+            "preflight_failed",
+            state,
+            update,
+            {
+                "failure_class": exc.__class__.__name__,
+                "failure_message": sanitize_feedback_text(
+                    str(exc),
+                    max_length=_PREFLIGHT_FAILURE_MESSAGE_LIMIT,
+                ),
+            },
+        )
         return update
 
     update: dict[str, Any] = {
@@ -1303,6 +1316,7 @@ async def render_node(state: PipelineState) -> dict:
             "provider": rendered_asset.provider.value,
             "error_message": rendered_asset.error_message,
             "attempts": attempts,
+            "source_mark_unrepairable": rendered_asset.source_mark_unrepairable,
         },
     )
     return update

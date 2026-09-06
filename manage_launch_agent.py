@@ -23,6 +23,7 @@ SUPERVISOR_SCRIPT = PROJECT_DIR / "supervisor.py"
 PIPELINE_SCRIPT = PROJECT_DIR / "run_pipeline.py"
 RUNS_DIR = PROJECT_DIR / "runs"
 DEFAULT_LABEL = "com.alcarazattack.pipeline.youtube-to-tiktok"
+TIKTOK_TO_YOUTUBE_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 DEFAULT_INTERVAL_SECONDS = 3600
 DEFAULT_JITTER_SECONDS = 300
 LAUNCHCTL_BIN = Path("/bin/launchctl")
@@ -30,6 +31,10 @@ PLUTIL_BIN = Path("/usr/bin/plutil")
 XATTR_BIN = Path("/usr/bin/xattr")
 _LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{2,127}$")
 _ACCOUNT_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_ROUTE_BY_PRODUCTION_LABEL = {
+    DEFAULT_LABEL: "youtube_to_tiktok",
+    TIKTOK_TO_YOUTUBE_LABEL: "tiktok_to_youtube",
+}
 
 
 class LaunchAgentError(RuntimeError):
@@ -59,6 +64,11 @@ class LaunchAgentSpec:
             raise LaunchAgentError("launch agent label is invalid")
         if self.route not in {"youtube_to_tiktok", "tiktok_to_youtube"}:
             raise LaunchAgentError("pipeline route is invalid")
+        expected_route = _ROUTE_BY_PRODUCTION_LABEL.get(self.label)
+        if expected_route is not None and self.route != expected_route:
+            raise LaunchAgentError(
+                f"launch agent {self.label} must run route {expected_route}"
+            )
         if self.discovery_mode not in {"profiles", "search"}:
             raise LaunchAgentError("discovery mode is invalid")
         if self.discovery_mode == "search":
@@ -166,8 +176,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("profiles", "search"),
         default=None,
         help=(
-            "Use named profiles or bounded TikTok search. Defaults to search for "
-            "tiktok_to_youtube without accounts, otherwise profiles."
+            "Use named profiles or bounded TikTok search. Defaults to profiles; "
+            "search must be requested explicitly and pass route preflight."
         ),
     )
     install.add_argument(
@@ -639,19 +649,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "install":
             accounts = tuple(args.accounts or ())
-            discovery_mode = args.discovery_mode
-            if discovery_mode is None:
-                discovery_mode = (
-                    "search"
-                    if args.route == "tiktok_to_youtube" and not accounts
-                    else "profiles"
-                )
-            if (
-                args.route == "youtube_to_tiktok"
-                and discovery_mode == "profiles"
-                and not accounts
-            ):
-                accounts = ("example_creator_a", "example_creator_b")
+            discovery_mode = args.discovery_mode or "profiles"
             spec = LaunchAgentSpec(
                 label=args.label,
                 route=args.route,

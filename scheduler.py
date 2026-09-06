@@ -622,12 +622,52 @@ def run_scheduled_cycle(
         )
         return EXIT_BUDGET_EXHAUSTED
 
-    _notify_child_outcome(notify, return_code)
+    _notify_child_outcome(
+        notify,
+        return_code,
+        runs_dir=config.runs_dir,
+        expected_thread_id=_pipeline_option_value(
+            config.pipeline_args,
+            "--thread-id",
+        ),
+    )
     return return_code
 
 
+def _child_diagnostic_payload(
+    runs_dir: Path | None = None,
+    *,
+    expected_exit_code: int | None = None,
+    expected_thread_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Read the child handoff only when it belongs to the expected run."""
+
+    root = runs_dir if runs_dir is not None else PROJECT_DIR / "runs"
+    try:
+        payload = json.loads(
+            (root / DISCOVERY_REASONS_FILENAME).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if expected_exit_code is not None and payload.get("exit_code") != expected_exit_code:
+        return None
+    # Two route supervisors share runs/. A second child can finish between the
+    # first child's exit and this read, so never attribute its reason to this run.
+    if (
+        expected_thread_id is not None
+        and payload.get("thread_id") != expected_thread_id
+    ):
+        return None
+    return payload
+
+
 def _discovery_reason_detail(
-    runs_dir: Path | None = None, *, expected_exit_code: int | None = None
+    runs_dir: Path | None = None,
+    *,
+    expected_exit_code: int | None = None,
+    expected_thread_id: str | None = None,
 ) -> str:
     """Append the child's own rejection reasons to an empty-discovery alert.
 
@@ -637,20 +677,12 @@ def _discovery_reason_detail(
     The child now leaves its reasons behind; read them if they are there.
     """
 
-    root = runs_dir if runs_dir is not None else PROJECT_DIR / "runs"
-    try:
-        payload = json.loads(
-            (root / DISCOVERY_REASONS_FILENAME).read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return ""
-    if not isinstance(payload, dict):
-        return ""
-    # The child overwrites this file on every terminal outcome it survives, so
-    # a payload written under a different exit code belongs to a different
-    # run. Explaining this failure with those reasons would be worse than
-    # explaining it with none.
-    if expected_exit_code is not None and payload.get("exit_code") != expected_exit_code:
+    payload = _child_diagnostic_payload(
+        runs_dir,
+        expected_exit_code=expected_exit_code,
+        expected_thread_id=expected_thread_id,
+    )
+    if payload is None:
         return ""
     reasons = payload.get("reasons")
     if not isinstance(reasons, list) or not reasons:
@@ -684,7 +716,13 @@ def _reservation_ttl_seconds(config) -> float:
     )
 
 
-def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
+def _notify_child_outcome(
+    notify: NotifyHook,
+    return_code: int,
+    *,
+    runs_dir: Path | None = None,
+    expected_thread_id: str | None = None,
+) -> None:
     if return_code == 0:
         return
     if return_code == EXIT_BUDGET_EXHAUSTED:
@@ -703,7 +741,9 @@ def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
             "and rights gates. Free queue-starvation recovery will rotate one "
             "cooled-down rights-cleared profile on the next health cycle."
             + _discovery_reason_detail(
-                expected_exit_code=EXIT_PIPELINE_NO_SUITABLE_VIDEO
+                runs_dir,
+                expected_exit_code=EXIT_PIPELINE_NO_SUITABLE_VIDEO,
+                expected_thread_id=expected_thread_id,
             ),
         )
         return
@@ -712,14 +752,58 @@ def _notify_child_outcome(notify: NotifyHook, return_code: int) -> None:
             notify, "error", "The discovery run exceeded its timeout and was terminated."
         )
         return
-    _emit_notification(
-        notify,
-        "error",
-        f"The discovery run failed with exit code {return_code}."
-        # Self-gating: the payload names the code it was written under, so a
-        # timeout or an unhandled crash appends nothing rather than guessing.
-        + _discovery_reason_detail(expected_exit_code=return_code),
+    diagnostic = _child_diagnostic_payload(
+        runs_dir,
+        expected_exit_code=return_code,
+        expected_thread_id=expected_thread_id,
     )
+    category = str((diagnostic or {}).get("category") or "pipeline")
+    summary = str((diagnostic or {}).get("summary") or "").strip()
+    if category == "watermark_removal":
+        kind = "watermark_failed"
+        message = (
+            summary or "The source watermark could not be removed safely."
+        ) + (
+            " The source was withheld from approval. Run "
+            ".venv/bin/python diagnose_watermark.py while its cache is warm."
+        )
+    elif category == "render":
+        kind = "render_failed"
+        message = (
+            summary or "The renderer produced no usable video."
+        ) + " No video was sent for approval."
+    elif category == "preflight":
+        kind = "preflight_failed"
+        message = (
+            summary or "Pipeline preflight failed."
+        ) + " Discovery and rendering did not run."
+    elif category == "discovery":
+        kind = "discovery_failed"
+        message = summary or "Source discovery failed before a candidate was selected."
+    else:
+        kind = "error"
+        message = f"The pipeline failed with exit code {return_code}."
+        if summary:
+            message += f" {summary}"
+        else:
+            message += _discovery_reason_detail(
+                runs_dir,
+                expected_exit_code=return_code,
+                expected_thread_id=expected_thread_id,
+            )
+    _emit_notification(notify, kind, message)
+
+
+def _pipeline_option_value(arguments: Sequence[str], option: str) -> str | None:
+    """Return one scalar child option without invoking its parser again."""
+
+    for index, value in enumerate(arguments):
+        if value == option and index + 1 < len(arguments):
+            return str(arguments[index + 1])
+        prefix = f"{option}="
+        if value.startswith(prefix):
+            return value[len(prefix) :]
+    return None
 
 
 def _default_request_store(settings: object | None = None) -> Any | None:

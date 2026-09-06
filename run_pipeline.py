@@ -49,6 +49,7 @@ from services.run_budget import (
     RunBudget,
 )
 from services.preflight import PreflightService
+from services.reviewer_feedback import sanitize_feedback_text
 
 
 DEFAULT_CHECKPOINT_DB = Path(".langgraph_checkpoints.sqlite")
@@ -508,6 +509,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
         run_metadata["failure_reason_codes"] = list(
             classify_discovery_failure_logs(result.get("logs") or [])
         )
+    exit_code = _terminal_exit_code(bool(run_metadata["interrupted"]), result)
+    run_metadata["exit_code"] = exit_code
+    terminal_failure = _terminal_failure(result, exit_code=exit_code)
+    if terminal_failure is not None:
+        run_metadata["terminal_failure"] = terminal_failure
     audit.write_run_metadata(thread_id, run_metadata)
     if run_metadata["interrupted"]:
         audit.record_event(
@@ -533,8 +539,13 @@ async def main(argv: Sequence[str] | None = None) -> int:
             f"python approval_worker.py --thread-id {thread_id} "
             f"--checkpoint-db {checkpoint_db} --runs-dir {runs_dir}"
         )
-    exit_code = _terminal_exit_code(bool(run_metadata["interrupted"]), result)
-    _record_discovery_reasons(runs_dir, exit_code, result)
+    _record_discovery_reasons(
+        runs_dir,
+        exit_code,
+        result,
+        thread_id=thread_id,
+        route=str(args.route),
+    )
     _record_discovery_funnel(settings, runs_dir, str(args.route), exit_code, result)
     return exit_code
 
@@ -784,6 +795,9 @@ def _record_discovery_reasons(
     runs_dir: Path,
     exit_code: int,
     result: dict[str, Any],
+    *,
+    thread_id: str | None = None,
+    route: str | None = None,
 ) -> None:
     """Persist why a run found nothing, so the alert can say more than "none".
 
@@ -808,18 +822,104 @@ def _record_discovery_reasons(
         reasons = [str(entry) for entry in (result.get("logs") or [])]
     else:
         return
+    safe_reasons = [
+        sanitize_feedback_text(reason, max_length=500)
+        for reason in reasons[-MAX_RECORDED_DISCOVERY_REASONS:]
+    ]
     payload = {
+        "schema_version": 2,
         "exit_code": exit_code,
-        "reasons": reasons[-MAX_RECORDED_DISCOVERY_REASONS:],
+        "thread_id": thread_id,
+        "route": route,
+        "stage": str(result.get("current_stage") or "unknown"),
+        "reasons": safe_reasons,
     }
+    terminal_failure = _terminal_failure(result, exit_code=exit_code)
+    if terminal_failure is not None:
+        payload.update(terminal_failure)
     try:
-        runs_dir.mkdir(parents=True, exist_ok=True)
+        runs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         target = runs_dir / DISCOVERY_REASONS_FILENAME
-        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        target.chmod(0o600)
+        temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        file_descriptor = os.open(temporary, flags, 0o600)
+        try:
+            with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+            target.chmod(0o600)
+        finally:
+            temporary.unlink(missing_ok=True)
     except OSError:
         # Diagnostics must never turn a survivable run into a failed one.
         pass
+
+
+def _terminal_failure(
+    result: dict[str, Any],
+    *,
+    exit_code: int,
+) -> dict[str, str] | None:
+    """Classify a failed child into operator-facing fields.
+
+    The scheduler otherwise sees only exit 21, which collapses preflight,
+    discovery, render validation, and watermark-removal failures into one alert.
+    Values written here are bounded and sanitized because they cross the process
+    boundary into Telegram and the operator diagnostic.
+    """
+
+    if exit_code not in {
+        EXIT_PIPELINE_NO_SUITABLE_VIDEO,
+        EXIT_PIPELINE_ERROR,
+    }:
+        return None
+
+    render_output = result.get("render_output")
+    if isinstance(render_output, dict) and render_output.get("error_message"):
+        source_mark_unrepairable = bool(render_output.get("source_mark_unrepairable"))
+        reason = str(render_output["error_message"])
+        is_watermark_failure = source_mark_unrepairable or (
+            "watermark" in reason.casefold()
+            or "sourcemarkunrepairable" in reason.casefold()
+        )
+        category = "watermark_removal" if is_watermark_failure else "render"
+    else:
+        logs = [str(entry) for entry in (result.get("logs") or [])]
+        reason = next(
+            (
+                entry
+                for entry in reversed(logs)
+                if entry.startswith(
+                    (
+                        "Preflight failed:",
+                        "Scout discovery failed",
+                        "Render failed",
+                        SCOUT_NO_CANDIDATES_LOG,
+                    )
+                )
+            ),
+            logs[-1] if logs else "Pipeline failed without a recorded reason.",
+        )
+        if reason.startswith("Preflight failed:"):
+            category = "preflight"
+        elif reason.startswith("Scout discovery failed"):
+            category = "discovery"
+        elif reason.startswith("Render failed"):
+            category = "render"
+        elif exit_code == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
+            category = "no_candidate"
+        else:
+            category = "pipeline"
+
+    return {
+        "category": category,
+        "summary": sanitize_feedback_text(reason, max_length=500),
+    }
 
 
 def _record_discovery_funnel(

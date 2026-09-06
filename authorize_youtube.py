@@ -64,6 +64,15 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 "access_token_expires_at": token.expires_at.isoformat(),
                 "token_store": str(settings.oauth_token_store_path),
                 "next_setting": "OAUTH_REFRESH_ENABLED=true",
+                "consent_screen_in_production": (
+                    settings.youtube_oauth_consent_in_production
+                ),
+                "operator_action": (
+                    None
+                    if settings.youtube_oauth_consent_in_production
+                    else "Publish the Google OAuth consent screen to Production, "
+                    "then set YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true."
+                ),
             },
             indent=2,
         )

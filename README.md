@@ -105,8 +105,10 @@ media, Telegram approval, publication-history, and live reuse-rights gates.
 ```bash
 .venv/bin/python -m pytest -q
 npm run --prefix watermark lint
+npm test --prefix watermark
 .venv/bin/python simulate_pipeline.py --local-llm
-.venv/bin/python supervisor.py --dry-run -- --accounts example_creator_d
+.venv/bin/python supervisor.py --dry-run -- \
+  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
 ```
 
 Before a live canary, validate the exact route without starting discovery,
@@ -114,7 +116,7 @@ rendering, Telegram approval, or publication:
 
 ```bash
 .venv/bin/python run_pipeline.py \
-  --accounts example_creator_d \
+  --accounts example_creator_a example_creator_b \
   --route youtube_to_tiktok \
   --preflight-only
 ```
@@ -200,7 +202,7 @@ a stored mask of the mark, so nothing happens until the operator captures one
 template per source account, from a clip where the mark is fully drawn:
 
 ```bash
-python manage_watermark_templates.py capture --account <handle> \
+.venv/bin/python manage_watermark_templates.py capture --account <handle> \
   --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
 ```
 
@@ -319,7 +321,7 @@ its private output to `runs/telegram_feedback_worker.log`:
 
 ```bash
 .venv/bin/python supervisor.py --interval 3600 --jitter 300 -- \
-  --route youtube_to_tiktok --accounts example_creator_d example_creator_b_0
+  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
 ```
 
 For a one-off run, or when using another process manager, run the listener
@@ -343,19 +345,20 @@ Install the tested YouTube-to-private-TikTok supervisor as a user LaunchAgent:
 ```bash
 .venv/bin/python manage_launch_agent.py install \
   --route youtube_to_tiktok --discovery-mode profiles \
-  --accounts example_creator_d example_creator_b_0
+  --accounts example_creator_a example_creator_b
 ```
 
 For scheduled, zero-cost TikTok profile discovery to public YouTube Shorts, use
 the rights-cleared profile mode. With `TIKTOK_DISCOVERY_PROVIDER=yt_dlp`, this
-never falls back to paid search:
+never falls back to paid search. Local TikTok search is unsupported, so do not
+install this route with `--discovery-mode search`:
 
 ```bash
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.tiktok-to-youtube \
   install --route tiktok_to_youtube --discovery-mode profiles \
-  --accounts example_creator_c \
-  --interval 900 --jitter 60
+  --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c \
+  --interval 900 --jitter 60 --no-sidecars
 ```
 
 Set `SCHEDULER_YOUTUBE_DAILY_POST_GOAL_ENABLED=true` to keep this local route
@@ -365,15 +368,15 @@ run budget still caps total attempts, and startup rejects this mode if discovery
 could reach a paid provider. This daily goal also requires
 `YOUTUBE_PRIVACY_STATUS=public` and `ALLOW_PUBLIC_POSTS=true`.
 
-For the opposite route, install a second, independently locked supervisor and set
-`SCHEDULER_TIKTOK_DAILY_POST_GOAL_ENABLED=true`:
+For the opposite route, set `SCHEDULER_TIKTOK_DAILY_POST_GOAL_ENABLED=true` on
+the YouTube-to-TikTok supervisor. It owns the shared sidecars:
 
 ```bash
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.youtube-to-tiktok \
   install --route youtube_to_tiktok --discovery-mode profiles \
-  --accounts example_creator_d example_creator_b_0 \
-  --interval 900 --jitter 60 --no-sidecars
+  --accounts example_creator_a example_creator_b \
+  --interval 900 --jitter 60
 ```
 
 #### Primary and backup source accounts
@@ -385,10 +388,10 @@ so a failed primary pass does not waste the run:
 
 ```bash
 .venv/bin/python manage_launch_agent.py \
-  --label com.alcarazattack.pipeline.youtube-to-tiktok \
-  install --route youtube_to_tiktok --discovery-mode profiles \
+  --label com.alcarazattack.pipeline.tiktok-to-youtube \
+  install --route tiktok_to_youtube --discovery-mode profiles \
   --accounts example_creator_d example_creator_b_0 \
-  --backup-accounts example_creator_c example_creator_h example_creator_i \
+  --backup-accounts example_creator_c \
   --interval 900 --jitter 60 --no-sidecars
 ```
 
@@ -535,7 +538,14 @@ For unattended YouTube publication, the supervisor also maintains a secret-free
 OAuth health verdict. It periodically verifies known scopes and the immutable
 destination channel, while the publisher continues to revalidate channel identity
 immediately before upload. Tokens and provider response bodies are never written
-to the health cache.
+to the health cache. This does not reveal whether Google still has the consent
+screen in Testing. Publish it to Production, reauthorize once, and only then set
+`YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true`.
+
+Public TikTok Direct Post separately requires TikTok Content Posting API audit
+approval. Set `TIKTOK_CLIENT_AUDITED=true` only after approval; until then the
+operations snapshot reports the blocker and the inbox/draft route is the viable
+unaudited path.
 
 Run the isolated queue canary and inspect the local operations projection:
 

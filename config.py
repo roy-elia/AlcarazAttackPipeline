@@ -2003,6 +2003,15 @@ class Settings(BaseSettings):
             "YouTube-destination supervisors."
         ),
     )
+    youtube_oauth_consent_in_production: bool = Field(
+        default=False,
+        description=(
+            "Operator attestation that the Google OAuth consent screen has been "
+            "published to Production. Google does not expose this state through "
+            "the token response, and Testing-mode refresh tokens can expire after "
+            "seven days."
+        ),
+    )
     discovery_funnel_path: Path = Field(
         default=Path("runs/discovery_funnel.sqlite"),
         description=(

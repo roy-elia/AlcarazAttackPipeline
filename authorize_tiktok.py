@@ -73,6 +73,17 @@ async def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"authorized": False, "error": str(exc)}, indent=2))
         return 1
 
+    if settings.tiktok_draft_route_enabled:
+        operator_action = (
+            "Finish each approved upload from TikTok's Inbox notification."
+        )
+    elif settings.tiktok_client_audited:
+        operator_action = None
+    else:
+        operator_action = (
+            "Submit the TikTok Content Posting API audit before enabling public "
+            "Direct Post."
+        )
     print(
         json.dumps(
             {
@@ -86,6 +97,17 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 "token_store": str(settings.oauth_token_store_path),
                 "next_setting": "OAUTH_REFRESH_ENABLED=true",
+                "client_audited": settings.tiktok_client_audited,
+                "publication_mode": (
+                    "inbox" if settings.tiktok_draft_route_enabled else "direct_post"
+                ),
+                "public_post_ready": bool(
+                    not settings.tiktok_draft_route_enabled
+                    and settings.tiktok_client_audited
+                    and settings.allow_public_posts
+                    and settings.tiktok_privacy_level == "PUBLIC_TO_EVERYONE"
+                ),
+                "operator_action": operator_action,
             },
             indent=2,
         )

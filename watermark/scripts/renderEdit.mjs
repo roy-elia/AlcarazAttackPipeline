@@ -16,12 +16,18 @@ import { bundle } from "@remotion/bundler";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 import { enableTailwind } from "@remotion/tailwind-v4";
 
+/** @param {Record<string, unknown>} payload */
 const emit = (payload) => process.stdout.write(JSON.stringify(payload) + "\n");
 
 // Remotion merges inputProps over the composition defaults key by key, so a
 // misspelled or renamed key is silently dropped and the default is rendered
 // instead. That would hand the reviewer a plausible-looking but wrong video, so
 // every received key has to exist in the composition's own defaultProps.
+/**
+ * @param {Record<string, unknown>} received
+ * @param {Record<string, unknown>} defaults
+ * @param {string} label
+ */
 const assertKnownKeys = (received, defaults, label) => {
   if (received === null || typeof received !== "object") {
     throw new Error(`${label} must be an object`);
@@ -40,6 +46,10 @@ const assertKnownKeys = (received, defaults, label) => {
   }
 };
 
+/**
+ * @param {Record<string, unknown>} inputProps
+ * @param {Record<string, unknown>} defaultProps
+ */
 const assertInputPropsMatchDefaults = (inputProps, defaultProps) => {
   assertKnownKeys(inputProps, defaultProps, "inputProps");
   if (!("clips" in inputProps)) {

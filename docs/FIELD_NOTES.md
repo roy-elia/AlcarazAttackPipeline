@@ -187,12 +187,18 @@ unaudited-preflight refusals, YouTube OAuth refresh rejections, scout
 `_record_discovery_funnel` derives `found_candidate` from that exit code, so the
 funnel inherits whatever the exit code got wrong.
 
-### `preflight_failed` carries an empty payload
+Corrected in the 2026-09-05 review: the numeric code remains compatible, but
+`run_pipeline.py` now writes a sanitized terminal classification with route,
+thread, stage, category, summary, and exit code. The scheduler consumes it only
+when thread and exit code match the child it launched, preventing two supervisors
+from borrowing each other's diagnosis.
 
-`preflight_node` catches every exception and emits an audit event whose payload
-is `{}`. The actual reason is written only to the state's `logs` array, so it
-appears in `latest_state.json`, never in `events.jsonl`. Reading only the event
-stream makes 40+ dead cycles look identical and causeless.
+### `preflight_failed` carried an empty payload — resolved
+
+Historically, `preflight_node` caught every exception and emitted an audit event
+whose payload was `{}`. The actual reason was written only to the state's `logs`
+array, so it appeared in `latest_state.json`, never in `events.jsonl`. Reading
+only the event stream made 40+ dead cycles look identical and causeless.
 
 Preflight hard-requires two local Ollama models: `OLLAMA_MODEL` (`qwen2.5:7b`)
 and `SOURCE_VISION_MODEL` (`qwen2.5vl:3b`), about 8 GB together. If either is
@@ -204,8 +210,10 @@ This happened on 2026-09-04: the 2026-09-03 disk-full remediation emptied
 day failed with `required local Ollama model is not installed: qwen2.5:7b`.
 Ollama itself was running and healthy — `/api/tags` returned `{"models":[]}`.
 
-**When cycles exit 21 with no stage events, read `latest_state.json` `logs[-1]`
-first, then `ollama list`.** Commit `fda536d` puts the reason in the payload.
+As of the 2026-09-05 review, `preflight_failed` carries a bounded, sanitized
+failure class and message. `diagnose.py` also reads the structured terminal
+handoff. For historical failures, continue to read `latest_state.json`
+`logs[-1]`, then `ollama list`.
 
 ### `pipeline_completed` has two writers with different meanings
 
@@ -214,9 +222,11 @@ finished without ever reaching approval. `approval_worker.py` writes it with
 payload `approved` — the worker resumed the graph and it ran to the end. Reading
 the event type alone will mislead.
 
-### `render_completed` fires on failure
+### `render_completed` fired on failure — resolved
 
-It is not a success count. Read `error_message` on the payload.
+New runs emit `render_failed` separately and include whether source-watermark
+repair was unworkable. Historical `render_completed` rows predate the correction;
+the operations snapshot treats any such row with `error_message` as a failure.
 
 ### The audit trail is not at the configured path
 
@@ -232,9 +242,10 @@ candidates and `_record_discovery_funnel` recorded `view_floor: 12` correctly.
 
 Two traps that already caused one wrong diagnosis:
 
-- **`runs/last_discovery_reasons.json` is not evidence about the funnel.** Its
-  filter keeps only lines containing `"ejected"` or `"no "`, so it drops every
-  `Filtered N …` line by construction and can never show them.
+- **`runs/last_discovery_reasons.json` is not evidence about the funnel.** It is
+  now a single overwritten terminal handoff for the scheduler. Use the counted
+  funnel ledger for trends and require matching thread and exit code before
+  attributing the handoff to a cycle.
 - **Check deployment timing before reading the ledger.** The corrected recorder
   only reached the live tree at 13:02:38 UTC on 2026-08-12, and the newest reason
   row was 11:56:54 UTC. Every row predated the fix. Compare file mtimes against
@@ -1321,6 +1332,15 @@ second); every check after returned `oauth_refresh_rejected` and both supervisor
 skipped every cycle at the OAuth pre-gate. No run dirs, no budget writes.
 
 The durable fix is publishing the consent screen to Production.
+
+Added in the 2026-09-05 review: token health and consent-screen state are now
+reported separately. `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION` is an operator
+attestation because Google's token response does not expose the console state.
+`operations.py status`, the loopback dashboard, `diagnose.py`, and
+`authorize_youtube.py` all keep the action visible until that attestation is
+truthfully set. The same surfaces report TikTok audit/public-visibility blockers;
+`authorize_tiktok.py` prints whether the authorized client is ready for public
+Direct Post.
 
 ### Relocation — resolved
 

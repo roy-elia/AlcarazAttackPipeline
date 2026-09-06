@@ -4622,3 +4622,60 @@ async def test_scout_no_candidates_audit_reports_the_funnel(
     assert payload["metadata_qualified_count"] == 0
     assert payload["media_input_count"] == 0
     assert payload["reason_counts"] == {"no_sources_returned": 1}
+
+
+def _preflight_failed_payloads(settings: Settings) -> list[dict]:
+    events_path = AuditService(settings=settings).runs_dir / "local" / "events.jsonl"
+    events = [
+        json.loads(line)
+        for line in events_path.read_text(encoding="utf-8").splitlines()
+    ]
+    return [
+        event["payload"]
+        for event in events
+        if event["event_type"] == "preflight_failed"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_preflight_failure_audit_names_class_and_message(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    class ExplodingPreflight:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "ExplodingPreflight":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def validate(self, state: PipelineState) -> list[str]:
+            raise ValueError(
+                "required local Ollama model is not installed: qwen2.5:7b "
+                "while calling Bearer sk-secret-token"
+            )
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={"audit_enabled": True, "preflight_enabled": True}
+    )
+    monkeypatch.setattr(pipeline_graph, "PreflightService", ExplodingPreflight)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.preflight_node(
+        PipelineState(
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            target_accounts=["missingprofile"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    payloads = _preflight_failed_payloads(settings)
+    assert len(payloads) == 1
+    payload = payloads[0]
+    assert payload["failure_class"] == "ValueError"
+    assert "required local Ollama model is not installed" in payload["failure_message"]
+    assert "sk-secret-token" not in payload["failure_message"]

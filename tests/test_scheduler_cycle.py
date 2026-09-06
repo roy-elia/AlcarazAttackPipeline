@@ -1385,6 +1385,87 @@ def test_discovery_reason_detail_survives_a_corrupt_file(tmp_path) -> None:
     assert scheduler._discovery_reason_detail(tmp_path) == ""
 
 
+def test_failure_detail_is_never_borrowed_from_another_supervisor(tmp_path) -> None:
+    (tmp_path / scheduler.DISCOVERY_REASONS_FILENAME).write_text(
+        json.dumps(
+            {
+                "exit_code": scheduler.EXIT_PIPELINE_ERROR,
+                "thread_id": "other-thread",
+                "category": "render",
+                "summary": "other run failed",
+                "reasons": ["other run failed"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    detail = scheduler._discovery_reason_detail(
+        tmp_path,
+        expected_exit_code=scheduler.EXIT_PIPELINE_ERROR,
+        expected_thread_id="this-thread",
+    )
+
+    assert detail == ""
+
+
+@pytest.mark.parametrize(
+    ("category", "expected_kind", "expected_text"),
+    [
+        ("render", "render_failed", "Remotion render timed out"),
+        ("watermark_removal", "watermark_failed", "could not repair"),
+        ("preflight", "preflight_failed", "Ollama model is not installed"),
+    ],
+)
+def test_failed_child_alert_names_its_stage(
+    tmp_path,
+    category: str,
+    expected_kind: str,
+    expected_text: str,
+) -> None:
+    summary = {
+        "render": "Remotion render timed out",
+        "watermark_removal": "clean-plate could not repair the watermark",
+        "preflight": "required Ollama model is not installed",
+    }[category]
+    (tmp_path / scheduler.DISCOVERY_REASONS_FILENAME).write_text(
+        json.dumps(
+            {
+                "exit_code": scheduler.EXIT_PIPELINE_ERROR,
+                "thread_id": "expected-thread",
+                "category": category,
+                "summary": summary,
+                "reasons": [summary],
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts: list[tuple[str, str]] = []
+
+    scheduler._notify_child_outcome(
+        lambda kind, message: alerts.append((kind, message)),
+        scheduler.EXIT_PIPELINE_ERROR,
+        runs_dir=tmp_path,
+        expected_thread_id="expected-thread",
+    )
+
+    assert alerts[0][0] == expected_kind
+    assert expected_text in alerts[0][1]
+
+
+def test_pipeline_option_value_accepts_split_and_equals_forms() -> None:
+    assert (
+        scheduler._pipeline_option_value(
+            ("--route", "tiktok_to_youtube", "--thread-id", "split"),
+            "--thread-id",
+        )
+        == "split"
+    )
+    assert (
+        scheduler._pipeline_option_value(("--thread-id=joined",), "--thread-id")
+        == "joined"
+    )
+
+
 def test_the_scheduler_no_longer_defaults_to_dead_source_handles() -> None:
     """A default account list silently aims discovery at nothing.
 

@@ -211,16 +211,47 @@ def _report_flags(settings) -> None:
         print(f"  {name.upper()}: {getattr(settings, name, '<unset>')}")
 
 
+def _report_operator_blockers(settings) -> None:
+    _print_section("OPERATOR BLOCKERS")
+    if settings is None:
+        print("  unavailable because settings did not load")
+        return
+    from services.operations_status import operator_blockers
+
+    blockers = operator_blockers(settings)
+    if not blockers:
+        print("  none")
+        return
+    for blocker in blockers:
+        print(f"  [{blocker['code']}] {blocker['summary']}")
+        print(f"  -> {blocker['action']}")
+
+
 def _report_last_failure() -> None:
     _print_section("LAST RECORDED FAILURE")
-    path = PROJECT_DIR / "runs" / "last_failure.json"
+    path = PROJECT_DIR / "runs" / "last_discovery_reasons.json"
     if not path.exists():
-        print("  none recorded (predates the failure-reason change, or no failure yet)")
+        print("  none recorded")
         return
     try:
-        print(json.dumps(json.loads(path.read_text(encoding="utf-8")), indent=2))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"  unreadable: {exc}")
+        return
+    if not isinstance(payload, dict):
+        print("  unreadable: expected a JSON object")
+        return
+    for name in ("route", "stage", "category", "summary", "exit_code"):
+        value = payload.get(name)
+        if value not in (None, ""):
+            print(f"  {name}: {value}")
+    if payload.get("summary"):
+        return
+    reasons = payload.get("reasons")
+    if isinstance(reasons, list) and reasons:
+        print("  detail:")
+        for reason in reasons[-3:]:
+            print(f"    - {str(reason)[:300]}")
 
 
 def main() -> int:
@@ -231,6 +262,7 @@ def main() -> int:
     _report_extractor(settings)
     _report_budget(settings)
     _report_flags(settings)
+    _report_operator_blockers(settings)
     _report_last_failure()
     print(f"\n{SECTION}\nDone. No state was modified.\n{SECTION}")
     return 0

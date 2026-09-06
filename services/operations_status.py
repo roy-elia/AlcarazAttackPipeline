@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -19,13 +19,77 @@ from services.source_registry import SourceRegistry
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
 #: failure mode - a sustained 30% - rather than a bad afternoon.
 RENDER_FAILURE_ALERT_SHARE = 0.2
 RENDER_FAILURE_ALERT_MINIMUM = 2
+RENDER_OUTCOME_WINDOW_DAYS = 7
+
+
+def operator_blockers(settings: Settings) -> list[dict[str, str]]:
+    """Return external account-state blockers that code cannot clear itself."""
+
+    blockers: list[dict[str, str]] = []
+    if (
+        not settings.use_mock_publisher
+        and not settings.youtube_oauth_consent_in_production
+    ):
+        blockers.append(
+            {
+                "code": "youtube_oauth_consent_not_in_production",
+                "platform": "youtube",
+                "summary": "Google OAuth consent-screen Production status is not attested.",
+                "action": (
+                    "Publish the OAuth consent screen in Google Cloud Console, "
+                    "reauthorize once with authorize_youtube.py, then set "
+                    "YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true."
+                ),
+            }
+        )
+    if settings.tiktok_publish_enabled and settings.tiktok_draft_route_enabled:
+        blockers.append(
+            {
+                "code": "tiktok_inbox_completion_required",
+                "platform": "tiktok",
+                "summary": "TikTok uploads stop in the creator Inbox for manual completion.",
+                "action": (
+                    "Open TikTok's Inbox notifications, continue the editing flow, "
+                    "verify the caption and visibility, and publish each approved upload."
+                ),
+            }
+        )
+    elif settings.tiktok_publish_enabled and not settings.tiktok_client_audited:
+        blockers.append(
+            {
+                "code": "tiktok_content_posting_audit_required",
+                "platform": "tiktok",
+                "summary": "TikTok has not approved this client for public Direct Post.",
+                "action": (
+                    "Submit the Content Posting API audit; only after approval set "
+                    "TIKTOK_CLIENT_AUDITED=true and "
+                    "TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE, then rerun preflight."
+                ),
+            }
+        )
+    elif settings.tiktok_publish_enabled and (
+        not settings.allow_public_posts
+        or settings.tiktok_privacy_level != "PUBLIC_TO_EVERYONE"
+    ):
+        blockers.append(
+            {
+                "code": "tiktok_public_visibility_not_enabled",
+                "platform": "tiktok",
+                "summary": "TikTok publishing is still configured for private visibility.",
+                "action": (
+                    "After audit approval, set ALLOW_PUBLIC_POSTS=true and "
+                    "TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE, then rerun preflight."
+                ),
+            }
+        )
+    return blockers
 
 
 class OperationsStatusService:
@@ -73,7 +137,8 @@ class OperationsStatusService:
         )
         queue_depth = queue.queued_count(Platform.YOUTUBE_SHORTS)
         discovery_failure_reasons = self._latest_discovery_failure_reasons()
-        render_outcomes = self._render_outcomes()
+        render_outcomes = self._render_outcomes(now=instant)
+        blockers = operator_blockers(self.settings)
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
@@ -95,11 +160,15 @@ class OperationsStatusService:
             and self.settings.tiktok_client_audited
             and self.settings.tiktok_privacy_level == "PUBLIC_TO_EVERYONE"
         )
-        if self.settings.tiktok_publish_enabled and not tiktok_public_ready:
+        if (
+            self.settings.tiktok_publish_enabled
+            and not self.settings.tiktok_draft_route_enabled
+            and not tiktok_public_ready
+        ):
             # TikTok forces posts from an unaudited client into private mode, so
-            # the route can look entirely healthy while nothing it publishes is
-            # ever visible. Say so rather than reporting a silent success.
+            # the route can look healthy while nothing it publishes is visible.
             alerts.append("tiktok_posts_are_private")
+        alerts.extend(blocker["code"] for blocker in blockers)
         if (
             render_outcomes["failed"] >= RENDER_FAILURE_ALERT_MINIMUM
             and render_outcomes["failure_share"] >= RENDER_FAILURE_ALERT_SHARE
@@ -125,6 +194,9 @@ class OperationsStatusService:
                 "candidate_queue_enabled": self.settings.candidate_queue_enabled,
                 "source_registry_enabled": self.settings.source_registry_enabled,
                 "tiktok_public_ready": tiktok_public_ready,
+                "youtube_oauth_consent_in_production": (
+                    self.settings.youtube_oauth_consent_in_production
+                ),
             },
             "schedule": {
                 "timezone": posting_timezone,
@@ -206,12 +278,13 @@ class OperationsStatusService:
             # gate has passed is the most expensive loss in the pipeline, and it
             # appears in neither the funnel nor the publish ledger.
             "render": render_outcomes,
+            "operator_blockers": blockers,
             "recent_runs": self._recent_runs(limit=12),
             "alerts": alerts,
         }
 
-    def _render_outcomes(self) -> dict[str, object]:
-        """Count renders that produced a file against those that did not.
+    def _render_outcomes(self, *, now: datetime) -> dict[str, object]:
+        """Count recent production renders that produced a file or failed.
 
         Read from the audit event stream rather than a ledger because a render
         failure never reaches one: the funnel counts discovery and the publish
@@ -220,15 +293,28 @@ class OperationsStatusService:
         """
 
         root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir
+        cutoff = now - timedelta(days=RENDER_OUTCOME_WINDOW_DAYS)
         done = failed = 0
+        failure_categories = {"render": 0, "watermark_removal": 0}
+        latest_failure: dict[str, str] | None = None
+        latest_failure_at: datetime | None = None
         try:
             run_dirs = [
                 path
                 for path in root.iterdir()
-                if path.is_dir() and not path.is_symlink()
+                if path.is_dir()
+                and not path.is_symlink()
+                and path.name != "local"
             ]
         except (FileNotFoundError, OSError):
-            return {"attempts": 0, "failed": 0, "failure_share": 0.0}
+            return {
+                "attempts": 0,
+                "failed": 0,
+                "failure_share": 0.0,
+                "window_days": RENDER_OUTCOME_WINDOW_DAYS,
+                "failure_categories": failure_categories,
+                "latest_failure": None,
+            }
         for run_dir in run_dirs:
             try:
                 lines = (run_dir / "events.jsonl").read_text(
@@ -242,18 +328,49 @@ class OperationsStatusService:
                 if "render_" not in line:
                     continue
                 try:
-                    event_type = json.loads(line).get("event_type")
+                    event = json.loads(line)
                 except (json.JSONDecodeError, AttributeError):
                     continue
-                if event_type == "render_completed":
+                if not isinstance(event, dict):
+                    continue
+                observed_at = self._event_timestamp(event.get("timestamp"))
+                if observed_at is None or observed_at < cutoff:
+                    continue
+                event_type = event.get("event_type")
+                payload = event.get("payload")
+                payload = payload if isinstance(payload, dict) else {}
+                reason = str(payload.get("error_message") or "").strip()
+                # Before render_failed existed, failures were emitted as
+                # render_completed with an error payload. Keep the rolling
+                # window honest while those legacy rows age out.
+                is_failure = event_type == "render_failed" or (
+                    event_type == "render_completed" and bool(reason)
+                )
+                if event_type == "render_completed" and not is_failure:
                     done += 1
-                elif event_type == "render_failed":
+                elif is_failure:
                     failed += 1
+                    is_watermark = bool(payload.get("source_mark_unrepairable")) or (
+                        "sourcemarkunrepairable" in reason.casefold()
+                        or "watermark" in reason.casefold()
+                    )
+                    category = "watermark_removal" if is_watermark else "render"
+                    failure_categories[category] += 1
+                    if latest_failure_at is None or observed_at > latest_failure_at:
+                        latest_failure_at = observed_at
+                        latest_failure = {
+                            "timestamp": observed_at.isoformat(),
+                            "category": category,
+                            "reason": reason[:500] or "No reason was recorded.",
+                        }
         attempts = done + failed
         return {
             "attempts": attempts,
             "failed": failed,
             "failure_share": round(failed / attempts, 3) if attempts else 0.0,
+            "window_days": RENDER_OUTCOME_WINDOW_DAYS,
+            "failure_categories": failure_categories,
+            "latest_failure": latest_failure,
         }
 
     def _funnel(self, *, days: int) -> dict[str, object]:
@@ -288,7 +405,9 @@ class OperationsStatusService:
                 (
                     path
                     for path in root.iterdir()
-                    if path.is_dir() and not path.is_symlink()
+                    if path.is_dir()
+                    and not path.is_symlink()
+                    and path.name != "local"
                 ),
                 key=lambda path: path.stat().st_mtime,
                 reverse=True,
@@ -324,7 +443,9 @@ class OperationsStatusService:
                 (
                     path
                     for path in root.iterdir()
-                    if path.is_dir() and not path.is_symlink()
+                    if path.is_dir()
+                    and not path.is_symlink()
+                    and path.name != "local"
                 ),
                 key=lambda path: path.stat().st_mtime,
                 reverse=True,
@@ -383,3 +504,15 @@ class OperationsStatusService:
         if instant.tzinfo is None:
             raise ValueError("operations status clock must be timezone-aware")
         return instant.astimezone(timezone.utc)
+
+    @staticmethod
+    def _event_timestamp(value: object) -> datetime | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(timezone.utc)

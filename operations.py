@@ -28,6 +28,7 @@ HTML = b"""<!doctype html>
 <main>
 <section><h2>Safety and schedule</h2><div id="safety" class="metrics"></div></section>
 <section><h2>Publishing readiness</h2><div id="readiness" class="metrics"></div></section>
+<section><h2>Operator blockers</h2><ul id="blockers"></ul></section>
 <section><h2>Source supply</h2><div id="sources" class="metrics"></div></section>
 <section><h2>Recent runs</h2><table><thead><tr><th>Time</th><th>Stage</th><th>Outcome</th></tr></thead>
 <tbody id="runs"></tbody></table></section>
@@ -54,7 +55,8 @@ const metric=(label,value)=>`<div class="metric"><span>${esc(label)}</span><b>${
 async function refresh(){const r=await fetch('/api/v1/status',{cache:'no-store'});const s=await r.json();
 const overall=document.getElementById('overall');overall.textContent=s.overall_state;overall.className='state '+s.overall_state;
 document.getElementById('safety').innerHTML=metric('YouTube public',s.safety.youtube_public_enabled)+metric('Human approval',s.safety.human_approval_required)+metric('Local time',s.schedule.local_time)+metric('Publish window',s.schedule.publication_start+'-'+s.schedule.publication_end);
-document.getElementById('readiness').innerHTML=metric('Supervisor',s.agent.healthy?'running':'offline')+metric('YouTube OAuth',s.youtube_oauth.ready?'ready':s.youtube_oauth.reason_code)+metric('Approved queue',s.queue.youtube_ready+'/'+s.queue.target_depth)+metric('TikTok public',s.safety.tiktok_public_ready?'ready':'blocked');
+document.getElementById('readiness').innerHTML=metric('Supervisor',s.agent.healthy?'running':'offline')+metric('YouTube OAuth token',s.youtube_oauth.ready?'ready':s.youtube_oauth.reason_code)+metric('Google consent',s.safety.youtube_oauth_consent_in_production?'production':'action required')+metric('Approved queue',s.queue.youtube_ready+'/'+s.queue.target_depth)+metric('TikTok public',s.safety.tiktok_public_ready?'ready':'blocked')+metric('Render failures ('+s.render.window_days+'d)',s.render.failed+'/'+s.render.attempts)+metric('Latest render issue',s.render.latest_failure?s.render.latest_failure.category:'none');
+document.getElementById('blockers').innerHTML=(s.operator_blockers.length?s.operator_blockers:[{summary:'none',action:''}]).map(x=>`<li><b>${esc(x.summary)}</b>${x.action?' '+esc(x.action):''}</li>`).join('');
 const c=s.source_health.counts;document.getElementById('sources').innerHTML=metric('Healthy',c.healthy||0)+metric('Active tracked',s.source_health.enabled_total)+metric('Relevant prospects',s.source_prospects.relevant)+metric('Retired prospects',s.source_prospects.retired_irrelevant);
 document.getElementById('runs').innerHTML=s.recent_runs.map(x=>`<tr><td>${esc(x.timestamp)}</td><td>${esc(x.stage)}</td><td>${esc(x.outcome)}</td></tr>`).join('');
 document.getElementById('alerts').innerHTML=(s.alerts.length?s.alerts:['none']).map(x=>`<li>${esc(x)}</li>`).join('');}
@@ -243,11 +245,25 @@ def _text_status(snapshot: dict[str, Any]) -> str:
             f"Overall: {snapshot['overall_state']}",
             f"Supervisor: {snapshot['agent']['state']}",
             f"YouTube OAuth: {snapshot['youtube_oauth']['reason_code']}",
+            "Google OAuth consent: "
+            + (
+                "production"
+                if snapshot["safety"]["youtube_oauth_consent_in_production"]
+                else "action required"
+            ),
             "Queue: "
             f"{snapshot['queue']['youtube_ready']}/"
             f"{snapshot['queue']['target_depth']}",
             f"Healthy sources: {snapshot['source_health']['counts'].get('healthy', 0)}",
+            "Render failures "
+            f"({snapshot['render']['window_days']}d): "
+            f"{snapshot['render']['failed']}/{snapshot['render']['attempts']}",
             "Alerts: " + ", ".join(snapshot["alerts"]),
+            "Operator blockers: "
+            + "; ".join(
+                f"{item['summary']} {item['action']}"
+                for item in snapshot["operator_blockers"]
+            ),
         )
     )
 

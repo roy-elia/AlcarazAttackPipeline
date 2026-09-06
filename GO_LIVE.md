@@ -3,7 +3,9 @@
 The pipeline supports two routes:
 
 - `youtube_to_tiktok`: profile discovery from named YouTube channels.
-- `tiktok_to_youtube`: TikTok tennis search by default, or named TikTok profiles.
+- `tiktok_to_youtube`: profile discovery from named TikTok accounts. Local
+  TikTok search is unsupported; paid search must be configured and funded
+  explicitly before it can be selected.
 
 Every run performs a route-aware preflight before discovery. Paid scraping is
 single-launch, result-capped, charge-capped, cached for six hours, and limited to
@@ -15,23 +17,18 @@ the preceding rung has passed repeatedly.
 YouTube profiles to TikTok:
 
 ```bash
-python run_pipeline.py --route youtube_to_tiktok \
-  --accounts example_creator_d example_creator_b_0 --thread-id canary-youtube
-python approval_worker.py --thread-id canary-youtube
+.venv/bin/python run_pipeline.py --route youtube_to_tiktok \
+  --accounts example_creator_a example_creator_b --thread-id canary-youtube
+.venv/bin/python approval_worker.py --thread-id canary-youtube
 ```
 
-TikTok tennis search to YouTube (uses curated rally/hot-shot/match-point queries):
+TikTok profiles to YouTube:
 
 ```bash
-python run_pipeline.py --route tiktok_to_youtube --thread-id canary-tiktok
-python approval_worker.py --thread-id canary-tiktok
-```
-
-Named TikTok profiles instead:
-
-```bash
-python run_pipeline.py --route tiktok_to_youtube --discovery-mode profiles \
-  --accounts account_one account_two --thread-id canary-profiles
+.venv/bin/python run_pipeline.py --route tiktok_to_youtube \
+  --discovery-mode profiles --accounts example_creator_d example_creator_b_0 \
+  --thread-id canary-tiktok
+.venv/bin/python approval_worker.py --thread-id canary-tiktok
 ```
 
 ## Unattended supervisor
@@ -41,7 +38,7 @@ child process or spending scraper credit:
 
 ```bash
 .venv/bin/python supervisor.py --dry-run -- \
-  --route youtube_to_tiktok --accounts example_creator_d example_creator_b_0
+  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
 ```
 
 Run one complete supervised cycle. Discovery, rendering, and Telegram delivery
@@ -49,14 +46,14 @@ start automatically; publication still requires an authorized button press:
 
 ```bash
 .venv/bin/python supervisor.py --once -- \
-  --route youtube_to_tiktok --accounts example_creator_d example_creator_b_0
+  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
 ```
 
 After repeated private canaries, keep it running on the configured cadence:
 
 ```bash
 .venv/bin/python supervisor.py --interval 3600 --jitter 300 -- \
-  --route youtube_to_tiktok --accounts example_creator_d example_creator_b_0
+  --route youtube_to_tiktok --accounts example_creator_a example_creator_b
 ```
 
 Keep that terminal process running. Every cycle gets a fresh thread ID; a
@@ -106,18 +103,24 @@ credential-free user LaunchAgent:
 ```bash
 .venv/bin/python manage_launch_agent.py install \
   --route youtube_to_tiktok --discovery-mode profiles \
-  --accounts example_creator_d example_creator_b_0
+  --accounts example_creator_a example_creator_b
 .venv/bin/python manage_launch_agent.py status
 ```
 
-To schedule bounded TikTok search for a public YouTube destination instead:
+Install the named-profile TikTok-to-YouTube route under its own label. The
+secondary route must not own shared sidecars:
 
 ```bash
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.tiktok-to-youtube \
-  install --route tiktok_to_youtube --discovery-mode search \
-  --interval 900 --jitter 60
+  install --route tiktok_to_youtube --discovery-mode profiles \
+  --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c \
+  --interval 900 --jitter 60 --no-sidecars
 ```
+
+The installer rejects either production label when it is paired with the wrong
+route. It also refuses a profile-mode install without explicit accounts. Under
+the current zero-dollar scraper budget, do not use TikTok search mode.
 
 The installer reruns the exact route preflight, loads the service into the
 current macOS GUI session, and configures crash restart. Credentials remain in
@@ -315,7 +318,7 @@ creator's wordmark, so for every listed account the operator must first capture 
 template, from a clip where the mark is fully drawn:
 
 ```bash
-python manage_watermark_templates.py capture --account <handle> \
+.venv/bin/python manage_watermark_templates.py capture --account <handle> \
   --video <clip.mp4> --timestamp <seconds> --box X:Y:W:H
 ```
 
@@ -487,6 +490,11 @@ TIKTOK_PRIVACY_LEVEL=SELF_ONLY
 For YouTube, `.venv/bin/python authorize_youtube.py` requests upload, channel
 read-only, and Analytics read-only access by default. The read-only scopes power
 the optional owned-post learning loop and do not grant monetary-report access.
+Before unattended use, publish the Google OAuth consent screen to Production,
+reauthorize once, and only then set
+`YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true`. Token health cannot infer the
+consent-screen state; leaving the attestation false keeps the operator blocker
+visible.
 After authorization succeeds, enable it with:
 
 ```dotenv
@@ -511,7 +519,10 @@ tokens into `.env`.
 
 Keep the first authorized post private for a new destination. Public visibility
 additionally requires `ALLOW_PUBLIC_POSTS=true`; TikTok also requires an audited
-client and a provider-returned public privacy option. Only an established,
+client and a provider-returned public privacy option. Set
+`TIKTOK_CLIENT_AUDITED=true` only after TikTok confirms approval. Until then,
+use the inbox/draft route or expect Direct Post preflight to remain blocked.
+Only an established,
 separately verified destination may set
 `PUBLISHER_REQUIRE_PRIVATE_FIRST_POST=false`. Commercial-content and brand
 toggles must truthfully match the exact post and are included in the approval

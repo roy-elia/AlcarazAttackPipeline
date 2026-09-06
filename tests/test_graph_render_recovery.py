@@ -214,11 +214,13 @@ async def test_an_unremovable_watermark_is_not_retried(
     monkeypatch.setattr(
         pipeline_graph.SourceRejectionCache, "record", lambda *a, **k: None
     )
+    events = _capture_events(monkeypatch)
 
     update = await pipeline_graph.render_node(_state(_brief()))
 
     assert len(attempts) == 1, "a deterministic failure must not buy a second attempt"
     assert update["current_stage"] == PipelineStage.FAILED.value
+    assert events[0][1]["source_mark_unrepairable"] is True
 
 
 @pytest.mark.asyncio

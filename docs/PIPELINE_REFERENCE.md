@@ -3,12 +3,13 @@
 Everything the project is, how it works, what it runs on, what is broken, what is
 next, and how to pick it up cold.
 
-Written 2026-09-05 against the trunk at `f4fc321` (301 commits) — then named
-`claude/review-fixes`, renamed to `main` the same day.
-Two newer commits sit on `claude/pipeline-errors-27f749` and are noted where
-they matter. Every production number below was read out of the live ledgers in
+Written 2026-09-05 against the trunk at `f4fc321` (301 commits), then reviewed
+against `main` at `27a33b7`. The operational corrections described below are in
+the accompanying review change. Every production number below was read from
+the live ledgers in
 `~/AlcarazAttackPipeline/runs/` on 2026-09-05, not copied from an
-older document.
+older document. Treat those numbers and process IDs as a dated snapshot, not
+current health; use the commands in section 9 for current state.
 
 ---
 
@@ -82,26 +83,27 @@ README says so on purpose.
 | Config surface | 360 settings in `config.py` |
 | Python LOC | 59,342 (repo, excl. tests) + 47,923 (tests) |
 
-Both supervisors are running right now (`launchctl` PIDs 8188 and 8199). The
-pipeline published a Short at 2026-09-05T22:19Z.
+At the snapshot time, both supervisors were running (`launchctl` PIDs 8188 and
+8199) and the pipeline had published a Short at 2026-09-05T22:19Z.
 
 ---
 
 ## 3. Architecture
 
 ```
-launchd (macOS user LaunchAgents)
+Supported launchd topology (macOS user LaunchAgents)
+  │
+  ├── com.alcarazattack.pipeline.youtube-to-tiktok
+  │     supervisor.py --interval 900 --jitter 60
+  │       └── route youtube_to_tiktok, --discovery-mode profiles
+  │             --accounts example_creator_a example_creator_b
+  │       └── owns the sidecars: feedback worker + operations dashboard
   │
   ├── com.alcarazattack.pipeline.tiktok-to-youtube
   │     supervisor.py --interval 900 --jitter 60 --no-sidecars
   │       └── route tiktok_to_youtube, --discovery-mode profiles
   │             --accounts example_creator_d example_creator_b_0
   │             --backup-accounts example_creator_c
-  │
-  ├── com.alcarazattack.pipeline.youtube-to-tiktok      ← label is a misnomer
-  │     supervisor.py --interval 900 --jitter 60
-  │       └── route tiktok_to_youtube, --discovery-mode search
-  │       └── owns the sidecars: feedback worker + operations dashboard
   │
   └── com.alcarazattack.digest.weekly
         digest_worker.py --send
@@ -572,7 +574,7 @@ Two opt-in integration suites that render real frames:
 (5-second synthetic fixture, no network).
 
 ### `docs/`
-`NEXT_STEPS.md` (open work, 602 lines) · `GROWTH_OPTIMIZATION_PLAN.md` ·
+`NEXT_STEPS.md` (short current operational queue) · `GROWTH_OPTIMIZATION_PLAN.md` ·
 `SESSION_HANDOFF_2026-08-24.md` · `PRIVATE_BACKUPS.md` · `PRIVACY_POLICY.md` ·
 `TERMS_OF_SERVICE.md` · `tiktok-audit/APP_REVIEW_PAYLOAD.md` ·
 `superpowers/{plans,specs}/` — TDD plans and designs written before the work.
@@ -597,17 +599,21 @@ Two opt-in integration suites that render real frames:
 | 75 | `EXIT_BUDGET_EXHAUSTED` |
 | 124 | `EXIT_TIMEOUT` |
 
-Exit 21 is not a diagnosis. It is the fallback for any run that ends `FAILED`
-without `SCOUT_NO_CANDIDATES_LOG` in its logs, and reading it as one preflight
-condition has already produced two wrong conclusions.
+Exit 21 is not itself a diagnosis. Failed runs now write a sanitized structured
+handoff with route, thread, stage, category, summary, and exit code to
+`runs/last_discovery_reasons.json`. The scheduler accepts that handoff only when
+its thread and exit code match the child it launched, then sends a typed
+preflight, discovery, render, or watermark-removal alert. `diagnose.py` reports
+the same record.
 
 ### Verification before claiming anything is fixed
 ```bash
 ruff check .
 .venv/bin/python -m pytest -q
 npm run --prefix watermark lint
+npm test --prefix watermark
 .venv/bin/python simulate_pipeline.py --local-llm
-.venv/bin/python run_pipeline.py --accounts example_creator_d \
+.venv/bin/python run_pipeline.py --accounts example_creator_a example_creator_b \
   --route youtube_to_tiktok --preflight-only
 ```
 
@@ -810,7 +816,10 @@ finish. Profile → Drafts stays empty forever. Two drafts are sitting unactione
 every 7 days. This has already caused one lost cycle (2026-08-12) and one
 **week-long outage** (last successful refresh 2026-08-24; every check after
 returned `oauth_refresh_rejected` and both supervisors skipped every cycle).
-YouTube is the only channel producing visible posts.
+YouTube is the only channel producing visible posts. The operations snapshot
+now keeps this separate from token health through the operator attestation
+`YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION`; set it only after publishing the consent
+screen and reauthorizing.
 
 **3. ~~`example_creator_h` is a dead handle~~ — resolved.** `docs/NEXT_STEPS.md` item 4
 still lists it. It has since been removed from both `APPROVED_SOURCE_ACCOUNTS`
@@ -819,9 +828,10 @@ and `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, and the registry has it disabled
 grant is still in the ledger but nothing can reach it. Nothing to do; the
 `NEXT_STEPS` entry is stale.
 
-### Broken in the running system
+### Broken at the production snapshot
 
-**4. One LaunchAgent cannot discover anything, ever.**
+**4. ~~One LaunchAgent cannot discover anything, ever~~ — guarded in code;
+production reinstall required.**
 `com.alcarazattack.pipeline.youtube-to-tiktok` runs
 `--route tiktok_to_youtube --discovery-mode search`. With
 `TIKTOK_DISCOVERY_PROVIDER=yt_dlp`, `ScraperService.search_recent_videos` raises
@@ -838,7 +848,10 @@ worker, dashboard) it cannot simply be unloaded — either switch it to `profile
 mode with a different account set, or give it a genuinely different job.
 
 This was introduced by the 2026-08-24 remote session, which set the route without
-being able to test it locally.
+being able to test it locally. `manage_launch_agent.py` now binds both production
+labels to their matching routes, defaults discovery to profiles, requires
+explicit profile accounts, and never invents cross-platform handles. The plist
+still has to be deliberately reinstalled or disabled after this change is merged.
 
 **5. Renders fail half the time.** 66 of 131 attempts carried an error. 41 are
 `source watermark timing analysis timed out`. The obvious diagnoses were all
@@ -864,18 +877,20 @@ and retries once; the frame rate was reverted from 60 to 30 (the 60 fps change o
 2026-08-14 took median successful render wall-clock from 3.3 min to 23.0 min and
 the failure rate from ~23 % to 53 %); a retry was added before discarding.
 
-**6. Nothing alerts on a failed render.** The funnel counts discovery, the ledger
-counts publishes, and a candidate that dies between them is recorded only in the
-per-thread audit. That is how a one-in-four loss stayed invisible for five days.
-`render_completed` also fires on failure, so it cannot be counted as a success.
+**6. ~~Nothing alerts on a failed render~~ — resolved.** The graph now emits
+`render_failed` separately from `render_completed`, with the watermark-repair
+flag in its payload. The operations snapshot reports a seven-day production-only
+failure rate and separates render from watermark-removal failures. The scheduler
+uses the matching child's structured terminal handoff to send a typed Telegram
+alert immediately.
 
-**7. `preflight_failed` carries an empty payload.** The reason exists only in
-`latest_state.json` `logs[-1]`. This made 65 dead cycles on 2026-09-04 look
-identical and causeless; the actual cause was
+**7. ~~`preflight_failed` carries an empty payload~~ — resolved.** This made 65
+dead cycles on 2026-09-04 look identical and causeless; the actual cause was
 `required local Ollama model is not installed: qwen2.5:7b`, because the
 2026-09-03 disk-full remediation emptied `~/.ollama/models`. Ollama itself was
-running and healthy, returning `{"models":[]}`. Commit `fda536d` on
-`claude/pipeline-errors-27f749` fixes this; it is not yet on the trunk.
+running and healthy, returning `{"models":[]}`. `preflight_failed` now carries a
+bounded, sanitized failure class and message, and the run metadata contains the
+same terminal classification.
 
 **8. `scout_failed` payloads were empty too** — 34 of the 40. Commit `d3de5c3`
 (2026-09-02) fixed it going forward; the historical rows stay opaque.
@@ -952,28 +967,24 @@ are finished work.
 
 Ordered by measured effect on visible output.
 
-1. **Fix or repurpose the search-mode LaunchAgent** (§13.4). It is 24 of 40
-   scout failures and half the machine's cycle budget, and the fix is a plist
-   edit. Zero risk, immediate.
+1. **Reconcile the live LaunchAgents with the guarded topology** (§13.4).
+   Disable the impossible search agent while TikTok publication preflight is
+   blocked, or reinstall it as the matching YouTube-to-TikTok profile route
+   after the external blocker clears. Keep exactly one sidecar owner.
 2. **Publish the Google OAuth consent screen to Production** (§13.2). Prevents a
    total outage of the only working channel; it has already caused one week-long
-   outage.
-3. **Alert on a failed render** (§13.6). A render-failure count in the operations
-   snapshot would have surfaced the 25 % loss on day one instead of day six.
-   Cheap, and it makes everything below measurable.
-4. **Merge `fda536d`** (preflight reason in the audit payload) into `main`. One
-   commit, already written and tested.
-5. **Attack the watermark scan timeout properly.** The narrowing retry recovers
+   outage. Reauthorize, then set the new operator attestation.
+3. **Resolve the TikTok publication path** (§13.1): obtain Direct Post audit
+   approval, or operate the verified inbox/draft flow and finish each post in
+   TikTok.
+4. **Attack the watermark scan timeout properly.** The narrowing retry recovers
    part of it; the rest is machine contention. The honest options are: fewer
    things running at once, a persistent scan cache
    (`docs/superpowers/specs/2026-08-18-watermark-scan-cache-design.md` exists),
    or accepting a narrower scan by default.
-6. **Prune `docs/NEXT_STEPS.md`.** Two of its items (4 and 7) describe work that
-   is already done, and its funnel section predates the 2026-08-12 recorder fix.
-   A stale open-work list costs a session every time someone acts on it.
-7. **Derive `YOUTUBE_CREDIT_LINE` from the source account, or empty it**
+5. **Derive `YOUTUBE_CREDIT_LINE` from the source account, or empty it**
    (§13.13). Currently a factually wrong credit on every description.
-8. **Work the subscribe conversion, which is the monetization constraint.**
+6. **Work the subscribe conversion, which is the monetization constraint.**
    0.032 % against 0.5–1.0 % for a healthy Shorts channel, and subs gate both YPP
    tiers. At the current rate 1,000 subs needs ~3.1 M views; at 0.5 % it needs
    200 k. Nothing else available is worth 17×. A subscribe cue *was* added on
@@ -982,18 +993,18 @@ Ordered by measured effect on visible output.
    n=5, which is not yet evidence of anything. Measure it again at n≥10 before
    concluding either way, and treat the cue as a first attempt rather than a
    solved problem.
-9. **Tune `MIN_SOURCE_VIEW_COUNT` per route.** It is the binding metadata gate
+7. **Tune `MIN_SOURCE_VIEW_COUNT` per route.** It is the binding metadata gate
    (181 candidates in 14 days) but it rejects all 12 of `example_creator_b_0`'s YouTube
    uploads while costing nothing on `example_creator_a`. Do not lower it globally on one
    route's evidence.
-10. **Sweep the stale worktrees** (§13.17).
-11. **Decide the parked `claude/persistent-watermark` branch.** It holds a
+8. **Sweep the stale worktrees** (§13.17).
+9. **Decide the parked `claude/persistent-watermark` branch.** It holds a
     working temporal-minimum detector for always-on low-contrast marks, validated
     end to end, but 10 tests are red and one is a genuine design conflict between
     `test_a_single_matching_frame_never_becomes_a_region` and the solo-frame rule
     from `8c65276`. One has to give; which is a judgement about false-positive
     appetite, and it matters more now that a failed repair fails the render.
-12. **Rebuild the negative fixture set** (§18). `scratchpad/wf/neg/N3_1.mp4` was
+10. **Rebuild the negative fixture set** (§18). `scratchpad/wf/neg/N3_1.mp4` was
     byte-identical to a example_creator_i post and served as clean footage in the
     detection gate. The 0.346 margin rests on seven negatives, not eight.
 
@@ -1167,13 +1178,16 @@ Each of these has produced at least one wrong conclusion.
   relocated by `dedicated_storage_path`, not at the configured `runs/` path. A
   diagnostic checking the un-redirected path reports things missing that are
   present.
-- **`runs/last_discovery_reasons.json` is not evidence about the funnel.** Its
-  filter keeps only lines containing `"ejected"` or `"no "`, so it drops every
-  `Filtered N …` line by construction.
+- **`runs/last_discovery_reasons.json` is not evidence about the funnel.** It is
+  a single overwritten child-to-scheduler terminal handoff. Use the counted
+  discovery-funnel ledger for trends, and require matching thread and exit code
+  before attributing the handoff to a supervisor cycle.
 - **Compare file mtimes against `observed_at`** before concluding anything from a
   ledger. A corrected recorder reaching the live tree at 13:02 UTC cannot explain
   rows written at 11:56.
-- **`render_completed` fires on failure.** It is not a success count.
+- **Historical `render_completed` rows can include failures.** New runs emit
+  `render_failed` separately. The operations snapshot checks old rows for an
+  `error_message` instead of interpreting the event name as success.
 - **Three benchmarks of the watermark scan all landed at ~1.6 s and all used the
   wrong input** — a finished render or a cleanplate, never a real cached
   download. That mistake was made three times.

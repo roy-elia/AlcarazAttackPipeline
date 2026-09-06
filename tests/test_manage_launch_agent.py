@@ -207,6 +207,21 @@ def test_spec_rejects_unsafe_or_overactive_values() -> None:
         _spec(jitter_seconds=3600).validate()
 
 
+def test_production_launch_agent_labels_cannot_run_the_other_route() -> None:
+    with pytest.raises(launch_agent.LaunchAgentError, match="must run route"):
+        _spec(
+            label=launch_agent.DEFAULT_LABEL,
+            route="tiktok_to_youtube",
+            discovery_mode="search",
+            accounts=(),
+        ).validate()
+    with pytest.raises(launch_agent.LaunchAgentError, match="must run route"):
+        _spec(
+            label=launch_agent.TIKTOK_TO_YOUTUBE_LABEL,
+            route="youtube_to_tiktok",
+        ).validate()
+
+
 def test_private_plist_writer_rejects_symlink_and_uses_0600(
     tmp_path: Path,
 ) -> None:
@@ -465,6 +480,36 @@ def test_install_refuses_to_guess_a_route_or_source_accounts() -> None:
 
     with pytest.raises(TypeError):
         launch_agent.LaunchAgentSpec()
+
+
+def test_install_does_not_invent_profiles_or_implicitly_select_search(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    called: list[launch_agent.LaunchAgentSpec] = []
+
+    def capture(spec: launch_agent.LaunchAgentSpec) -> dict[str, object]:
+        called.append(spec)
+        spec.validate()
+        return {"healthy": True}
+
+    monkeypatch.setattr(launch_agent, "install", capture)
+
+    assert (
+        launch_agent.main(
+            [
+                "--label",
+                launch_agent.TIKTOK_TO_YOUTUBE_LABEL,
+                "install",
+                "--route",
+                "tiktok_to_youtube",
+            ]
+        )
+        == 1
+    )
+    assert called[0].discovery_mode == "profiles"
+    assert called[0].accounts == ()
+    assert "profile discovery requires source accounts" in capsys.readouterr().err
 
 
 def test_preflight_failure_reports_the_reason_not_an_unrelated_warning(
