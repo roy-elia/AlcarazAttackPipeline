@@ -99,8 +99,9 @@ latest category to choose between `diagnose.py`, the per-thread audit, and
 The 2026-09-05 remediation closed the code-owned backlog:
 
 1. Completed watermark scans are cached by source bytes, account, both scan
-   windows, and detector version. Cache lookup happens before the shared render
-   lock, is checked again after locking, and timeouts are never cached.
+   windows, detector version, detector parameters and implementation bytes, and
+   exact template bytes. Cache lookup happens before the shared render lock, is
+   checked again after locking, and timeouts are never cached.
 2. Render failures carry a stable failure class. Source-access failures skip a
    pointless same-source render retry and can return once to strategy for the
    next already-qualified source; compute failures retain the bounded retry.
@@ -130,6 +131,14 @@ The 2026-09-05 remediation closed the code-owned backlog:
 10. Local Ollama text requests have a 300-second transport deadline. A server
     that stops producing without closing the response now fails inside the
     scheduler's hard cycle ceiling instead of consuming the rest of that window.
+11. Source-rejection entries include the complete watermark repair-policy
+    fingerprint. Changes to renderer/inpainting/verifier code, templates, backend,
+    clean-plate thresholds, worker count, or timeout automatically reopen a stale
+    `watermark_repair_unavailable` retirement.
+12. The private marked-source canary exercises cold detection, clean-plate repair,
+    Remotion, and final media validation. When enabled, LaunchAgent install/restart
+    runs it before bootout; a failure leaves the current supervisor untouched and
+    appears as `watermark_canary_not_ready` in operations status.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use
@@ -150,7 +159,9 @@ npm test --prefix watermark
 
 Do not run the full suite while `renderEdit.mjs` is active. Always run route
 preflight with the exact accounts and destination configuration before installing
-or restarting a production supervisor.
+or restarting a production supervisor. Keep the private fixture current with
+`watermark_canary.py install`; deployment runs it automatically once
+`SOURCE_WATERMARK_CANARY_ENABLED=true`.
 
 ## Sources of truth
 

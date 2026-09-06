@@ -79,9 +79,9 @@ README says so on purpose.
 | Subscribers gained across those | 29 → **0.032 % conversion** |
 | Mean retention | 71.5 % average-view-percentage |
 | Render success rate, all time | 65 of 131 attempts (**50 %**) |
-| Tests | 1,817 passed, 2 skipped across 119 files; `ruff check .` green |
-| Config surface | 374 settings in `config.py` |
-| Python LOC | 60,823 (repo, excl. tests) + 49,062 (tests) |
+| Tests | 1,835 passed, 2 skipped across 121 files; `ruff check .` green |
+| Config surface | 376 settings in `config.py` |
+| Python LOC | 61,780 (repo, excl. tests) + 49,601 (tests) |
 
 At the 2026-09-06 deployment validation, the named-profile
 TikTok-to-YouTube supervisor owned the shared sidecars, the weekly digest was
@@ -384,8 +384,11 @@ creator shape against a temporal-minimum image and requires it across a majority
 of samples; it does not weaken the animated detector's IoU policy.
 
 Successful scans, including clean results, are cached by source SHA-256, account,
-requested and fallback windows, and detector version. The cache is checked before
-and after the shared render lock. A timeout is never cached.
+requested and fallback windows, detector version, every scalar detector parameter,
+the detector implementation bytes, and the exact installed template bytes. The
+cache is checked before and after the shared render lock. A timeout is never cached.
+Changing detector code, thresholds, or a template therefore forces a cold scan
+without an operator clearing the cache.
 
 The local clean-plate repair decodes only the marked window plus its donor
 margins and reconstructs independent target frames across four bounded workers.
@@ -393,6 +396,12 @@ Before 2026-09-06 it calculated the decode bounds but still decoded the full
 source to PNG; a measured 5.75-second repair dumped 2.2 GB before reconstruction.
 The corrected production replay repaired all 301 target frames in about 210
 seconds with 14 donors, minimum donor depth 10, and 0.0% guessed pixels.
+
+Source-retirement entries carry a separate repair-policy fingerprint. It covers
+the renderer, inpainting adapters and verification scripts, all installed
+watermark templates, the selected backend and every clean-plate acceptance/runtime
+setting. A repair implementation, template, or policy change automatically
+reopens previously unrepairable sources instead of preserving a stale rejection.
 
 Marks on these accounts are typically **transient** — around 3 seconds, once per
 clip, often past the 17-second mark — and semi-transparent, so the pixel beneath
@@ -423,6 +432,31 @@ and stay under the distance to unrelated residue (341 px measured).
 
 Only step 5 produces something a reviewer must judge, which is exactly why steps
 1–4 can auto-approve and step 5 cannot.
+
+### Private deployment canary
+Production keeps one owner-only, rights-cleared marked clip under
+`SOURCE_WATERMARK_CANARY_DIR`. Install it with a known animated-mark interval and
+box in normalised 1080x1920 detector coordinates:
+
+```bash
+.venv/bin/python watermark_canary.py install \
+  --source /private/path/to/marked-source.mp4 --account <handle> \
+  --source-platform tiktok --destination-platform youtube_shorts \
+  --clip-start 5 --clip-end 35 \
+  --expected-start 26.75 --expected-end 31.75 \
+  --expected-box 394,1391,289,94
+.venv/bin/python watermark_canary.py run --force
+```
+
+The run bypasses the scan cache, requires temporal and spatial overlap with the
+known mark, loads the fixture through the normal renderer, requires the
+`repaired` ladder outcome, validates the final 1080x1920 video and audio, and
+rescans that final MP4 to prove the source template no longer matches.
+Only a small result JSON remains; rendered media is removed. With
+`SOURCE_WATERMARK_CANARY_ENABLED=true`, LaunchAgent install and restart run this
+gate before writing or unloading anything. A failure leaves the current service
+running. `operations.py status` reports the latest allowlisted result and alerts
+with `watermark_canary_not_ready` when an enabled gate is missing or failed.
 
 ### Repair backends
 | Backend | What it is | Status |
@@ -530,39 +564,40 @@ Apify (optional, budget-disabled) · tesseract (OCR, via Homebrew).
 ### Root entry points
 | File | Lines | Purpose |
 |---|---|---|
-| `graph.py` | 3,396 | LangGraph definition, all five agent nodes, routing |
-| `config.py` | 3,374 | `Settings` — 360 fields, validators, fail-closed rules |
-| `models.py` | 1,512 | Pydantic state, briefs, assets, results, enums |
-| `scheduler.py` | 1,487 | budget/window/cadence gate, subprocess lifecycle |
+| `graph.py` | 3,468 | LangGraph definition, all five agent nodes, routing |
+| `config.py` | 3,504 | `Settings` — 376 fields, validators, fail-closed rules |
+| `models.py` | 1,548 | Pydantic state, briefs, assets, results, enums |
+| `scheduler.py` | 1,571 | budget/window/cadence gate, subprocess lifecycle |
 | `supervisor.py` | 1,206 | unattended cycle loop, sidecar management |
 | `approval_worker.py` | 1,301 | Telegram review rounds, resume, revision loop |
-| `run_pipeline.py` | 879 | CLI, budget reservation, funnel recording, exit codes |
-| `operations.py` | 256 | `status`, `serve`, `canary queue` |
-| `diagnose.py` | 240 | one-pass read-only health report |
-| `simulate_pipeline.py` | 100 | zero-side-effect end-to-end simulation |
+| `run_pipeline.py` | 985 | CLI, budget reservation, funnel recording, exit codes |
+| `operations.py` | 272 | `status`, `serve`, `canary queue` |
+| `diagnose.py` | 272 | one-pass read-only health report |
+| `simulate_pipeline.py` | 119 | zero-side-effect end-to-end simulation |
 
 Management CLIs: `manage_launch_agent.py`, `manage_rights.py`, `manage_sources.py`,
 `manage_watermark_templates.py`, `authorize_youtube.py`, `authorize_tiktok.py`,
 `backup_private_state.py`, `retry_publish.py`, `deploy_gpu_worker.py`,
-`initialize_canary_environment.py`, `diagnose_watermark.py`.
+`initialize_canary_environment.py`, `diagnose_watermark.py`, `watermark_canary.py`.
 
 Sidecar workers: `feedback_worker.py`, `performance_worker.py`,
 `publish_queue_worker.py`, `source_health_worker.py`, `source_prospect_worker.py`,
 `competitor_worker.py`, `youtube_oauth_health_worker.py`, `digest_worker.py`,
 `gpu_worker.py`.
 
-### `services/` — 60 modules plus a Swift OCR helper
+### `services/` — 64 modules plus a Swift OCR helper
 Grouped by concern:
 
-- **Discovery** — `scraper.py` (2,141), `downloader.py`, `scrape_cache.py`,
+- **Discovery** — `scraper.py` (2,149), `downloader.py`, `scrape_cache.py`,
   `source_quality.py`, `source_registry.py`, `source_prospect_discovery.py`,
   `source_matcher.py`, `highlight_miner.py`, `tennis_calendar.py`
-- **Analysis** — `media_analysis.py` (3,292), `media_analysis_cache.py`,
+- **Analysis** — `media_analysis.py` (3,354), `media_analysis_cache.py`,
   `media_integrity.py`, `source_quality.py`, `macos_vision_ocr.swift`
-- **Render + watermark** — `renderer.py` (4,107), `video_inpainting.py` (2,461),
+- **Render + watermark** — `renderer.py` (4,463), `video_inpainting.py` (2,463),
   `gpu_inpainting.py`, `gpu_tunnel.py`, `propainter_segment.py`,
-  `watermark_avoidance.py`, `source_upscaler.py`
-- **Publishing** — `publisher.py` (1,439), `publish_ledger.py`,
+  `watermark_avoidance.py`, `watermark_canary.py`, `watermark_policy.py`,
+  `source_upscaler.py`
+- **Publishing** — `publisher.py` (1,442), `publish_ledger.py`,
   `candidate_queue.py`, `youtube_oauth.py`, `youtube_oauth_health.py`,
   `tiktok_oauth.py`, `oauth_tokens.py`, `youtube_playlists.py`
 - **Review** — `telegram.py`, `telegram_commands.py`, `telegram_command_runner.py`,
@@ -587,7 +622,7 @@ longer on the delivery path — the sign-off is a rendered Fusion asset now. Als
 `scripts/renderEdit.mjs` is the render entry; `scripts/measureMark.mjs` measures
 the mark's lockup instead of trusting constants.
 
-### `tests/` — 119 files, 1,817 passing tests and 2 skips
+### `tests/` — 121 files, 1,835 passing tests and 2 skips
 Two opt-in integration suites that render real frames:
 `RUN_RENDER_INTEGRATION=1` (900 frames) and `RUN_PROPAINTER_INTEGRATION=1`
 (5-second synthetic fixture, no network).
@@ -607,6 +642,7 @@ Two opt-in integration suites that render real frames:
 .venv/bin/python manage_launch_agent.py status
 .venv/bin/python diagnose.py
 .venv/bin/python operations.py status
+.venv/bin/python watermark_canary.py status
 ```
 
 ### Exit codes

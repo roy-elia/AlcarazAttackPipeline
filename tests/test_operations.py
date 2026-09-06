@@ -390,7 +390,7 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 4
+    assert snapshot["schema_version"] == 5
     assert snapshot["subscribe_cue"]["status"] == "collecting"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
     assert "youtube_oauth_consent_not_in_production" in snapshot["alerts"]
@@ -423,6 +423,66 @@ def test_operator_blockers_clear_only_after_attested_public_configuration(
     )
 
     assert operations_status.operator_blockers(ready) == []
+
+
+def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={
+            "source_watermark_canary_enabled": True,
+            "source_watermark_canary_dir": tmp_path / "watermark-canary",
+        }
+    )
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    missing = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
+
+    assert missing["watermark_canary"] == {
+        "enabled": True,
+        "status": "missing",
+        "checked_at": None,
+        "elapsed_seconds": None,
+        "source_mark_resolution": None,
+    }
+    assert "watermark_canary_not_ready" in missing["alerts"]
+
+    monkeypatch.setattr(
+        operations_status,
+        "load_watermark_canary_result",
+        lambda settings: {
+            "status": "passed",
+            "checked_at": "2026-09-06T12:00:00+00:00",
+            "elapsed_seconds": 212.5,
+            "source_mark_resolution": "repaired",
+            "source_sha256": "private-hash",
+            "reason": "private detail",
+        },
+    )
+    passed = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
+
+    assert passed["watermark_canary"] == {
+        "enabled": True,
+        "status": "passed",
+        "checked_at": "2026-09-06T12:00:00+00:00",
+        "elapsed_seconds": 212.5,
+        "source_mark_resolution": "repaired",
+    }
+    assert "watermark_canary_not_ready" not in passed["alerts"]
+    assert "private-hash" not in json.dumps(passed)
+    assert "private detail" not in json.dumps(passed)
 
 
 def test_draft_route_reports_inbox_completion_instead_of_audit(

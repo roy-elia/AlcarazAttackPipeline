@@ -21,6 +21,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 PYTHON_BIN = PROJECT_DIR / ".venv" / "bin" / "python"
 SUPERVISOR_SCRIPT = PROJECT_DIR / "supervisor.py"
 PIPELINE_SCRIPT = PROJECT_DIR / "run_pipeline.py"
+WATERMARK_CANARY_SCRIPT = PROJECT_DIR / "watermark_canary.py"
 RUNS_DIR = PROJECT_DIR / "runs"
 DEFAULT_LABEL = "com.alcarazattack.pipeline.youtube-to-tiktok"
 TIKTOK_TO_YOUTUBE_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
@@ -308,6 +309,7 @@ def install(spec: LaunchAgentSpec) -> dict[str, Any]:
     spec.validate()
     _validate_local_runtime()
     _run_preflight(spec)
+    canary = _run_watermark_canary()
     _prepare_private_runtime_files(spec)
     destination = launch_agent_path(spec.label)
     _write_plist(destination, build_plist(spec))
@@ -323,13 +325,14 @@ def install(spec: LaunchAgentSpec) -> dict[str, Any]:
         raise LaunchAgentError(
             "LaunchAgent loaded but the supervisor did not reach a running state"
         )
-    return status
+    return {**status, "watermark_canary": canary}
 
 
 def restart(label: str) -> dict[str, Any]:
     destination = launch_agent_path(label)
     if not destination.is_file() or destination.is_symlink():
         raise LaunchAgentError("LaunchAgent is not safely installed")
+    canary = _run_watermark_canary()
     target = _service_target(label)
     _bootout_if_loaded(target)
     _clear_generated_plist_provenance(destination)
@@ -338,7 +341,7 @@ def restart(label: str) -> dict[str, Any]:
     status = _wait_for_healthy(label)
     if not status["healthy"]:
         raise LaunchAgentError("LaunchAgent restart did not reach a running state")
-    return status
+    return {**status, "watermark_canary": canary}
 
 
 def uninstall(label: str) -> dict[str, Any]:
@@ -412,7 +415,13 @@ def _parse_launchctl_output(output: str) -> dict[str, Any]:
 
 
 def _validate_local_runtime() -> None:
-    required = (PYTHON_BIN, SUPERVISOR_SCRIPT, PIPELINE_SCRIPT, PROJECT_DIR / ".env")
+    required = (
+        PYTHON_BIN,
+        SUPERVISOR_SCRIPT,
+        PIPELINE_SCRIPT,
+        WATERMARK_CANARY_SCRIPT,
+        PROJECT_DIR / ".env",
+    )
     for path in required:
         if path.is_symlink() and path != PYTHON_BIN:
             raise LaunchAgentError(f"runtime file cannot be a symlink: {path.name}")
@@ -459,6 +468,47 @@ def _run_preflight(spec: LaunchAgentSpec) -> None:
             or "route preflight failed"
         )
         raise LaunchAgentError(message.strip()[-2_000:])
+
+
+def _run_watermark_canary() -> dict[str, object]:
+    """Fail a deployment before bootout unless the configured canary passes."""
+
+    result = subprocess.run(
+        [str(PYTHON_BIN), str(WATERMARK_CANARY_SCRIPT), "run"],
+        cwd=PROJECT_DIR,
+        env=_command_environment(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=1800,
+    )
+    output = result.stdout if result.returncode == 0 else result.stderr or result.stdout
+    payload = _last_json_object(output)
+    if not isinstance(payload, dict):
+        raise LaunchAgentError("watermark deployment canary returned invalid output")
+    status = payload.get("status")
+    if result.returncode != 0 or status not in {"passed", "disabled"}:
+        reason = str(payload.get("reason") or "watermark deployment canary failed")
+        raise LaunchAgentError(reason[-2_000:])
+    return payload
+
+
+def _last_json_object(output: str) -> dict[str, object] | None:
+    """Read either pretty JSON or the final JSON line after benign warnings."""
+
+    try:
+        payload = json.loads(output or "{}")
+    except json.JSONDecodeError:
+        for line in reversed(output.splitlines()):
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                return payload
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _prepare_private_runtime_files(spec: LaunchAgentSpec) -> None:

@@ -12,6 +12,10 @@ from uuid import uuid4
 from config import Settings
 from models import SourceMediaAnalysis, SourceVideoAsset
 from services.media_integrity import sha256_file
+from services.watermark_policy import (
+    is_watermark_repair_rejection,
+    watermark_repair_policy_fingerprint,
+)
 
 
 ANALYSIS_CACHE_VERSION = "source-analysis-v18-window-bounded-scan"
@@ -172,10 +176,15 @@ class SourceRejectionCache:
                 self.settings.source_analysis_cache_ttl_seconds
             ):
                 return None
+            reason = payload["reason"]
+            normalized_reason = str(reason) if reason else ""
             if payload["settings_fingerprint"] != self._settings_fingerprint():
                 return None
-            reason = payload["reason"]
-            return str(reason) if reason else None
+            if is_watermark_repair_rejection(normalized_reason) and payload.get(
+                "watermark_repair_policy"
+            ) != watermark_repair_policy_fingerprint(self.settings):
+                return None
+            return normalized_reason or None
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             return None
 
@@ -195,6 +204,10 @@ class SourceRejectionCache:
             "source_identity": _source_identity(source),
             "reason": reason[:300],
         }
+        if is_watermark_repair_rejection(reason):
+            payload["watermark_repair_policy"] = (
+                watermark_repair_policy_fingerprint(self.settings)
+            )
         _write_private_json(path, payload)
 
     def _path(self, source: SourceVideoAsset) -> Path:

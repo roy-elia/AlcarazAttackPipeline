@@ -331,6 +331,29 @@ creators' own graphics, so the directory is gitignored, and neither a template
 nor a preview is ever committed. An account with no installed template is never
 scanned and never edited, whichever inpainting backend is configured.
 
+Before enabling a watermark-capable production supervisor, install one private,
+rights-cleared marked fixture and prove the complete detector-to-render path:
+
+```bash
+.venv/bin/python watermark_canary.py install \
+  --source /private/path/to/marked-source.mp4 --account <handle> \
+  --source-platform tiktok --destination-platform youtube_shorts \
+  --clip-start 5 --clip-end 35 \
+  --expected-start <seconds> --expected-end <seconds> \
+  --expected-box X,Y,WIDTH,HEIGHT
+.venv/bin/python watermark_canary.py run --force
+```
+
+The expected box uses the same normalised 1080x1920 coordinates as template
+capture. The fixture, manifest, and failure reports are mode 0600 beneath a mode
+0700 directory and remain gitignored. After the first pass, set
+`SOURCE_WATERMARK_CANARY_ENABLED=true`. `manage_launch_agent.py install` and
+`restart` then run cold detection, repair, Remotion, final-media validation, and
+a clean post-render rescan before they write or unload anything; a failed gate
+leaves the currently running service alone. Check the allowlisted result with
+`watermark_canary.py status` or
+`operations.py status`.
+
 #### Local VSR/STTN alternative
 
 When ProPainter's non-commercial license is not suitable, the pipeline also

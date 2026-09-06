@@ -25,6 +25,7 @@ def test_cache_round_trip_is_content_and_policy_bound(tmp_path) -> None:
         scan_window=(0.0, 64.0),
         fallback_window=(16.75, 58.0),
         detector_version="v1",
+        policy_fingerprint="policy-a",
     )
     result = {"regions": [{"footprint": ["AAE="]}], "note": None}
 
@@ -37,8 +38,18 @@ def test_cache_round_trip_is_content_and_policy_bound(tmp_path) -> None:
         scan_window=(0.0, 63.0),
         fallback_window=(16.75, 58.0),
         detector_version="v1",
+        policy_fingerprint="policy-a",
     )
     assert cache.load(changed) is None
+    changed_policy = cache.build_key(
+        source,
+        source_account="creator",
+        scan_window=(0.0, 64.0),
+        fallback_window=(16.75, 58.0),
+        detector_version="v1",
+        policy_fingerprint="policy-b",
+    )
+    assert cache.load(changed_policy) is None
 
 
 def test_corrupt_cache_entry_is_a_miss(tmp_path) -> None:
@@ -51,6 +62,7 @@ def test_corrupt_cache_entry_is_a_miss(tmp_path) -> None:
         scan_window=(0.0, 10.0),
         fallback_window=(0.0, 10.0),
         detector_version="v1",
+        policy_fingerprint="policy-a",
     )
     assert key is not None
     path = cache._path(key)

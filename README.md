@@ -215,6 +215,13 @@ creators' own graphics, so the directory is gitignored, and neither a template
 nor a preview is ever committed. An account with no installed template is never
 scanned and never edited.
 
+Production deployments can additionally require a private marked-source canary.
+`watermark_canary.py install` binds an owner-only fixture to its known mark region;
+once `SOURCE_WATERMARK_CANARY_ENABLED=true`, every LaunchAgent install or restart
+must pass cold detection, real repair, Remotion rendering, and final media
+validation before the running service is touched. See [GO_LIVE.md](GO_LIVE.md)
+for the installation command.
+
 The VSR adapter extracts only the configured watermark crop and temporal
 context, writes a timed manual mask, invokes `python -m backend.processor`, and
 composites the repaired crop back into the original timeline. It never enables

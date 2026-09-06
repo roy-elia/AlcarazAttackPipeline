@@ -16,11 +16,12 @@ from services.candidate_queue import CandidateQueue
 from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.source_registry import SourceRegistry
+from services.watermark_canary import load_watermark_canary_result
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -143,6 +144,7 @@ class OperationsStatusService:
             self.settings
         ).subscribe_cue_measurement().as_dict()
         blockers = operator_blockers(self.settings)
+        watermark_canary = self._watermark_canary_status()
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
@@ -178,6 +180,11 @@ class OperationsStatusService:
             and render_outcomes["failure_share"] >= RENDER_FAILURE_ALERT_SHARE
         ):
             alerts.append("renders_failing")
+        if (
+            watermark_canary["enabled"]
+            and watermark_canary["status"] != "passed"
+        ):
+            alerts.append("watermark_canary_not_ready")
         overall = (
             "healthy"
             if not alerts
@@ -282,10 +289,29 @@ class OperationsStatusService:
             # gate has passed is the most expensive loss in the pipeline, and it
             # appears in neither the funnel nor the publish ledger.
             "render": render_outcomes,
+            "watermark_canary": watermark_canary,
             "subscribe_cue": subscribe_cue,
             "operator_blockers": blockers,
             "recent_runs": self._recent_runs(limit=12),
             "alerts": alerts,
+        }
+
+    def _watermark_canary_status(self) -> dict[str, object]:
+        """Expose only deployment-relevant fields from the private canary result."""
+
+        enabled = self.settings.source_watermark_canary_enabled
+        result = load_watermark_canary_result(self.settings) if enabled else None
+        status = str(result.get("status")) if result else (
+            "missing" if enabled else "disabled"
+        )
+        return {
+            "enabled": enabled,
+            "status": status,
+            "checked_at": result.get("checked_at") if result else None,
+            "elapsed_seconds": result.get("elapsed_seconds") if result else None,
+            "source_mark_resolution": (
+                result.get("source_mark_resolution") if result else None
+            ),
         }
 
     def _render_outcomes(self, *, now: datetime) -> dict[str, object]:

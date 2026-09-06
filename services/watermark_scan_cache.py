@@ -35,6 +35,7 @@ class WatermarkScanCache:
         scan_window: tuple[float, float],
         fallback_window: tuple[float, float],
         detector_version: str,
+        policy_fingerprint: str,
     ) -> WatermarkScanCacheKey | None:
         if not self.settings.source_watermark_scan_cache_enabled:
             return None
@@ -46,6 +47,7 @@ class WatermarkScanCache:
             "scan_window": [round(value, 6) for value in scan_window],
             "fallback_window": [round(value, 6) for value in fallback_window],
             "detector_version": detector_version,
+            "policy_fingerprint": policy_fingerprint,
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return WatermarkScanCacheKey(

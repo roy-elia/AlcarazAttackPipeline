@@ -1547,6 +1547,20 @@ class Settings(BaseSettings):
         le=90 * 24 * 60 * 60,
         description="Freshness window for successful source-watermark scans.",
     )
+    source_watermark_canary_enabled: bool = Field(
+        default=False,
+        description=(
+            "Require the installed private marked-source fixture to pass detection, "
+            "repair, final rendering, and verification before a LaunchAgent deploy."
+        ),
+    )
+    source_watermark_canary_dir: Path = Field(
+        default=Path("runs/watermark-canary"),
+        description=(
+            "Owner-only directory containing the private watermark canary fixture, "
+            "manifest, and latest secret-free result."
+        ),
+    )
     video_inpainting_backend: Literal[
         "disabled",
         "propainter_local",

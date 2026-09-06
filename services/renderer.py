@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable
 from uuid import uuid4
 
 import httpx
@@ -36,6 +36,7 @@ from models import (
     Platform,
     RenderProvider,
     RenderedAsset,
+    SourceVideoAsset,
     VideoEditClip,
     VideoEditRole,
 )
@@ -65,6 +66,7 @@ from services.video_inpainting import (
     VsrLocalAdapter,
 )
 from services.watermark_scan_cache import WatermarkScanCache, WatermarkScanCacheKey
+from services.watermark_policy import watermark_scan_policy_fingerprint
 
 
 # The only source codec the renderer is trusted to decode frame-for-frame.
@@ -272,6 +274,17 @@ _WATERMARK_TEMPLATE_BOUNDARY_PAD_SECONDS = 2 / _WATERMARK_SCAN_FPS
 # justified; it can never create one, which is what keeps the weaker bar safe.
 _WATERMARK_TAIL_MIN_PIXELS = 16
 _WATERMARK_SCAN_CACHE_VERSION = "source-watermark-v3-persistent-template"
+
+
+def _watermark_detector_parameters() -> dict[str, int | float | str | bool]:
+    """Return every scalar detector constant for automatic cache invalidation."""
+
+    return {
+        name: value
+        for name, value in globals().items()
+        if name.startswith("_WATERMARK_")
+        and isinstance(value, (bool, float, int, str))
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1586,10 +1599,14 @@ class VideoRenderService:
         settings: Settings | None = None,
         client: httpx.AsyncClient | None = None,
         inpainting_adapter: ProPainterAdapter | None = None,
+        source_loader: (
+            Callable[[SourceVideoAsset, Path], Awaitable[None]] | None
+        ) = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._client = client or httpx.AsyncClient(timeout=self.settings.request_timeout_seconds)
         self._owns_client = client is None
+        self._source_loader = source_loader
         # Set per render_video call; empty for every render nobody has reviewed.
         self._reviewer_watermark_intervals: tuple[tuple[float, float], ...] = ()
         self._gpu_tunnel = (
@@ -1705,11 +1722,21 @@ class VideoRenderService:
         failure_kind = "source_access"
 
         try:
-            downloader = SourceDownloadService(
-                settings=self.settings,
-                client=self._client,
-            )
-            await downloader.download_source_video(brief.source, source_path)
+            if self._source_loader is None:
+                downloader = SourceDownloadService(
+                    settings=self.settings,
+                    client=self._client,
+                )
+                await downloader.download_source_video(brief.source, source_path)
+            else:
+                await self._source_loader(brief.source, source_path)
+                if (
+                    source_path.is_symlink()
+                    or not source_path.is_file()
+                    or source_path.stat().st_size <= 0
+                ):
+                    raise ValueError("source loader produced no safe media file")
+                source_path.chmod(0o600)
             failure_kind = "source_processing"
             source_media = await probe_media_file(source_path, self.settings)
             render_source_path = source_path
@@ -2603,12 +2630,24 @@ class VideoRenderService:
             duration_seconds=duration_seconds,
         )
         cache = WatermarkScanCache(self.settings)
+        template_paths = (
+            *self._watermark_template_paths(source_account),
+            *self._watermark_template_paths(
+                source_account,
+                suffix=_WATERMARK_PERSIST_SUFFIX,
+            ),
+        )
         key = cache.build_key(
             source_path,
             source_account=source_account,
             scan_window=(scan_start, scan_end),
             fallback_window=narrowed_window,
             detector_version=_WATERMARK_SCAN_CACHE_VERSION,
+            policy_fingerprint=watermark_scan_policy_fingerprint(
+                detector_version=_WATERMARK_SCAN_CACHE_VERSION,
+                detector_parameters=_watermark_detector_parameters(),
+                template_paths=template_paths,
+            ),
         )
         cached = self._load_cached_watermark_scan(cache, key)
         if cached is not None:

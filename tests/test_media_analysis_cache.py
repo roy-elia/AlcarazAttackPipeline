@@ -184,6 +184,55 @@ def test_rejection_skip_list_reopens_a_source_after_a_hard_gate_change(
     assert retuned.is_rejected(_source()) is False
 
 
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("clean_plate_workers", 2),
+        ("clean_plate_timeout_seconds", 901.0),
+    ],
+)
+def test_watermark_retirement_reopens_after_repair_policy_change(
+    tmp_path,
+    field: str,
+    changed: object,
+) -> None:
+    SourceRejectionCache(_settings(tmp_path)).record(
+        _source(),
+        reason="source watermark unrepairable",
+    )
+
+    retuned = SourceRejectionCache(_settings(tmp_path, **{field: changed}))
+
+    assert retuned.is_rejected(_source()) is False
+
+
+def test_repair_policy_change_keeps_unrelated_rejections_retired(tmp_path) -> None:
+    SourceRejectionCache(_settings(tmp_path)).record(
+        _source(),
+        reason="source bitrate is too low to preserve detail",
+    )
+
+    retuned = SourceRejectionCache(_settings(tmp_path, clean_plate_workers=2))
+
+    assert retuned.is_rejected(_source()) is True
+
+
+def test_rejection_skip_list_reopens_after_a_watermark_template_change(
+    tmp_path,
+) -> None:
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    template = templates / "example_creator_b.wmtemplate.pgm"
+    template.write_bytes(b"first-template")
+    settings = _settings(tmp_path, source_watermark_template_dir=templates)
+    cache = SourceRejectionCache(settings)
+    cache.record(_source(), reason="source watermark unrepairable")
+
+    template.write_bytes(b"improved-template")
+
+    assert cache.is_rejected(_source()) is False
+
+
 def test_rejection_skip_list_expires_with_the_analysis_cache_ttl(tmp_path) -> None:
     settings = _settings(tmp_path, source_analysis_cache_ttl_seconds=0)
     cache = SourceRejectionCache(settings)
