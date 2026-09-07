@@ -79,8 +79,8 @@ README says so on purpose.
 | Subscribers gained across those | 29 → **0.032 % conversion** |
 | Mean retention | 71.5 % average-view-percentage |
 | Render success rate, all time | 65 of 131 attempts (**50 %**) |
-| Tests | 1,840 passed, 2 skipped across 121 files; `ruff check .` green |
-| Config surface | 378 settings in `config.py` |
+| Tests | 1,889 passed, 2 skipped across 124 files; `ruff check .` green |
+| Config surface | 399 settings in `config.py` |
 | Python LOC | 62,213 (repo, excl. tests) + 49,903 (tests) |
 
 At the 2026-09-06 deployment validation, the named-profile
@@ -358,7 +358,8 @@ would auto-approve the entire pipeline.
   private SQLite; only aggregate rules reach prompts, never raw prose.
 
 ### Review and control
-- Two-message Telegram review with digest-bound resume.
+- Reply-grouped Telegram review with digest-bound resume, editable status cards,
+  and one-hour grouping for identical operational alerts.
 - Reject-with-reason revision loop, 2 rounds, cost-ranked repairs.
 - Telegram commands: `/status`, `/search`, `/report`, `/help` run immediately;
   `/approve`, `/reject`, `/retry` require a confirmation button.

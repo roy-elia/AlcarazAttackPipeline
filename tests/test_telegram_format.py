@@ -36,11 +36,10 @@ def test_failure_renders_a_labeled_reason_and_video_line() -> None:
 
     rendered = render_event(event)
 
-    assert "❌" in rendered.text
-    assert "<b>Publish failed</b>" in rendered.text
+    assert "<b>[ERROR] Publish failed</b>" in rendered.text
     assert "a1b2c3" in rendered.text
     assert "Alcaraz vs Sinner" in rendered.text
-    assert "<b>Reason:</b> YouTube quota exceeded" in rendered.text
+    assert "<b>Problem:</b> YouTube quota exceeded" in rendered.text
     assert "19:42" in rendered.text
 
 
@@ -59,7 +58,7 @@ def test_a_failure_without_a_reason_says_so_instead_of_inventing_one() -> None:
 
     rendered = render_event(event)
 
-    assert "<b>Reason:</b> [MISSING: reason]" in rendered.text
+    assert "<b>Problem:</b> [MISSING: problem]" in rendered.text
 
 
 def test_a_typical_failure_fits_the_two_hundred_character_budget() -> None:
@@ -147,8 +146,8 @@ def test_success_and_failure_do_not_look_alike_at_a_glance() -> None:
     failure = render_event(NotificationEvent(severity=Severity.FAILURE, **common))
 
     assert success.text.splitlines()[0] != failure.text.splitlines()[0]
-    assert "✅" in success.text
-    assert "❌" in failure.text
+    assert "[PIPELINE UPDATE]" in success.text
+    assert "[ERROR]" in failure.text
 
 
 def test_a_reason_past_telegrams_ceiling_is_cut_and_reported_as_cut() -> None:
@@ -196,8 +195,7 @@ def test_a_message_that_fits_is_not_marked_truncated() -> None:
     assert render_event(event).truncated is False
 
 
-def test_a_success_detail_is_not_labeled_as_a_reason() -> None:
-    """"Reason: https://youtu.be/..." reads as if the link were an excuse."""
+def test_a_success_detail_is_labeled_as_an_update() -> None:
 
     rendered = render_event(
         NotificationEvent(
@@ -208,12 +206,12 @@ def test_a_success_detail_is_not_labeled_as_a_reason() -> None:
         )
     )
 
-    assert "Reason:" not in rendered.text
+    assert "<b>Update:</b>" in rendered.text
+    assert "Problem:" not in rendered.text
     assert "https://youtu.be/abc" in rendered.plain
 
 
-def test_a_failure_still_labels_its_reason() -> None:
-    """The label earns its place where the text really is a cause."""
+def test_a_failure_labels_the_problem() -> None:
 
     rendered = render_event(
         NotificationEvent(
@@ -223,4 +221,35 @@ def test_a_failure_still_labels_its_reason() -> None:
         )
     )
 
-    assert "<b>Reason:</b> quota exceeded" in rendered.text
+    assert "<b>Problem:</b> quota exceeded" in rendered.text
+
+
+def test_an_actionable_event_uses_distinct_stage_impact_and_next_lines() -> None:
+    rendered = render_event(
+        NotificationEvent(
+            title="Render failed",
+            severity=Severity.FAILURE,
+            reason="The renderer timed out.",
+            stage="Rendering",
+            impact="No video was sent for approval.",
+            next_step="The pipeline will try another source next cycle.",
+        )
+    )
+
+    assert "<b>Stage:</b> Rendering" in rendered.text
+    assert "<b>Impact:</b> No video was sent for approval." in rendered.text
+    assert "<b>Next:</b> The pipeline will try another source next cycle." in rendered.text
+
+
+def test_repeated_event_summarizes_occurrences_without_repeating_the_body() -> None:
+    rendered = render_event(
+        NotificationEvent(
+            title="Discovery failed",
+            severity=Severity.FAILURE,
+            reason="The source could not be reached.",
+            occurrences=4,
+        )
+    )
+
+    assert rendered.plain.count("The source could not be reached.") == 1
+    assert "Seen 4 times in this window" in rendered.plain

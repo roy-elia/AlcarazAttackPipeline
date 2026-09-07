@@ -61,7 +61,7 @@ def test_caption_stays_within_limit_and_has_no_url() -> None:
 def test_truncated_caption_is_marked_and_points_at_the_details_message() -> None:
     caption = HumanApprovalService._build_approval_caption("x" * 5000)
     assert "…" in caption
-    assert "exact post details follow in the next message" in caption
+    assert "exact post details are in the reply below" in caption
 
 
 def test_short_caption_is_not_marked_as_truncated() -> None:

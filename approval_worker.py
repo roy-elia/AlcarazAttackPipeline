@@ -126,6 +126,9 @@ def _set_run_artifact_environment(runs_dir: Path) -> None:
             "TELEGRAM_REVIEW_REGISTRY_PATH": str(
                 runs_dir / "telegram_reviews.sqlite"
             ),
+            "TELEGRAM_NOTIFICATION_STATE_PATH": str(
+                runs_dir / "telegram_notifications.sqlite"
+            ),
             "RENDER_TELEMETRY_PATH": str(runs_dir / "render_telemetry.sqlite"),
             "CREATIVE_EXPERIMENT_LEDGER_PATH": str(
                 runs_dir / "creative_experiments.sqlite"
@@ -283,7 +286,8 @@ async def _run_review_round(
             ),
         )
         queued_message = (
-            "Approved and queued. Publication is scheduled for "
+            "[PIPELINE UPDATE] Approved and queued\n\n"
+            "Next: Publication is scheduled for "
             f"{settings.scheduler_posting_window_start.strftime('%H:%M')}-"
             f"{settings.scheduler_posting_window_end.strftime('%H:%M')} "
             f"{settings.scheduler_timezone_at(datetime.now(timezone.utc))}."
@@ -343,15 +347,13 @@ async def _run_review_round(
                 indent=2,
             )
         )
-        await _send_status_update(
-            settings,
-            "Review recorded. Publishing is paused because the daily "
-            "publication-attempt budget has been reached.",
-        )
         await _edit_review_status(
             settings,
             review_message_id,
-            "Publishing paused: daily publication limit reached.",
+            "[PIPELINE UPDATE] Publishing paused\n\n"
+            "Update: Your approval was saved, but today’s publication-attempt "
+            "limit has been reached.\n"
+            "Next: The run can continue after the daily limit resets.",
         )
         return _ReviewRoundOutcome(exit_code=EXIT_BUDGET_EXHAUSTED)
 
@@ -380,9 +382,17 @@ async def _run_review_round(
     await _edit_review_status(
         settings,
         review_message_id,
-        "Publishing..."
-        if approved
-        else ("Revising ♻️" if effective_reason is not None else "Rejected ❌"),
+        (
+            "[PIPELINE UPDATE] Publishing\n\n"
+            "Update: Uploading the approved video now."
+            if approved
+            else (
+                "[PIPELINE UPDATE] Revising\n\n"
+                "Update: Rebuilding the video from your feedback."
+                if effective_reason is not None
+                else "[PIPELINE UPDATE] Review complete\n\nUpdate: Rejected."
+            )
+        ),
     )
     try:
         result = await app.ainvoke(
@@ -417,10 +427,12 @@ async def _run_review_round(
             settings,
             review_message_id,
             (
-                "Publishing status is uncertain. No automatic retry was "
-                "started; check the publish ledger before retrying."
+                "[ERROR] Publishing stopped\n\n"
+                "Problem: Publication status is uncertain.\n"
+                "Next: Check the publish ledger before retrying; no automatic "
+                "retry was started."
                 if approved
-                else "Rejected ❌"
+                else "[PIPELINE UPDATE] Review complete\n\nUpdate: Rejected."
             ),
         )
         print(
@@ -690,7 +702,8 @@ async def _resume_queued_candidate(
     await _edit_review_status(
         settings,
         candidate.review_message_id,
-        "Publishing queued video...",
+        "[PIPELINE UPDATE] Publishing\n\n"
+        "Update: Uploading the approved queued video now.",
     )
     try:
         result = await app.ainvoke(
@@ -729,7 +742,9 @@ async def _resume_queued_candidate(
         await _edit_review_status(
             settings,
             candidate.review_message_id,
-            "Publishing status is uncertain. Check the publication ledger.",
+            "[ERROR] Publishing stopped\n\n"
+            "Problem: Publication status is uncertain.\n"
+            "Next: Check the publication ledger before retrying.",
         )
         return EXIT_PIPELINE_ERROR
 
@@ -1016,20 +1031,33 @@ def _review_status_message(
     """Return the final compact status shown on the review message."""
 
     if not approved:
-        return "Rejected ❌"
+        return (
+            "[PIPELINE UPDATE] Review complete\n\n"
+            "Update: Rejected. Feedback was saved and nothing was published."
+        )
     if current_stage == "published":
         if drafted:
             return (
-                "Uploaded to your TikTok Inbox 📥 Tap the notification there "
-                "to finish the post - it is not under Drafts."
+                "[PIPELINE UPDATE] Upload complete\n\n"
+                "Update: The video is waiting in your TikTok Inbox.\n"
+                "Next: Tap the TikTok notification to finish the post; it is "
+                "not under Drafts."
             )
-        return "Successfully Published ✅"
+        return (
+            "[PIPELINE UPDATE] Run complete\n\n"
+            "Update: Published successfully."
+        )
     if current_stage == "failed":
         return (
-            "Publishing status is uncertain. No automatic retry was started; "
-            "check the publish ledger before retrying."
+            "[ERROR] Publishing stopped\n\n"
+            "Problem: Publication status is uncertain.\n"
+            "Next: Check the publish ledger before retrying; no automatic retry "
+            "was started."
         )
-    return f"Publishing stopped at stage: {current_stage or 'unknown'}."
+    return (
+        "[PIPELINE UPDATE] Run stopped\n\n"
+        f"Update: The pipeline stopped at {current_stage or 'an unknown stage'}."
+    )
 
 
 def _completion_status_event(

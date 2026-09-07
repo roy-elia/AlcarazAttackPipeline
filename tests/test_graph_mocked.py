@@ -11,6 +11,7 @@ from langgraph.types import Command
 from pydantic import HttpUrl
 
 import graph as pipeline_graph
+from agents import trend_intelligence
 from config import Settings
 from models import (
     ApprovalDecision,
@@ -3352,16 +3353,16 @@ async def test_graph_interrupts_and_resumes_with_mocks(
     monkeypatch.setattr(pipeline_graph, "VideoRenderService", FakeVideoRenderService)
     monkeypatch.setattr(pipeline_graph, "PublishingService", FakePublishingService)
     monkeypatch.setattr(pipeline_graph, "run_strategist", fake_run_strategist)
-    monkeypatch.setattr(
-        pipeline_graph,
-        "get_settings",
-        lambda: Settings(
-            mock_mode=True,
-            audit_runs_dir=tmp_path,
-            publish_ledger_path=tmp_path / "ledger.sqlite",
-            _env_file=None,
-        ),
+    settings = Settings(
+        mock_mode=True,
+        audit_runs_dir=tmp_path,
+        publish_ledger_path=tmp_path / "ledger.sqlite",
+        _env_file=None,
     )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+    # The graph stores this imported node directly, so patch its settings seam
+    # too; otherwise the test reads the worktree's production .env.
+    monkeypatch.setattr(trend_intelligence, "get_settings", lambda: settings)
 
     app = pipeline_graph.build_graph()
     config = {"configurable": {"thread_id": "mock-thread"}}

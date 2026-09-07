@@ -1186,6 +1186,10 @@ def test_child_environment_addresses_every_run_scoped_store(
         settings.telegram_review_registry_path
         == runs_dir / "telegram_reviews.sqlite"
     )
+    assert (
+        settings.telegram_notification_state_path
+        == runs_dir / "telegram_notifications.sqlite"
+    )
     assert settings.publish_ledger_path == runs_dir / "publish_ledger.sqlite"
     assert set(environment) <= scheduler._application_environment_keys()
 

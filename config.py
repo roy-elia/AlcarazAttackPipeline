@@ -187,6 +187,21 @@ class Settings(BaseSettings):
         default=Path("runs/telegram_reviews.sqlite"),
         description="Private SQLite mapping of Telegram review messages to renders.",
     )
+    telegram_notification_state_path: Path = Field(
+        default=Path("runs/telegram_notifications.sqlite"),
+        description=(
+            "Private SQLite state used to group repeated Telegram operational alerts."
+        ),
+    )
+    telegram_notification_group_window_seconds: int = Field(
+        default=3_600,
+        ge=60,
+        le=86_400,
+        description=(
+            "Window in which identical Telegram alerts update one message instead "
+            "of sending another."
+        ),
+    )
     preflight_enabled: bool = Field(
         default=True,
         description="Validate the selected route and live dependencies before discovery starts.",

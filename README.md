@@ -30,8 +30,8 @@ tennis footage between YouTube Shorts and TikTok.
 5. Generates a grounded hook and destination metadata using free local Ollama.
 6. Sends the exact video, metadata, account, privacy, and interaction settings to
    an authorized Telegram reviewer as two chat messages: the rendered video
-   carrying the Approve / Reject / Add feedback keyboard and a possibly truncated
-   caption, then a reply to it holding the untruncated post details.
+   carrying the Approve / Reject / Add feedback keyboard and a short preview,
+   then a reply to it holding the untruncated post details.
 7. Publishes only after a digest-bound approval and records the typed provider
    result in a transactional deduplication ledger. Public posts include a
    verified permalink; private TikTok posts correctly remain URL-less.
@@ -268,13 +268,21 @@ the pipeline succeeds. Cadence skips produce no approval message. The supervisor
 cannot approve a post: an allowed Telegram user must still press Approve or
 Reject before the graph can publish.
 
+Telegram messages use three stable headings: `[APPROVAL]` when a decision is
+needed, `[ERROR]` when something broke, and `[PIPELINE UPDATE]` for progress or a
+terminal result. Progress edits the existing review card instead of adding chat
+messages. Identical operational alerts within
+`TELEGRAM_NOTIFICATION_GROUP_WINDOW_SECONDS` edit their first message with an
+occurrence count; after the window, an unresolved condition can alert again.
+Routine cadence and posting-window skips remain silent.
+
 ### Phone quality feedback
 
-A review arrives as two messages: the video, which carries the buttons, and a
-reply to it holding the full post details. Tap **Add feedback** under the video,
-or reply to the details message. Describe the problems in normal language, then
-tap **Reject**. The bot confirms the fixed quality categories it recognized and
-sends a completion update to the same chat. Feedback text by itself can never
+A review arrives as one reply group: the video, which carries the buttons and a
+short preview, followed by its full post details. Tap **Add feedback** under the
+video, or reply to the details message. Describe the problems in normal language,
+then tap **Reject**. The bot confirms the fixed quality categories it recognized
+and sends a completion update to the same chat. Feedback text by itself can never
 approve or publish a video.
 
 **Reject** then asks why. Every reason offered has a repair behind it, and the
