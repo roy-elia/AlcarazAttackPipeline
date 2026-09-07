@@ -202,10 +202,18 @@ be cleaned. The active rights grant must also carry
 permits removing or replacing the creator's identifying mark. General
 derivative-edit permission is not enough. Add that permission with
 `manage_rights.py add ... --watermark-removal-allowed` (or `bulk-add`); grants
-created before this field existed default to false. Detection itself asks "is
-this THAT creator's wordmark?" and matches a stored mask of the mark, so nothing
-happens until the operator captures one template per source account, from a clip
-where the mark is fully drawn:
+created before this field existed default to false. When an existing grant's
+cited evidence already covers removal, append an auditable clarification without
+rewriting it:
+
+```bash
+.venv/bin/python manage_rights.py authorize-watermark-removal <grant-id> \
+  --confirm-existing-evidence-covers-watermark-removal
+```
+
+Detection itself asks "is this THAT creator's wordmark?" and matches a stored
+mask of the mark, so nothing happens until the operator captures one template
+per source account, from a clip where the mark is fully drawn:
 
 ```bash
 .venv/bin/python manage_watermark_templates.py capture --account <handle> \

@@ -39,6 +39,15 @@ class RightsGrant(StrictSchema):
         max_length=64,
         description="Opaque identifier for this permission record.",
     )
+    supplements_grant_id: str | None = Field(
+        default=None,
+        min_length=16,
+        max_length=64,
+        description=(
+            "Earlier immutable grant whose cited evidence this record clarifies "
+            "without rewriting the original record."
+        ),
+    )
     source_account: str = Field(
         ...,
         min_length=1,
@@ -144,6 +153,8 @@ class RightsGrant(StrictSchema):
             raise ValueError("valid_until must be after valid_from")
         if self.source_platform in self.destination_platforms:
             raise ValueError("source and destination platforms must be different")
+        if self.supplements_grant_id == self.grant_id:
+            raise ValueError("a permission grant cannot supplement itself")
         return self
 
     @model_validator(mode="after")
@@ -246,6 +257,73 @@ class RightsLedger:
             )
             connection.commit()
         return grant
+
+    def add_watermark_removal_authorization(self, grant_id: str) -> RightsGrant:
+        """Append an explicit clarification without rewriting the cited grant.
+
+        The operator uses this only after confirming that the original grant's
+        existing evidence already permits removal or replacement of the source
+        creator's watermark. Repeating the operation returns the same appended
+        record rather than creating duplicate authorizations.
+        """
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT grant_json FROM rights_grants WHERE grant_id = ?",
+                (grant_id,),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                raise KeyError("permission grant was not found")
+            original = RightsGrant.model_validate_json(row["grant_json"])
+            if original.revoked_at is not None:
+                connection.rollback()
+                raise PermissionError("revoked permission cannot be supplemented")
+            if original.watermark_removal_allowed:
+                connection.rollback()
+                return original
+
+            existing_rows = connection.execute(
+                "SELECT grant_json FROM rights_grants WHERE revoked_at IS NULL"
+            ).fetchall()
+            for existing_row in existing_rows:
+                existing = RightsGrant.model_validate_json(existing_row["grant_json"])
+                if (
+                    existing.supplements_grant_id == original.grant_id
+                    and existing.watermark_removal_allowed
+                ):
+                    connection.rollback()
+                    return existing
+
+            clarified = original.model_copy(
+                update={
+                    "grant_id": uuid4().hex,
+                    "supplements_grant_id": original.grant_id,
+                    "watermark_removal_allowed": True,
+                    "revoked_at": None,
+                }
+            )
+            connection.execute(
+                """
+                INSERT INTO rights_grants (
+                    grant_id, source_account, source_platform, grant_json,
+                    valid_from, valid_until, revoked_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clarified.grant_id,
+                    clarified.source_account,
+                    clarified.source_platform.value,
+                    clarified.model_dump_json(),
+                    clarified.valid_from.astimezone(timezone.utc).isoformat(),
+                    clarified.valid_until.astimezone(timezone.utc).isoformat(),
+                    None,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            connection.commit()
+        return clarified
 
     def list_grants(self, *, include_revoked: bool = True) -> list[RightsGrant]:
         """Return permission records ordered newest first."""

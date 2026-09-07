@@ -317,9 +317,12 @@ fall back to the existing clean timeline cut plan.
 Listing an account in `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` only permits cleanup;
 it neither grants watermark-removal permission nor defines what gets cleaned.
 Pass `--watermark-removal-allowed` to `manage_rights.py add` or `bulk-add` only
-when the cited agreement says so. Detection matches a stored mask of that one
-creator's wordmark, so for every listed account the operator must first capture
-a template, from a clip where the mark is fully drawn:
+when the cited agreement says so. For an existing immutable grant whose evidence
+already covers removal, use `manage_rights.py authorize-watermark-removal
+<grant-id> --confirm-existing-evidence-covers-watermark-removal`; this appends a
+linked clarification and leaves the original record unchanged. Detection matches
+a stored mask of that one creator's wordmark, so for every listed account the
+operator must first capture a template, from a clip where the mark is fully drawn:
 
 ```bash
 .venv/bin/python manage_watermark_templates.py capture --account <handle> \
