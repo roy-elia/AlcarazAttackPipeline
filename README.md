@@ -197,9 +197,15 @@ VSR_LICENSE_REFERENCE=reviewed-vsr-and-backend-license-record
 ```
 
 `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` only names the accounts that are allowed to
-be cleaned. Detection itself asks "is this THAT creator's wordmark?" and matches
-a stored mask of the mark, so nothing happens until the operator captures one
-template per source account, from a clip where the mark is fully drawn:
+be cleaned. The active rights grant must also carry
+`watermark_removal_allowed=true`, recorded only when the agreement explicitly
+permits removing or replacing the creator's identifying mark. General
+derivative-edit permission is not enough. Add that permission with
+`manage_rights.py add ... --watermark-removal-allowed` (or `bulk-add`); grants
+created before this field existed default to false. Detection itself asks "is
+this THAT creator's wordmark?" and matches a stored mask of the mark, so nothing
+happens until the operator captures one template per source account, from a clip
+where the mark is fully drawn:
 
 ```bash
 .venv/bin/python manage_watermark_templates.py capture --account <handle> \
@@ -218,8 +224,10 @@ scanned and never edited.
 Production deployments can additionally require a private watermark canary
 inventory. Keep at least one 30-45 second `full` fixture to exercise cold
 detection, real repair, Remotion, final media validation, and a clean output
-rescan. Add short `detection` fixtures for other marked profiles/variants and
-`negative` fixtures to catch false positives. Fixtures are immutable,
+rescan. Every templated account in `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` must have
+at least one marked `full`/`detection` fixture and one verified-clean `negative`
+fixture; otherwise the canary fails before rendering. Add marked controls for
+each additional watermark variant. Fixtures are immutable,
 hash-bound, owner-only, and never committed. `watermark_canary.py inventory`
 lists sanitized coverage; `remove` refuses to delete the final full-path
 fixture. Once `SOURCE_WATERMARK_CANARY_ENABLED=true`, every LaunchAgent install

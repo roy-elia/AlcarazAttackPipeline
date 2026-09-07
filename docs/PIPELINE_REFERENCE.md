@@ -416,24 +416,23 @@ and stay under the distance to unrelated residue (341 px measured).
    never on. Free and perfect. Fails when the clean run is shorter than the clip
    needs.
 2. **`_clean_window_trim`** — shorten onto clean footage.
-3. **`frame_crop_clearing`** — crop the mark out of frame, bounded by
-   `SOURCE_MARK_MAX_CROP_SHARE` (0.2).
-4. **`source_mark_cover`** — put the channel's own sign-off where the source mark
-   was.
-5. **Repair** — synthesise pixels, and only here.
-6. **Fail the render.** A mark that cannot be dealt with is never blurred over or
+3. **Repair** — reconstruct only the marked region, with the channel sign-off
+   covering damage the repair gate explicitly tolerated.
+4. **`frame_crop_clearing`** — if repair fails, crop the mark out of frame when
+   allowed by `SOURCE_MARK_MAX_CROP_SHARE`.
+5. **Fail the render.** A mark that cannot be dealt with is never blurred over or
    cut around, because a Short with footage missing must never reach a
    destination.
 
-Only step 5 produces something a reviewer must judge, which is exactly why steps
-1–4 can auto-approve and step 5 cannot.
+Steps 3 and 4 require an active exact-route grant that explicitly permits
+watermark removal. Every result still passes the Telegram human gate.
 
 ### Private deployment canary
 Production keeps a versioned, owner-only fixture inventory under
 `SOURCE_WATERMARK_CANARY_DIR`. At least one 30-45 second `full` fixture is
-required. Add short `detection` controls for other marked profiles or template
-variants and `negative` controls for manually verified clean clips from those
-same accounts:
+required. Every templated cleanup account also requires a marked `full` or
+`detection` control and a `negative` control from manually verified clean
+footage. Add further detection controls for other template variants:
 
 ```bash
 .venv/bin/python watermark_canary.py install \
@@ -694,7 +693,9 @@ Reasons are written only on a **barren** run (`exit 20`), so this fills slowly.
 - **`SOURCE_RIGHTS_CONFIRMED` + `APPROVED_SOURCE_ACCOUNTS` + an active
   rights-ledger grant** are all required, per account, per route, per territory.
   The grant must explicitly cover derivative editing, commercial use, audio and
-  graphics; `manage_rights.py` refuses incomplete records.
+  graphics; `manage_rights.py` refuses incomplete records. Cropping, covering,
+  or repairing a creator watermark additionally requires the grant's explicit
+  `watermark_removal_allowed` permission, which defaults to false for old grants.
 - **Discovery and authorization are separate by design.** Prospect discovery
   never edits `.env`, never creates a grant, never enables a disabled source.
 - **Visibility is gated three ways**: `ALLOW_PUBLIC_POSTS`,

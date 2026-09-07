@@ -84,6 +84,14 @@ class RightsGrant(StrictSchema):
         ...,
         description="Whether reframing, clipping, captions, and other edits are allowed.",
     )
+    watermark_removal_allowed: bool = Field(
+        default=False,
+        description=(
+            "Whether the agreement explicitly permits removing or replacing the "
+            "source creator's identifying watermark. Ordinary derivative-edit "
+            "permission does not imply this permission."
+        ),
+    )
     commercial_use_allowed: bool = Field(
         ...,
         description="Whether monetized or promotional publication is allowed.",
@@ -275,6 +283,7 @@ class RightsLedger:
         source_platform: Platform,
         destination_platform: Platform,
         destination_territory: str,
+        watermark_removal_required: bool = False,
         at: datetime | None = None,
     ) -> RightsGrant | None:
         """Return the first complete active grant for a route and source account."""
@@ -295,6 +304,8 @@ class RightsLedger:
                 destination_platform,
                 destination_territory=destination_territory,
                 at=at,
+            ) and (
+                not watermark_removal_required or grant.watermark_removal_allowed
             ):
                 return grant
         return None

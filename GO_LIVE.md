@@ -290,8 +290,10 @@ uses additional disk, memory, and compute.
 A detected creator mark is repaired or the render fails; it is never cut around
 or blurred over, so a short with footage missing can never reach a destination.
 Repair needs an exact source account with an active rights-ledger grant covering
-derivative edits and graphics, plus a separately installed ProPainter or VSR
-environment to paint the bounded overlay region out before Remotion renders:
+derivative edits and graphics and explicitly setting
+`watermark_removal_allowed=true`. A general edit grant does not authorize
+removing creator attribution. The separately installed ProPainter or VSR
+environment then paints the bounded overlay region out before Remotion renders:
 
 ```dotenv
 SOURCE_RIGHTS_CONFIRMED=true
@@ -313,9 +315,11 @@ permission. No CUDA GPU, missing files, timeout, incomplete output, or CUDA OOM 
 fall back to the existing clean timeline cut plan.
 
 Listing an account in `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` only permits cleanup;
-it does not define what gets cleaned. Detection matches a stored mask of that one
-creator's wordmark, so for every listed account the operator must first capture a
-template, from a clip where the mark is fully drawn:
+it neither grants watermark-removal permission nor defines what gets cleaned.
+Pass `--watermark-removal-allowed` to `manage_rights.py add` or `bulk-add` only
+when the cited agreement says so. Detection matches a stored mask of that one
+creator's wordmark, so for every listed account the operator must first capture
+a template, from a clip where the mark is fully drawn:
 
 ```bash
 .venv/bin/python manage_watermark_templates.py capture --account <handle> \
@@ -332,7 +336,9 @@ nor a preview is ever committed. An account with no installed template is never
 scanned and never edited, whichever inpainting backend is configured.
 
 Before enabling a watermark-capable production supervisor, install one private,
-rights-cleared full-path fixture and prove the complete detector-to-render path:
+rights-cleared full-path fixture and prove the complete detector-to-render path.
+Each templated cleanup account also needs a marked control and a clean negative
+control; the deployment canary fails if either side is missing:
 
 ```bash
 .venv/bin/python watermark_canary.py install \

@@ -1509,8 +1509,9 @@ class Settings(BaseSettings):
     ] = Field(
         default_factory=frozenset,
         description=(
-            "Explicit source accounts whose known center-bottom editor mark is "
-            "cleaned during its learned rendered-timeline interval."
+            "Explicit source accounts whose known creator mark may be cleaned. "
+            "Only list accounts whose agreement separately permits watermark "
+            "removal; a stored template and canary controls are also required."
         ),
     )
     source_watermark_max_scan_seconds: float = Field(
@@ -1569,8 +1570,8 @@ class Settings(BaseSettings):
     source_watermark_canary_enabled: bool = Field(
         default=False,
         description=(
-            "Require the installed private marked-source fixture to pass detection, "
-            "repair, final rendering, and verification before a LaunchAgent deploy."
+            "Require marked and clean controls for every templated cleanup account, "
+            "plus a full repair/render fixture, before a LaunchAgent deploy."
         ),
     )
     source_watermark_canary_dir: Path = Field(

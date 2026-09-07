@@ -66,7 +66,10 @@ from services.video_inpainting import (
     VsrLocalAdapter,
 )
 from services.watermark_scan_cache import WatermarkScanCache, WatermarkScanCacheKey
-from services.watermark_policy import watermark_scan_policy_fingerprint
+from services.watermark_policy import (
+    watermark_cleanup_canary_ready,
+    watermark_scan_policy_fingerprint,
+)
 
 
 # The only source codec the renderer is trusted to decode frame-for-frame.
@@ -1850,11 +1853,19 @@ class VideoRenderService:
                 # What our own mark would have to fill to stand in for the
                 # source's. Computed before any tier clears the regions, because
                 # every tier below consumes them.
-                source_mark_cover_region = source_mark_cover(
-                    source_regions,
-                    fit_width=_FIT_WIDTH,
-                    fit_height=_FIT_HEIGHT,
-                    max_share=self.settings.source_mark_cover_max_share,
+                removal_grant = self._source_watermark_removal_grant(
+                    brief,
+                    destination_platform=destination_platform,
+                )
+                source_mark_cover_region = (
+                    source_mark_cover(
+                        source_regions,
+                        fit_width=_FIT_WIDTH,
+                        fit_height=_FIT_HEIGHT,
+                        max_share=self.settings.source_mark_cover_max_share,
+                    )
+                    if removal_grant is not None
+                    else None
                 )
 
                 inpainting_regions = self._source_inpainting_regions(
@@ -1869,9 +1880,11 @@ class VideoRenderService:
                     inpainting_regions = await self._refine_region_footprints(
                         render_source_path, inpainting_regions
                     )
-                inpainting_grant = self._source_inpainting_grant(
-                    brief,
-                    destination_platform=destination_platform,
+                inpainting_grant = (
+                    removal_grant
+                    if self.settings.video_inpainting_backend
+                    in REPAIRING_INPAINTING_BACKENDS
+                    else None
                 )
                 inpainting_backend_label = {
                     "vsr_local": "VSR",
@@ -1958,7 +1971,7 @@ class VideoRenderService:
                 # it out. Those pixels never reach the delivered video, so there
                 # is no invented fill to judge - but the strip goes from every
                 # frame, including all the ones that never carried a mark.
-                if source_regions:
+                if source_regions and removal_grant is not None:
                     crop = await self._frame_out_source_mark(
                         render_source_path,
                         cropped_source_path,
@@ -1991,10 +2004,12 @@ class VideoRenderService:
                     # the mark's span away or blurring over it are both visible
                     # edits to footage the viewer came for, so the render fails
                     # and lets the next candidate through instead.
-                    if inpainting_grant is None:
+                    if removal_grant is None:
                         raise SourceMarkUnrepairable(
                             "detected a source watermark but no active exact-source "
-                            "rights grant covers this route, so it cannot be repaired"
+                            "rights grant explicitly permits watermark removal for "
+                            "this route and, when enabled, has current per-account "
+                            "canary coverage"
                         )
                     if not inpainting_regions:
                         raise SourceMarkUnrepairable(
@@ -2129,14 +2144,6 @@ class VideoRenderService:
             )
 
         try:
-            processing_notes.extend(
-                await self._verify_source_watermark_removed(
-                    output_path,
-                    brief,
-                    duration_seconds=render_duration_seconds,
-                    destination_platform=destination_platform,
-                )
-            )
             if self.settings.render_audio_normalization_enabled:
                 await self._normalize_audio(output_path)
             await self._fit_for_approval_delivery(
@@ -2144,6 +2151,18 @@ class VideoRenderService:
                 duration_seconds=render_duration_seconds,
             )
             media_info = await validate_rendered_media(output_path, self.settings)
+            # This scan must see the exact video bytes handed to Telegram. The
+            # delivery-size pass above can re-encode every frame; verifying its
+            # input and hashing its output would leave the approval artifact
+            # itself outside the watermark invariant.
+            processing_notes.extend(
+                await self._verify_source_watermark_removed(
+                    output_path,
+                    brief,
+                    duration_seconds=media_info.duration_seconds,
+                    destination_platform=destination_platform,
+                )
+            )
         except Exception as exc:  # noqa: BLE001 - returned as a typed render failure
             output_path.unlink(missing_ok=True)
             unrepairable = isinstance(exc, SourceMarkUnrepairable)
@@ -3032,21 +3051,22 @@ class VideoRenderService:
             not in REPAIRING_INPAINTING_BACKENDS
         ):
             return None
-        return self._source_repair_grant(
+        return self._source_watermark_removal_grant(
             brief,
             destination_platform=destination_platform,
         )
 
-    def _source_repair_grant(
+    def _source_watermark_removal_grant(
         self,
         brief: CreativeBrief,
         *,
         destination_platform: Platform | None,
     ) -> RightsGrant | None:
-        """Require the exact source route to have active derivative-edit rights.
+        """Require explicit watermark-removal permission for the exact route.
 
-        Painting the mark out removes the source creator's identifying credit,
-        so the repair fails closed on this ledger lookup.
+        Cropping, covering, and painting the mark out all remove the source
+        creator's identifying credit. Ordinary derivative-edit permission does
+        not imply that the agreement permits any of those operations.
         """
 
         if destination_platform is None or not self.settings.source_rights_confirmed:
@@ -3057,12 +3077,19 @@ class VideoRenderService:
             or source_account not in self.settings.approved_source_accounts
         ):
             return None
-        return RightsLedger(self.settings.rights_ledger_path).active_grant_for(
+        grant = RightsLedger(self.settings.rights_ledger_path).active_grant_for(
             source_account=source_account,
             source_platform=brief.source.platform,
             destination_platform=destination_platform,
             destination_territory=self.settings.destination_territory,
+            watermark_removal_required=True,
         )
+        if grant is None or not watermark_cleanup_canary_ready(
+            self.settings,
+            source_account,
+        ):
+            return None
+        return grant
 
     def _inpainting_licence_reference(self) -> str:
         """Return the non-secret licence basis recorded with an applied repair."""

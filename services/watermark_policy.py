@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,7 @@ _REPAIR_IMPLEMENTATION_FILES = (
 )
 _SCAN_IMPLEMENTATION_FILES = (_PROJECT_DIR / "services" / "renderer.py",)
 _TEMPLATE_SUFFIXES = (".wmtemplate.pgm", ".wmpersist.pgm")
+_CANARY_RESULT_FILENAME = "last-result.json"
 
 
 def watermark_scan_policy_fingerprint(
@@ -87,6 +90,47 @@ def is_watermark_repair_rejection(reason: str) -> bool:
 
     normalized = reason.casefold()
     return "watermark" in normalized or "sourcemarkunrepairable" in normalized
+
+
+def watermark_cleanup_canary_ready(settings: Settings, source_account: str) -> bool:
+    """Return whether the current canary authorizes automatic account cleanup.
+
+    A disabled deployment canary leaves local development behaviour unchanged.
+    When enabled, the exact repair-policy fingerprint and both the marked and
+    clean per-account controls must be present in the latest owner-only result.
+    """
+
+    if not settings.source_watermark_canary_enabled:
+        return True
+    account = source_account.casefold().lstrip("@")
+    root = settings.source_watermark_canary_dir.expanduser()
+    path = root / _CANARY_RESULT_FILENAME
+    if root.is_symlink() or path.is_symlink() or not path.is_file():
+        return False
+    try:
+        metadata = path.stat(follow_symlinks=False)
+        if stat.S_IMODE(metadata.st_mode) & 0o077:
+            return False
+        if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+            return False
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict) or payload.get("status") != "passed":
+        return False
+    if payload.get("policy_fingerprint") != watermark_repair_policy_fingerprint(
+        settings
+    ):
+        return False
+    for field in (
+        "automatic_cleanup_accounts",
+        "marked_control_accounts",
+        "negative_control_accounts",
+    ):
+        values = payload.get(field)
+        if not isinstance(values, list) or account not in values:
+            return False
+    return True
 
 
 def _configured_template_manifest(settings: Settings) -> list[dict[str, object]]:

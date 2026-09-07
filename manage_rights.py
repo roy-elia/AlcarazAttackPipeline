@@ -35,6 +35,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Covered territory; repeat for multiple values or pass 'worldwide'.",
     )
     add.add_argument("--derivative-edits-allowed", action="store_true")
+    add.add_argument(
+        "--watermark-removal-allowed",
+        action="store_true",
+        help=(
+            "Record that the agreement explicitly permits removing or replacing "
+            "the source creator's watermark."
+        ),
+    )
     add.add_argument("--commercial-use-allowed", action="store_true")
     add.add_argument("--audio-cleared", action="store_true")
     add.add_argument("--graphics-cleared", action="store_true")
@@ -74,6 +82,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Covered territory; repeat for multiple values or pass 'worldwide'.",
     )
     bulk_add.add_argument("--derivative-edits-allowed", action="store_true")
+    bulk_add.add_argument(
+        "--watermark-removal-allowed",
+        action="store_true",
+        help=(
+            "Record that the agreement explicitly permits removing or replacing "
+            "the source creators' watermarks."
+        ),
+    )
     bulk_add.add_argument("--commercial-use-allowed", action="store_true")
     bulk_add.add_argument("--audio-cleared", action="store_true")
     bulk_add.add_argument("--graphics-cleared", action="store_true")
@@ -111,6 +127,7 @@ def build_grant(args: argparse.Namespace, source_account: str) -> RightsGrant:
         valid_until=datetime.fromisoformat(args.valid_until),
         territories=frozenset(args.territory),
         derivative_edits_allowed=args.derivative_edits_allowed,
+        watermark_removal_allowed=args.watermark_removal_allowed,
         commercial_use_allowed=args.commercial_use_allowed,
         audio_cleared=args.audio_cleared,
         graphics_cleared=args.graphics_cleared,
