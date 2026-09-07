@@ -26,7 +26,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -235,13 +235,7 @@ class OperationsStatusService:
             alerts.append("watermark_canary_not_ready")
         if tiktok_handoff_sla["over_sla"]:
             alerts.append("tiktok_handoff_sla_missed")
-        if (
-            render_slo["attempts"] >= 5
-            and (
-                render_slo["success_target_met"] is False
-                or render_slo["p95_target_met"] is False
-            )
-        ):
+        if render_slo["status"] == "missed":
             alerts.append("render_slo_missed")
         overall = (
             "healthy"

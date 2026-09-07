@@ -41,6 +41,7 @@ def _settings(tmp_path: Path) -> Settings:
         audit_runs_dir=tmp_path / "audit",
         publish_ledger_path=tmp_path / "publish.sqlite",
         youtube_performance_ledger_path=tmp_path / "performance.sqlite",
+        render_telemetry_path=tmp_path / "render-telemetry.sqlite",
         competitor_intelligence_ledger_path=tmp_path / "competitors.sqlite",
         _env_file=None,
     )

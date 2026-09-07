@@ -1344,7 +1344,11 @@ The consent screen moved to `In production` on 2026-09-06. The missing Branding
 fields were completed with the existing public policy site at
 `https://roy-elia.github.io/alcaraz-attack-policies/`, and the operator
 attestation was then enabled in the deployed environment. The existing token
-remained healthy.
+remained healthy. On 2026-09-07 Verification Center exposed a separate branding
+failure: Google does not consider that homepage registered to the signed-in
+operator. Search Console ownership and branding re-verification are still
+required. Data Access also listed zero configured scopes, so its "verification
+not required" status did not describe the four scopes used by the working token.
 
 A fresh authorization was attempted after the transition and stopped at
 Google's unverified-app warning. That safety screen was not bypassed, so the

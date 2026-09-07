@@ -485,19 +485,34 @@ class YouTubePerformanceStore:
     def account_scores(self) -> dict[str, float]:
         """Return small, relative source-account bonuses from mature snapshots."""
 
-        snapshots = self.snapshots(window_hours=72)
-        if len(snapshots) < 3:
+        grouped_snapshots: dict[str, list[YouTubePerformanceSnapshot]] = defaultdict(
+            list
+        )
+        for snapshot in self.snapshots(window_hours=72):
+            if (
+                snapshot.metrics_source != "analytics_window"
+                or not snapshot.origin_account
+            ):
+                continue
+            account = snapshot.origin_account.strip().casefold().lstrip("@")
+            grouped_snapshots[account].append(snapshot)
+        minimum = self.settings.youtube_performance_min_account_posts
+        eligible_accounts = {
+            account
+            for account, rows in grouped_snapshots.items()
+            if len(rows) >= minimum
+        }
+        if len(eligible_accounts) < 2:
             return {}
         scored = sorted(
             (
                 (_snapshot_quality_score(snapshot), snapshot)
-                for snapshot in snapshots
-                if snapshot.origin_account
+                for account, rows in grouped_snapshots.items()
+                if account in eligible_accounts
+                for snapshot in rows
             ),
             key=lambda item: (item[0], item[1].video_id),
         )
-        if len(scored) < 3:
-            return {}
         denominator = max(1, len(scored) - 1)
         grouped: dict[str, list[float]] = defaultdict(list)
         for index, (_score, snapshot) in enumerate(scored):

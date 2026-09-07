@@ -32,6 +32,18 @@ class RenderabilityAssessment:
         return {"score": self.score, "risk": self.risk, "reasons": list(self.reasons)}
 
 
+@dataclass(frozen=True, slots=True)
+class RenderAccountSummary:
+    """Source-account render evidence without candidate identifiers."""
+
+    account: str
+    attempts: int
+    renderer_invocations: int
+    successes: int
+    success_rate: float
+    p95_seconds: float | None
+
+
 def assess_renderability(
     source: SourceVideoAsset,
     *,
@@ -196,6 +208,59 @@ class RenderTelemetryStore:
             )
         return scores
 
+    def account_summaries(
+        self,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[RenderAccountSummary, ...]:
+        """Aggregate bounded source-account evidence for operator reporting."""
+
+        instant = now or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("render telemetry account summary requires an aware timestamp")
+        cutoff = instant.astimezone(timezone.utc) - timedelta(
+            days=self.settings.render_telemetry_history_days
+        )
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT origin_account, success, elapsed_seconds, attempts
+                FROM render_attempts
+                WHERE observed_at >= ? AND origin_account != ''
+                ORDER BY origin_account, elapsed_seconds
+                """,
+                (cutoff.isoformat(),),
+            ).fetchall()
+
+        grouped: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            grouped.setdefault(str(row["origin_account"]), []).append(row)
+        summaries: list[RenderAccountSummary] = []
+        for account, account_rows in sorted(grouped.items()):
+            successful_seconds = [
+                float(row["elapsed_seconds"])
+                for row in account_rows
+                if row["success"]
+            ]
+            p95_seconds = None
+            if successful_seconds:
+                rank = max(0, math.ceil(len(successful_seconds) * 0.95) - 1)
+                p95_seconds = round(successful_seconds[rank], 3)
+            attempts = len(account_rows)
+            summaries.append(
+                RenderAccountSummary(
+                    account=account,
+                    attempts=attempts,
+                    renderer_invocations=sum(
+                        int(row["attempts"]) for row in account_rows
+                    ),
+                    successes=len(successful_seconds),
+                    success_rate=len(successful_seconds) / attempts,
+                    p95_seconds=p95_seconds,
+                )
+            )
+        return tuple(summaries)
+
     def summary(self, *, now: datetime | None = None) -> dict[str, Any]:
         instant = now or datetime.now(timezone.utc)
         if instant.tzinfo is None:
@@ -219,26 +284,38 @@ class RenderTelemetryStore:
         if successes:
             rank = max(0, math.ceil(len(successes) * 0.95) - 1)
             p95_seconds = round(successes[rank], 3)
+        success_target_met = (
+            success_rate >= self.settings.render_success_target
+            if success_rate is not None
+            else None
+        )
+        p95_target_met = (
+            p95_seconds <= self.settings.render_p95_target_seconds
+            if p95_seconds is not None
+            else None
+        )
+        minimum_attempts = self.settings.render_slo_minimum_attempts
+        status: Literal["collecting", "meeting", "missed"]
+        if attempts < minimum_attempts:
+            status = "collecting"
+        elif success_target_met is True and p95_target_met is True:
+            status = "meeting"
+        else:
+            status = "missed"
         return {
             "window_days": self.settings.render_telemetry_history_days,
             "attempts": attempts,
+            "minimum_attempts": minimum_attempts,
+            "status": status,
             "renderer_invocations": renderer_invocations,
             "retries": max(0, renderer_invocations - attempts),
             "successes": len(successes),
             "success_rate": success_rate,
             "success_target": self.settings.render_success_target,
-            "success_target_met": (
-                success_rate >= self.settings.render_success_target
-                if success_rate is not None
-                else None
-            ),
+            "success_target_met": success_target_met,
             "p95_seconds": p95_seconds,
             "p95_target_seconds": self.settings.render_p95_target_seconds,
-            "p95_target_met": (
-                p95_seconds <= self.settings.render_p95_target_seconds
-                if p95_seconds is not None
-                else None
-            ),
+            "p95_target_met": p95_target_met,
         }
 
     def _prepare_database(self) -> None:
@@ -297,4 +374,9 @@ class RenderTelemetryStore:
             secure_private_file(Path(f"{self.path}{suffix}"), category="ledgers")
 
 
-__all__ = ["RenderTelemetryStore", "RenderabilityAssessment", "assess_renderability"]
+__all__ = [
+    "RenderAccountSummary",
+    "RenderTelemetryStore",
+    "RenderabilityAssessment",
+    "assess_renderability",
+]

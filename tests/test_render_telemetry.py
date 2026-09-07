@@ -16,6 +16,7 @@ def _settings(tmp_path: Path) -> Settings:
         render_telemetry_path=tmp_path / "runs" / "render_telemetry.sqlite",
         render_telemetry_min_account_attempts=2,
         render_success_target=0.75,
+        render_slo_minimum_attempts=5,
         render_p95_target_seconds=300,
         _env_file=None,
     )
@@ -118,9 +119,47 @@ def test_render_outcomes_drive_bounded_account_ranking_and_slos(
 
     assert scores == {"fragile": -10.0, "stable": 10.0}
     assert summary["attempts"] == 4
+    assert summary["minimum_attempts"] == 5
+    assert summary["status"] == "collecting"
     assert summary["renderer_invocations"] == 4
     assert summary["retries"] == 0
     assert summary["success_rate"] == 0.5
     assert summary["success_target_met"] is False
     assert summary["p95_seconds"] == 200.0
     assert summary["p95_target_met"] is True
+
+    account_summaries = {
+        item.account: item for item in store.account_summaries(now=observed_at)
+    }
+    assert account_summaries["stable"].attempts == 2
+    assert account_summaries["stable"].success_rate == 1.0
+    assert account_summaries["stable"].p95_seconds == 200.0
+
+
+def test_render_slo_waits_for_its_evidence_floor_before_alerting(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    store = RenderTelemetryStore(settings)
+    observed_at = datetime(2026, 9, 7, tzinfo=timezone.utc)
+    assessment = assess_renderability(_source(), settings=settings)
+    for index in range(5):
+        store.record_outcome(
+            render_id=f"render-{index}",
+            thread_id=f"thread-{index}",
+            source_platform=Platform.TIKTOK,
+            source_key=f"tiktok:{index}",
+            origin_account="fragile",
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            success=index == 0,
+            failure_kind=None if index == 0 else "timeout",
+            elapsed_seconds=100 + index,
+            attempts=1,
+            assessment=assessment,
+            observed_at=observed_at,
+        )
+
+    summary = store.summary(now=observed_at + timedelta(minutes=1))
+
+    assert summary["status"] == "missed"
+    assert summary["success_target_met"] is False

@@ -1514,6 +1514,15 @@ class Settings(BaseSettings):
         le=1.0,
         description="Operating target for successful render attempts.",
     )
+    render_slo_minimum_attempts: int = Field(
+        default=20,
+        ge=5,
+        le=1000,
+        description=(
+            "Terminal render outcomes required before the rolling render SLO can "
+            "pass, fail, or alert. Smaller samples remain explicitly collecting."
+        ),
+    )
     render_p95_target_seconds: float = Field(
         default=720.0,
         ge=60.0,
@@ -2281,6 +2290,15 @@ class Settings(BaseSettings):
         ge=2,
         le=100,
         description="Post-change 72-hour observations required before reporting a result.",
+    )
+    youtube_performance_min_account_posts: int = Field(
+        default=5,
+        ge=2,
+        le=100,
+        description=(
+            "Comparable 72-hour observations required for each source account "
+            "before owned-post results can influence source ranking."
+        ),
     )
     youtube_performance_ledger_path: Path = Field(
         default=Path("runs/youtube_performance.sqlite"),
