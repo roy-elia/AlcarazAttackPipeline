@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
 
@@ -9,7 +10,12 @@ from config import Settings
 from models import Platform
 from services.publish_ledger import PublishLedger
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
-from services.weekly_report import build_weekly_summary, weekly_window
+from services.audit import AuditService
+from services.weekly_report import (
+    build_pipeline_run_summary,
+    build_weekly_summary,
+    weekly_window,
+)
 
 
 MONDAY = datetime(2026, 8, 10, 9, 0, tzinfo=timezone.utc)
@@ -118,6 +124,81 @@ def test_an_empty_week_summarizes_to_zeros_rather_than_failing(tmp_path) -> None
     assert summary.successful == 0
     assert summary.failed == 0
     assert summary.failure_reasons == ()
+
+
+def test_pre_review_failures_are_counted_from_the_audit_stream(tmp_path) -> None:
+    settings = _settings(tmp_path, audit_runs_dir=tmp_path / "audit")
+    root = AuditService(settings).runs_dir
+    inside = MONDAY - timedelta(days=2)
+
+    def record(thread_id: str, event_type: str, payload: dict[str, object]) -> None:
+        run_dir = root / thread_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        path = run_dir / "events.jsonl"
+        row = {
+            "timestamp": inside.isoformat(),
+            "thread_id": thread_id,
+            "event_type": event_type,
+            "stage": "failed",
+            "payload": payload,
+        }
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row) + "\n")
+
+    for thread_id in ("preflight", "watermark", "reviewed"):
+        record(
+            thread_id,
+            "pipeline_started",
+            {"destination_platform": Platform.YOUTUBE_SHORTS.value},
+        )
+    record("preflight", "preflight_failed", {})
+    record(
+        "watermark",
+        "render_failed",
+        {"failure_kind": "watermark_removal"},
+    )
+    record("reviewed", "approval_interrupted", {})
+
+    summary = build_pipeline_run_summary(settings, now=MONDAY)
+
+    assert summary.started == 3
+    assert summary.reached_review == 1
+    assert summary.stopped_before_review == 2
+    assert dict(summary.failure_stages) == {
+        "preflight": 1,
+        "watermark removal": 1,
+    }
+    assert summary.destinations == (Platform.YOUTUBE_SHORTS,)
+
+
+def test_pipeline_summary_excludes_local_and_out_of_window_runs(tmp_path) -> None:
+    settings = _settings(tmp_path, audit_runs_dir=tmp_path / "audit")
+    root = AuditService(settings).runs_dir
+    for thread_id, observed_at in (
+        ("local", MONDAY - timedelta(days=2)),
+        ("old", MONDAY - timedelta(days=20)),
+    ):
+        run_dir = root / thread_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "events.jsonl").write_text(
+            json.dumps(
+                {
+                    "timestamp": observed_at.isoformat(),
+                    "thread_id": thread_id,
+                    "event_type": "pipeline_started",
+                    "payload": {
+                        "destination_platform": Platform.YOUTUBE_SHORTS.value
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    summary = build_pipeline_run_summary(settings, now=MONDAY)
+
+    assert summary.started == 0
+    assert summary.failure_stages == ()
 
 
 def _record_failure(

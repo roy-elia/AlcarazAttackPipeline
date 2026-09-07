@@ -1281,17 +1281,28 @@ async def render_node(state: PipelineState) -> dict:
         and canonical_source_key(video) not in excluded_source_keys
         for video in state.scouted_videos
     )
+    source_specific_failure = bool(
+        rendered_asset.failure_kind == "source_access"
+        or rendered_asset.failure_kind == "watermark_removal"
+        or rendered_asset.source_mark_unrepairable
+    )
     source_failover = bool(
         failed
-        and rendered_asset.failure_kind == "source_access"
+        and source_specific_failure
         and has_alternate_source
         and state.render_source_failovers < settings.render_max_source_failovers
     )
     if source_failover and source_key not in excluded_source_keys:
         excluded_source_keys.append(source_key)
+        failure_label = (
+            "source watermark could not be removed"
+            if rendered_asset.source_mark_unrepairable
+            or rendered_asset.failure_kind == "watermark_removal"
+            else "active source could not be acquired"
+        )
         retry_logs.append(
-            "Returning to strategy with the next qualified source after the active "
-            "source could not be acquired."
+            "Returning to strategy with the next qualified source after the "
+            f"{failure_label}."
         )
     current_stage = (
         PipelineStage.STRATEGY

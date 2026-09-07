@@ -244,6 +244,25 @@ class Settings(BaseSettings):
             "the posting window until one successful public daily post is recorded."
         ),
     )
+    weekly_digest_youtube_daily_target: int = Field(
+        default=1,
+        ge=0,
+        le=20,
+        description=(
+            "Daily YouTube publication target shown in the weekly digest. Set to "
+            "zero when no scheduled route targets YouTube."
+        ),
+    )
+    weekly_digest_tiktok_daily_target: int = Field(
+        default=0,
+        ge=0,
+        le=20,
+        description=(
+            "Daily TikTok publication target shown in the weekly digest. The "
+            "supported deployment currently has no scheduled TikTok destination, "
+            "so zero avoids reporting inactive days as missed posts."
+        ),
+    )
     supervisor_no_candidate_backoff_enabled: bool = Field(
         default=True,
         description=(
@@ -1445,8 +1464,8 @@ class Settings(BaseSettings):
         ge=0,
         le=5,
         description=(
-            "Maximum alternate scouted sources selected after a source URL or media "
-            "download cannot be acquired."
+            "Maximum alternate scouted sources selected after a source-specific "
+            "failure, such as an unavailable download or an unrepairable watermark."
         ),
     )
     remotion_render_timeout_seconds: float = Field(

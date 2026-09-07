@@ -150,26 +150,32 @@ class PublishLedger:
         *,
         destination_platform: Platform,
         since: datetime,
+        until: datetime | None = None,
     ) -> int:
-        """Count drafts delivered to a destination at or after a UTC instant.
+        """Count drafts delivered within an optional half-open UTC window.
 
         Kept apart from successful_publish_count because a draft is finished
         work that nobody can see yet: only the creator can turn it into a post,
         so it belongs in a nudge rather than in any total of what went out.
         """
 
-        if since.tzinfo is None:
-            raise ValueError("since must be timezone-aware")
+        if since.tzinfo is None or (until is not None and until.tzinfo is None):
+            raise ValueError("draft count bounds must be timezone-aware")
+        threshold = since.astimezone(timezone.utc).isoformat()
+        upper = until.astimezone(timezone.utc).isoformat() if until else None
         with self._connection() as connection:
             row = connection.execute(
                 """
                 SELECT COUNT(*) AS total FROM publish_attempts
                 WHERE destination_platform = ? AND status = 'drafted'
                   AND updated_at >= ?
+                  AND (? IS NULL OR updated_at < ?)
                 """,
                 (
                     destination_platform.value,
-                    since.astimezone(timezone.utc).isoformat(),
+                    threshold,
+                    upper,
+                    upper,
                 ),
             ).fetchone()
         return int(row["total"]) if row is not None else 0

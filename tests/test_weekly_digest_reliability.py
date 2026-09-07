@@ -12,6 +12,7 @@ from models import Platform
 from services.publish_ledger import PublishLedger
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 from services.weekly_digest import MAX_REPORTED_FAILURE_REASONS, build_digest
+from services.weekly_report import PipelineRunSummary
 
 
 MONDAY = datetime(2026, 8, 10, 9, 0, tzinfo=timezone.utc)
@@ -24,6 +25,7 @@ def settings(tmp_path) -> Settings:
         publish_ledger_path=tmp_path / "publish_ledger.sqlite",
         competitor_intelligence_ledger_path=tmp_path / "competitor.sqlite",
         youtube_performance_ledger_path=tmp_path / "performance.sqlite",
+        audit_runs_dir=tmp_path / "audit",
         mock_mode=True,
         _env_file=None,
     )
@@ -146,7 +148,30 @@ def test_a_week_with_nothing_wrong_says_so_rather_than_showing_a_blank(
     ]
 
     assert lines
-    assert any("nothing" in line.casefold() for line in lines)
+    assert any("0 failed" in line.casefold() for line in lines)
+
+
+def test_the_digest_counts_failures_before_review(settings) -> None:
+    pipeline = PipelineRunSummary(
+        period_start=(MONDAY - timedelta(days=7)).date(),
+        period_end=(MONDAY - timedelta(days=1)).date(),
+        started=10,
+        reached_review=2,
+        stopped_before_review=8,
+        failure_stages=(("watermark removal", 6), ("discovery", 2)),
+        destinations=(Platform.YOUTUBE_SHORTS,),
+    )
+
+    message = build_digest(
+        settings,
+        now=MONDAY,
+        pipeline_summary=pipeline,
+    ).as_message()
+
+    assert "before review: 8 of 10 runs stopped; 2 reached review" in message
+    assert "6x  watermark removal" in message
+    assert "Fix rendering losses before tuning metadata" in message
+    assert "6 of 8 runs that reached rendering or review" in message
 
 
 def test_the_digest_still_builds_without_a_registry(settings) -> None:

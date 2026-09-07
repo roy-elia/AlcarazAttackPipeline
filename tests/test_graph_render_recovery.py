@@ -319,6 +319,40 @@ async def test_an_unremovable_watermark_retires_the_source(
 
 
 @pytest.mark.asyncio
+async def test_an_unremovable_watermark_selects_an_alternate_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """One bad source must not discard another qualified source in the run."""
+
+    brief = _brief()
+    alternate = brief.source.model_copy(
+        update={
+            "source_id": "alternate123",
+            "video_url": "https://www.youtube.com/shorts/alternate123",
+        }
+    )
+    state = _state(brief).model_copy(
+        update={"scouted_videos": [brief.source, alternate]}
+    )
+    attempts = _install(monkeypatch, tmp_path, [_unrepairable()])
+    monkeypatch.setattr(
+        pipeline_graph.SourceRejectionCache, "record", lambda *a, **k: None
+    )
+    events = _capture_events(monkeypatch)
+
+    update = await pipeline_graph.render_node(state)
+
+    assert len(attempts) == 1, "the same source must not be rendered twice"
+    assert update["current_stage"] == PipelineStage.STRATEGY.value
+    assert update["render_source_failovers"] == 1
+    assert update["excluded_source_keys"] == ["youtube_shorts:example123"]
+    assert events[0][1]["source_failover"] is True
+    assert pipeline_graph._route_after_render(
+        state.model_copy(update=update)
+    ) == "strategy"
+
+
+@pytest.mark.asyncio
 async def test_an_ordinary_render_failure_does_not_retire_the_source(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:

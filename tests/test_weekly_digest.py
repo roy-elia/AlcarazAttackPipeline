@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,6 +38,7 @@ NOW = datetime(2026, 8, 12, 12, 0, tzinfo=timezone.utc)
 def _settings(tmp_path: Path) -> Settings:
     return Settings(
         mock_mode=True,
+        audit_runs_dir=tmp_path / "audit",
         publish_ledger_path=tmp_path / "publish.sqlite",
         youtube_performance_ledger_path=tmp_path / "performance.sqlite",
         competitor_intelligence_ledger_path=tmp_path / "competitors.sqlite",
@@ -70,11 +72,18 @@ def _snapshot(
     )
 
 
-def _competitor(video_id: str, *, views: int, title: str, tags: tuple[str, ...]):
+def _competitor(
+    video_id: str,
+    *,
+    views: int,
+    title: str,
+    tags: tuple[str, ...],
+    channel_id: str = "rival",
+):
     return CompetitorVideo(
         video_id=video_id,
-        channel_id="rival",
-        channel_title="Rival Edits",
+        channel_id=channel_id,
+        channel_title=f"Rival Edits {channel_id}",
         channel_followers=40_000,
         title=title,
         description="",
@@ -85,6 +94,14 @@ def _competitor(video_id: str, *, views: int, title: str, tags: tuple[str, ...])
         comment_count=1,
         published_on="20260801",
     )
+
+
+def _backdate_attempts(ledger: PublishLedger, observed_at: datetime) -> None:
+    with sqlite3.connect(ledger.path) as connection:
+        connection.execute(
+            "UPDATE publish_attempts SET updated_at = ?",
+            (observed_at.isoformat(),),
+        )
 
 
 def test_digest_says_when_it_has_too_little_to_go_on(tmp_path: Path) -> None:
@@ -121,12 +138,13 @@ def test_digest_reports_throughput_against_the_period_target(tmp_path: Path) -> 
             url=f"https://youtube.com/shorts/vid{index}",
             publication_id=f"vid{index}",
         )
+    _backdate_attempts(ledger, NOW - timedelta(days=2))
 
     report = build_digest(settings, now=NOW)
     message = report.as_message()
 
     assert "youtube_shorts: 2 of 7 published in 7 days" in message
-    assert "tiktok: 0 of 7 published in 7 days" in message
+    assert "tiktok: no scheduled publishing target" in message
 
 
 def test_digest_proposes_a_tag_that_differs_from_what_we_already_do(tmp_path: Path) -> None:
@@ -154,23 +172,28 @@ def test_digest_proposes_a_tag_that_differs_from_what_we_already_do(tmp_path: Pa
         )
 
     competitors = CompetitorIntelligenceStore(settings=settings)
-    videos = [
-        # Ordinary videos with short titles.
-        *[
-            _competitor(f"low{index}", views=1_000, title="Big point", tags=("plain",))
-            for index in range(8)
-        ],
-        # Breakouts with medium-length titles.
-        *[
+    videos = []
+    for channel_id in ("rival-a", "rival-b"):
+        videos.extend(
             _competitor(
-                f"high{index}",
+                f"{channel_id}-low{index}",
+                views=1_000,
+                title="Big point",
+                tags=("plain",),
+                channel_id=channel_id,
+            )
+            for index in range(6)
+        )
+        videos.extend(
+            _competitor(
+                f"{channel_id}-high{index}",
                 views=20_000,
                 title="The rally that ended the whole match",
                 tags=("plain", "clay season"),
+                channel_id=channel_id,
             )
-            for index in range(3)
-        ],
-    ]
+            for index in range(2)
+        )
     for video in videos:
         competitors.record(video, observed_at=NOW)
 
@@ -178,6 +201,27 @@ def test_digest_proposes_a_tag_that_differs_from_what_we_already_do(tmp_path: Pa
 
     assert any("clay season" in proposal for proposal in report.proposals)
     assert not any("yours average" in proposal for proposal in report.proposals)
+
+
+def test_digest_does_not_propose_a_tag_seen_on_only_one_channel(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    competitors = CompetitorIntelligenceStore(settings=settings)
+    for index in range(8):
+        competitors.record(
+            _competitor(
+                f"single-{index}",
+                views=20_000 if index < 3 else 1_000,
+                title="Big point",
+                tags=(("novak djokovic",) if index < 3 else ()),
+            ),
+            observed_at=NOW,
+        )
+
+    report = build_digest(settings, now=NOW)
+
+    assert not any("novak djokovic" in proposal for proposal in report.proposals)
 
 
 def test_title_length_advice_appears_only_in_do_this_week(tmp_path: Path) -> None:
@@ -356,10 +400,11 @@ def test_digest_surfaces_drafts_waiting_on_the_creator(tmp_path: Path) -> None:
         render_id="render-draft",
         publish_id="v_inbox_file~v2.1",
     )
+    _backdate_attempts(ledger, NOW - timedelta(days=2))
 
     message = build_digest(settings, now=NOW).as_message()
 
-    assert "tiktok: 0 of 7 published in 7 days" in message
+    assert "tiktok: no scheduled publishing target" in message
     assert "1 waiting in your TikTok inbox" in message
     # Naming Drafts would send the creator to a screen this route never fills.
     assert "TikTok drafts" not in message

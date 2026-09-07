@@ -40,7 +40,12 @@ from services.digest_report import DeepReport, build_deep_report
 from services.publish_ledger import PublishLedger
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
 from services.telegram_review_registry import TelegramReviewRegistry
-from services.weekly_report import build_weekly_summary
+from services.weekly_report import (
+    PipelineRunSummary,
+    build_pipeline_run_summary,
+    build_weekly_summary,
+    weekly_window,
+)
 from services.youtube_performance import (
     YouTubePerformanceSnapshot,
     YouTubePerformanceStore,
@@ -51,6 +56,19 @@ from services.youtube_performance import (
 #: anybody reads to the end, so the remainder is counted rather than listed.
 MAX_REPORTED_FAILURE_REASONS = 5
 MAX_PROPOSALS = 3
+MAX_ACTIONS = 3
+#: A pattern from one channel may describe that channel's tagging habit rather
+#: than the niche. It can stay visible in the ranking, but it is not an action.
+MIN_PROPOSAL_CHANNELS = 2
+_RENDER_FAILURE_STAGES = frozenset(
+    {
+        "source access",
+        "source processing",
+        "watermark removal",
+        "render",
+        "output validation",
+    }
+)
 
 #: Per-video lines the message carries. The rest are counted and named, because
 #: a message that silently drops posts reads the same as one with fewer posts.
@@ -115,6 +133,7 @@ def build_digest(
     publish_ledger: PublishLedger | None = None,
     review_registry: TelegramReviewRegistry | None = None,
     deep_report: DeepReport | None = None,
+    pipeline_summary: PipelineRunSummary | None = None,
 ) -> DigestReport:
     """Assemble the weekly digest from the ledgers, without touching a network.
 
@@ -130,6 +149,10 @@ def build_digest(
     competitors = competitor_store or CompetitorIntelligenceStore(settings=settings)
     ledger = publish_ledger or PublishLedger(settings=settings)
     registry = review_registry or TelegramReviewRegistry.from_settings(settings)
+    run_summary = pipeline_summary or build_pipeline_run_summary(
+        settings,
+        now=instant,
+    )
 
     snapshots = performance.snapshots(window_hours=24)
     patterns = rank_patterns(competitors.videos(), limit=MAX_REPORTED_PATTERNS)
@@ -140,9 +163,9 @@ def build_digest(
         competitor_store=competitors,
     )
     sections = [
-        _actions_section(deep.actions),
-        _throughput_section(ledger, instant),
-        _reliability_section(registry, ledger, instant),
+        _actions_section(deep.actions, run_summary),
+        _throughput_section(ledger, instant, settings),
+        _reliability_section(registry, ledger, instant, run_summary),
         _owned_section(snapshots),
         _competitor_section(patterns, competitors.channel_counts()),
     ]
@@ -153,11 +176,25 @@ def build_digest(
     )
 
 
-def _throughput_section(ledger: PublishLedger, now: datetime) -> DigestSection:
+def _throughput_section(
+    ledger: PublishLedger,
+    now: datetime,
+    settings: Settings,
+) -> DigestSection:
     """Report how much was published, which usually dominates everything else."""
 
     lines: list[str] = []
-    cutoff = now - timedelta(days=DIGEST_PERIOD_DAYS)
+    start, end = weekly_window(now)
+    cutoff = datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc)
+    until = datetime.combine(
+        end + timedelta(days=1),
+        datetime.min.time(),
+        tzinfo=timezone.utc,
+    )
+    daily_targets = {
+        Platform.YOUTUBE_SHORTS: settings.weekly_digest_youtube_daily_target,
+        Platform.TIKTOK: settings.weekly_digest_tiktok_daily_target,
+    }
     for platform in (Platform.YOUTUBE_SHORTS, Platform.TIKTOK):
         records = ledger.successful_publications(
             destination_platform=platform,
@@ -166,13 +203,16 @@ def _throughput_section(ledger: PublishLedger, now: datetime) -> DigestSection:
         recent = 0
         for record in records:
             published = _parse_timestamp(record.get("updated_at"))
-            if published is not None and published >= cutoff:
+            if published is not None and cutoff <= published < until:
                 recent += 1
-        target = DIGEST_PERIOD_DAYS  # the configured goal is one per day
-        lines.append(
-            f"{platform.value}: {recent} of {target} published in "
-            f"{DIGEST_PERIOD_DAYS} days"
-        )
+        target = int(daily_targets[platform]) * DIGEST_PERIOD_DAYS
+        if target:
+            lines.append(
+                f"{platform.value}: {recent} of {target} published in "
+                f"{DIGEST_PERIOD_DAYS} days"
+            )
+        else:
+            lines.append(f"{platform.value}: no scheduled publishing target")
         # A draft is finished work one tap from being a post, and it is counted
         # nowhere above: publications are what throughput measures. Without
         # this line the digest reports a zero and never says a video is sitting
@@ -180,6 +220,7 @@ def _throughput_section(ledger: PublishLedger, now: datetime) -> DigestSection:
         waiting = ledger.drafted_count(
             destination_platform=platform,
             since=cutoff,
+            until=until,
         )
         if waiting:
             lines.append(
@@ -199,6 +240,7 @@ def _reliability_section(
     registry: TelegramReviewRegistry,
     ledger: PublishLedger,
     now: datetime,
+    pipeline: PipelineRunSummary,
 ) -> DigestSection:
     """Report what the pipeline dropped this week, and why it dropped it.
 
@@ -213,19 +255,29 @@ def _reliability_section(
         destination_platform=(Platform.YOUTUBE_SHORTS, Platform.TIKTOK),
         now=now,
     )
-    if not summary.failed and not summary.failure_reasons:
-        detail = f", {summary.rejected} rejected" if summary.rejected else ""
-        return DigestSection(
-            title="What failed",
-            lines=(f"nothing failed{detail}",),
-            priority=95,
+    lines: list[str] = []
+    if pipeline.started:
+        lines.append(
+            f"before review: {pipeline.stopped_before_review} of "
+            f"{pipeline.started} runs stopped; {pipeline.reached_review} reached review"
         )
+        lines.extend(
+            f"{count}x  {stage}"
+            for stage, count in pipeline.failure_stages[
+                :MAX_REPORTED_FAILURE_REASONS
+            ]
+        )
+    else:
+        lines.append("before review: no scheduled pipeline runs recorded")
 
-    drafted = f"{summary.drafted} drafted, " if summary.drafted else ""
-    lines = [
-        f"{summary.failed} failed, {summary.rejected} rejected, "
-        f"{drafted}{summary.successful} published"
-    ]
+    after_review = [f"{summary.failed} failed"]
+    if summary.rejected:
+        after_review.append(f"{summary.rejected} rejected")
+    if summary.drafted:
+        after_review.append(f"{summary.drafted} drafted")
+    after_review.append(f"{summary.successful} published")
+    lines.append("after review: " + ", ".join(after_review))
+
     # Already ordered worst-first by the summary builder.
     lines.extend(
         f"{count}x  {reason}"
@@ -282,17 +334,45 @@ def _owned_section(
     return DigestSection(title="Your posts", lines=tuple(lines), priority=90)
 
 
-def _actions_section(actions: Sequence[Finding]) -> DigestSection:
+def _actions_section(
+    actions: Sequence[Finding],
+    pipeline: PipelineRunSummary | None = None,
+) -> DigestSection:
     """The only section that says what to change, so nothing outranks it."""
 
-    lines = [
+    lines: list[str] = []
+    if pipeline is not None:
+        render_failures = [
+            (stage, count)
+            for stage, count in pipeline.failure_stages
+            if stage in _RENDER_FAILURE_STAGES
+        ]
+        failed_renders = sum(count for _stage, count in render_failures)
+        render_opportunities = failed_renders + pipeline.reached_review
+    else:
+        render_failures = []
+        failed_renders = 0
+        render_opportunities = 0
+    if (
+        failed_renders >= 2
+        and render_opportunities
+        and failed_renders / render_opportunities >= 0.20
+    ):
+        stage, count = max(render_failures, key=lambda item: item[1])
+        lines.append(
+            "Fix rendering losses before tuning metadata - "
+            f"{failed_renders} of {render_opportunities} runs that reached rendering "
+            f"or review stopped during rendering; {count} stopped at {stage}"
+        )
+    lines.extend(
         f"{finding.action} - {finding.evidence}"
         + (" [thin evidence]" if finding.thin else "")
         for finding in actions
-    ]
+    )
     return DigestSection(
         title="Do this week",
-        lines=tuple(lines) or ("nothing cleared the evidence bar this week",),
+        lines=tuple(lines[:MAX_ACTIONS])
+        or ("nothing cleared the evidence bar this week",),
         priority=110,
     )
 
@@ -366,7 +446,7 @@ def _proposals(patterns: Sequence[PatternScore]) -> tuple[str, ...]:
             break
         if pattern.median_outperformance < 1.15:
             continue
-        if pattern.kind == "tag":
+        if pattern.kind == "tag" and pattern.channels >= MIN_PROPOSAL_CHANNELS:
             proposals.append(
                 f"tag '{pattern.pattern}' runs {pattern.median_outperformance:.2f}x "
                 f"elsewhere across {pattern.channels} channel(s); consider it where grounded"
