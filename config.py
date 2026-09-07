@@ -1514,16 +1514,34 @@ class Settings(BaseSettings):
             "removal; a stored template and canary controls are also required."
         ),
     )
+    source_watermark_quality_profile: Literal["balanced", "strict"] = Field(
+        default="balanced",
+        description=(
+            "Watermark cleanup quality policy. 'strict' refuses opaque covers, "
+            "cleanup crops, invented clean-plate pixels, moving-subject contact, "
+            "weak donor evidence, non-clean-plate repair backends, and automatic "
+            "approval. It trades source yield for a cleaner, human-reviewed result."
+        ),
+    )
+    source_watermark_selected_window_first: bool = Field(
+        default=True,
+        description=(
+            "Scan the exact source window used by the edit before scanning unused "
+            "footage. A clean selected window ends the scan; a detected mark "
+            "escalates to the affordable wider window so shifting and trimming "
+            "remain based only on footage that was actually checked."
+        ),
+    )
     source_watermark_max_scan_seconds: float = Field(
         default=300.0,
         ge=0.0,
         le=3600.0,
         description=(
-            "Scan the whole source for the creator's watermark animation when the "
-            "source is no longer than this. The animation can appear anywhere in a "
-            "clip, so anything within budget is scanned end to end. Longer sources "
-            "fall back to scanning the approved window plus the detector's own "
-            "lead/tail margin, which is the only footage that can reach the output."
+            "Largest source window eligible for a wider creator-watermark scan. "
+            "Selected-window-first mode checks only footage used by the edit when "
+            "it is clean, then expands up to this bound after a mark is found so "
+            "shift and trim decisions have complete evidence. Longer sources use "
+            "the approved window plus the detector's lead/tail margin."
         ),
     )
     source_watermark_detection_budget_seconds: float = Field(
@@ -1537,8 +1555,8 @@ class Settings(BaseSettings):
             "cheap for a short clip and two minutes of the posting window for a "
             "long one. This converts to a number of seconds of footage at the "
             "measured scan rate, and whichever bound is tighter decides the "
-            "window. Raising it buys deeper scanning of long sources; lowering it "
-            "buys more candidates evaluated per window."
+            "window. Raising it buys deeper escalation after a selected-window hit; "
+            "lowering it buys more candidates evaluated per posting window."
         ),
     )
     source_watermark_template_dir: Path = Field(

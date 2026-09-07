@@ -211,6 +211,26 @@ rewriting it:
   --confirm-existing-evidence-covers-watermark-removal
 ```
 
+For quality-first production, use the clean-plate backend and enable the strict
+policy only after the private canary passes for every configured account:
+
+```dotenv
+VIDEO_INPAINTING_BACKEND=clean_plate_local
+SOURCE_WATERMARK_QUALITY_PROFILE=strict
+SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true
+```
+
+Strict mode fails the candidate instead of accepting invented fill,
+moving-subject contact, fewer than ten donor observations for any repaired
+pixel, an opaque replacement plate, a cleanup crop, another repair backend,
+incomplete independent QA evidence, or automatic approval. The selected source
+window is scanned first; unused footage is scanned only after a hit, when wider
+evidence is needed to shift or trim safely. Successful clean-plate repairs carry
+a hashed QA record into the Telegram details message with subject contact,
+donor coverage, guessed-pixel share, frame counts, and the independent
+containment/continuity/timing checks. The final template rescan still runs
+against the exact size-fitted bytes sent for approval.
+
 Detection itself asks "is this THAT creator's wordmark?" and matches a stored
 mask of the mark, so nothing happens until the operator captures one template
 per source account, from a clip where the mark is fully drawn:

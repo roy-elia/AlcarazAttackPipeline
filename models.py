@@ -759,6 +759,42 @@ class CreativeBrief(StrictSchema):
         return value
 
 
+class WatermarkRepairQA(StrictSchema):
+    """Secret-free evidence from the independent repair-quality verifier."""
+
+    backend: Literal["clean_plate_local"] = "clean_plate_local"
+    profile: Literal["balanced", "strict"]
+    regions_checked: int = Field(..., ge=1)
+    frames_checked: int = Field(..., ge=1)
+    frames_repaired: int = Field(..., ge=1)
+    frames_without_donor: int = Field(..., ge=0)
+    max_subject_pixels: int = Field(..., ge=0)
+    subject_pixels_limit: int = Field(..., ge=0)
+    worst_guessed_share: float = Field(..., ge=0.0, le=1.0)
+    guessed_share_limit: float = Field(..., ge=0.0, le=1.0)
+    min_donor_depth: int = Field(..., ge=0)
+    donor_depth_minimum: int = Field(..., ge=1)
+    checks_passed: list[
+        Literal["subject", "containment", "coverage", "timing"]
+    ] = Field(..., min_length=4, max_length=4)
+    evidence_sha256: str = Field(..., pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def require_a_passing_quality_record(self) -> "WatermarkRepairQA":
+        required = {"subject", "containment", "coverage", "timing"}
+        if set(self.checks_passed) != required:
+            raise ValueError("watermark repair QA requires every preservation check")
+        if self.frames_without_donor:
+            raise ValueError("watermark repair QA cannot contain missing donors")
+        if self.max_subject_pixels > self.subject_pixels_limit:
+            raise ValueError("watermark repair QA exceeds its subject-contact limit")
+        if self.worst_guessed_share > self.guessed_share_limit:
+            raise ValueError("watermark repair QA exceeds its invented-fill limit")
+        if self.min_donor_depth < self.donor_depth_minimum:
+            raise ValueError("watermark repair QA is below its donor-depth minimum")
+        return self
+
+
 class RenderedAsset(StrictSchema):
     """Editor handoff describing a render provider job and result."""
 
@@ -824,6 +860,14 @@ class RenderedAsset(StrictSchema):
         description=(
             "Non-secret renderer decisions such as licensed inpainting application "
             "or deterministic fallback selection."
+        ),
+    )
+    watermark_repair_qa: WatermarkRepairQA | None = Field(
+        default=None,
+        description=(
+            "Independent preservation and donor-provenance evidence for a source "
+            "watermark repair. The final output hash remains the binding for the "
+            "exact bytes shown in Telegram."
         ),
     )
     source_mark_resolution: (

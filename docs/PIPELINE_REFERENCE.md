@@ -486,6 +486,21 @@ fps. Two counter-intuitive traps, both found by measurement:
   union covers a travelling bar's whole path (10,321 px against a widest span of
   7,967), high enough for a player's kit to fit under.
 
+`SOURCE_WATERMARK_QUALITY_PROFILE=strict` centralizes the production quality
+decision. It permits only `clean_plate_local`, requires zero guessed pixels and
+zero moving-subject contact, at least ten donor observations for every repaired
+pixel, complete subject/containment/coverage/timing evidence, human approval,
+and disables cleanup covers, crops, and the extra refinement shortcut.
+Clean-plate repair reports and the independent verifier reports are reduced to
+a secret-free QA record whose evidence digest and measurements are shown in
+Telegram and bound into the approval digest. `balanced` preserves the
+individual operator thresholds for staged comparison and canary work.
+
+`SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true` scans the source interval that
+can actually reach the edit before unused footage. A clean selected interval
+returns immediately. A detected mark escalates to the affordable wider source
+window so a later shift or trim never treats unscanned footage as clean.
+
 `CLEAN_PLATE_MAX_SUBJECT_PIXELS` is deliberately 0. It cannot be inferred: a
 sound repair peaked at 1,665 px across 20 frames while the erasure the gate
 exists to catch peaked at 1,560 px across 5. Same magnitude, opposite meaning.

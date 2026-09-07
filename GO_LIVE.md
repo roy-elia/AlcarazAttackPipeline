@@ -338,6 +338,23 @@ creators' own graphics, so the directory is gitignored, and neither a template
 nor a preview is ever committed. An account with no installed template is never
 scanned and never edited, whichever inpainting backend is configured.
 
+Use the quality-first profile for the production canary and eventual supervisor:
+
+```dotenv
+VIDEO_INPAINTING_BACKEND=clean_plate_local
+SOURCE_WATERMARK_QUALITY_PROFILE=strict
+SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true
+```
+
+`strict` refuses any repair with invented pixels, moving-subject contact,
+missing donors, donor depth below ten, incomplete preservation evidence, a
+non-clean-plate backend, an opaque replacement plate, or cleanup cropping. It
+also disables automatic approval. A passing repair places the independent QA
+measurements and their evidence digest in the Telegram review details, while
+the approval digest binds that QA record to the final video hash and post
+metadata. Changing the profile invalidates both repair-policy canary results
+and cached rejection verdicts.
+
 Before enabling a watermark-capable production supervisor, install one private,
 rights-cleared full-path fixture and prove the complete detector-to-render path.
 Each templated cleanup account also needs a marked control and a clean negative

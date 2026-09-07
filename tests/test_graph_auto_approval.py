@@ -105,6 +105,13 @@ def test_nothing_is_auto_approved_while_the_setting_is_off(
         assert pipeline_graph._auto_approval_grant(_state(resolution)) is None
 
 
+def test_strict_quality_never_bypasses_human_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable(monkeypatch, source_watermark_quality_profile="strict")
+    assert pipeline_graph._auto_approval_grant(_state("trimmed")) is None
+
+
 def test_a_failed_render_is_never_auto_approved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

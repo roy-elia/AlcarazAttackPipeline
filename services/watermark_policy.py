@@ -20,6 +20,7 @@ _REPAIR_IMPLEMENTATION_FILES = (
     _PROJECT_DIR / "services" / "renderer.py",
     _PROJECT_DIR / "services" / "video_inpainting.py",
     _PROJECT_DIR / "services" / "watermark_avoidance.py",
+    _PROJECT_DIR / "services" / "watermark_quality.py",
     _PROJECT_DIR / "services" / "media_integrity.py",
     _PROJECT_DIR / "services" / "subprocess_security.py",
     _PROJECT_DIR / "tools" / "clean_plate.py",
@@ -59,6 +60,12 @@ def watermark_repair_policy_fingerprint(settings: Settings) -> str:
             "templates": _configured_template_manifest(settings),
             "settings": {
                 "video_inpainting_backend": settings.video_inpainting_backend,
+                "source_watermark_quality_profile": (
+                    settings.source_watermark_quality_profile
+                ),
+                "source_watermark_selected_window_first": (
+                    settings.source_watermark_selected_window_first
+                ),
                 "clean_plate_python_bin": str(settings.clean_plate_python_bin),
                 "clean_plate_max_subject_pixels": (
                     settings.clean_plate_max_subject_pixels

@@ -29,6 +29,7 @@ from models import (
     TikTokPostConsent,
     TikTokPrivacyLevel,
     VideoEditClip,
+    WatermarkRepairQA,
     YouTubePlaylist,
 )
 from services.audit import AuditService
@@ -3323,15 +3324,19 @@ async def test_graph_interrupts_and_resumes_with_mocks(
     monkeypatch.setattr(pipeline_graph, "VideoRenderService", FakeVideoRenderService)
     monkeypatch.setattr(pipeline_graph, "PublishingService", FakePublishingService)
     monkeypatch.setattr(pipeline_graph, "run_strategist", fake_run_strategist)
+    graph_settings = Settings(
+        mock_mode=True,
+        trend_intelligence_enabled=False,
+        audit_runs_dir=tmp_path,
+        publish_ledger_path=tmp_path / "ledger.sqlite",
+        _env_file=None,
+    )
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: graph_settings)
+    # The trend node imports get_settings directly in its own module. Patch the
+    # dependency at that boundary too so this all-mock graph test never depends
+    # on a cached or live dotenv setting from another test/process.
     monkeypatch.setattr(
-        pipeline_graph,
-        "get_settings",
-        lambda: Settings(
-            mock_mode=True,
-            audit_runs_dir=tmp_path,
-            publish_ledger_path=tmp_path / "ledger.sqlite",
-            _env_file=None,
-        ),
+        "agents.trend_intelligence.get_settings", lambda: graph_settings
     )
 
     app = pipeline_graph.build_graph()
@@ -3813,6 +3818,58 @@ def test_short_processing_disclosures_are_shown_in_full(
     assert "further note(s)" not in block
     assert "- Applied rights-gated ProPainter inpainting to 1 bounded source region(s)." in block
     assert "- ProPainter licence basis: reviewed-test-license." in block
+
+
+def test_independent_repair_qa_is_shown_in_the_telegram_summary(
+    creative_brief: CreativeBrief,
+) -> None:
+    qa = WatermarkRepairQA(
+        profile="strict",
+        regions_checked=1,
+        frames_checked=1800,
+        frames_repaired=301,
+        frames_without_donor=0,
+        max_subject_pixels=0,
+        subject_pixels_limit=0,
+        worst_guessed_share=0.0,
+        guessed_share_limit=0.0,
+        min_donor_depth=10,
+        donor_depth_minimum=10,
+        checks_passed=["subject", "containment", "coverage", "timing"],
+        evidence_sha256="d" * 64,
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-qa",
+            output_path="runs/render-qa.mp4",
+            content_sha256="c" * 64,
+            source_mark_resolution="repaired",
+            watermark_repair_qa=qa,
+        ),
+    )
+
+    summary = pipeline_graph._brief_summary(state)
+
+    assert "Independent watermark-repair QA:" in summary
+    assert "Moving-subject contact: 0px (limit 0px)" in summary
+    assert "Invented fill: 0.000% (limit 0.000%)" in summary
+    assert qa.evidence_sha256 in summary
+    assert pipeline_graph._approval_payload_sha256(state) != (
+        pipeline_graph._approval_payload_sha256(
+            state.model_copy(
+                update={
+                    "render_output": state.render_output.model_copy(
+                        update={"watermark_repair_qa": None}
+                    )
+                }
+            )
+        )
+    )
 
 
 def _attribution_settings(tmp_path, **updates) -> Settings:

@@ -665,6 +665,79 @@ def _sixty_four_second_brief():
 
 
 @pytest.mark.asyncio
+async def test_selected_window_is_the_only_scan_when_its_frames_are_clean(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    source_path = tmp_path / "source.mp4"
+    source_path.write_bytes(b"source")
+    settings = Settings(
+        mock_mode=True,
+        source_watermark_scan_cache_enabled=False,
+        remotion_render_lock_path=tmp_path / "render.lock",
+        _env_file=None,
+    )
+    windows: list[tuple[float, float]] = []
+
+    async def detect(*_args, scan_start, scan_end, **_kwargs):
+        windows.append((scan_start, scan_end))
+        return ()
+
+    renderer = VideoRenderService(settings=settings)
+    monkeypatch.setattr(renderer, "_detect_source_watermark_regions", detect)
+
+    regions, note = await renderer._scan_source_watermark_regions(
+        source_path,
+        brief=_sixty_four_second_brief(),
+        source_account="example_creator_e",
+        duration_seconds=64.0,
+    )
+
+    assert regions == ()
+    assert note is None
+    assert windows == [(16.75, 58.0)]
+
+
+@pytest.mark.asyncio
+async def test_a_mark_in_selected_footage_escalates_to_the_wider_scan(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    source_path = tmp_path / "source.mp4"
+    source_path.write_bytes(b"source")
+    settings = Settings(
+        mock_mode=True,
+        source_watermark_scan_cache_enabled=False,
+        remotion_render_lock_path=tmp_path / "render.lock",
+        _env_file=None,
+    )
+    region = renderer_module._WatermarkCleanupRegion(
+        start=25.0,
+        end=28.0,
+        y_position=1700,
+    )
+    windows: list[tuple[float, float]] = []
+
+    async def detect(*_args, scan_start, scan_end, **_kwargs):
+        windows.append((scan_start, scan_end))
+        return (region,)
+
+    renderer = VideoRenderService(settings=settings)
+    monkeypatch.setattr(renderer, "_detect_source_watermark_regions", detect)
+
+    regions, note = await renderer._scan_source_watermark_regions(
+        source_path,
+        brief=_sixty_four_second_brief(),
+        source_account="example_creator_e",
+        duration_seconds=64.0,
+    )
+
+    assert regions == (region,)
+    assert windows == [(16.75, 58.0), (0.0, 64.0)]
+    assert note is not None and "expanded" in note
+
+
+@pytest.mark.asyncio
 async def test_an_overrunning_scan_narrows_to_the_approved_window(
     tmp_path,
     monkeypatch,
@@ -686,6 +759,7 @@ async def test_an_overrunning_scan_narrows_to_the_approved_window(
         mock_mode=True,
         render_output_dir=tmp_path,
         source_watermark_template_dir=tmp_path / "templates",
+        source_watermark_selected_window_first=False,
         _env_file=None,
     )
     commands: list[list[str]] = []
@@ -1401,6 +1475,32 @@ async def test_a_detected_mark_is_repaired_before_it_is_cropped(
     assert any("cleanly" in note for note in asset.processing_notes), (
         asset.processing_notes
     )
+
+
+@pytest.mark.asyncio
+async def test_strict_quality_refuses_a_repair_without_independent_qa(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _ladder_service(tmp_path, monkeypatch)
+    service.settings = service.settings.model_copy(
+        update={"source_watermark_quality_profile": "strict"}
+    )
+
+    async def repair(*_args: object, **kwargs: object):
+        assert kwargs["damage_tolerated"] is False
+        return InpaintingOutcome(
+            applied=True,
+            output_path=tmp_path / "repaired.mp4",
+        )
+
+    (tmp_path / "repaired.mp4").write_bytes(b"\x00" * 2048)
+    monkeypatch.setattr(service._inpainting_adapter, "process_asset", repair)
+
+    asset = await service.render_video(_brief())
+
+    assert asset.failure_kind == "watermark_removal"
+    assert "independent repair QA" in (asset.error_message or "")
 
 
 @pytest.mark.asyncio

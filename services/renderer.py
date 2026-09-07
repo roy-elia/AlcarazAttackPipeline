@@ -70,6 +70,13 @@ from services.watermark_policy import (
     watermark_cleanup_canary_ready,
     watermark_scan_policy_fingerprint,
 )
+from services.watermark_quality import (
+    effective_source_mark_cover_share,
+    effective_source_mark_crop_share,
+    source_mark_refinement_enabled,
+    strict_watermark_quality,
+    watermark_repair_backend_allowed,
+)
 
 
 # The only source codec the renderer is trusted to decode frame-for-frame.
@@ -1722,6 +1729,7 @@ class VideoRenderService:
         render_clips = tuple(brief.clips)
         render_duration_seconds = sum(clip.duration_seconds for clip in render_clips)
         processing_notes: list[str] = []
+        watermark_repair_qa = None
         failure_kind = "source_access"
 
         try:
@@ -1862,7 +1870,7 @@ class VideoRenderService:
                         source_regions,
                         fit_width=_FIT_WIDTH,
                         fit_height=_FIT_HEIGHT,
-                        max_share=self.settings.source_mark_cover_max_share,
+                        max_share=effective_source_mark_cover_share(self.settings),
                     )
                     if removal_grant is not None
                     else None
@@ -1873,7 +1881,7 @@ class VideoRenderService:
                     source_width=source_media.width,
                     source_height=source_media.height,
                 )
-                if inpainting_regions and self.settings.source_mark_refine_per_frame:
+                if inpainting_regions and source_mark_refinement_enabled(self.settings):
                     # These marks are wipe animations and the 4fps detection
                     # scan cannot follow the bar. Refining costs a second pass
                     # over the box alone, which is why it is affordable at all.
@@ -1884,6 +1892,7 @@ class VideoRenderService:
                     removal_grant
                     if self.settings.video_inpainting_backend
                     in REPAIRING_INPAINTING_BACKENDS
+                    and watermark_repair_backend_allowed(self.settings)
                     else None
                 )
                 inpainting_backend_label = {
@@ -1891,6 +1900,15 @@ class VideoRenderService:
                     "clean_plate_local": "clean-plate",
                 }.get(self.settings.video_inpainting_backend, "ProPainter")
                 repair_failure: str | None = None
+                if (
+                    source_regions
+                    and strict_watermark_quality(self.settings)
+                    and not watermark_repair_backend_allowed(self.settings)
+                ):
+                    repair_failure = (
+                        "strict watermark quality permits only the clean-plate "
+                        "repair backend"
+                    )
 
                 # Repairing outranks cropping. A crop is a permanent change to
                 # the framing of every frame, including all the ones the mark was
@@ -1921,8 +1939,22 @@ class VideoRenderService:
                             authorization_reference=inpainting_grant.grant_id,
                             damage_tolerated=source_mark_cover_region is not None,
                         )
-                    if outcome.applied and outcome.output_path is not None:
+                    missing_strict_qa = (
+                        outcome.applied
+                        and strict_watermark_quality(self.settings)
+                        and (
+                            outcome.repair_qa is None
+                            or outcome.repair_qa.profile != "strict"
+                        )
+                    )
+                    if missing_strict_qa:
+                        repair_failure = (
+                            "strict watermark quality requires complete independent "
+                            "repair QA evidence"
+                        )
+                    elif outcome.applied and outcome.output_path is not None:
                         mark_resolution = "repaired"
+                        watermark_repair_qa = outcome.repair_qa
                         render_source_path = outcome.output_path
                         source_media = await probe_media_file(
                             render_source_path,
@@ -2196,6 +2228,7 @@ class VideoRenderService:
             provider=RenderProvider.REMOTION,
             render_id=render_id,
             source_mark_resolution=mark_resolution,
+            watermark_repair_qa=watermark_repair_qa,
             output_path=str(output_path),
             content_sha256=sha256_file(output_path),
             duration_seconds=round(media_info.duration_seconds, 3),
@@ -2621,26 +2654,20 @@ class VideoRenderService:
         source_account: str,
         duration_seconds: float,
     ) -> tuple[tuple[_WatermarkCleanupRegion, ...], str | None]:
-        """Detect the creator's mark, narrowing the window rather than giving up.
+        """Detect the creator's mark with a selected-window fast path.
 
-        The window is sized by a fixed multiple of realtime measured on an idle
-        machine, and contention is not in that model: the mask pass costs the
-        same whatever the source is (measured within 13% between a 1080x1920 and
-        a 2160x3840 source, and identical between H.264 and HEVC, because the
-        per-pixel threshold dominates and it runs after the scale), so an
-        overrun says the machine was busy, not that the candidate was expensive.
-        Three of eighteen renders between 1 and 13 August 2026 died that way,
-        each one a candidate that had already passed every gate.
+        Footage outside the approved edit window cannot reach the output, so it
+        is wasteful to scan it when the selected frames are clean. If a mark is
+        found, the scan expands to the affordable wider window before shifting
+        or trimming; that preserves the guarantee that those alternatives use
+        only footage actually checked by the detector.
 
-        A timeout is therefore not a reason to discard the post, but it is also
-        not a reason to publish unscanned footage: on overrun the scan retries
-        against the window the edit can actually use, which is the same fallback
-        a source too long to scan whole already takes. Only if that window
-        cannot be scanned either does the render fail, because past that point
-        nothing is left to give up except the guarantee itself.
+        The legacy wide-first mode still narrows on contention. Selected-first
+        mode fails if its required selected scan times out, or if a mark is found
+        and the wider evidence needed for avoidance cannot be completed.
         """
 
-        scan_start, scan_end = self._source_scan_window(
+        wide_window = self._source_scan_window(
             brief,
             duration_seconds=duration_seconds,
         )
@@ -2648,6 +2675,12 @@ class VideoRenderService:
             brief,
             duration_seconds=duration_seconds,
         )
+        selected_first = (
+            self.settings.source_watermark_selected_window_first
+            and narrowed_window != wide_window
+        )
+        scan_window = narrowed_window if selected_first else wide_window
+        scan_start, scan_end = scan_window
         cache = WatermarkScanCache(self.settings)
         template_paths = (
             *self._watermark_template_paths(source_account),
@@ -2659,8 +2692,8 @@ class VideoRenderService:
         key = cache.build_key(
             source_path,
             source_account=source_account,
-            scan_window=(scan_start, scan_end),
-            fallback_window=narrowed_window,
+            scan_window=scan_window,
+            fallback_window=wide_window if selected_first else narrowed_window,
             detector_version=_WATERMARK_SCAN_CACHE_VERSION,
             policy_fingerprint=watermark_scan_policy_fingerprint(
                 detector_version=_WATERMARK_SCAN_CACHE_VERSION,
@@ -2680,8 +2713,9 @@ class VideoRenderService:
                 source_path,
                 source_account=source_account,
                 duration_seconds=duration_seconds,
-                scan_window=(scan_start, scan_end),
+                scan_window=scan_window,
                 narrowed_window=narrowed_window,
+                expanded_window=wide_window if selected_first else None,
             )
             cache.store(key, self._serialize_watermark_scan(*result))
             return result
@@ -2694,6 +2728,7 @@ class VideoRenderService:
         duration_seconds: float,
         scan_window: tuple[float, float],
         narrowed_window: tuple[float, float],
+        expanded_window: tuple[float, float] | None = None,
     ) -> tuple[tuple[_WatermarkCleanupRegion, ...], str | None]:
         scan_start, scan_end = scan_window
         try:
@@ -2719,6 +2754,25 @@ class VideoRenderService:
                 "Source watermark scan overran its budget over "
                 f"{scan_end - scan_start:.1f}s of source and was narrowed to the "
                 f"{narrowed_end - narrowed_start:.1f}s the edit draws from."
+            )
+        if regions and expanded_window is not None:
+            expanded_start, expanded_end = expanded_window
+            expanded_regions = await self._detect_source_watermark_regions(
+                source_path,
+                source_account=source_account,
+                duration_seconds=duration_seconds,
+                scan_start=expanded_start,
+                scan_end=expanded_end,
+            )
+            combined = self._merge_watermark_cleanup_regions(
+                (*regions, *expanded_regions),
+                duration_seconds=duration_seconds,
+            )
+            return combined, (
+                "A source mark was found in the selected footage, so detection "
+                f"expanded from {scan_end - scan_start:.1f}s to "
+                f"{expanded_end - expanded_start:.1f}s before considering a "
+                "clean shift or trim."
             )
         return regions, None
 
@@ -3807,7 +3861,7 @@ class VideoRenderService:
             ),
             source_width=source_width,
             source_height=source_height,
-            max_share=self.settings.source_mark_max_crop_share,
+            max_share=effective_source_mark_crop_share(self.settings),
         )
 
     async def _refine_region_footprints(
