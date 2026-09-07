@@ -2662,7 +2662,7 @@ def test_youtube_caption_is_cut_to_two_lines() -> None:
 
 
 def test_tiktok_caption_collapses_to_a_single_line() -> None:
-    """A caption that already fits keeps its words; only the line breaks go."""
+    """Debate questions are replaced by the grounded title statement."""
 
     metadata = OptimizedMetadata(
         platform=Platform.TIKTOK,
@@ -2672,9 +2672,7 @@ def test_tiktok_caption_collapses_to_a_single_line() -> None:
 
     shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=False)
 
-    assert shaped.caption == (
-        "Timing or movement? Which one won this point for Alcaraz?"
-    )
+    assert shaped.caption == "Alcaraz ends the Nadal era."
 
 
 def test_tiktok_caption_over_the_line_falls_back_to_its_first_sentence() -> None:
@@ -2691,7 +2689,38 @@ def test_tiktok_caption_over_the_line_falls_back_to_its_first_sentence() -> None
 
     shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=False)
 
-    assert shaped.caption == "Timing or movement?"
+    assert shaped.caption == "Alcaraz ends the Nadal era."
+
+
+def test_youtube_metadata_shape_enforces_title_and_caption_contract() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz return? 😮 🔥",
+        caption="Who wins this point?",
+    )
+
+    shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=True)
+
+    title_words = shaped.title.removesuffix(" 🔥").split()
+    assert 4 <= len(title_words) <= 5
+    assert shaped.title.endswith(" 🔥")
+    assert "?" not in shaped.title
+    assert shaped.title.count("🔥") == 1
+    assert len(shaped.caption.splitlines()) == 2
+    assert "?" not in shaped.caption
+
+
+def test_youtube_title_keeps_four_words_at_the_character_limit() -> None:
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="x" * 100,
+        caption="A complete tennis point.",
+    )
+
+    shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=True)
+
+    assert len(shaped.title) <= 100
+    assert len(shaped.title.removesuffix(" 🔥").split()) == 4
 
 
 def test_tiktok_caption_without_a_sentence_break_is_clipped_on_a_word() -> None:

@@ -106,6 +106,29 @@ def test_tiktok_publish_keyboard_uses_opaque_callback_id() -> None:
     assert "/" not in approve["callback_data"]
 
 
+def test_queued_youtube_review_names_the_actual_action() -> None:
+    markup = HumanApprovalService._reply_markup(
+        "opaque-review-id",
+        Platform.YOUTUBE_SHORTS,
+        queue_enabled=True,
+    )
+
+    assert markup["inline_keyboard"][0][0]["text"] == (
+        "Approve & Queue for YouTube"
+    )
+
+
+def test_queued_review_caption_does_not_promise_immediate_publication() -> None:
+    caption = HumanApprovalService._build_approval_caption(
+        "Hook: test",
+        Platform.YOUTUBE_SHORTS,
+        queue_enabled=True,
+    )
+
+    assert "Approve to queue" in caption
+    assert "Approve to publish" not in caption
+
+
 @pytest.mark.asyncio
 async def test_mock_mode_auto_approves_without_network(tmp_path) -> None:
     service = HumanApprovalService(
@@ -380,6 +403,64 @@ async def test_failed_details_message_retracts_the_live_approval_keyboard(
         "message_id": 11,
         "reply_markup": {"inline_keyboard": []},
     }
+
+
+@pytest.mark.asyncio
+async def test_timed_out_review_retracts_the_old_approval_keyboard(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = HumanApprovalService(settings=_settings(tmp_path))
+    video = _mp4(tmp_path)
+    discarded: list[int] = []
+
+    async def fake_send_video(**_kwargs: object) -> dict[str, Any]:
+        return {"message_id": 11}
+
+    async def fake_send_text(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {"message_id": 12}
+
+    async def fake_wait(*_args: object, **_kwargs: object) -> TelegramReviewOutcome:
+        raise TimeoutError("review expired")
+
+    async def fake_discard(message_id: int) -> None:
+        discarded.append(message_id)
+
+    monkeypatch.setattr(service, "_send_approval_video", fake_send_video)
+    monkeypatch.setattr(service, "_send_text", fake_send_text)
+    monkeypatch.setattr(service, "_wait_for_review", fake_wait)
+    monkeypatch.setattr(service, "_discard_review_keyboard", fake_discard)
+
+    with pytest.raises(TimeoutError, match="expired"):
+        await service.send_for_publish_review(
+            video_path=str(video),
+            brief_summary="Hook: test",
+            expected_sha256=sha256_file(video),
+            publish_target=Platform.YOUTUBE_SHORTS,
+        )
+    await service.aclose()
+
+    assert discarded == [11]
+
+
+def test_queue_action_summary_names_window_and_timezone(tmp_path) -> None:
+    service = HumanApprovalService(
+        settings=_settings(
+            tmp_path,
+            candidate_queue_enabled=True,
+            scheduler_posting_window_enabled=True,
+            scheduler_posting_window_start="09:30",
+            scheduler_posting_window_end="11:00",
+            scheduler_timezone="America/Toronto",
+        )
+    )
+
+    summary = service._publication_action_summary(Platform.YOUTUBE_SHORTS)
+
+    assert summary == (
+        "Approval action: queue for YouTube; publish during the next "
+        "09:30-11:00 America/Toronto posting window."
+    )
 
 
 @pytest.mark.asyncio

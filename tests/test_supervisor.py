@@ -84,6 +84,28 @@ def test_candidate_queue_dispatches_before_new_discovery(tmp_path: Path) -> None
     assert calls[2][1] == str(supervisor.APPROVAL_WORKER_SCRIPT)
 
 
+def test_tiktok_handoff_status_refresh_runs_before_new_discovery(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def run(command: object, timeout: float, grace: float) -> int:
+        calls.append(tuple(command))
+        return 0
+
+    config = _config(tmp_path, tiktok_handoff_status_enabled=True)
+    commands = supervisor.build_cycle_commands(config, thread_id="handoff-thread")
+    result = supervisor.run_supervised_cycle(
+        config,
+        run=run,
+        thread_id="handoff-thread",
+    )
+
+    assert commands.tiktok_handoff is not None
+    assert commands.tiktok_handoff[1] == str(supervisor.TIKTOK_HANDOFF_WORKER_SCRIPT)
+    assert result == 0
+    assert calls[0][1] == str(supervisor.TIKTOK_HANDOFF_WORKER_SCRIPT)
+    assert calls[1][1] == str(supervisor.SCHEDULER_SCRIPT)
+
+
 def test_queue_dispatch_runs_before_source_health_and_discovery(
     tmp_path: Path,
 ) -> None:

@@ -10,6 +10,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
 from uuid import uuid4
@@ -254,10 +255,13 @@ class HumanApprovalService:
 
         async with self._poller_lock():
             approval_id = uuid4().hex
+            publication_action = self._publication_action_summary(publish_target)
             # Built before the upload so an over-long brief fails closed without
             # leaving a live approval keyboard in the chat.
             summary_text = self._build_approval_text(
-                brief_summary, rounds_remaining=rounds_remaining
+                brief_summary,
+                rounds_remaining=rounds_remaining,
+                publication_action=publication_action,
             )
             details_message = await self._send_approval_video(
                 video_path=video_path,
@@ -284,12 +288,19 @@ class HumanApprovalService:
                 # buttons must not stay tappable.
                 await self._discard_review_keyboard(details_message_id)
                 raise
-            outcome = await self._wait_for_review(
-                approval_id,
-                details_message_id=details_message_id,
-                summary_message_id=summary_message_id,
-                rounds_remaining=rounds_remaining,
-            )
+            try:
+                outcome = await self._wait_for_review(
+                    approval_id,
+                    details_message_id=details_message_id,
+                    summary_message_id=summary_message_id,
+                    rounds_remaining=rounds_remaining,
+                )
+            except BaseException:
+                # A timed-out or failed poller cannot consume this callback.
+                # Retire the old controls before a later cycle sends a fresh
+                # review for the same render.
+                await self._discard_review_keyboard(details_message_id)
+                raise
             return TelegramReviewSession(
                 outcome=outcome,
                 details_message_id=details_message_id,
@@ -332,6 +343,7 @@ class HumanApprovalService:
             publish_target,
             is_sandbox=self.settings.use_mock_publisher,
             rounds_remaining=rounds_remaining,
+            queue_enabled=self.settings.candidate_queue_enabled,
         )
         video_metadata: dict[str, str] = {}
         try:
@@ -346,7 +358,11 @@ class HumanApprovalService:
                 "height": str(media_info.height),
                 "duration": str(max(1, math.ceil(media_info.duration_seconds))),
             }
-        reply_markup = self._reply_markup(approval_id, publish_target)
+        reply_markup = self._reply_markup(
+            approval_id,
+            publish_target,
+            queue_enabled=self.settings.candidate_queue_enabled,
+        )
         with resolved.open("rb") as handle:
             response = await self._post_telegram(
                 self._telegram_method_url("sendVideo"),
@@ -385,11 +401,17 @@ class HumanApprovalService:
     def _reply_markup(
         approval_id: str,
         publish_target: Platform | None = None,
+        *,
+        queue_enabled: bool = False,
     ) -> dict[str, Any]:
         """Inline review keyboard keyed by the unguessable approval id."""
 
         approve_label = "Approve"
-        if publish_target == Platform.TIKTOK:
+        if queue_enabled and publish_target == Platform.TIKTOK:
+            approve_label = "Approve & Queue for TikTok"
+        elif queue_enabled and publish_target == Platform.YOUTUBE_SHORTS:
+            approve_label = "Approve & Queue for YouTube"
+        elif publish_target == Platform.TIKTOK:
             approve_label = "Approve & Publish to TikTok"
         elif publish_target == Platform.YOUTUBE_SHORTS:
             approve_label = "Approve & Publish to YouTube"
@@ -1034,6 +1056,7 @@ class HumanApprovalService:
         *,
         is_sandbox: bool = False,
         rounds_remaining: int = 1,
+        queue_enabled: bool = False,
     ) -> str:
         sandbox_tag = " [SANDBOX MOCK]" if is_sandbox else ""
         target_info = f" for {publish_target.value.upper()}{sandbox_tag}" if publish_target else ""
@@ -1043,6 +1066,8 @@ class HumanApprovalService:
             if rounds_remaining > 0
             else APPROVAL_CAPTION_SUFFIX
         )
+        if queue_enabled:
+            suffix = suffix.replace("Approve to publish", "Approve to queue")
         prefix = f"Review this rendered edit{target_info}.\n\n"
         summary = brief_summary.strip()
         available = TELEGRAM_CAPTION_LIMIT - len(prefix) - len(suffix)
@@ -1058,7 +1083,12 @@ class HumanApprovalService:
         return caption
 
     @staticmethod
-    def _build_approval_text(brief_summary: str, rounds_remaining: int = 1) -> str:
+    def _build_approval_text(
+        brief_summary: str,
+        rounds_remaining: int = 1,
+        *,
+        publication_action: str | None = None,
+    ) -> str:
         reject_note = (
             "Reject then asks for a reason, and the rebuild works from that "
             "reason, so the review is not finished until you tap one."
@@ -1069,11 +1099,35 @@ class HumanApprovalService:
             "Review these exact post details. Reply to this message or tap "
             "Add feedback on the video above to describe improvements. Publishing "
             f"still requires an explicit Approve button press. {reject_note}\n\n"
+            f"{publication_action + chr(10) + chr(10) if publication_action else ''}"
             f"{brief_summary}"
         )
         if len(text) > TELEGRAM_MESSAGE_LIMIT:
             raise ValueError("approval details exceed Telegram's message limit")
         return text
+
+    def _publication_action_summary(
+        self,
+        publish_target: Platform | None,
+    ) -> str | None:
+        if publish_target is None:
+            return None
+        destination = (
+            "YouTube"
+            if publish_target == Platform.YOUTUBE_SHORTS
+            else "TikTok"
+        )
+        if not self.settings.candidate_queue_enabled:
+            return f"Approval action: publish to {destination} immediately."
+        timezone_name = self.settings.scheduler_timezone_at(
+            datetime.now(timezone.utc)
+        )
+        start = self.settings.scheduler_posting_window_start.strftime("%H:%M")
+        end = self.settings.scheduler_posting_window_end.strftime("%H:%M")
+        return (
+            f"Approval action: queue for {destination}; publish during the next "
+            f"{start}-{end} {timezone_name} posting window."
+        )
 
     @staticmethod
     def _telegram_result(payload: dict[str, Any]) -> Any:

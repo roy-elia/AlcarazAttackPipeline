@@ -14,6 +14,7 @@ import run_pipeline
 from config import Settings
 from models import Platform
 from services.audit import AuditService
+from services.candidate_queue import CandidateQueue
 from services.run_budget import BudgetAmounts
 
 
@@ -295,6 +296,53 @@ def test_startup_maintenance_reclaims_render_bytes_and_rotates_logs(tmp_path) ->
     assert maintenance["render_output_free_bytes"] > 0
     assert not abandoned.exists()
     assert oversized.stat().st_size == 0
+
+
+def test_startup_maintenance_keeps_queued_candidate_audit_state(tmp_path) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = Settings(
+        mock_mode=True,
+        candidate_queue_enabled=True,
+        scheduler_posting_window_enabled=True,
+        candidate_queue_path=runs_dir / "candidate_queue.sqlite",
+        audit_runs_dir=runs_dir,
+        audit_stale_run_grace_seconds=300,
+        render_output_dir=tmp_path / "renders",
+        _env_file=None,
+    )
+    audit = AuditService(settings=settings, runs_dir=runs_dir)
+    audit.record_event(
+        thread_id="queued-thread",
+        event_type="approved_candidate_queued",
+        stage="awaiting_approval",
+        state={"current_stage": "awaiting_approval", "logs": []},
+    )
+    run_dir = audit.runs_dir / "queued-thread"
+    os.utime(run_dir / "latest_state.json", (1_000.0, 1_000.0))
+    os.utime(run_dir / "events.jsonl", (1_000.0, 1_000.0))
+    CandidateQueue(settings, runs_dir=runs_dir).enqueue(
+        thread_id="queued-thread",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:queued-source",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-queued",
+        content_sha256="a" * 64,
+        approval_sha256="b" * 64,
+        checkpoint_db=tmp_path / "checkpoints.sqlite",
+        runs_dir=runs_dir,
+        review_message_id=101,
+    )
+
+    maintenance = run_pipeline._startup_maintenance(
+        audit,
+        settings,
+        runs_dir=runs_dir,
+    )
+
+    latest = json.loads((run_dir / "latest_state.json").read_text(encoding="utf-8"))
+    assert maintenance["stale_runs_reconciled"] == 0
+    assert latest["current_stage"] == "awaiting_approval"
 
 
 def test_the_tiktok_handle_resolves_to_its_youtube_channel() -> None:

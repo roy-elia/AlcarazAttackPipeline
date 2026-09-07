@@ -602,6 +602,64 @@ def test_a_draft_still_consumes_its_source(tmp_path) -> None:
     ) == {"youtube_shorts:source-abc"}
 
 
+def test_inbox_handoff_can_be_reconciled_to_a_completed_post(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    _claim_tiktok(ledger, thread_id="one", digest="a" * 64)
+    ledger.mark_drafted(
+        thread_id="one",
+        platform=Platform.TIKTOK,
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.complete",
+    )
+
+    drafts = ledger.drafted_publications()
+    assert [record["publication_id"] for record in drafts] == [
+        "v_inbox_file~v2.complete"
+    ]
+
+    changed = ledger.record_draft_handoff_status(
+        thread_id="one",
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.complete",
+        handoff_status="PUBLISH_COMPLETE",
+        post_id="public-post-1",
+        share_url="https://www.tiktok.com/@creator/video/public-post-1",
+    )
+
+    record = ledger.record_for("one", Platform.TIKTOK, "render-one")
+    assert changed is True
+    assert record is not None
+    assert record["status"] == "success"
+    assert record["handoff_status"] == "PUBLISH_COMPLETE"
+    assert record["handoff_post_id"] == "public-post-1"
+    assert ledger.drafted_publications() == []
+
+
+def test_failed_inbox_handoff_requires_reconciliation(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    _claim_tiktok(ledger, thread_id="one", digest="b" * 64)
+    ledger.mark_drafted(
+        thread_id="one",
+        platform=Platform.TIKTOK,
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.failed",
+    )
+
+    ledger.record_draft_handoff_status(
+        thread_id="one",
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.failed",
+        handoff_status="FAILED",
+        failure_reason="video_pull_failed",
+    )
+
+    record = ledger.record_for("one", Platform.TIKTOK, "render-one")
+    assert record is not None
+    assert record["status"] == "needs_reconciliation"
+    assert record["handoff_status"] == "FAILED"
+    assert "video_pull_failed" in record["error_message"]
+
+
 def test_an_existing_ledger_migrates_to_accept_drafts(tmp_path) -> None:
     """The live ledger predates the draft state and its CHECK forbids it.
 

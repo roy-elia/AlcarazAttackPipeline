@@ -49,6 +49,7 @@ SOURCE_HEALTH_WORKER_SCRIPT = PROJECT_DIR / "source_health_worker.py"
 SOURCE_PROSPECT_WORKER_SCRIPT = PROJECT_DIR / "source_prospect_worker.py"
 COMPETITOR_WORKER_SCRIPT = PROJECT_DIR / "competitor_worker.py"
 YOUTUBE_OAUTH_HEALTH_WORKER_SCRIPT = PROJECT_DIR / "youtube_oauth_health_worker.py"
+TIKTOK_HANDOFF_WORKER_SCRIPT = PROJECT_DIR / "tiktok_handoff_worker.py"
 OPERATIONS_SCRIPT = PROJECT_DIR / "operations.py"
 DEFAULT_SUPERVISOR_LOCK = PROJECT_DIR / "runs" / "supervisor.lock"
 DEFAULT_SCHEDULER_LOCK = PROJECT_DIR / "runs" / "scheduler.lock"
@@ -117,6 +118,8 @@ class SupervisorConfig:
     source_prospect_timeout_seconds: float = 600.0
     youtube_oauth_health_enabled: bool = False
     youtube_oauth_health_timeout_seconds: float = 120.0
+    tiktok_handoff_status_enabled: bool = False
+    tiktok_handoff_timeout_seconds: float = 120.0
     operations_dashboard_enabled: bool = False
     operations_dashboard_port: int = 8787
     competitor_capture_enabled: bool = False
@@ -165,6 +168,7 @@ class CycleCommands:
     source_health: tuple[str, ...] | None = None
     source_prospects: tuple[str, ...] | None = None
     oauth_health: tuple[str, ...] | None = None
+    tiktok_handoff: tuple[str, ...] | None = None
     competitor: tuple[str, ...] | None = None
 
 
@@ -367,6 +371,19 @@ def build_cycle_commands(
         )
         else None
     )
+    tiktok_handoff_command = (
+        (
+            sys.executable,
+            str(TIKTOK_HANDOFF_WORKER_SCRIPT),
+            "--runs-dir",
+            str(runs_dir),
+        )
+        if (
+            config.tiktok_handoff_status_enabled
+            and parsed.route == "youtube_to_tiktok"
+        )
+        else None
+    )
     competitor_command = (
         (
             sys.executable,
@@ -386,6 +403,7 @@ def build_cycle_commands(
         source_health=source_health_command,
         source_prospects=source_prospect_command,
         oauth_health=oauth_health_command,
+        tiktok_handoff=tiktok_handoff_command,
         competitor=competitor_command,
     )
 
@@ -433,6 +451,11 @@ def run_supervised_cycle(
                         if commands.oauth_health is not None
                         else None
                     ),
+                    "tiktok_handoff_command": (
+                        shlex.join(commands.tiktok_handoff)
+                        if commands.tiktok_handoff is not None
+                        else None
+                    ),
                 },
                 sort_keys=True,
             )
@@ -440,6 +463,19 @@ def run_supervised_cycle(
         return 0
 
     runner = run or _default_runner
+    if commands.tiktok_handoff is not None:
+        handoff_result = runner(
+            commands.tiktok_handoff,
+            config.tiktok_handoff_timeout_seconds,
+            config.terminate_grace_seconds,
+        )
+        if handoff_result != 0:
+            _notify(
+                notify,
+                "error",
+                "TikTok Inbox status refresh failed; pending handoffs remain "
+                "in the ledger and will be retried next cycle.",
+            )
     if commands.oauth_health is not None:
         oauth_health_result = runner(
             commands.oauth_health,
@@ -690,6 +726,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             and not settings.use_mock_publisher
         ),
         youtube_oauth_health_timeout_seconds=max(
+            60.0,
+            settings.request_timeout_seconds * 3,
+        ),
+        tiktok_handoff_status_enabled=(
+            settings.tiktok_publish_enabled
+            and settings.tiktok_draft_route_enabled
+            and not settings.use_mock_publisher
+        ),
+        tiktok_handoff_timeout_seconds=max(
             60.0,
             settings.request_timeout_seconds * 3,
         ),

@@ -15,6 +15,7 @@ from services.audit import AuditService
 from services.candidate_queue import CandidateQueue
 from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.discovery_funnel import DiscoveryFunnelLedger
+from services.publish_ledger import PublishLedger
 from services.source_registry import SourceRegistry
 from services.watermark_canary import load_watermark_canary_result
 from services.watermark_policy import watermark_repair_policy_fingerprint
@@ -22,7 +23,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -30,12 +31,33 @@ DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 RENDER_FAILURE_ALERT_SHARE = 0.2
 RENDER_FAILURE_ALERT_MINIMUM = 2
 RENDER_OUTCOME_WINDOW_DAYS = 7
+METADATA_OUTCOME_WINDOW_DAYS = 7
 
 
 def operator_blockers(settings: Settings) -> list[dict[str, str]]:
     """Return external account-state blockers that code cannot clear itself."""
 
     blockers: list[dict[str, str]] = []
+    if (
+        not settings.use_mock_publisher
+        and settings.youtube_privacy_status == "public"
+        and settings.allow_public_posts
+        and settings.environment != "production"
+    ):
+        blockers.append(
+            {
+                "code": "public_posts_require_production_environment",
+                "platform": "youtube",
+                "summary": (
+                    "Public YouTube publishing is blocked while ENVIRONMENT is "
+                    f"{settings.environment}."
+                ),
+                "action": (
+                    "Set ENVIRONMENT=production, run preflight, then restart both "
+                    "pipeline LaunchAgents."
+                ),
+            }
+        )
     if (
         not settings.use_mock_publisher
         and not settings.youtube_oauth_consent_in_production
@@ -155,10 +177,14 @@ class OperationsStatusService:
             active_since=render_epoch,
             repair_policy_fingerprint=repair_policy_fingerprint,
         )
+        metadata_outcomes = self._metadata_outcomes(now=instant)
         subscribe_cue = YouTubePerformanceStore(
             self.settings
         ).subscribe_cue_measurement().as_dict()
         blockers = operator_blockers(self.settings)
+        tiktok_handoffs = PublishLedger(
+            self.settings, runs_dir=self.runs_dir
+        ).tiktok_handoff_summary()
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
@@ -305,11 +331,70 @@ class OperationsStatusService:
             # gate has passed is the most expensive loss in the pipeline, and it
             # appears in neither the funnel nor the publish ledger.
             "render": render_outcomes,
+            "metadata": metadata_outcomes,
+            "tiktok_handoffs": {
+                "waiting_in_inbox": tiktok_handoffs.get(
+                    "SEND_TO_USER_INBOX", 0
+                ),
+                "publish_complete": tiktok_handoffs.get("PUBLISH_COMPLETE", 0),
+                "failed": tiktok_handoffs.get("FAILED", 0),
+            },
             "watermark_canary": watermark_canary,
             "subscribe_cue": subscribe_cue,
             "operator_blockers": blockers,
             "recent_runs": self._recent_runs(limit=12),
             "alerts": alerts,
+        }
+
+    def _metadata_outcomes(self, *, now: datetime) -> dict[str, object]:
+        """Measure how often source-derived fallback metadata actually ships."""
+
+        root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir
+        cutoff = now - timedelta(days=METADATA_OUTCOME_WINDOW_DAYS)
+        generated = fallback = repaired = 0
+        try:
+            run_dirs = [
+                path
+                for path in root.iterdir()
+                if path.is_dir()
+                and not path.is_symlink()
+                and path.name != "local"
+            ]
+        except (FileNotFoundError, OSError):
+            run_dirs = []
+        for run_dir in run_dirs:
+            try:
+                lines = (run_dir / "events.jsonl").read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+            except (FileNotFoundError, OSError):
+                continue
+            for line in lines:
+                if '"event_type":"optimize_completed"' not in line.replace(" ", ""):
+                    continue
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                observed_at = self._event_timestamp(event.get("timestamp"))
+                if observed_at is None or observed_at < cutoff:
+                    continue
+                payload = event.get("payload")
+                payload = payload if isinstance(payload, dict) else {}
+                generated += 1
+                repaired += payload.get("schema_repaired") is True
+                fallback += payload.get("fallback_used") is True or (
+                    payload.get("fallback_used") is None
+                    and payload.get("metadata_grounded") is False
+                )
+        return {
+            "generated": generated,
+            "fallback": fallback,
+            "fallback_share": round(fallback / generated, 3) if generated else 0.0,
+            "schema_repaired": repaired,
+            "window_days": METADATA_OUTCOME_WINDOW_DAYS,
         }
 
     def _watermark_canary_status(

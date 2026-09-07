@@ -55,7 +55,7 @@ const metric=(label,value)=>`<div class="metric"><span>${esc(label)}</span><b>${
 async function refresh(){const r=await fetch('/api/v1/status',{cache:'no-store'});const s=await r.json();
 const overall=document.getElementById('overall');overall.textContent=s.overall_state;overall.className='state '+s.overall_state;
 document.getElementById('safety').innerHTML=metric('YouTube public',s.safety.youtube_public_enabled)+metric('Human approval',s.safety.human_approval_required)+metric('Local time',s.schedule.local_time)+metric('Publish window',s.schedule.publication_start+'-'+s.schedule.publication_end);
-document.getElementById('readiness').innerHTML=metric('Supervisor',s.agent.healthy?'running':'offline')+metric('YouTube OAuth token',s.youtube_oauth.ready?'ready':s.youtube_oauth.reason_code)+metric('Google consent',s.safety.youtube_oauth_consent_in_production?'production':'action required')+metric('Google scopes',s.safety.youtube_oauth_scope_verification_complete?'verified':'action required')+metric('Approved queue',s.queue.youtube_ready+'/'+s.queue.target_depth)+metric('TikTok delivery',s.safety.tiktok_delivery_mode)+metric('Current render failures',s.render.active_failed+'/'+s.render.active_attempts)+metric('Historical render attempts',s.render.historical_attempts)+metric('Latest current issue',s.render.active_latest_failure?s.render.active_latest_failure.category:'none');
+document.getElementById('readiness').innerHTML=metric('Supervisor',s.agent.healthy?'running':'offline')+metric('YouTube OAuth token',s.youtube_oauth.ready?'ready':s.youtube_oauth.reason_code)+metric('Google consent',s.safety.youtube_oauth_consent_in_production?'production':'action required')+metric('Google scopes',s.safety.youtube_oauth_scope_verification_complete?'verified':'action required')+metric('Approved queue',s.queue.youtube_ready+'/'+s.queue.target_depth)+metric('TikTok delivery',s.safety.tiktok_delivery_mode)+metric('TikTok Inbox waiting',s.tiktok_handoffs.waiting_in_inbox)+metric('TikTok completed',s.tiktok_handoffs.publish_complete)+metric('Metadata fallback',Math.round(s.metadata.fallback_share*100)+'%')+metric('Current render failures',s.render.active_failed+'/'+s.render.active_attempts)+metric('Historical render attempts',s.render.historical_attempts)+metric('Latest current issue',s.render.active_latest_failure?s.render.active_latest_failure.category:'none');
 document.getElementById('blockers').innerHTML=(s.operator_blockers.length?s.operator_blockers:[{summary:'none',action:''}]).map(x=>`<li><b>${esc(x.summary)}</b>${x.action?' '+esc(x.action):''}</li>`).join('');
 const c=s.source_health.counts;document.getElementById('sources').innerHTML=metric('Healthy',c.healthy||0)+metric('Active tracked',s.source_health.enabled_total)+metric('Relevant prospects',s.source_prospects.relevant)+metric('Retired prospects',s.source_prospects.retired_irrelevant);
 document.getElementById('runs').innerHTML=s.recent_runs.map(x=>`<tr><td>${esc(x.timestamp)}</td><td>${esc(x.stage)}</td><td>${esc(x.outcome)}</td></tr>`).join('');
@@ -258,6 +258,12 @@ def _text_status(snapshot: dict[str, Any]) -> str:
             "Render failures "
             f"({snapshot['render']['window_days']}d): "
             f"{snapshot['render']['failed']}/{snapshot['render']['attempts']}",
+            "Metadata fallback "
+            f"({snapshot['metadata']['window_days']}d): "
+            f"{snapshot['metadata']['fallback']}/{snapshot['metadata']['generated']}",
+            "TikTok Inbox waiting/completed: "
+            f"{snapshot['tiktok_handoffs']['waiting_in_inbox']}/"
+            f"{snapshot['tiktok_handoffs']['publish_complete']}",
             "Alerts: " + ", ".join(snapshot["alerts"]),
             "Operator blockers: "
             + "; ".join(

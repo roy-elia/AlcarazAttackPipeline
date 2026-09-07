@@ -2048,6 +2048,7 @@ class VideoRenderService:
                 source_width=source_media.width,
                 source_height=source_media.height,
                 clips=render_clips,
+                show_channel_branding=destination_platform != Platform.TIKTOK,
             )
             # Placed on the calmest stretch of the edit rather than frame 0,
             # which is the hook — the one moment nothing should sit on top of.
@@ -2072,6 +2073,7 @@ class VideoRenderService:
                     mark_anchor=mark_anchor,
                     cover=source_mark_cover_region,
                     cover_is_opaque=channel_mark_covers,
+                    show_channel_branding=destination_platform != Platform.TIKTOK,
                 ),
                 "timeoutMs": int(self.settings.remotion_render_timeout_seconds * 1000),
             }
@@ -4130,6 +4132,7 @@ class VideoRenderService:
         mark_anchor: str = "bottom",
         cover: "_SourceMarkCover | None" = None,
         cover_is_opaque: bool = False,
+        show_channel_branding: bool = True,
     ) -> dict[str, Any]:
         """Translate a CreativeBrief into AlcarazEdit composition input props."""
 
@@ -4154,6 +4157,10 @@ class VideoRenderService:
             # for none. A lock a code path can walk around is not a lock.
             "contextText": brief.hook_text if editorial_edit and not clean_footage else "",
             "muteSource": False,
+            # TikTok's Content Sharing Guidelines prohibit superimposed brand
+            # marks on uploaded content. The same composition remains branded
+            # for YouTube, while TikTok omits both the sign-off and subscribe cue.
+            "showChannelBranding": show_channel_branding,
             "markStartInFrames": mark_start_in_frames,
             "markAnchor": mark_anchor,
             # Where the source's own mark was, so ours can take its place

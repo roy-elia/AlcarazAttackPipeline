@@ -217,6 +217,19 @@ def test_repair_policy_change_keeps_unrelated_rejections_retired(tmp_path) -> No
     assert retuned.is_rejected(_source()) is True
 
 
+def test_unrelated_analysis_change_keeps_watermark_rejection_retired(tmp_path) -> None:
+    SourceRejectionCache(_settings(tmp_path)).record(
+        _source(),
+        reason="source watermark unrepairable",
+    )
+
+    retuned = SourceRejectionCache(
+        _settings(tmp_path, source_analysis_min_score=1)
+    )
+
+    assert retuned.is_rejected(_source()) is True
+
+
 def test_rejection_skip_list_reopens_after_a_watermark_template_change(
     tmp_path,
 ) -> None:

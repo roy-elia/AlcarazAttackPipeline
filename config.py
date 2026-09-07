@@ -381,7 +381,7 @@ class Settings(BaseSettings):
         ),
     )
     resource_min_free_disk_gb: float = Field(
-        default=4.0,
+        default=8.0,
         ge=0.0,
         description=(
             "Free space a render needs for ffmpeg and Remotion scratch files "
@@ -1118,7 +1118,7 @@ class Settings(BaseSettings):
         description="Probe top source candidates locally before strategy and rendering.",
     )
     source_analysis_candidate_limit: int = Field(
-        default=4,
+        default=6,
         ge=1,
         le=10,
         description=(
@@ -1127,13 +1127,13 @@ class Settings(BaseSettings):
         ),
     )
     source_analysis_accepted_limit: int = Field(
-        default=1,
+        default=2,
         ge=1,
         le=5,
         description="Stop local analysis after this many candidates pass every quality gate.",
     )
     source_vision_candidate_limit: int = Field(
-        default=2,
+        default=6,
         ge=1,
         le=10,
         description=(

@@ -1474,6 +1474,42 @@ async def test_tiktok_draft_upload_sends_no_post_info(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_tiktok_inbox_status_exposes_completed_public_post_id(tmp_path) -> None:
+    settings = _live_settings(
+        tmp_path,
+        tiktok_access_token="tok",
+        tiktok_publish_enabled=True,
+        tiktok_post_options_confirmed=True,
+        tiktok_draft_route_enabled=True,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "publish/status/fetch" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "PUBLISH_COMPLETE",
+                        "publicaly_available_post_id": ["post-1"],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    publisher = TikTokPublisher(settings=settings, client=client)
+
+    status = await publisher.fetch_upload_status("v_inbox_file~v2.1")
+    await publisher.aclose()
+
+    assert status == {
+        "status": "PUBLISH_COMPLETE",
+        "failure_reason": None,
+        "post_id": "post-1",
+    }
+
+
+@pytest.mark.asyncio
 async def test_tiktok_draft_upload_does_not_need_the_audit(tmp_path) -> None:
     """The audit gates Direct Post, not the inbox.
 

@@ -941,11 +941,10 @@ class TikTokPublisher:
     async def _wait_for_tiktok_draft(self, publish_id: str) -> PublicationResult:
         """Wait for the upload to land in the creator's inbox.
 
-        SEND_TO_USER_INBOX is terminal here and is as far as this route ever
-        gets: there is no post to poll for, and no share URL will ever appear
-        unless the creator publishes it themselves. The name is literal - the
-        video is attached to a notification in the Inbox tab, not filed as a
-        draft.
+        SEND_TO_USER_INBOX is terminal for this foreground request so approval
+        does not stay open while the creator uses the TikTok app. The handoff
+        status worker continues polling this publish id afterward and records
+        PUBLISH_COMPLETE or FAILED.
         """
 
         deadline = time.monotonic() + self.settings.tiktok_publish_status_timeout_seconds
@@ -966,6 +965,31 @@ class TikTokPublisher:
             await asyncio.sleep(self.settings.tiktok_publish_poll_interval_seconds)
 
         raise TimeoutError("TikTok draft did not reach the creator's inbox in time")
+
+    async def fetch_upload_status(self, publish_id: str) -> dict[str, str | None]:
+        """Return a normalized status for a prior upload or Inbox handoff."""
+
+        if not publish_id.strip():
+            raise ValueError("TikTok status lookup requires a publish id")
+        payload = await self._fetch_tiktok_status(publish_id)
+        data = self._tiktok_data(payload, context="publish status")
+        status = str(data.get("status") or "").upper()
+        post_ids = data.get("publicaly_available_post_id")
+        if not isinstance(post_ids, list):
+            post_ids = data.get("publicly_available_post_id")
+        post_id = str(post_ids[0]) if isinstance(post_ids, list) and post_ids else None
+        return {
+            "status": status,
+            "failure_reason": str(data.get("fail_reason") or "")[:120] or None,
+            "post_id": post_id,
+        }
+
+    async def fetch_post_share_url(self, post_id: str) -> str:
+        """Resolve the canonical URL of a confirmed public TikTok post."""
+
+        if not post_id.strip():
+            raise ValueError("TikTok share URL lookup requires a post id")
+        return await self._query_tiktok_share_url(post_id)
 
     async def fetch_creator_options(self) -> TikTokCreatorOptions:
         """Fetch current account permissions that must be shown before consent."""

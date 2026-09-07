@@ -112,13 +112,14 @@ supervisor.py  (per cycle)
         feedback_worker.py · performance_worker.py · publish_queue_worker.py
         source_health_worker.py · source_prospect_worker.py
         competitor_worker.py · youtube_oauth_health_worker.py
+        tiktok_handoff_worker.py
         operations.py serve (dashboard on 127.0.0.1:8787)
 ```
 
 The **scheduler** is the money and machine gate. It decides using only free local
 state whether a cycle may proceed, in this order (`scheduler.evaluate_cycle`):
 
-1. `machine_saturated` — free disk below `RESOURCE_MIN_FREE_DISK_GB` (4.0), load
+1. `machine_saturated` — free disk below `RESOURCE_MIN_FREE_DISK_GB` (8.0), load
    per core above `RESOURCE_MAX_LOAD_PER_CORE`, or on battery when
    `SCHEDULER_PAUSE_ON_BATTERY` is on (it is currently off). First, deliberately:
    a saturated box then costs nothing.

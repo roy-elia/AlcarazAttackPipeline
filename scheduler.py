@@ -143,7 +143,7 @@ class SchedulerConfig:
     #: A floor, not a scheduler. Both defaults are set where a cycle is hopeless
     #: rather than merely slow: a stricter gate on a 16 GB desktop would stop the
     #: pipeline for most of the operator's working day.
-    resource_min_free_disk_gb: float = 4.0
+    resource_min_free_disk_gb: float = 8.0
     resource_max_load_per_core: float = 4.0
     #: Off here and on in Settings, for the same reason as the preflight flag
     #: above: `main()` passes the Settings value, so unplugged production

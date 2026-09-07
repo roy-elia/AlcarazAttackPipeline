@@ -456,11 +456,11 @@ class PublishLedger:
     ) -> None:
         """Record an upload that reached the creator's drafts, not the feed.
 
-        A draft is terminal for the pipeline and invisible to every count that
-        means "published": the post exists only if the creator finishes it in
-        the app, which nothing here can observe without the video.list scope.
-        It still consumes the source key, because the alternative is rendering
-        the same clip into a fresh duplicate draft on every later cycle.
+        A draft is initially invisible to every count that means "published".
+        The creator finishes it in the app; the handoff worker then follows this
+        publish id to PUBLISH_COMPLETE or FAILED. It still consumes the source
+        key while waiting, because the alternative is rendering the same clip
+        into a fresh duplicate Inbox upload on every later cycle.
         """
 
         self._mark(
@@ -474,6 +474,116 @@ class PublishLedger:
                 publish_id, "publish_id", 300
             ),
         )
+        with self._connection() as connection:
+            connection.execute(
+                """
+                UPDATE publish_attempts
+                SET handoff_status = 'SEND_TO_USER_INBOX', handoff_checked_at = ?
+                WHERE thread_id = ? AND destination_platform = ? AND render_id = ?
+                """,
+                (self._now(), thread_id, platform.value, render_id),
+            )
+
+    def drafted_publications(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return bounded Inbox uploads whose final TikTok outcome is unknown."""
+
+        if not 1 <= limit <= 1_000:
+            raise ValueError("draft publication limit must be between 1 and 1000")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM publish_attempts
+                WHERE destination_platform = ? AND status = 'drafted'
+                  AND publication_id IS NOT NULL
+                ORDER BY updated_at ASC
+                LIMIT ?
+                """,
+                (Platform.TIKTOK.value, limit),
+            ).fetchall()
+        return [self._record(row) or {} for row in rows]
+
+    def record_draft_handoff_status(
+        self,
+        *,
+        thread_id: str,
+        render_id: str,
+        publish_id: str,
+        handoff_status: str,
+        post_id: str | None = None,
+        share_url: str | None = None,
+        failure_reason: str | None = None,
+    ) -> bool:
+        """Persist the provider outcome after an Inbox upload was delivered."""
+
+        normalized_status = handoff_status.strip().upper()
+        if normalized_status not in {
+            "SEND_TO_USER_INBOX",
+            "PUBLISH_COMPLETE",
+            "FAILED",
+        }:
+            raise ValueError("unsupported TikTok Inbox handoff status")
+        normalized_post_id = self._bounded_optional_text(post_id, "post_id", 300)
+        normalized_reason = self._bounded_optional_text(
+            failure_reason, "failure_reason", 200
+        )
+        now = self._now()
+        status = (
+            "success"
+            if normalized_status == "PUBLISH_COMPLETE"
+            else "needs_reconciliation"
+            if normalized_status == "FAILED"
+            else "drafted"
+        )
+        error_message = (
+            f"TikTok Inbox handoff failed: {normalized_reason or 'unknown'}"
+            if normalized_status == "FAILED"
+            else None
+        )
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE publish_attempts
+                SET status = ?, url = ?, error_message = ?,
+                    handoff_status = ?, handoff_checked_at = ?, handoff_post_id = ?,
+                    updated_at = CASE WHEN ? = 'SEND_TO_USER_INBOX'
+                        THEN updated_at ELSE ? END
+                WHERE thread_id = ? AND destination_platform = ? AND render_id = ?
+                  AND publication_id = ? AND status = 'drafted'
+                """,
+                (
+                    status,
+                    share_url,
+                    error_message,
+                    normalized_status,
+                    now,
+                    normalized_post_id,
+                    normalized_status,
+                    now,
+                    thread_id,
+                    Platform.TIKTOK.value,
+                    render_id,
+                    publish_id,
+                ),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def tiktok_handoff_summary(self) -> dict[str, int]:
+        """Return secret-free counts for the operations surface."""
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT COALESCE(handoff_status, 'UNKNOWN') AS handoff_status,
+                       COUNT(*) AS total
+                FROM publish_attempts
+                WHERE destination_platform = ? AND publication_id IS NOT NULL
+                GROUP BY COALESCE(handoff_status, 'UNKNOWN')
+                """,
+                (Platform.TIKTOK.value,),
+            ).fetchall()
+        return {str(row["handoff_status"]): int(row["total"]) for row in rows}
 
     def recover_stale_claims(self, *, now: datetime | None = None) -> int:
         """Age abandoned in-progress claims into operator reconciliation.
@@ -624,6 +734,9 @@ class PublishLedger:
                     url TEXT,
                     error_message TEXT,
                     publication_id TEXT,
+                    handoff_status TEXT,
+                    handoff_checked_at TEXT,
+                    handoff_post_id TEXT,
                     origin_account TEXT,
                     source_id TEXT,
                     hook_text TEXT,
@@ -688,6 +801,9 @@ class PublishLedger:
                 url TEXT,
                 error_message TEXT,
                 publication_id TEXT,
+                handoff_status TEXT,
+                handoff_checked_at TEXT,
+                handoff_post_id TEXT,
                 origin_account TEXT,
                 source_id TEXT,
                 hook_text TEXT,
@@ -807,6 +923,9 @@ class PublishLedger:
             "hook_text": "TEXT",
             "metadata_title": "TEXT",
             "duration_seconds": "REAL",
+            "handoff_status": "TEXT",
+            "handoff_checked_at": "TEXT",
+            "handoff_post_id": "TEXT",
         }
         if not PublishLedger._missing_columns(connection, additions):
             return

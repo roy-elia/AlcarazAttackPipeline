@@ -294,6 +294,54 @@ class CandidateQueue:
             ).fetchall()
         return {str(row["thread_id"]) for row in rows}
 
+    def mark_inbox_published(self, thread_id: str) -> bool:
+        """Promote a TikTok Inbox handoff after the provider confirms a post."""
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE approved_candidates
+                SET state = 'published', lease_expires_at = NULL,
+                    last_error_type = NULL, updated_at = ?
+                WHERE thread_id = ? AND destination_platform = ?
+                  AND state = 'drafted'
+                """,
+                (
+                    self._utc(datetime.now(timezone.utc)).isoformat(),
+                    thread_id,
+                    Platform.TIKTOK.value,
+                ),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def mark_inbox_failed(self, thread_id: str, error_type: str) -> bool:
+        """Settle a queued Inbox handoff when TikTok later reports FAILED."""
+
+        normalized = error_type.strip()[:128]
+        if not normalized:
+            raise ValueError("candidate failure requires an error type")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE approved_candidates
+                SET state = 'failed', lease_expires_at = NULL,
+                    last_error_type = ?, updated_at = ?
+                WHERE thread_id = ? AND destination_platform = ?
+                  AND state = 'drafted'
+                """,
+                (
+                    normalized,
+                    self._utc(datetime.now(timezone.utc)).isoformat(),
+                    thread_id,
+                    Platform.TIKTOK.value,
+                ),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
     def queued_source_keys(
         self,
         *,

@@ -475,7 +475,8 @@ MAX_SOURCE_AGE_DAYS=90
 The legacy TikTok daily goal remains disabled. This graph's TikTok destination
 is cross-platform repurposing and is not eligible for Direct Post under TikTok's
 current product rules. The supported TikTok path is an Inbox handoff that the
-creator completes in the app; it records `drafted`, not a visible publication.
+creator completes in the app; it records `drafted` while waiting, then the
+handoff worker records `success` only after TikTok reports `PUBLISH_COMPLETE`.
 
 Enable the approved-candidate queue to prepare videos before that window:
 

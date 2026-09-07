@@ -178,11 +178,12 @@ class SourceRejectionCache:
                 return None
             reason = payload["reason"]
             normalized_reason = str(reason) if reason else ""
-            if payload["settings_fingerprint"] != self._settings_fingerprint():
-                return None
-            if is_watermark_repair_rejection(normalized_reason) and payload.get(
-                "watermark_repair_policy"
-            ) != watermark_repair_policy_fingerprint(self.settings):
+            if is_watermark_repair_rejection(normalized_reason):
+                if payload.get(
+                    "watermark_rejection_policy"
+                ) != self._watermark_rejection_policy_fingerprint():
+                    return None
+            elif payload["settings_fingerprint"] != self._settings_fingerprint():
                 return None
             return normalized_reason or None
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
@@ -205,8 +206,8 @@ class SourceRejectionCache:
             "reason": reason[:300],
         }
         if is_watermark_repair_rejection(reason):
-            payload["watermark_repair_policy"] = (
-                watermark_repair_policy_fingerprint(self.settings)
+            payload["watermark_rejection_policy"] = (
+                self._watermark_rejection_policy_fingerprint()
             )
         _write_private_json(path, payload)
 
@@ -275,6 +276,20 @@ class SourceRejectionCache:
                 ),
                 "landscape_min_aspect": (
                     self.settings.source_landscape_min_aspect_ratio
+                ),
+            }
+        )
+
+    def _watermark_rejection_policy_fingerprint(self) -> str:
+        """Bind a watermark retirement only to facts that can change its result."""
+
+        return _fingerprint(
+            {
+                "version": REJECTION_CACHE_VERSION,
+                "repair": watermark_repair_policy_fingerprint(self.settings),
+                "rights_confirmed": self.settings.source_rights_confirmed,
+                "watermark_cleanup_accounts": sorted(
+                    self.settings.source_watermark_cleanup_accounts
                 ),
             }
         )

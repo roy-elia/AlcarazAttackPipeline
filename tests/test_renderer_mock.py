@@ -100,6 +100,20 @@ def test_render_props_do_not_include_watermark_handle(tmp_path) -> None:
     assert "handle" not in props
 
 
+def test_tiktok_render_props_disable_channel_branding(tmp_path) -> None:
+    renderer = VideoRenderService(
+        settings=Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    )
+
+    props = renderer._map_brief_to_props(
+        _brief(),
+        "source.mp4",
+        show_channel_branding=False,
+    )
+
+    assert props["showChannelBranding"] is False
+
+
 def test_configured_source_account_gets_bounded_cleanup_interval(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
