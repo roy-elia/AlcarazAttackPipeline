@@ -230,8 +230,37 @@ def test_tiktok_publish_keyboard_is_attached_to_video_request() -> None:
     keyboard = markup["inline_keyboard"][0]
     assert keyboard[0]["callback_data"] == "approve:abc123"
     assert keyboard[1]["callback_data"] == "reject:abc123"
-    feedback_button = markup["inline_keyboard"][1][0]
+    metadata_button = markup["inline_keyboard"][1][0]
+    assert metadata_button["callback_data"] == "reason:bad_metadata:abc123"
+    feedback_button = markup["inline_keyboard"][2][0]
     assert feedback_button["callback_data"] == "feedback:abc123"
+
+
+def test_review_keyboard_offers_backup_only_when_one_is_available() -> None:
+    markup = HumanApprovalService._reply_markup(
+        "abc123",
+        Platform.YOUTUBE_SHORTS,
+        alternate_source_count=2,
+    )
+    shortcuts = markup["inline_keyboard"][1]
+
+    assert [button["text"] for button in shortcuts] == [
+        "Revise metadata",
+        "Use backup (2)",
+    ]
+    assert shortcuts[1]["callback_data"] == "reason:boring_source:abc123"
+
+
+def test_final_review_round_removes_revision_shortcuts() -> None:
+    markup = HumanApprovalService._reply_markup(
+        "abc123",
+        Platform.YOUTUBE_SHORTS,
+        rounds_remaining=0,
+        alternate_source_count=2,
+    )
+
+    assert len(markup["inline_keyboard"]) == 2
+    assert markup["inline_keyboard"][1][0]["callback_data"] == "feedback:abc123"
 
 
 @pytest.mark.asyncio

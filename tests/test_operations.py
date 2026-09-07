@@ -384,7 +384,7 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 8
+    assert snapshot["schema_version"] == 9
     assert snapshot["subscribe_cue"]["status"] == "collecting"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
     assert snapshot["safety"]["youtube_oauth_scope_verification_complete"] is False

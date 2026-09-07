@@ -229,6 +229,7 @@ class HumanApprovalService:
         expected_sha256: str | None = None,
         publish_target: Platform | None = None,
         rounds_remaining: int = 1,
+        alternate_source_count: int = 0,
     ) -> TelegramReviewSession:
         """Send a creator-facing review and return its opaque message handle.
 
@@ -270,6 +271,7 @@ class HumanApprovalService:
                 expected_sha256=expected_sha256,
                 publish_target=publish_target,
                 rounds_remaining=rounds_remaining,
+                alternate_source_count=alternate_source_count,
             )
             details_message_id = details_message.get("message_id")
             if not isinstance(details_message_id, int):
@@ -325,6 +327,7 @@ class HumanApprovalService:
         expected_sha256: str | None,
         publish_target: Platform | None = None,
         rounds_remaining: int = 1,
+        alternate_source_count: int = 0,
     ) -> dict[str, Any]:
         """Upload the rendered video for review with inline approval controls."""
 
@@ -362,6 +365,8 @@ class HumanApprovalService:
             approval_id,
             publish_target,
             queue_enabled=self.settings.candidate_queue_enabled,
+            rounds_remaining=rounds_remaining,
+            alternate_source_count=alternate_source_count,
         )
         with resolved.open("rb") as handle:
             response = await self._post_telegram(
@@ -403,6 +408,8 @@ class HumanApprovalService:
         publish_target: Platform | None = None,
         *,
         queue_enabled: bool = False,
+        rounds_remaining: int = 1,
+        alternate_source_count: int = 0,
     ) -> dict[str, Any]:
         """Inline review keyboard keyed by the unguessable approval id."""
 
@@ -416,23 +423,43 @@ class HumanApprovalService:
         elif publish_target == Platform.YOUTUBE_SHORTS:
             approve_label = "Approve & Publish to YouTube"
 
-        return {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": approve_label,
-                        "callback_data": f"approve:{approval_id}",
-                    },
-                    {"text": "Reject", "callback_data": f"reject:{approval_id}"},
-                ],
-                [
-                    {
-                        "text": "Add feedback",
-                        "callback_data": f"feedback:{approval_id}",
-                    }
-                ],
+        rows: list[list[dict[str, str]]] = [
+            [
+                {
+                    "text": approve_label,
+                    "callback_data": f"approve:{approval_id}",
+                },
+                {"text": "Reject", "callback_data": f"reject:{approval_id}"},
             ]
-        }
+        ]
+        if rounds_remaining > 0:
+            shortcuts = [
+                {
+                    "text": "Revise metadata",
+                    "callback_data": (
+                        f"reason:{FeedbackCategory.BAD_METADATA.value}:{approval_id}"
+                    ),
+                }
+            ]
+            if alternate_source_count > 0:
+                shortcuts.append(
+                    {
+                        "text": f"Use backup ({alternate_source_count})",
+                        "callback_data": (
+                            f"reason:{FeedbackCategory.BORING_SOURCE.value}:{approval_id}"
+                        ),
+                    }
+                )
+            rows.append(shortcuts)
+        rows.append(
+            [
+                {
+                    "text": "Add feedback",
+                    "callback_data": f"feedback:{approval_id}",
+                }
+            ]
+        )
+        return {"inline_keyboard": rows}
 
     @staticmethod
     def _reason_markup(

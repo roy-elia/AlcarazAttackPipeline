@@ -622,3 +622,59 @@ def test_preflight_failure_reports_the_reason_not_an_unrelated_warning(
 
     assert "lack a grant" in str(excinfo.value)
     assert "unrecognized" not in str(excinfo.value)
+
+
+def test_env_contract_turns_settings_typos_into_deployment_failures(
+    tmp_path: Path,
+) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "MOCK_MODE=true\nCREATIVE_EXPERMENT_ENABLED=true\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(launch_agent.LaunchAgentError) as excinfo:
+        launch_agent._validate_env_contract(env_path)
+
+    assert "CREATIVE_EXPERMENT_ENABLED" in str(excinfo.value)
+
+
+def test_verify_runs_every_local_gate_without_mutating_launchd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        launch_agent,
+        "_validate_local_runtime",
+        lambda: calls.append("runtime"),
+    )
+    monkeypatch.setattr(
+        launch_agent,
+        "_run_preflight",
+        lambda _spec: calls.append("preflight"),
+    )
+    monkeypatch.setattr(
+        launch_agent,
+        "_run_watermark_canary",
+        lambda: calls.append("watermark") or {"status": "passed"},
+    )
+    monkeypatch.setattr(
+        launch_agent,
+        "_run_queue_canary",
+        lambda: calls.append("queue") or {"passed": True},
+    )
+    monkeypatch.setattr(
+        launch_agent,
+        "deployment_manifest",
+        lambda _spec: calls.append("manifest") or {"environment": "development"},
+    )
+
+    result = launch_agent.verify(_spec())
+
+    assert result == {
+        "ready": True,
+        "watermark_canary": {"status": "passed"},
+        "queue_canary": {"passed": True},
+        "configuration": {"environment": "development"},
+    }
+    assert calls == ["runtime", "preflight", "watermark", "queue", "manifest"]

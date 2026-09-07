@@ -22,6 +22,7 @@ import {
 } from "./editTiming";
 import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
 import { subscribeCueFrames, subscribeCueStartFrame } from "./subscribeCue";
+import { analysisCalloutStartFrame } from "./analysisTiming";
 import { coverPlacement, coverWindowInFrames } from "./channelMarkCover";
 import { markPlacement } from "./channelMarkAsset";
 import markSrc from "../assets/channel-mark.webm";
@@ -85,6 +86,7 @@ const CHANNEL_MARK_HEIGHT = MARK.bandHeight;
 const CONTEXT_SECONDS = 1.25;
 const REPLAY_LABEL_SECONDS = 0.9;
 const CLIP_OVERLAY_SECONDS = 1.5;
+const ANALYSIS_CALLOUT_SECONDS = 2.2;
 const MIN_SAFE_LETTERBOX_HEIGHT = 140;
 const PREMOUNT_FRAMES = 15;
 const TEXT_FONT = "Arial, Helvetica, sans-serif";
@@ -101,6 +103,8 @@ export type AlcarazEditProps = {
   clips: AlcarazEditClip[];
   hookText: string;
   contextText: string;
+  /** Grounded mid-edit observation for the analysis experiment variant. */
+  analysisText: string;
   muteSource: boolean;
   /** Whether the channel sign-off and subscribe cue may be composited. */
   showChannelBranding: boolean;
@@ -132,6 +136,7 @@ export const DEFAULT_ALCARAZ_EDIT_PROPS: AlcarazEditProps = {
   sourceHeight: 1080,
   hookText: "",
   contextText: "",
+  analysisText: "",
   muteSource: false,
   showChannelBranding: true,
   markStartInFrames: 0,
@@ -393,6 +398,7 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
   clips,
   hookText,
   contextText,
+  analysisText,
   muteSource,
   showChannelBranding,
   markStartInFrames,
@@ -431,6 +437,25 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
     markFrames,
   );
   const openingText = contextText || hookText;
+  const analysisFrames = Math.min(
+    Math.round(ANALYSIS_CALLOUT_SECONDS * ALCARAZ_EDIT_FPS),
+    Math.max(1, totalDurationInFrames(segments)),
+  );
+  const analysisStart = analysisText
+    ? analysisCalloutStartFrame(
+        Math.max(1, totalDurationInFrames(segments)),
+        analysisFrames,
+        [
+          {start: 0, duration: openingText ? contextFrames : 0},
+          ...(showChannelBranding
+            ? [
+                {start: markStart, duration: markFrames},
+                {start: cueStart, duration: cueFrames},
+              ]
+            : []),
+        ],
+      )
+    : null;
 
   return (
     <AbsoluteFill style={{ backgroundColor: "#000000" }}>
@@ -512,6 +537,24 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
             durationInFrames={contextFrames}
             barHeight={topLetterboxHeight}
           />
+        </Sequence>
+      ) : null}
+
+      {analysisText && analysisStart !== null ? (
+        <Sequence
+          from={analysisStart}
+          durationInFrames={analysisFrames}
+          layout="none"
+        >
+          {hasSafeLetterbox ? (
+            <LetterboxContext
+              text={analysisText}
+              durationInFrames={analysisFrames}
+              barHeight={topLetterboxHeight}
+            />
+          ) : (
+            <ClipOverlay text={analysisText} durationInFrames={analysisFrames} />
+          )}
         </Sequence>
       ) : null}
 

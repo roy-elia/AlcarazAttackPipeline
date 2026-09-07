@@ -1468,6 +1468,43 @@ class Settings(BaseSettings):
             "failure, such as an unavailable download or an unrepairable watermark."
         ),
     )
+    render_telemetry_enabled: bool = Field(
+        default=True,
+        description=(
+            "Record bounded per-attempt render timing and source-risk evidence so "
+            "candidate selection and operations targets use production outcomes."
+        ),
+    )
+    render_telemetry_path: Path = Field(
+        default=Path("runs/render_telemetry.sqlite"),
+        description="Private SQLite store for render outcomes and source reliability.",
+    )
+    render_telemetry_history_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        description="Rolling history used to rank source-account render reliability.",
+    )
+    render_telemetry_min_account_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=100,
+        description=(
+            "Settled attempts required before source-account reliability affects ranking."
+        ),
+    )
+    render_success_target: float = Field(
+        default=0.85,
+        ge=0.5,
+        le=1.0,
+        description="Operating target for successful render attempts.",
+    )
+    render_p95_target_seconds: float = Field(
+        default=720.0,
+        ge=60.0,
+        le=3600.0,
+        description="Operating target for the rolling p95 successful render duration.",
+    )
     remotion_render_timeout_seconds: float = Field(
         default=1200.0,
         gt=0,
@@ -2234,6 +2271,48 @@ class Settings(BaseSettings):
         default=Path("runs/youtube_performance.sqlite"),
         description="Private SQLite store for owned-post performance snapshots.",
     )
+    creative_experiment_enabled: bool = Field(
+        default=False,
+        description=(
+            "Deterministically compare the normal highlight edit with a grounded "
+            "analysis-callout variant and track settled owned-post outcomes."
+        ),
+    )
+    creative_experiment_id: str = Field(
+        default="analysis-edit-v1",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$",
+        description="Stable identifier binding assignments to one creative hypothesis.",
+    )
+    creative_analysis_variant_share: float = Field(
+        default=0.5,
+        gt=0.0,
+        lt=1.0,
+        description="Deterministic share of eligible sources assigned to analysis edits.",
+    )
+    creative_experiment_ledger_path: Path = Field(
+        default=Path("runs/creative_experiments.sqlite"),
+        description="Private SQLite ledger for creative variants and 72-hour outcomes.",
+    )
+    creative_experiment_minimum_posts_per_variant: int = Field(
+        default=10,
+        ge=2,
+        le=100,
+        description="Settled posts per variant required before reporting a winner.",
+    )
+    creative_subscriber_conversion_target: float = Field(
+        default=0.0006,
+        ge=0.0,
+        le=0.1,
+        description="Subscriber-per-view target used by experiment reporting.",
+    )
+    creative_retention_guardrail: float = Field(
+        default=0.75,
+        ge=0.0,
+        le=2.0,
+        description="Average-view-percentage guardrail expressed as a fraction.",
+    )
     youtube_performance_poll_interval_seconds: float = Field(
         default=3600.0,
         ge=300.0,
@@ -2406,6 +2485,31 @@ class Settings(BaseSettings):
         description="Upload to the creator's TikTok inbox instead of publishing directly. "
         "The inbox endpoint is not audit-gated, because a human finishes the post - "
         "which also means the caption, privacy and attribution are theirs to set.",
+    )
+    tiktok_handoff_reminder_enabled: bool = Field(
+        default=True,
+        description=(
+            "Send bounded Telegram reminders while an approved Inbox upload still "
+            "requires the creator's final publication action."
+        ),
+    )
+    tiktok_handoff_first_reminder_seconds: int = Field(
+        default=15 * 60,
+        ge=5 * 60,
+        le=24 * 60 * 60,
+        description="Age of an Inbox handoff before its first operator reminder.",
+    )
+    tiktok_handoff_repeat_reminder_seconds: int = Field(
+        default=60 * 60,
+        ge=15 * 60,
+        le=7 * 24 * 60 * 60,
+        description="Minimum interval between reminders for the same Inbox handoff.",
+    )
+    tiktok_handoff_sla_seconds: int = Field(
+        default=60 * 60,
+        ge=5 * 60,
+        le=7 * 24 * 60 * 60,
+        description="Target time for the creator to finish an approved Inbox upload.",
     )
     tiktok_allow_comment: bool = Field(
         default=False,
@@ -2885,6 +2989,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "CANDIDATE_QUEUE_ENABLED=true requires "
                 "SCHEDULER_POSTING_WINDOW_ENABLED=true"
+            )
+        if self.creative_experiment_enabled and not self.youtube_performance_enabled:
+            raise ValueError(
+                "CREATIVE_EXPERIMENT_ENABLED=true requires "
+                "YOUTUBE_PERFORMANCE_ENABLED=true"
             )
         if (
             self.candidate_queue_enabled

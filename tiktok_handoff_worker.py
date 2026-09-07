@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Awaitable, Callable, Sequence
 
 from config import Settings, get_settings
 from models import PipelineStage
@@ -14,6 +15,7 @@ from services.audit import AuditService
 from services.candidate_queue import CandidateQueue
 from services.publish_ledger import PublishLedger
 from services.publisher import TikTokPublisher
+from services.telegram import send_operational_alert
 
 
 async def reconcile_handoffs(
@@ -22,10 +24,21 @@ async def reconcile_handoffs(
     runs_dir: Path,
     limit: int = 100,
     publisher: Any | None = None,
+    alerter: Callable[[str], Awaitable[None]] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, int]:
     """Poll each pending handoff once and persist only terminal provider facts."""
 
-    counts = {"checked": 0, "pending": 0, "published": 0, "failed": 0}
+    instant = now or datetime.now(timezone.utc)
+    if instant.tzinfo is None:
+        raise ValueError("TikTok handoff reconciliation requires an aware timestamp")
+    counts = {
+        "checked": 0,
+        "pending": 0,
+        "published": 0,
+        "failed": 0,
+        "reminded": 0,
+    }
     ledger = PublishLedger(settings, runs_dir=runs_dir)
     records = ledger.drafted_publications(limit=limit)
     if not records:
@@ -37,10 +50,13 @@ async def reconcile_handoffs(
                 runs_dir=runs_dir,
                 limit=limit,
                 publisher=live_publisher,
+                alerter=alerter,
+                now=instant,
             )
 
     queue = CandidateQueue(settings, runs_dir=runs_dir)
     audit = AuditService(settings, runs_dir=runs_dir)
+    reminder_due: list[dict[str, Any]] = []
     for record in records:
         publish_id = str(record.get("publication_id") or "")
         thread_id = str(record.get("thread_id") or "")
@@ -99,6 +115,47 @@ async def reconcile_handoffs(
                 handoff_status="SEND_TO_USER_INBOX",
             )
             counts["pending"] += 1
+            if settings.tiktok_handoff_reminder_enabled:
+                delivered_at = datetime.fromisoformat(
+                    str(record.get("updated_at"))
+                ).astimezone(timezone.utc)
+                reminded_raw = record.get("handoff_reminded_at")
+                reminded_at = (
+                    datetime.fromisoformat(str(reminded_raw)).astimezone(timezone.utc)
+                    if reminded_raw
+                    else None
+                )
+                age = (instant.astimezone(timezone.utc) - delivered_at).total_seconds()
+                due = (
+                    age >= settings.tiktok_handoff_first_reminder_seconds
+                    if reminded_at is None
+                    else (
+                        instant.astimezone(timezone.utc) - reminded_at
+                    ).total_seconds()
+                    >= settings.tiktok_handoff_repeat_reminder_seconds
+                )
+                if due:
+                    reminder_due.append({**record, "age_seconds": max(0.0, age)})
+    if reminder_due and alerter is not None:
+        oldest = max(float(record["age_seconds"]) for record in reminder_due)
+        over_sla = sum(
+            float(record["age_seconds"]) >= settings.tiktok_handoff_sla_seconds
+            for record in reminder_due
+        )
+        await alerter(
+            "TikTok action required: "
+            f"{len(reminder_due)} approved Inbox upload(s) still need the final "
+            f"creator publish step; oldest is {max(1, int(oldest // 60))} minutes old"
+            f" and {over_sla} exceed the {settings.tiktok_handoff_sla_seconds // 60}-minute SLA. "
+            "Open TikTok Inbox, verify caption and visibility, then publish."
+        )
+        for record in reminder_due:
+            if ledger.mark_handoff_reminded(
+                thread_id=str(record["thread_id"]),
+                render_id=str(record["render_id"]),
+                reminded_at=instant,
+            ):
+                counts["reminded"] += 1
     return counts
 
 
@@ -120,9 +177,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if settings.use_mock_publisher or not settings.tiktok_draft_route_enabled:
         print(json.dumps({"skipped": "tiktok_inbox_handoff_inactive"}))
         return 0
-    result = asyncio.run(
-        reconcile_handoffs(settings, runs_dir=args.runs_dir.resolve(), limit=args.limit)
-    )
+    async def run_once() -> dict[str, int]:
+        async def alert(message: str) -> None:
+            await send_operational_alert(message, settings=settings)
+
+        return await reconcile_handoffs(
+            settings,
+            runs_dir=args.runs_dir.resolve(),
+            limit=args.limit,
+            alerter=alert,
+        )
+
+    result = asyncio.run(run_once())
     print(json.dumps(result, sort_keys=True))
     return 0
 

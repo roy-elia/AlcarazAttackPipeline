@@ -585,6 +585,66 @@ class PublishLedger:
             ).fetchall()
         return {str(row["handoff_status"]): int(row["total"]) for row in rows}
 
+    def mark_handoff_reminded(
+        self,
+        *,
+        thread_id: str,
+        render_id: str,
+        reminded_at: datetime | None = None,
+    ) -> bool:
+        """Persist a successful operator nudge so cycles cannot spam Telegram."""
+
+        instant = reminded_at or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("handoff reminder timestamp must be timezone-aware")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE publish_attempts SET handoff_reminded_at = ?
+                WHERE thread_id = ? AND destination_platform = ? AND render_id = ?
+                  AND status = 'drafted'
+                """,
+                (
+                    instant.astimezone(timezone.utc).isoformat(),
+                    thread_id,
+                    Platform.TIKTOK.value,
+                    render_id,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def tiktok_handoff_sla_summary(
+        self,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, int | float | None]:
+        """Report waiting age separately from provider completion status."""
+
+        instant = now or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("handoff SLA summary requires a timezone-aware instant")
+        records = self.drafted_publications(limit=1_000)
+        ages = [
+            max(
+                0.0,
+                (
+                    instant.astimezone(timezone.utc)
+                    - datetime.fromisoformat(str(record["updated_at"])).astimezone(
+                        timezone.utc
+                    )
+                ).total_seconds(),
+            )
+            for record in records
+        ]
+        return {
+            "waiting": len(records),
+            "over_sla": sum(
+                age >= self.settings.tiktok_handoff_sla_seconds for age in ages
+            ),
+            "oldest_age_seconds": max(ages) if ages else None,
+            "sla_seconds": self.settings.tiktok_handoff_sla_seconds,
+        }
+
     def recover_stale_claims(self, *, now: datetime | None = None) -> int:
         """Age abandoned in-progress claims into operator reconciliation.
 
@@ -737,6 +797,7 @@ class PublishLedger:
                     handoff_status TEXT,
                     handoff_checked_at TEXT,
                     handoff_post_id TEXT,
+                    handoff_reminded_at TEXT,
                     origin_account TEXT,
                     source_id TEXT,
                     hook_text TEXT,
@@ -804,6 +865,7 @@ class PublishLedger:
                 handoff_status TEXT,
                 handoff_checked_at TEXT,
                 handoff_post_id TEXT,
+                handoff_reminded_at TEXT,
                 origin_account TEXT,
                 source_id TEXT,
                 hook_text TEXT,
@@ -926,6 +988,7 @@ class PublishLedger:
             "handoff_status": "TEXT",
             "handoff_checked_at": "TEXT",
             "handoff_post_id": "TEXT",
+            "handoff_reminded_at": "TEXT",
         }
         if not PublishLedger._missing_columns(connection, additions):
             return

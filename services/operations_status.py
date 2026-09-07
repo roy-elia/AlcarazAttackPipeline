@@ -13,17 +13,20 @@ from manage_launch_agent import inspect_status
 from models import Platform
 from services.audit import AuditService
 from services.candidate_queue import CandidateQueue
+from services.creative_experiments import CreativeExperimentStore
 from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.publish_ledger import PublishLedger
+from services.render_telemetry import RenderTelemetryStore
 from services.source_registry import SourceRegistry
+from services.telegram_review_registry import TelegramReviewRegistry
 from services.watermark_canary import load_watermark_canary_result
 from services.watermark_policy import watermark_repair_policy_fingerprint
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -185,6 +188,20 @@ class OperationsStatusService:
         tiktok_handoffs = PublishLedger(
             self.settings, runs_dir=self.runs_dir
         ).tiktok_handoff_summary()
+        tiktok_handoff_sla = PublishLedger(
+            self.settings, runs_dir=self.runs_dir
+        ).tiktok_handoff_sla_summary(now=instant)
+        render_slo = RenderTelemetryStore(
+            self.settings,
+            path=self.runs_dir / self.settings.render_telemetry_path.name,
+        ).summary(now=instant)
+        creative_experiment = CreativeExperimentStore(
+            self.settings,
+            path=self.runs_dir / self.settings.creative_experiment_ledger_path.name,
+        ).summary()
+        review_counts = TelegramReviewRegistry(
+            self.runs_dir / self.settings.telegram_review_registry_path.name
+        ).status_counts()
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
@@ -216,6 +233,16 @@ class OperationsStatusService:
             and watermark_canary["status"] != "passed"
         ):
             alerts.append("watermark_canary_not_ready")
+        if tiktok_handoff_sla["over_sla"]:
+            alerts.append("tiktok_handoff_sla_missed")
+        if (
+            render_slo["attempts"] >= 5
+            and (
+                render_slo["success_target_met"] is False
+                or render_slo["p95_target_met"] is False
+            )
+        ):
+            alerts.append("render_slo_missed")
         overall = (
             "healthy"
             if not alerts
@@ -331,6 +358,7 @@ class OperationsStatusService:
             # gate has passed is the most expensive loss in the pipeline, and it
             # appears in neither the funnel nor the publish ledger.
             "render": render_outcomes,
+            "render_slo": render_slo,
             "metadata": metadata_outcomes,
             "tiktok_handoffs": {
                 "waiting_in_inbox": tiktok_handoffs.get(
@@ -338,6 +366,20 @@ class OperationsStatusService:
                 ),
                 "publish_complete": tiktok_handoffs.get("PUBLISH_COMPLETE", 0),
                 "failed": tiktok_handoffs.get("FAILED", 0),
+                "over_sla": tiktok_handoff_sla["over_sla"],
+                "oldest_age_seconds": tiktok_handoff_sla["oldest_age_seconds"],
+                "sla_seconds": tiktok_handoff_sla["sla_seconds"],
+            },
+            "creative_experiment": creative_experiment,
+            "action_center": {
+                "reviews_pending": review_counts.get("pending", 0),
+                "youtube_queue_ready": queue_depth,
+                "tiktok_inbox_waiting": tiktok_handoff_sla["waiting"],
+                "tiktok_over_sla": tiktok_handoff_sla["over_sla"],
+                "oauth_scope_verification_required": (
+                    not self.settings.use_mock_publisher
+                    and not self.settings.youtube_oauth_scope_verification_complete
+                ),
             },
             "watermark_canary": watermark_canary,
             "subscribe_cue": subscribe_cue,

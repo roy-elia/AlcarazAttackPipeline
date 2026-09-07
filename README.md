@@ -121,6 +121,18 @@ rendering, Telegram approval, or publication:
   --preflight-only
 ```
 
+Before installing a LaunchAgent, run the stricter deployment contract. It also
+rejects unknown settings-shaped `.env` keys, exercises the private watermark
+inventory and isolated queue transitions, and prints a non-secret effective
+configuration manifest without changing launchd:
+
+```bash
+.venv/bin/python manage_launch_agent.py \
+  --label com.alcarazattack.pipeline.tiktok-to-youtube \
+  verify --route tiktok_to_youtube --discovery-mode profiles \
+  --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c
+```
+
 The full local render integration is opt-in because it renders 900 frames:
 
 ```bash
@@ -270,6 +282,11 @@ button you press is authoritative rather than inferred from your words, so a
 note mentioning the watermark cannot be read as a complaint about length.
 Choosing **Other** stores the note and ends the run, which is what every
 rejection used to do.
+
+The first review card also exposes the two highest-frequency repairs directly:
+**Revise metadata**, and **Use backup** when another qualified source is already
+available. These shortcuts disappear on the final round, when no further repair
+can be performed. The full reason menu remains behind **Reject**.
 
 What each reason costs differs, and the cheap ones are the common ones:
 
@@ -477,6 +494,9 @@ is cross-platform repurposing and is not eligible for Direct Post under TikTok's
 current product rules. The supported TikTok path is an Inbox handoff that the
 creator completes in the app; it records `drafted` while waiting, then the
 handoff worker records `success` only after TikTok reports `PUBLISH_COMPLETE`.
+Pending handoffs trigger a Telegram action reminder after 15 minutes, repeat no
+more than hourly, and appear as over-SLA after 60 minutes. The reminder timestamp
+is stored with the handoff so a supervisor cycle cannot spam the chat.
 
 Enable the approved-candidate queue to prepare videos before that window:
 
@@ -570,6 +590,12 @@ Run the isolated queue canary and inspect the local operations projection:
 .venv/bin/python operations.py serve --bind 127.0.0.1 --port 8787
 ```
 
+The projection includes a compact action center, TikTok handoff age/SLA,
+rolling render success and p95 targets, and the current creative experiment.
+Render outcomes are stored for 30 days and feed a capped source-account
+reliability adjustment only after three production attempts; mock and local test
+runs cannot influence source ranking.
+
 Set `OPERATIONS_DASHBOARD_ENABLED=true` to let the continuous macOS supervisor
 manage the dashboard at `http://127.0.0.1:8787`. The HTTP surface takes no input
 that changes pipeline state: it rejects non-loopback binding and untrusted Host
@@ -622,6 +648,27 @@ media-quality, or human-approval gates.
 Reauthorize once with the default scopes, set
 `YOUTUBE_PERFORMANCE_ENABLED=true`, and restart the LaunchAgent. The supervisor
 runs collection as a best-effort sidecar; its failure never blocks a post.
+
+An opt-in creative experiment compares the normal highlight with one grounded
+mid-edit analysis callout. Assignment is deterministic per source and experiment
+ID, only applies to YouTube, and never changes after publication. The callout is
+placed in a safe gap outside the opening, channel mark, and subscribe cue. A
+winner is withheld until each variant has ten settled 72-hour posts; subscriber
+conversion is the decision metric and average view percentage is the guardrail.
+
+```dotenv
+YOUTUBE_PERFORMANCE_ENABLED=true
+CREATIVE_EXPERIMENT_ENABLED=true
+CREATIVE_EXPERIMENT_ID=analysis-edit-v1
+CREATIVE_ANALYSIS_VARIANT_SHARE=0.5
+CREATIVE_EXPERIMENT_MINIMUM_POSTS_PER_VARIANT=10
+CREATIVE_SUBSCRIBER_CONVERSION_TARGET=0.0006
+CREATIVE_RETENTION_GUARDRAIL=0.75
+```
+
+Change only the experiment ID when the creative treatment itself changes. Do
+not enable the experiment until YouTube performance collection is healthy;
+settings validation rejects that unmeasurable combination.
 
 ### Encrypted private-state backups
 

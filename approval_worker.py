@@ -126,6 +126,13 @@ def _set_run_artifact_environment(runs_dir: Path) -> None:
             "TELEGRAM_REVIEW_REGISTRY_PATH": str(
                 runs_dir / "telegram_reviews.sqlite"
             ),
+            "RENDER_TELEMETRY_PATH": str(runs_dir / "render_telemetry.sqlite"),
+            "CREATIVE_EXPERIMENT_LEDGER_PATH": str(
+                runs_dir / "creative_experiments.sqlite"
+            ),
+            "YOUTUBE_PERFORMANCE_LEDGER_PATH": str(
+                runs_dir / "youtube_performance.sqlite"
+            ),
         }
     )
 
@@ -174,6 +181,9 @@ async def _run_review_round(
                 expected_sha256=content_sha256,
                 publish_target=publish_target,
                 rounds_remaining=rounds_remaining,
+                alternate_source_count=max(
+                    0, int(interrupt_payload.get("alternate_source_count") or 0)
+                ),
             )
     except TimeoutError:
         audit.record_event(

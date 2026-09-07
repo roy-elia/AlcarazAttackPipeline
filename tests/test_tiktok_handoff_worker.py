@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -63,7 +64,13 @@ async def test_worker_promotes_completed_inbox_upload(tmp_path: Path) -> None:
     )
 
     record = ledger.record_for("draft-thread", Platform.TIKTOK, "render-1")
-    assert result == {"checked": 1, "pending": 0, "published": 1, "failed": 0}
+    assert result == {
+        "checked": 1,
+        "pending": 0,
+        "published": 1,
+        "failed": 0,
+        "reminded": 0,
+    }
     assert record is not None
     assert record["status"] == "success"
     assert record["handoff_status"] == "PUBLISH_COMPLETE"
@@ -87,9 +94,59 @@ async def test_worker_keeps_inbox_delivery_pending(tmp_path: Path) -> None:
     )
 
     record = ledger.record_for("draft-thread", Platform.TIKTOK, "render-1")
-    assert result == {"checked": 1, "pending": 1, "published": 0, "failed": 0}
+    assert result == {
+        "checked": 1,
+        "pending": 1,
+        "published": 0,
+        "failed": 0,
+        "reminded": 0,
+    }
     assert record is not None
     assert record["status"] == "drafted"
+
+
+@pytest.mark.asyncio
+async def test_worker_reminds_once_then_respects_the_repeat_window(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    ledger = PublishLedger(settings, runs_dir=runs_dir)
+    _draft(ledger)
+    delivered_at = datetime.now(timezone.utc)
+
+    class Publisher:
+        async def fetch_upload_status(self, _publish_id: str) -> dict[str, str]:
+            return {"status": "SEND_TO_USER_INBOX"}
+
+    alerts: list[str] = []
+
+    async def alert(message: str) -> None:
+        alerts.append(message)
+
+    first = await reconcile_handoffs(
+        settings,
+        runs_dir=runs_dir,
+        publisher=Publisher(),
+        alerter=alert,
+        now=delivered_at + timedelta(hours=2),
+    )
+    second = await reconcile_handoffs(
+        settings,
+        runs_dir=runs_dir,
+        publisher=Publisher(),
+        alerter=alert,
+        now=delivered_at + timedelta(hours=2, minutes=10),
+    )
+
+    assert first["reminded"] == 1
+    assert second["reminded"] == 0
+    assert len(alerts) == 1
+    assert "TikTok action required" in alerts[0]
+    assert "exceed the 60-minute SLA" in alerts[0]
+    record = ledger.record_for("draft-thread", Platform.TIKTOK, "render-1")
+    assert record is not None
+    assert record["handoff_reminded_at"] is not None
 
 
 @pytest.mark.asyncio
@@ -110,7 +167,13 @@ async def test_worker_records_provider_failure_for_reconciliation(tmp_path: Path
     )
 
     record = ledger.record_for("draft-thread", Platform.TIKTOK, "render-1")
-    assert result == {"checked": 1, "pending": 0, "published": 0, "failed": 1}
+    assert result == {
+        "checked": 1,
+        "pending": 0,
+        "published": 0,
+        "failed": 1,
+        "reminded": 0,
+    }
     assert record is not None
     assert record["status"] == "needs_reconciliation"
     assert record["handoff_status"] == "FAILED"

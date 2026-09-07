@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
+import time
 import unicodedata
 from collections import deque
 from contextlib import AsyncExitStack
@@ -76,7 +78,9 @@ from services.niche_trend_guidance import build_niche_trend_guidance
 from services.preflight import PreflightService
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
+from services.render_telemetry import RenderTelemetryStore, assess_renderability
 from services.candidate_queue import CandidateQueue
+from services.creative_experiments import CreativeExperimentStore
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.watermark_policy import watermark_repair_policy_fingerprint
 from services.youtube_performance import learned_youtube_performance_instructions
@@ -1209,6 +1213,11 @@ async def render_node(state: PipelineState) -> dict:
     render_parent = settings.render_output_dir / _safe_thread_component(
         _audit_thread_id()
     )
+    renderability = assess_renderability(
+        state.active_brief.source,
+        settings=settings,
+    )
+    render_started_at = time.monotonic()
     # A render reaching this point has already cost preflight, discovery, every
     # quality gate, the rights ledger, local vision and the strategist. The
     # failures are overwhelmingly timeouts under machine contention rather than
@@ -1257,6 +1266,7 @@ async def render_node(state: PipelineState) -> dict:
             )
 
     failed = _render_produced_nothing(rendered_asset)
+    elapsed_seconds = round(max(0.0, time.monotonic() - render_started_at), 3)
     if failed and rendered_asset.source_mark_unrepairable:
         # Nothing else records a render failure anywhere durable, so without
         # this the scout re-picks this exact clip on the next cycle and pays the
@@ -1371,8 +1381,31 @@ async def render_node(state: PipelineState) -> dict:
             "repair_policy_fingerprint": watermark_repair_policy_fingerprint(
                 settings
             ),
+            "elapsed_seconds": elapsed_seconds,
+            "source_account": state.active_brief.source.origin_account,
+            "source_key": source_key,
+            "renderability": renderability.as_dict(),
         },
     )
+    if settings.render_telemetry_enabled and _audit_thread_id() != "local":
+        try:
+            RenderTelemetryStore(settings).record_outcome(
+                render_id=rendered_asset.render_id,
+                thread_id=_audit_thread_id(),
+                source_platform=state.active_brief.source.platform,
+                source_key=source_key,
+                origin_account=state.active_brief.source.origin_account,
+                destination_platform=state.destination_platform,
+                success=not failed,
+                failure_kind=rendered_asset.failure_kind,
+                elapsed_seconds=elapsed_seconds,
+                attempts=attempts,
+                assessment=renderability,
+            )
+        except (OSError, sqlite3.Error, ValueError):
+            # Telemetry is advisory. Losing it must never discard a valid render
+            # or prevent a source-specific failover that is already in motion.
+            pass
     return update
 
 
@@ -1457,6 +1490,19 @@ def human_approval_node(state: PipelineState) -> dict:
         )
         return update
 
+    active_source_key = (
+        canonical_source_key(state.active_brief.source)
+        if state.active_brief is not None
+        else None
+    )
+    alternate_source_count = len(
+        {
+            canonical_source_key(video)
+            for video in state.scouted_videos
+            if canonical_source_key(video) != active_source_key
+            and canonical_source_key(video) not in state.excluded_source_keys
+        }
+    )
     approval_response = interrupt(
         {
             "output_path": state.render_output.output_path,
@@ -1477,10 +1523,9 @@ def human_approval_node(state: PipelineState) -> dict:
                 else None
             ),
             "source_key": (
-                canonical_source_key(state.active_brief.source)
-                if state.active_brief is not None
-                else None
+                active_source_key
             ),
+            "alternate_source_count": alternate_source_count,
             "brief_summary": _brief_summary(state),
             # Carried so the worker can tell an unchanged revision from a real
             # one without reloading graph state to do it.
@@ -3003,6 +3048,30 @@ async def _publish_node(
                     publication_result.publication_id or publication_result.post_id
                 ),
             )
+            if (
+                state.destination_platform == Platform.YOUTUBE_SHORTS
+                and state.active_brief.experiment_id is not None
+                and (publication_result.post_id or publication_result.publication_id)
+            ):
+                try:
+                    CreativeExperimentStore(settings).record_publication(
+                        experiment_id=state.active_brief.experiment_id,
+                        variant=state.active_brief.format_variant,
+                        thread_id=thread_id,
+                        video_id=str(
+                            publication_result.post_id
+                            or publication_result.publication_id
+                        ),
+                        source_key=canonical_source_key(
+                            state.active_brief.source
+                        ),
+                        origin_account=state.active_brief.source.origin_account,
+                        hook_text=state.active_brief.hook_text,
+                    )
+                except (OSError, sqlite3.Error, ValueError):
+                    # Publication is already complete. Experiment telemetry is
+                    # advisory and must never turn a real post into a failure.
+                    pass
 
     published_urls = {
         platform: str(result.share_url)
@@ -3032,6 +3101,8 @@ async def _publish_node(
         {
             "published_urls": update["published_urls"],
             "publication_results": update["publication_results"],
+            "creative_experiment_id": state.active_brief.experiment_id,
+            "creative_variant": state.active_brief.format_variant,
         },
     )
     return update
@@ -3335,6 +3406,7 @@ def _brief_summary(state: PipelineState) -> str:
         if source.media_analysis is not None
         else None
     )
+    renderability = assess_renderability(source, settings=get_settings())
     source_checks = (
         "Source checks:\n"
         f"- Account: {source.origin_account} on {source.platform.value}\n"
@@ -3342,13 +3414,27 @@ def _brief_summary(state: PipelineState) -> str:
         "- Visible engagement rate: "
         f"{visible_engagement_rate:.2f}% (comments + saves / views)\n"
         f"- Technical score: {technical_score if technical_score is not None else 'n/a'}\n"
+        f"- Render risk: {renderability.risk} ({renderability.score}/100)\n"
         f"- Clip count: {len(state.active_brief.clips)}\n"
         f"- Target duration: {total_duration}s"
     )
     sections = (
         _destination_options_summary(state).strip(),
         _metadata_summary(state).strip(),
+        (
+            f"Creative format: {state.active_brief.format_variant}"
+            + (
+                f" ({state.active_brief.experiment_id})"
+                if state.active_brief.experiment_id
+                else ""
+            )
+        ),
         f"Edit hook: {state.active_brief.hook_text}",
+        (
+            f"Analysis callout: {state.active_brief.analysis_text}"
+            if state.active_brief.analysis_text
+            else ""
+        ),
         source_checks,
         _processing_notes_summary(state).strip(),
     )

@@ -4156,6 +4156,11 @@ class VideoRenderService:
             # into every replay edit even after a reviewer had explicitly asked
             # for none. A lock a code path can walk around is not a lock.
             "contextText": brief.hook_text if editorial_edit and not clean_footage else "",
+            "analysisText": (
+                brief.analysis_text
+                if brief.format_variant == "analysis" and not clean_footage
+                else ""
+            ),
             "muteSource": False,
             # TikTok's Content Sharing Guidelines prohibit superimposed brand
             # marks on uploaded content. The same composition remains branded

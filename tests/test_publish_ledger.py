@@ -767,3 +767,26 @@ def test_the_draft_approval_says_it_is_not_a_post(monkeypatch, tmp_path) -> None
     assert (
         "Alcaraz turns defence into attack\n\n#tennis\nClip: @example_creator_d" in summary
     )
+
+
+def test_tiktok_handoff_sla_counts_pending_creator_actions(tmp_path) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={"tiktok_handoff_sla_seconds": 3600}
+    )
+    ledger = PublishLedger(settings=settings)
+    _claim_tiktok(ledger, thread_id="waiting", digest="e" * 64)
+    ledger.mark_drafted(
+        thread_id="waiting",
+        platform=Platform.TIKTOK,
+        render_id="render-waiting",
+        publish_id="v_inbox_file~v2.waiting",
+    )
+
+    summary = ledger.tiktok_handoff_sla_summary(
+        now=datetime.now(timezone.utc) + timedelta(hours=2)
+    )
+
+    assert summary["waiting"] == 1
+    assert summary["over_sla"] == 1
+    assert summary["oldest_age_seconds"] >= 7190
+    assert summary["sla_seconds"] == 3600

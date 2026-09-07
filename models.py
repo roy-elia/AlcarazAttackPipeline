@@ -686,6 +686,25 @@ class CreativeBrief(StrictSchema):
         max_length=100,
         description="The front-loaded hook text promised in the first three seconds.",
     )
+    format_variant: Literal["highlight", "analysis"] = Field(
+        default="highlight",
+        description="Creative experiment treatment rendered for this exact source.",
+    )
+    experiment_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$",
+        description="Stable experiment identifier, or None outside an experiment.",
+    )
+    analysis_text: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=80,
+        description=(
+            "Grounded mid-video observation used only by the analysis edit variant."
+        ),
+    )
     clips: list[VideoEditClip] = Field(
         ...,
         min_length=1,
@@ -696,6 +715,18 @@ class CreativeBrief(StrictSchema):
         max_length=20,
         description="Verification records for transcript-derived factual claims.",
     )
+
+    @model_validator(mode="after")
+    def analysis_variant_requires_grounded_text(self) -> "CreativeBrief":
+        if self.format_variant == "analysis" and self.analysis_text is None:
+            raise ValueError("analysis format requires analysis_text")
+        if self.format_variant == "highlight" and self.analysis_text is not None:
+            raise ValueError("highlight format cannot carry analysis_text")
+        if self.experiment_id is None and self.format_variant != "highlight":
+            raise ValueError("an experimental format requires experiment_id")
+        if self.analysis_text and PROMOTIONAL_CONTACT_PATTERN.search(self.analysis_text):
+            raise ValueError("analysis text cannot contain links, handles, or addresses")
+        return self
 
     @model_validator(mode="after")
     def validate_total_duration(self) -> "CreativeBrief":

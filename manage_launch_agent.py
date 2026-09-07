@@ -16,12 +16,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+from config import get_settings, unknown_env_file_keys
+
 
 PROJECT_DIR = Path(__file__).resolve().parent
 PYTHON_BIN = PROJECT_DIR / ".venv" / "bin" / "python"
 SUPERVISOR_SCRIPT = PROJECT_DIR / "supervisor.py"
 PIPELINE_SCRIPT = PROJECT_DIR / "run_pipeline.py"
 WATERMARK_CANARY_SCRIPT = PROJECT_DIR / "watermark_canary.py"
+OPERATIONS_SCRIPT = PROJECT_DIR / "operations.py"
 RUNS_DIR = PROJECT_DIR / "runs"
 DEFAULT_LABEL = "com.alcarazattack.pipeline.youtube-to-tiktok"
 TIKTOK_TO_YOUTUBE_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
@@ -156,6 +159,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "Which direction this supervisor runs. Required: a default here once "
             "rebuilt a two-route deployment into two copies of the same route."
         ),
+    )
+    verify = commands.add_parser(
+        "verify",
+        help=(
+            "Run the complete deployment-readiness contract without changing "
+            "the installed LaunchAgent."
+        ),
+    )
+    verify.add_argument(
+        "--route",
+        choices=("youtube_to_tiktok", "tiktok_to_youtube"),
+        required=True,
+    )
+    verify.add_argument("--accounts", nargs="+", default=None)
+    verify.add_argument("--backup-accounts", nargs="*", default=None)
+    verify.add_argument(
+        "--discovery-mode",
+        choices=("profiles", "search"),
+        default=None,
     )
     install.add_argument(
         "--accounts",
@@ -310,6 +332,7 @@ def install(spec: LaunchAgentSpec) -> dict[str, Any]:
     _validate_local_runtime()
     _run_preflight(spec)
     canary = _run_watermark_canary()
+    queue_canary = _run_queue_canary()
     _prepare_private_runtime_files(spec)
     destination = launch_agent_path(spec.label)
     _write_plist(destination, build_plist(spec))
@@ -325,13 +348,77 @@ def install(spec: LaunchAgentSpec) -> dict[str, Any]:
         raise LaunchAgentError(
             "LaunchAgent loaded but the supervisor did not reach a running state"
         )
-    return {**status, "watermark_canary": canary}
+    return {
+        **status,
+        "watermark_canary": canary,
+        "queue_canary": queue_canary,
+        "configuration": deployment_manifest(spec),
+    }
+
+
+def verify(spec: LaunchAgentSpec) -> dict[str, Any]:
+    """Exercise every local deployment gate without booting out a service."""
+
+    spec.validate()
+    _validate_local_runtime()
+    _run_preflight(spec)
+    return {
+        "ready": True,
+        "watermark_canary": _run_watermark_canary(),
+        "queue_canary": _run_queue_canary(),
+        "configuration": deployment_manifest(spec),
+    }
+
+
+def deployment_manifest(spec: LaunchAgentSpec) -> dict[str, Any]:
+    """Return the effective non-secret settings that govern a deployment."""
+
+    settings = get_settings()
+    return {
+        "environment": settings.environment,
+        "route": spec.route,
+        "discovery_mode": spec.discovery_mode,
+        "primary_account_count": len(spec.accounts),
+        "backup_account_count": len(spec.backup_accounts),
+        "mock_services": {
+            "scraper": settings.use_mock_scraper,
+            "strategist": settings.use_mock_strategist,
+            "renderer": settings.use_mock_renderer,
+            "telegram": settings.use_mock_telegram,
+            "optimizer": settings.use_mock_optimizer,
+            "publisher": settings.use_mock_publisher,
+        },
+        "public_posts_allowed": settings.allow_public_posts,
+        "youtube_privacy": settings.youtube_privacy_status,
+        "candidate_queue_enabled": settings.candidate_queue_enabled,
+        "candidate_queue_target_depth": settings.candidate_queue_target_depth,
+        "source_analysis_limits": {
+            "candidates": settings.source_analysis_candidate_limit,
+            "vision": settings.source_vision_candidate_limit,
+            "accepted": settings.source_analysis_accepted_limit,
+        },
+        "render_targets": {
+            "telemetry_enabled": settings.render_telemetry_enabled,
+            "success_rate": settings.render_success_target,
+            "p95_seconds": settings.render_p95_target_seconds,
+        },
+        "creative_experiment": {
+            "enabled": settings.creative_experiment_enabled,
+            "id": settings.creative_experiment_id,
+            "analysis_share": settings.creative_analysis_variant_share,
+            "owned_post_measurement_enabled": settings.youtube_performance_enabled,
+        },
+        "tiktok_delivery": (
+            "inbox" if settings.tiktok_draft_route_enabled else "direct"
+        ),
+    }
 
 
 def restart(label: str) -> dict[str, Any]:
     destination = launch_agent_path(label)
     if not destination.is_file() or destination.is_symlink():
         raise LaunchAgentError("LaunchAgent is not safely installed")
+    _validate_env_contract()
     canary = _run_watermark_canary()
     target = _service_target(label)
     _bootout_if_loaded(target)
@@ -435,6 +522,17 @@ def _validate_local_runtime() -> None:
         raise LaunchAgentError(".env must be owned by the current user")
     if not os.access(PYTHON_BIN, os.X_OK):
         raise LaunchAgentError("virtual-environment Python is not executable")
+    _validate_env_contract(env_path)
+
+
+def _validate_env_contract(env_path: Path | None = None) -> None:
+    """Reject settings-shaped typos before a long-lived process caches them."""
+
+    unknown_keys = unknown_env_file_keys(env_path or PROJECT_DIR / ".env")
+    if unknown_keys:
+        raise LaunchAgentError(
+            "unrecognized .env setting key(s): " + ", ".join(unknown_keys)
+        )
 
 
 def _run_preflight(spec: LaunchAgentSpec) -> None:
@@ -491,6 +589,31 @@ def _run_watermark_canary() -> dict[str, object]:
     if result.returncode != 0 or status not in {"passed", "disabled"}:
         reason = str(payload.get("reason") or "watermark deployment canary failed")
         raise LaunchAgentError(reason[-2_000:])
+    return payload
+
+
+def _run_queue_canary() -> dict[str, object]:
+    """Verify queue isolation and terminal transitions before deployment."""
+
+    result = subprocess.run(
+        [str(PYTHON_BIN), str(OPERATIONS_SCRIPT), "canary", "queue"],
+        cwd=PROJECT_DIR,
+        env=_command_environment(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=120,
+    )
+    output = result.stdout if result.returncode == 0 else result.stderr or result.stdout
+    payload = _last_json_object(output)
+    if result.returncode != 0 or not isinstance(payload, dict) or not payload.get("passed"):
+        reason = (
+            str(payload.get("error") or payload.get("reason"))
+            if isinstance(payload, dict)
+            else ""
+        )
+        raise LaunchAgentError(reason or "candidate queue deployment canary failed")
     return payload
 
 
@@ -697,7 +820,7 @@ def _safe_runtime_path() -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        if args.command == "install":
+        if args.command in {"install", "verify"}:
             accounts = tuple(args.accounts or ())
             discovery_mode = args.discovery_mode or "profiles"
             spec = LaunchAgentSpec(
@@ -706,11 +829,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 accounts=accounts,
                 backup_accounts=tuple(args.backup_accounts or ()),
                 discovery_mode=discovery_mode,
-                interval_seconds=args.interval,
-                jitter_seconds=args.jitter,
-                manage_sidecars=not args.no_sidecars,
+                interval_seconds=(
+                    args.interval
+                    if args.command == "install"
+                    else DEFAULT_INTERVAL_SECONDS
+                ),
+                jitter_seconds=(
+                    args.jitter
+                    if args.command == "install"
+                    else DEFAULT_JITTER_SECONDS
+                ),
+                manage_sidecars=(
+                    not args.no_sidecars if args.command == "install" else True
+                ),
             )
-            result = install(spec)
+            result = install(spec) if args.command == "install" else verify(spec)
         elif args.command == "status":
             result = inspect_status(args.label)
         elif args.command == "restart":
