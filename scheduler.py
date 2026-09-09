@@ -143,7 +143,7 @@ class SchedulerConfig:
     #: A floor, not a scheduler. Both defaults are set where a cycle is hopeless
     #: rather than merely slow: a stricter gate on a 16 GB desktop would stop the
     #: pipeline for most of the operator's working day.
-    resource_min_free_disk_gb: float = 4.0
+    resource_min_free_disk_gb: float = 8.0
     resource_max_load_per_core: float = 4.0
     #: Off here and on in Settings, for the same reason as the preflight flag
     #: above: `main()` passes the Settings value, so unplugged production
@@ -729,8 +729,7 @@ def _notify_child_outcome(
         _emit_notification(
             notify,
             "budget_exhausted",
-            "Discovery stopped: a daily ceiling is already used up. "
-            "Nothing was charged; it resets at 00:00 UTC.",
+            "Discovery stopped because a daily ceiling is already used up.",
         )
         return
     if return_code == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
@@ -738,8 +737,7 @@ def _notify_child_outcome(
             notify,
             "no_suitable_video",
             "Discovery finished but found no source video that passed the quality "
-            "and rights gates. Free queue-starvation recovery will rotate one "
-            "cooled-down rights-cleared profile on the next health cycle."
+            "and rights gates."
             + _discovery_reason_detail(
                 runs_dir,
                 expected_exit_code=EXIT_PIPELINE_NO_SUITABLE_VIDEO,
@@ -761,22 +759,13 @@ def _notify_child_outcome(
     summary = str((diagnostic or {}).get("summary") or "").strip()
     if category == "watermark_removal":
         kind = "watermark_failed"
-        message = (
-            summary or "The source watermark could not be removed safely."
-        ) + (
-            " The source was withheld from approval. Run "
-            ".venv/bin/python diagnose_watermark.py while its cache is warm."
-        )
+        message = summary or "The source watermark could not be removed safely."
     elif category == "render":
         kind = "render_failed"
-        message = (
-            summary or "The renderer produced no usable video."
-        ) + " No video was sent for approval."
+        message = summary or "The renderer produced no usable video."
     elif category == "preflight":
         kind = "preflight_failed"
-        message = (
-            summary or "Pipeline preflight failed."
-        ) + " Discovery and rendering did not run."
+        message = summary or "Pipeline preflight failed."
     elif category == "discovery":
         kind = "discovery_failed"
         message = summary or "Source discovery failed before a candidate was selected."
@@ -1258,6 +1247,16 @@ def _set_child_artifact_environment(runs_dir: Path) -> None:
             "SOURCE_REGISTRY_PATH": str(runs_dir / "source_registry.sqlite"),
             "TELEGRAM_REVIEW_REGISTRY_PATH": str(
                 runs_dir / "telegram_reviews.sqlite"
+            ),
+            "TELEGRAM_NOTIFICATION_STATE_PATH": str(
+                runs_dir / "telegram_notifications.sqlite"
+            ),
+            "RENDER_TELEMETRY_PATH": str(runs_dir / "render_telemetry.sqlite"),
+            "CREATIVE_EXPERIMENT_LEDGER_PATH": str(
+                runs_dir / "creative_experiments.sqlite"
+            ),
+            "YOUTUBE_PERFORMANCE_LEDGER_PATH": str(
+                runs_dir / "youtube_performance.sqlite"
             ),
         }
     )

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import math
 import os
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Protocol
 from uuid import uuid4
@@ -39,8 +41,11 @@ from services.telegram_format import (
     escape_html,
     event_from_kind,
     render_event,
-    render_text,
     safe_slice,
+)
+from services.telegram_notification_store import (
+    NotificationAction,
+    TelegramNotificationStore,
 )
 
 
@@ -54,13 +59,13 @@ TELEGRAM_MESSAGE_LIMIT = 4096
 #: so: a reviewer told only that Reject discards stops at the first press and
 #: leaves the review waiting on a tap nobody asked them for.
 APPROVAL_CAPTION_SUFFIX = (
-    "\n\nThe exact post details follow in the next message. "
-    "Tap Approve to publish or Reject to discard."
+    "\n\nThe exact post details are in the reply below. "
+    "Next: Tap Approve to publish or Reject to discard."
 )
 APPROVAL_CAPTION_SUFFIX_REVISABLE = (
-    "\n\nThe exact post details follow in the next message. "
-    "Tap Approve to publish, or Reject to choose a reason. The edit is then "
-    "redone from that reason and sent back for another review."
+    "\n\nThe exact post details are in the reply below. "
+    "Next: Tap Approve to publish, or Reject to choose a reason and say what "
+    "should change."
 )
 
 # Only reasons the pipeline can currently repair are offered. A button that
@@ -228,6 +233,7 @@ class HumanApprovalService:
         expected_sha256: str | None = None,
         publish_target: Platform | None = None,
         rounds_remaining: int = 1,
+        alternate_source_count: int = 0,
     ) -> TelegramReviewSession:
         """Send a creator-facing review and return its opaque message handle.
 
@@ -254,10 +260,13 @@ class HumanApprovalService:
 
         async with self._poller_lock():
             approval_id = uuid4().hex
+            publication_action = self._publication_action_summary(publish_target)
             # Built before the upload so an over-long brief fails closed without
             # leaving a live approval keyboard in the chat.
             summary_text = self._build_approval_text(
-                brief_summary, rounds_remaining=rounds_remaining
+                brief_summary,
+                rounds_remaining=rounds_remaining,
+                publication_action=publication_action,
             )
             details_message = await self._send_approval_video(
                 video_path=video_path,
@@ -266,6 +275,7 @@ class HumanApprovalService:
                 expected_sha256=expected_sha256,
                 publish_target=publish_target,
                 rounds_remaining=rounds_remaining,
+                alternate_source_count=alternate_source_count,
             )
             details_message_id = details_message.get("message_id")
             if not isinstance(details_message_id, int):
@@ -284,12 +294,19 @@ class HumanApprovalService:
                 # buttons must not stay tappable.
                 await self._discard_review_keyboard(details_message_id)
                 raise
-            outcome = await self._wait_for_review(
-                approval_id,
-                details_message_id=details_message_id,
-                summary_message_id=summary_message_id,
-                rounds_remaining=rounds_remaining,
-            )
+            try:
+                outcome = await self._wait_for_review(
+                    approval_id,
+                    details_message_id=details_message_id,
+                    summary_message_id=summary_message_id,
+                    rounds_remaining=rounds_remaining,
+                )
+            except BaseException:
+                # A timed-out or failed poller cannot consume this callback.
+                # Retire the old controls before a later cycle sends a fresh
+                # review for the same render.
+                await self._discard_review_keyboard(details_message_id)
+                raise
             return TelegramReviewSession(
                 outcome=outcome,
                 details_message_id=details_message_id,
@@ -314,6 +331,7 @@ class HumanApprovalService:
         expected_sha256: str | None,
         publish_target: Platform | None = None,
         rounds_remaining: int = 1,
+        alternate_source_count: int = 0,
     ) -> dict[str, Any]:
         """Upload the rendered video for review with inline approval controls."""
 
@@ -332,6 +350,7 @@ class HumanApprovalService:
             publish_target,
             is_sandbox=self.settings.use_mock_publisher,
             rounds_remaining=rounds_remaining,
+            queue_enabled=self.settings.candidate_queue_enabled,
         )
         video_metadata: dict[str, str] = {}
         try:
@@ -346,7 +365,13 @@ class HumanApprovalService:
                 "height": str(media_info.height),
                 "duration": str(max(1, math.ceil(media_info.duration_seconds))),
             }
-        reply_markup = self._reply_markup(approval_id, publish_target)
+        reply_markup = self._reply_markup(
+            approval_id,
+            publish_target,
+            queue_enabled=self.settings.candidate_queue_enabled,
+            rounds_remaining=rounds_remaining,
+            alternate_source_count=alternate_source_count,
+        )
         with resolved.open("rb") as handle:
             response = await self._post_telegram(
                 self._telegram_method_url("sendVideo"),
@@ -385,32 +410,60 @@ class HumanApprovalService:
     def _reply_markup(
         approval_id: str,
         publish_target: Platform | None = None,
+        *,
+        queue_enabled: bool = False,
+        rounds_remaining: int = 1,
+        alternate_source_count: int = 0,
     ) -> dict[str, Any]:
         """Inline review keyboard keyed by the unguessable approval id."""
 
         approve_label = "Approve"
-        if publish_target == Platform.TIKTOK:
+        if queue_enabled and publish_target == Platform.TIKTOK:
+            approve_label = "Approve & Queue for TikTok"
+        elif queue_enabled and publish_target == Platform.YOUTUBE_SHORTS:
+            approve_label = "Approve & Queue for YouTube"
+        elif publish_target == Platform.TIKTOK:
             approve_label = "Approve & Publish to TikTok"
         elif publish_target == Platform.YOUTUBE_SHORTS:
             approve_label = "Approve & Publish to YouTube"
 
-        return {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": approve_label,
-                        "callback_data": f"approve:{approval_id}",
-                    },
-                    {"text": "Reject", "callback_data": f"reject:{approval_id}"},
-                ],
-                [
-                    {
-                        "text": "Add feedback",
-                        "callback_data": f"feedback:{approval_id}",
-                    }
-                ],
+        rows: list[list[dict[str, str]]] = [
+            [
+                {
+                    "text": approve_label,
+                    "callback_data": f"approve:{approval_id}",
+                },
+                {"text": "Reject", "callback_data": f"reject:{approval_id}"},
             ]
-        }
+        ]
+        if rounds_remaining > 0:
+            shortcuts = [
+                {
+                    "text": "Revise metadata",
+                    "callback_data": (
+                        f"reason:{FeedbackCategory.BAD_METADATA.value}:{approval_id}"
+                    ),
+                }
+            ]
+            if alternate_source_count > 0:
+                shortcuts.append(
+                    {
+                        "text": f"Use backup ({alternate_source_count})",
+                        "callback_data": (
+                            f"reason:{FeedbackCategory.BORING_SOURCE.value}:{approval_id}"
+                        ),
+                    }
+                )
+            rows.append(shortcuts)
+        rows.append(
+            [
+                {
+                    "text": "Add feedback",
+                    "callback_data": f"feedback:{approval_id}",
+                }
+            ]
+        )
+        return {"inline_keyboard": rows}
 
     @staticmethod
     def _reason_markup(
@@ -866,7 +919,11 @@ class HumanApprovalService:
 
         if self.settings.use_mock_telegram:
             return
-        await self.send_rendered(render_text(message[:TELEGRAM_MESSAGE_LIMIT]))
+        await self.send_rendered(
+            render_event(
+                event_from_kind("info", message[:TELEGRAM_MESSAGE_LIMIT])
+            )
+        )
 
     async def send_rendered(self, rendered: RenderedMessage) -> None:
         """Send a formatted message, degrading to plain text if Telegram refuses it.
@@ -1034,17 +1091,35 @@ class HumanApprovalService:
         *,
         is_sandbox: bool = False,
         rounds_remaining: int = 1,
+        queue_enabled: bool = False,
     ) -> str:
         sandbox_tag = " [SANDBOX MOCK]" if is_sandbox else ""
-        target_info = f" for {publish_target.value.upper()}{sandbox_tag}" if publish_target else ""
+        if publish_target is Platform.TIKTOK:
+            target = "TikTok"
+        elif publish_target is Platform.YOUTUBE_SHORTS:
+            target = "YouTube Shorts"
+        else:
+            target = "the destination"
 
         suffix = (
             APPROVAL_CAPTION_SUFFIX_REVISABLE
             if rounds_remaining > 0
             else APPROVAL_CAPTION_SUFFIX
         )
-        prefix = f"Review this rendered edit{target_info}.\n\n"
-        summary = brief_summary.strip()
+        if queue_enabled:
+            suffix = suffix.replace("Approve to publish", "Approve to queue")
+        action = "queue" if queue_enabled else "publish"
+        prefix = f"[APPROVAL] Ready to {action} for {target}{sandbox_tag}\n\nPreview: "
+        summary = next(
+            (
+                " ".join(line.split())
+                for line in brief_summary.splitlines()
+                if line.strip()
+            ),
+            "See the exact post details below.",
+        )
+        if len(summary) > 180:
+            summary = f"{summary[:179].rstrip()}…"
         available = TELEGRAM_CAPTION_LIMIT - len(prefix) - len(suffix)
         if available < 1:
             raise ValueError("Telegram review caption exceeds the platform limit")
@@ -1058,22 +1133,50 @@ class HumanApprovalService:
         return caption
 
     @staticmethod
-    def _build_approval_text(brief_summary: str, rounds_remaining: int = 1) -> str:
+    def _build_approval_text(
+        brief_summary: str,
+        rounds_remaining: int = 1,
+        *,
+        publication_action: str | None = None,
+    ) -> str:
         reject_note = (
-            "Reject then asks for a reason, and the rebuild works from that "
-            "reason, so the review is not finished until you tap one."
+            "Reject will ask for a reason before the review is complete."
             if rounds_remaining > 0
-            else "A rejection is most useful with written feedback."
+            else "Reject ends this run; add feedback first if it would help."
         )
         text = (
-            "Review these exact post details. Reply to this message or tap "
-            "Add feedback on the video above to describe improvements. Publishing "
-            f"still requires an explicit Approve button press. {reject_note}\n\n"
+            "[APPROVAL] Exact post details\n\n"
+            f"{publication_action + chr(10) + chr(10) if publication_action else ''}"
+            "Reply here or tap Add feedback on the video to describe an improvement. "
+            f"{reject_note}\n\n"
             f"{brief_summary}"
         )
         if len(text) > TELEGRAM_MESSAGE_LIMIT:
             raise ValueError("approval details exceed Telegram's message limit")
         return text
+
+    def _publication_action_summary(
+        self,
+        publish_target: Platform | None,
+    ) -> str | None:
+        if publish_target is None:
+            return None
+        destination = (
+            "YouTube"
+            if publish_target == Platform.YOUTUBE_SHORTS
+            else "TikTok"
+        )
+        if not self.settings.candidate_queue_enabled:
+            return f"Approval action: publish to {destination} immediately."
+        timezone_name = self.settings.scheduler_timezone_at(
+            datetime.now(timezone.utc)
+        )
+        start = self.settings.scheduler_posting_window_start.strftime("%H:%M")
+        end = self.settings.scheduler_posting_window_end.strftime("%H:%M")
+        return (
+            f"Approval action: queue for {destination}; publish during the next "
+            f"{start}-{end} {timezone_name} posting window."
+        )
 
     @staticmethod
     def _telegram_result(payload: dict[str, Any]) -> Any:
@@ -1111,9 +1214,88 @@ async def send_event_alert(
     )
 
 
+async def send_grouped_event_alert(
+    event: NotificationEvent,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Send once, then edit that message for identical alerts in the window."""
+
+    resolved = settings or get_settings()
+    if resolved.use_mock_telegram:
+        return
+    instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    try:
+        store = TelegramNotificationStore(resolved)
+        claim = store.claim(
+            _notification_fingerprint(event),
+            now=instant,
+            window=timedelta(
+                seconds=resolved.telegram_notification_group_window_seconds
+            ),
+        )
+    except Exception:  # noqa: BLE001 - grouping state must never swallow an alert
+        await send_event_alert(event, settings=resolved, client=client)
+        return
+    if claim.action is NotificationAction.SUPPRESS:
+        return
+
+    grouped_event = replace(event, occurrences=claim.occurrences)
+    rendered = render_event(grouped_event)
+    if claim.action is NotificationAction.EDIT and claim.message_id is not None:
+        edited = await _edit_alert(
+            rendered.text,
+            plain=rendered.plain,
+            message_id=claim.message_id,
+            settings=resolved,
+            client=client,
+        )
+        if edited:
+            return
+        message_id = await _send_alert(
+            rendered.text,
+            plain=rendered.plain,
+            settings=resolved,
+            client=client,
+        )
+        if message_id is not None:
+            try:
+                store.record_message(claim, message_id)
+            except Exception:  # noqa: BLE001 - the alert itself was delivered
+                pass
+        return
+
+    try:
+        message_id = await _send_alert(
+            rendered.text,
+            plain=rendered.plain,
+            settings=resolved,
+            client=client,
+        )
+    except BaseException:
+        try:
+            store.abandon(claim)
+        except Exception:  # noqa: BLE001 - preserve the Telegram failure
+            pass
+        raise
+    if message_id is None:
+        try:
+            store.abandon(claim)
+        except Exception:  # noqa: BLE001 - the alert itself was delivered
+            pass
+    else:
+        try:
+            store.record_message(claim, message_id)
+        except Exception:  # noqa: BLE001 - the alert itself was delivered
+            pass
+
+
 async def send_operational_alert(
     message: str,
     *,
+    kind: str = "info",
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> None:
@@ -1126,9 +1308,10 @@ async def send_operational_alert(
     """
 
     text = message.strip() or "(empty alert)"
+    rendered = render_event(event_from_kind(kind, text))
     await _send_alert(
-        escape_html(text)[:TELEGRAM_MESSAGE_LIMIT],
-        plain=text[:TELEGRAM_MESSAGE_LIMIT],
+        rendered.text,
+        plain=rendered.plain,
         settings=settings,
         client=client,
     )
@@ -1202,7 +1385,7 @@ async def _send_alert(
     plain: str,
     settings: Settings | None,
     client: httpx.AsyncClient | None,
-) -> None:
+) -> int | None:
     """Post an alert as HTML, falling back to plain text on a formatting fault.
 
     The fallback exists because this alert is how the operator learns the
@@ -1212,7 +1395,7 @@ async def _send_alert(
 
     settings = settings or get_settings()
     if settings.use_mock_telegram:
-        return
+        return None
     bot_token = secret_value(settings.telegram_bot_token)
     chat_id = secret_value(settings.telegram_chat_id)
     if bot_token is None or chat_id is None:
@@ -1240,9 +1423,94 @@ async def _send_alert(
         payload = box.json()
         if not payload.get("ok"):
             raise ValueError(str(payload.get("description", "Telegram alert failed")))
+        result = payload.get("result")
+        if isinstance(result, dict) and isinstance(result.get("message_id"), int):
+            return int(result["message_id"])
+        return None
     finally:
         if owns_client:
             await client.aclose()
+
+
+async def _edit_alert(
+    html: str,
+    *,
+    plain: str,
+    message_id: int,
+    settings: Settings,
+    client: httpx.AsyncClient | None,
+) -> bool:
+    """Edit a grouped alert, returning false when Telegram cannot edit it."""
+
+    bot_token = secret_value(settings.telegram_bot_token)
+    chat_id = secret_value(settings.telegram_chat_id)
+    if bot_token is None or chat_id is None:
+        raise ValueError(
+            "operational alerts require TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+        )
+    base_url = str(settings.telegram_api_base_url).rstrip("/")
+    url = f"{base_url}/bot{bot_token}/editMessageText"
+    owns_client = client is None
+    client = client or httpx.AsyncClient(timeout=settings.request_timeout_seconds)
+    try:
+        box = await _post_alert(
+            client,
+            url,
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": html,
+                "parse_mode": "HTML",
+            },
+        )
+        if box.status_code == 400 and _is_entity_parse_error(box):
+            box = await _post_alert(
+                client,
+                url,
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": plain or "(empty alert)",
+                },
+            )
+        if box.status_code == 400:
+            try:
+                description = str(box.json().get("description") or "").casefold()
+            except ValueError:
+                description = ""
+            if "message is not modified" in description:
+                return True
+            return False
+        _raise_for_telegram_status(box)
+        payload = box.json()
+        if not payload.get("ok"):
+            raise ValueError(str(payload.get("description", "Telegram edit failed")))
+        return True
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+def _notification_fingerprint(event: NotificationEvent) -> str:
+    """Fingerprint stable message content, excluding clocks and repeat counts."""
+
+    payload = json.dumps(
+        {
+            "severity": event.severity.value,
+            "title": event.title,
+            "reason": event.reason,
+            "video_id": event.video_id,
+            "video_title": event.video_title,
+            "hint": event.hint,
+            "stage": event.stage,
+            "impact": event.impact,
+            "next_step": event.next_step,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 async def _post_alert(
@@ -1267,7 +1535,10 @@ def default_scheduler_notifier(
 
     def notify(kind: str, message: str) -> None:
         asyncio.run(
-            send_event_alert(event_from_kind(kind, message), settings=resolved)
+            send_grouped_event_alert(
+                event_from_kind(kind, message),
+                settings=resolved,
+            )
         )
 
     return notify

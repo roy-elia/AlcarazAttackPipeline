@@ -705,3 +705,31 @@ def test_age_floor_cannot_exceed_the_paid_provider_discovery_window() -> None:
     assert Settings(
         mock_mode=True, source_min_age_days=7.0, _env_file=None
     ).source_min_age_days == 7.0
+
+
+def test_creative_experiment_requires_owned_post_measurement() -> None:
+    with pytest.raises(ValidationError, match="YOUTUBE_PERFORMANCE_ENABLED"):
+        Settings(
+            mock_mode=True,
+            creative_experiment_enabled=True,
+            youtube_performance_enabled=False,
+            _env_file=None,
+        )
+
+    settings = Settings(
+        mock_mode=True,
+        creative_experiment_enabled=True,
+        youtube_performance_enabled=True,
+        _env_file=None,
+    )
+    assert settings.creative_analysis_variant_share == 0.5
+
+    for invalid_share in (0.0, 1.0):
+        with pytest.raises(ValidationError):
+            Settings(
+                mock_mode=True,
+                creative_experiment_enabled=True,
+                youtube_performance_enabled=True,
+                creative_analysis_variant_share=invalid_share,
+                _env_file=None,
+            )

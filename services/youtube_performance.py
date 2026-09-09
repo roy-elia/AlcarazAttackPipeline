@@ -31,6 +31,7 @@ from services.oauth_tokens import (
     build_access_token_source,
 )
 from services.publish_ledger import PublishLedger
+from services.creative_experiments import CreativeExperimentStore
 
 
 YOUTUBE_READONLY_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
@@ -272,7 +273,22 @@ class YouTubePerformanceStore:
                 ),
             )
             connection.commit()
-        return cursor.rowcount == 1
+        inserted = cursor.rowcount == 1
+        if (
+            inserted
+            and snapshot.window_hours == 72
+            and snapshot.metrics_source == "analytics_window"
+            and snapshot.subscribers_gained is not None
+        ):
+            self._record_creative_experiment_outcome(
+                video_id=snapshot.video_id,
+                views=snapshot.views,
+                subscribers_gained=snapshot.subscribers_gained,
+                average_view_percentage=snapshot.average_view_percentage,
+                comments=snapshot.comments,
+                settled_at=snapshot.fetched_at,
+            )
+        return inserted
 
     def rows_needing_repair(self, limit: int | None = None) -> list[tuple[str, int, str]]:
         """Return (video_id, window_hours, published_at) for non-windowed rows.
@@ -350,7 +366,41 @@ class YouTubePerformanceStore:
                 ),
             )
             connection.commit()
-        return cursor.rowcount == 1
+        updated = cursor.rowcount == 1
+        if updated and window_hours == 72:
+            self._record_creative_experiment_outcome(
+                video_id=video_id,
+                views=analytics.views,
+                subscribers_gained=analytics.subscribers_gained,
+                average_view_percentage=analytics.average_view_percentage,
+                comments=analytics.comments,
+                settled_at=datetime.now(timezone.utc),
+            )
+        return updated
+
+    def _record_creative_experiment_outcome(
+        self,
+        *,
+        video_id: str,
+        views: int,
+        subscribers_gained: int,
+        average_view_percentage: float | None,
+        comments: int,
+        settled_at: datetime,
+    ) -> None:
+        try:
+            CreativeExperimentStore(self.settings).record_outcome(
+                video_id=video_id,
+                views=views,
+                subscribers_gained=subscribers_gained,
+                average_view_percentage=average_view_percentage,
+                comments=comments,
+                settled_at=settled_at,
+            )
+        except (OSError, sqlite3.Error, ValueError):
+            # The owned-post snapshot is the source of truth. An experiment
+            # projection failing must not lose or retry that immutable metric.
+            return
 
     def snapshots(self, *, window_hours: int | None = None) -> list[YouTubePerformanceSnapshot]:
         query = "SELECT * FROM youtube_performance_snapshots"
@@ -435,19 +485,34 @@ class YouTubePerformanceStore:
     def account_scores(self) -> dict[str, float]:
         """Return small, relative source-account bonuses from mature snapshots."""
 
-        snapshots = self.snapshots(window_hours=72)
-        if len(snapshots) < 3:
+        grouped_snapshots: dict[str, list[YouTubePerformanceSnapshot]] = defaultdict(
+            list
+        )
+        for snapshot in self.snapshots(window_hours=72):
+            if (
+                snapshot.metrics_source != "analytics_window"
+                or not snapshot.origin_account
+            ):
+                continue
+            account = snapshot.origin_account.strip().casefold().lstrip("@")
+            grouped_snapshots[account].append(snapshot)
+        minimum = self.settings.youtube_performance_min_account_posts
+        eligible_accounts = {
+            account
+            for account, rows in grouped_snapshots.items()
+            if len(rows) >= minimum
+        }
+        if len(eligible_accounts) < 2:
             return {}
         scored = sorted(
             (
                 (_snapshot_quality_score(snapshot), snapshot)
-                for snapshot in snapshots
-                if snapshot.origin_account
+                for account, rows in grouped_snapshots.items()
+                if account in eligible_accounts
+                for snapshot in rows
             ),
             key=lambda item: (item[0], item[1].video_id),
         )
-        if len(scored) < 3:
-            return {}
         denominator = max(1, len(scored) - 1)
         grouped: dict[str, list[float]] = defaultdict(list)
         for index, (_score, snapshot) in enumerate(scored):

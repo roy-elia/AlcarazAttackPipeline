@@ -1,0 +1,158 @@
+"""Pre-registered creative experiments wait for settled, guarded evidence."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from config import Settings
+from models import Platform
+from services.creative_experiments import CreativeExperimentStore
+from services.youtube_performance import (
+    YouTubePerformanceSnapshot,
+    YouTubePerformanceStore,
+)
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        mock_mode=True,
+        creative_experiment_enabled=True,
+        youtube_performance_enabled=True,
+        creative_experiment_ledger_path=(
+            tmp_path / "runs" / "creative_experiments.sqlite"
+        ),
+        creative_experiment_minimum_posts_per_variant=2,
+        creative_subscriber_conversion_target=0.001,
+        creative_retention_guardrail=0.75,
+        _env_file=None,
+    )
+
+
+def test_experiment_reports_winner_only_after_each_variant_is_settled(
+    tmp_path: Path,
+) -> None:
+    store = CreativeExperimentStore(_settings(tmp_path))
+    published_at = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    rows = [
+        ("highlight", "video-h1", 1000, 1, 80.0),
+        ("highlight", "video-h2", 1000, 1, 80.0),
+        ("analysis", "video-a1", 1000, 3, 85.0),
+        ("analysis", "video-a2", 1000, 3, 85.0),
+    ]
+    for index, (variant, video_id, views, subscribers, retention) in enumerate(rows):
+        assert store.record_publication(
+            experiment_id="analysis-edit-v1",
+            variant=variant,
+            thread_id=f"thread-{index}",
+            video_id=video_id,
+            source_key=f"source-{index}",
+            origin_account="source_account",
+            hook_text="Alcaraz redirects the rally",
+            published_at=published_at + timedelta(minutes=index),
+        )
+        assert store.record_outcome(
+            video_id=video_id,
+            views=views,
+            subscribers_gained=subscribers,
+            average_view_percentage=retention,
+            comments=10,
+            settled_at=published_at + timedelta(hours=72, minutes=index),
+        )
+
+    summary = store.summary()
+
+    assert summary["status"] == "ready"
+    assert summary["winner"] == "analysis"
+    assert summary["variants"]["highlight"]["subscriber_conversion"] == 0.001
+    assert summary["variants"]["highlight"]["conversion_target_met"] is True
+    assert summary["variants"]["analysis"]["retention"] == 0.85
+    assert not store.record_outcome(
+        video_id="video-a1",
+        views=10,
+        subscribers_gained=10,
+        average_view_percentage=1,
+        comments=10,
+    )
+
+
+def test_retention_guardrail_prevents_a_low_quality_winner(tmp_path: Path) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={"creative_experiment_minimum_posts_per_variant": 2}
+    )
+    store = CreativeExperimentStore(settings)
+    instant = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    for variant in ("highlight", "analysis"):
+        for number in range(2):
+            video_id = f"{variant}-{number}"
+            store.record_publication(
+                experiment_id=settings.creative_experiment_id,
+                variant=variant,
+                thread_id=f"thread-{video_id}",
+                video_id=video_id,
+                source_key=f"source-{video_id}",
+                origin_account="account",
+                hook_text="Grounded tennis hook",
+                published_at=instant,
+            )
+            store.record_outcome(
+                video_id=video_id,
+                views=1000,
+                subscribers_gained=10 if variant == "analysis" else 2,
+                average_view_percentage=50.0 if variant == "analysis" else 80.0,
+                comments=10,
+                settled_at=instant + timedelta(hours=72),
+            )
+
+    summary = store.summary()
+
+    assert summary["status"] == "ready"
+    assert summary["winner"] == "highlight"
+
+
+def test_settled_youtube_snapshot_attaches_to_its_registered_variant(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={
+            "youtube_performance_ledger_path": (
+                tmp_path / "runs" / "youtube_performance.sqlite"
+            )
+        }
+    )
+    experiments = CreativeExperimentStore(settings)
+    published_at = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    experiments.record_publication(
+        experiment_id=settings.creative_experiment_id,
+        variant="analysis",
+        thread_id="thread-one",
+        video_id="VideoOne123",
+        source_key="tiktok:one",
+        origin_account="source",
+        hook_text="Alcaraz redirects the rally",
+        published_at=published_at,
+    )
+
+    YouTubePerformanceStore(settings).record(
+        YouTubePerformanceSnapshot(
+            video_id="VideoOne123",
+            thread_id="thread-one",
+            source_platform=Platform.TIKTOK,
+            source_key="tiktok:one",
+            window_hours=72,
+            published_at=published_at,
+            fetched_at=published_at + timedelta(hours=72),
+            views=2_000,
+            likes=100,
+            comments=20,
+            analytics_views=2_000,
+            average_view_percentage=82.0,
+            subscribers_gained=4,
+            metrics_source="analytics_window",
+        )
+    )
+
+    analysis = experiments.summary()["variants"]["analysis"]
+    assert analysis["settled"] == 1
+    assert analysis["views"] == 2_000
+    assert analysis["retention"] == 0.82

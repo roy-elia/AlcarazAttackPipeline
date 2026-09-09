@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import sqlite3
 from typing import Mapping, Sequence
 
 from pydantic import Field
@@ -12,6 +14,8 @@ from models import (
     CreativeBrief,
     MAX_TARGET_RENDER_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
+    PROMOTIONAL_CONTACT_PATTERN,
+    Platform,
     PipelineStage,
     PipelineState,
     SourceVideoAsset,
@@ -32,6 +36,7 @@ from services.reviewer_feedback import (
     sanitize_feedback_text,
 )
 from services.source_quality import canonical_source_key, source_quality_sort_key
+from services.render_telemetry import RenderTelemetryStore, assess_renderability
 from services.youtube_performance import load_youtube_performance_account_scores
 
 
@@ -84,6 +89,14 @@ class StrategistDirection(StrictSchema):
         max_length=56,
         description="A specific three-to-eight-word hook grounded in the source moment.",
     )
+    analysis_text: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=80,
+        description=(
+            "One grounded observation for an analysis edit, or null for a highlight."
+        ),
+    )
 
 
 def _best_source_video(
@@ -113,6 +126,14 @@ def _best_source_video(
     feedback_counts = load_feedback_category_counts(settings)
     account_scores = load_feedback_account_scores(settings)
     performance_scores = load_youtube_performance_account_scores(settings)
+    try:
+        render_reliability_scores = (
+            RenderTelemetryStore(settings).account_reliability_scores()
+            if settings.render_telemetry_enabled and not settings.use_mock_renderer
+            else {}
+        )
+    except (OSError, sqlite3.Error):
+        render_reliability_scores = {}
 
     def ranking_key(video: SourceVideoAsset) -> tuple[float, ...]:
         baseline = list(source_quality_sort_key(video, settings=settings))
@@ -120,6 +141,11 @@ def _best_source_video(
         # The capped bonus cannot bypass analysis-presence or duration-fit gates.
         baseline[2] += float(account_scores.get(account, 0))
         baseline[2] += float(performance_scores.get(account, 0.0))
+        baseline[2] += float(render_reliability_scores.get(account, 0.0))
+        # Before an account has enough outcomes, deterministic media properties
+        # still keep expensive watermark/upscale candidates behind equally good
+        # sources that fit the renderer's preferred profile.
+        baseline[2] += (assess_renderability(video, settings=settings).score - 80) / 10
         return (*feedback_source_priority(video, feedback_counts), *baseline)
 
     return max(
@@ -157,6 +183,11 @@ async def run_strategist(state: PipelineState) -> dict:
         state.scouted_videos,
         excluded_source_keys=state.excluded_source_keys,
     )
+    format_variant, experiment_id = _creative_format_assignment(
+        selected_video,
+        destination_platform=state.destination_platform,
+        settings=settings,
+    )
     feedback_counts = load_feedback_category_counts(settings)
     preference_profile = load_creative_preference_profile(
         settings,
@@ -180,6 +211,13 @@ async def run_strategist(state: PipelineState) -> dict:
             source=selected_video,
             hook_text=_mock_hook_text(
                 selected_video, revision_round=state.revision_round
+            ),
+            format_variant=format_variant,
+            experiment_id=experiment_id,
+            analysis_text=(
+                _analysis_fallback(selected_video)
+                if format_variant == "analysis"
+                else None
             ),
             clips=planned_clips,
             fact_checks=[],
@@ -211,6 +249,13 @@ async def run_strategist(state: PipelineState) -> dict:
     )
     revision_block = _revision_instruction_block(
         state.revision_reason, state.revision_feedback
+    )
+    format_instruction = (
+        " This source is assigned to the analysis variant. Also provide one "
+        "three-to-twelve-word observation grounded only in visible action; do "
+        "not invent tactics, intent, score, or outcome."
+        if format_variant == "analysis"
+        else " This source is assigned to the highlight control; analysis_text must be null."
     )
     schema_instructions = (
         "\n\n" + structured_output_instructions(StrategistDirection)
@@ -254,6 +299,7 @@ async def run_strategist(state: PipelineState) -> dict:
                 "as insane, unbelievable, watch this, or wait for it. Do not invent "
                 "scores, tournaments, records, quotes, player statistics, or outcomes "
                 "that are not visible in the supplied evidence."
+                f"{format_instruction}"
                 f"{preference_block}"
                 # Last, so this round's rejection is the most recent thing the
                 # model reads before it answers.
@@ -278,6 +324,13 @@ async def run_strategist(state: PipelineState) -> dict:
     generated_brief = CreativeBrief(
         source=selected_video,
         hook_text=_grounded_hook_text(direction.hook_text, selected_video),
+        format_variant=format_variant,
+        experiment_id=experiment_id,
+        analysis_text=(
+            _grounded_analysis_text(direction.analysis_text, selected_video)
+            if format_variant == "analysis"
+            else None
+        ),
         clips=planned_clips,
         fact_checks=[],
     )
@@ -297,6 +350,73 @@ async def run_strategist(state: PipelineState) -> dict:
             ),
         ],
     }
+
+
+def _creative_format_assignment(
+    source: SourceVideoAsset,
+    *,
+    destination_platform: Platform,
+    settings: object,
+) -> tuple[str, str | None]:
+    """Assign one stable variant without network state or post-hoc selection."""
+
+    if (
+        not getattr(settings, "creative_experiment_enabled", False)
+        or destination_platform != Platform.YOUTUBE_SHORTS
+    ):
+        return "highlight", None
+    experiment_id = str(getattr(settings, "creative_experiment_id"))
+    share = float(getattr(settings, "creative_analysis_variant_share"))
+    digest = hashlib.sha256(
+        f"{experiment_id}:{canonical_source_key(source)}".encode("utf-8")
+    ).digest()
+    bucket = int.from_bytes(digest[:8], "big") / ((1 << 64) - 1)
+    return ("analysis" if bucket < share else "highlight"), experiment_id
+
+
+def _grounded_analysis_text(candidate: str | None, source: SourceVideoAsset) -> str:
+    """Keep analysis copy bounded by the same factual evidence as the hook."""
+
+    fallback = _analysis_fallback(source)
+    if candidate is None:
+        return fallback
+    words = re.findall(r"[A-Za-z0-9']+", candidate)
+    normalized = candidate.casefold()
+    factual = _source_factual_evidence(source).casefold()
+    unsupported_player = any(
+        name.casefold() in normalized and name.casefold() not in factual
+        for name in _KNOWN_PLAYER_NAMES
+    )
+    unsupported_claim = any(
+        term in normalized and term not in factual
+        for term in (*_OUTCOME_TERMS, *_SCORE_CLAIM_TERMS)
+    )
+    if (
+        not 3 <= len(words) <= 12
+        or unsupported_player
+        or unsupported_claim
+        or any(term in normalized for term in _GENERIC_HYPE_TERMS)
+        or PROMOTIONAL_CONTACT_PATTERN.search(candidate)
+    ):
+        return fallback
+    return " ".join(candidate.split())[:80]
+
+
+def _analysis_fallback(source: SourceVideoAsset) -> str:
+    assessment = (
+        source.media_analysis.visual_assessment
+        if source.media_analysis is not None
+        else None
+    )
+    if assessment is not None and assessment.shot_exchange_visible:
+        return "Track the shot exchange"
+    if assessment is not None and assessment.point_payoff_visible:
+        return "Watch the setup before the payoff"
+    action = _source_action_evidence(source).casefold()
+    for term in ("return", "serve", "forehand", "backhand", "volley", "rally"):
+        if term in action:
+            return f"Watch how the {term} shapes the point"
+    return "Watch how the point develops"
 
 
 def _mock_hook_text(

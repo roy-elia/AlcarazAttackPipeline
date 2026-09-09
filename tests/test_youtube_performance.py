@@ -743,7 +743,7 @@ def test_scoring_does_not_reward_a_snapshot_for_being_collected_late(
     hand the top rank to whichever post the scheduler happened to read latest.
     """
 
-    settings = _settings(tmp_path)
+    settings = _settings(tmp_path, youtube_performance_min_account_posts=2)
     store = YouTubePerformanceStore(settings=settings)
     instant = datetime(2026, 7, 1, tzinfo=timezone.utc)
     # "punctual" accumulated 6000 views in 72h; "late" only 6500 in 120h, a
@@ -752,6 +752,7 @@ def test_scoring_does_not_reward_a_snapshot_for_being_collected_late(
         ("VideoA12345", "punctual", 6000, 400, 72),
         ("VideoB12345", "late", 6500, 400, 120),
         ("VideoC12345", "punctual", 5800, 380, 73),
+        ("VideoD12345", "late", 5400, 330, 118),
     )
     for index, (video_id, account, views, likes, age_hours) in enumerate(samples):
         store.record(
@@ -776,6 +777,7 @@ def test_scoring_does_not_reward_a_snapshot_for_being_collected_late(
                 average_view_duration_seconds=24.0,
                 average_view_percentage=60.0,
                 subscribers_gained=2,
+                metrics_source="analytics_window",
             )
         )
 
@@ -784,13 +786,14 @@ def test_scoring_does_not_reward_a_snapshot_for_being_collected_late(
 
 
 def test_mature_snapshots_generate_capped_account_learning(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
+    settings = _settings(tmp_path, youtube_performance_min_account_posts=2)
     store = YouTubePerformanceStore(settings=settings)
     instant = datetime(2026, 7, 1, tzinfo=timezone.utc)
     samples = (
         ("VideoA12345", "strong", 9000, 700, 65.0, 8, 35.0),
         ("VideoB12345", "strong", 7000, 500, 58.0, 5, 37.0),
         ("VideoC12345", "weak", 500, 12, 20.0, 0, 44.0),
+        ("VideoD12345", "weak", 700, 16, 24.0, 0, 42.0),
     )
     for index, (video_id, account, views, likes, retention, subs, duration) in enumerate(
         samples
@@ -817,6 +820,7 @@ def test_mature_snapshots_generate_capped_account_learning(tmp_path: Path) -> No
                 average_view_duration_seconds=24.0,
                 average_view_percentage=retention,
                 subscribers_gained=subs,
+                metrics_source="analytics_window",
             )
         )
 
@@ -826,6 +830,33 @@ def test_mature_snapshots_generate_capped_account_learning(tmp_path: Path) -> No
     instructions = store.learned_instructions()
     assert any("seconds" in instruction for instruction in instructions)
     assert any("title words" in instruction for instruction in instructions)
+
+
+def test_account_learning_waits_for_each_source_to_reach_the_sample_floor(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    store = YouTubePerformanceStore(settings=settings)
+    instant = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    for index in range(4):
+        store.record(
+            YouTubePerformanceSnapshot(
+                video_id=f"Video{index}12345",
+                thread_id=f"thread-{index}",
+                source_platform=Platform.TIKTOK,
+                source_key=f"tiktok:{index}",
+                origin_account="source-one" if index < 2 else "source-two",
+                window_hours=72,
+                published_at=instant,
+                fetched_at=instant + timedelta(hours=72),
+                views=1000 + index,
+                average_view_percentage=60.0,
+                subscribers_gained=1,
+                metrics_source="analytics_window",
+            )
+        )
+
+    assert store.account_scores() == {}
 
 
 def test_a_column_from_another_branch_does_not_make_rows_unreadable(

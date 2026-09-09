@@ -16,13 +16,17 @@ from datetime import date, datetime
 from enum import Enum
 
 
-NOTIFICATION_TARGET_LENGTH = 200
+NOTIFICATION_TARGET_LENGTH = 240
 TELEGRAM_MESSAGE_LIMIT = 4096
-MISSING_REASON = "[MISSING: reason]"
+MISSING_REASON = "[MISSING: problem]"
 _ELLIPSIS = "…"
 
 _LABEL_VIDEO = "Video:"
-_LABEL_REASON = "Reason:"
+_LABEL_STAGE = "Stage:"
+_LABEL_PROBLEM = "Problem:"
+_LABEL_UPDATE = "Update:"
+_LABEL_IMPACT = "Impact:"
+_LABEL_NEXT = "Next:"
 _SEPARATOR = " · "
 
 
@@ -33,14 +37,6 @@ class Severity(str, Enum):
     FAILURE = "failure"
     WARNING = "warning"
     INFO = "info"
-
-
-_SEVERITY_ICONS = {
-    Severity.SUCCESS: "✅",
-    Severity.FAILURE: "❌",
-    Severity.WARNING: "⚠️",
-    Severity.INFO: "ℹ️",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +50,10 @@ class NotificationEvent:
     video_title: str | None = None
     occurred_at: datetime | None = None
     hint: str | None = None
+    stage: str | None = None
+    impact: str | None = None
+    next_step: str | None = None
+    occurrences: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,15 +134,13 @@ def render_event(event: NotificationEvent) -> RenderedMessage:
     alert useless. The overrun is reported instead of hidden.
     """
 
-    for drop_hint, drop_title, drop_time in (
-        (False, False, False),
-        (True, False, False),
-        (True, True, False),
-        (True, True, True),
+    for drop_title, drop_time in (
+        (False, False),
+        (True, False),
+        (True, True),
     ):
         rendered = _render(
             event,
-            include_hint=not drop_hint,
             include_title=not drop_title,
             include_time=not drop_time,
         )
@@ -165,7 +163,34 @@ _KIND_EVENTS: dict[str, tuple[Severity, str]] = {
     "posting_window_closed": (Severity.INFO, "Outside posting window"),
     "cadence_met": (Severity.INFO, "Cadence met"),
     "no_suitable_video": (Severity.INFO, "No candidate"),
-    "info": (Severity.INFO, "Pipeline"),
+    "info": (Severity.INFO, "Pipeline update"),
+}
+
+_KIND_CONTEXT: dict[str, tuple[str | None, str | None]] = {
+    "preflight_failed": (
+        "Discovery and rendering did not run.",
+        "Fix the reported check; the next scheduled cycle will try again.",
+    ),
+    "discovery_failed": (
+        "No video was prepared for review.",
+        "The next scheduled cycle will try again.",
+    ),
+    "render_failed": (
+        "No video was sent for approval.",
+        "The pipeline will try again at the next scheduled cycle.",
+    ),
+    "watermark_failed": (
+        "The source was withheld from approval.",
+        "Run .venv/bin/python diagnose_watermark.py while its cache is warm.",
+    ),
+    "budget_exhausted": (
+        "No new work was charged.",
+        "The daily ceiling resets at 00:00 UTC.",
+    ),
+    "no_suitable_video": (
+        "No video was sent for approval.",
+        "The next health cycle will rotate another rights-cleared source.",
+    ),
 }
 
 
@@ -176,17 +201,24 @@ def event_from_kind(kind: str, message: str) -> NotificationEvent:
     that actually hold a video id are upgraded to build events directly.
     """
 
+    normalized_kind = kind.casefold()
     severity, title = _KIND_EVENTS.get(
-        kind.casefold(),
+        normalized_kind,
         (Severity.INFO, kind.replace("_", " ").strip().capitalize() or "Pipeline"),
     )
-    return NotificationEvent(title=title, severity=severity, reason=message)
+    impact, next_step = _KIND_CONTEXT.get(normalized_kind, (None, None))
+    return NotificationEvent(
+        title=title,
+        severity=severity,
+        reason=message,
+        impact=impact,
+        next_step=next_step,
+    )
 
 
 def _render(
     event: NotificationEvent,
     *,
-    include_hint: bool,
     include_title: bool,
     include_time: bool,
 ) -> RenderedMessage:
@@ -195,10 +227,11 @@ def _render(
     html_lines: list[str] = []
     plain_lines: list[str] = []
 
-    icon = _SEVERITY_ICONS[event.severity]
     title = _clean(event.title)
-    html_lines.append(f"{icon} <b>{escape_html(title)}</b>")
-    plain_lines.append(f"{icon} {title}")
+    message_type = "ERROR" if event.severity is Severity.FAILURE else "PIPELINE UPDATE"
+    heading = f"[{message_type}] {title}"
+    html_lines.append(f"<b>{escape_html(heading)}</b>")
+    plain_lines.append(heading)
 
     video_line = _video_line(event, include_title=include_title)
     if video_line is not None:
@@ -206,7 +239,11 @@ def _render(
         html_lines.append(html)
         plain_lines.append(plain)
 
-    footer = _footer(event, include_hint=include_hint, include_time=include_time)
+    stage = _clean(event.stage)
+    if stage:
+        _append_labeled(html_lines, plain_lines, _LABEL_STAGE, stage)
+
+    footer = _footer(event, include_time=include_time)
     footer_html = escape_html(footer) if footer else ""
 
     truncated = False
@@ -215,12 +252,22 @@ def _render(
         # Budget the reason against what everything else already costs, so the
         # cut lands on a whole character instead of halfway through an escaped
         # entity like "&am".
-        # "Reason:" only earns its place where the text really is a cause. On a
-        # success it would read as if the published link were an excuse.
-        labeled = event.severity in (Severity.FAILURE, Severity.WARNING)
-        prefix = f"<b>{_LABEL_REASON}</b> " if labeled else ""
-        plain_prefix = f"{_LABEL_REASON} " if labeled else ""
+        label = (
+            _LABEL_PROBLEM
+            if event.severity is Severity.FAILURE
+            else _LABEL_UPDATE
+        )
+        prefix = f"<b>{label}</b> "
+        plain_prefix = f"{label} "
         spent = sum(len(line) + 1 for line in html_lines) + len(prefix)
+        impact = _clean(event.impact)
+        next_step = _clean(event.next_step or event.hint)
+        for extra_label, extra in (
+            (_LABEL_IMPACT, impact),
+            (_LABEL_NEXT, next_step),
+        ):
+            if extra:
+                spent += len(extra_label) + len(escape_html(extra)) + 9
         if footer_html:
             spent += len(footer_html) + 1
         escaped, kept, truncated = _escape_within(
@@ -230,6 +277,13 @@ def _render(
         suffix = _ELLIPSIS if truncated else ""
         html_lines.append(f"{prefix}{escaped}{suffix}")
         plain_lines.append(f"{plain_prefix}{kept}{suffix}")
+
+    impact = _clean(event.impact)
+    if impact:
+        _append_labeled(html_lines, plain_lines, _LABEL_IMPACT, impact)
+    next_step = _clean(event.next_step or event.hint)
+    if next_step:
+        _append_labeled(html_lines, plain_lines, _LABEL_NEXT, next_step)
 
     if footer_html:
         html_lines.append(footer_html)
@@ -307,16 +361,24 @@ def safe_slice(text: str, limit: int) -> str:
 def _footer(
     event: NotificationEvent,
     *,
-    include_hint: bool,
     include_time: bool,
 ) -> str:
     parts: list[str] = []
     if include_time and event.occurred_at is not None:
         parts.append(event.occurred_at.strftime("%H:%M"))
-    hint = _clean(event.hint)
-    if include_hint and hint:
-        parts.append(hint)
+    if event.occurrences > 1:
+        parts.append(f"Seen {event.occurrences} times in this window")
     return _SEPARATOR.join(parts)
+
+
+def _append_labeled(
+    html_lines: list[str],
+    plain_lines: list[str],
+    label: str,
+    value: str,
+) -> None:
+    html_lines.append(f"<b>{label}</b> {escape_html(value)}")
+    plain_lines.append(f"{label} {value}")
 
 
 def _clean(value: str | None) -> str:

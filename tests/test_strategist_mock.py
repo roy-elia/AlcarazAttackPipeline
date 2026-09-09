@@ -56,6 +56,89 @@ async def test_mock_strategist_does_not_generate_filler_overlays(
     assert all(clip.overlay_text is None for clip in brief.clips)
 
 
+def test_analysis_experiment_assignment_is_stable_and_youtube_only() -> None:
+    source = SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="example_creator_a",
+        video_url="https://example.com/stable-assignment",
+        duration_seconds=36,
+        view_count=100_000,
+        comment_count=100,
+        save_count=10,
+        audio_id="stable",
+        raw_transcript="Alcaraz and Sinner rally",
+    )
+    settings = Settings(
+        mock_mode=True,
+        creative_experiment_enabled=True,
+        creative_analysis_variant_share=0.999,
+        youtube_performance_enabled=True,
+        _env_file=None,
+    )
+
+    first = strategist._creative_format_assignment(
+        source,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        settings=settings,
+    )
+    second = strategist._creative_format_assignment(
+        source,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        settings=settings,
+    )
+
+    assert first == second == ("analysis", "analysis-edit-v1")
+    assert strategist._creative_format_assignment(
+        source,
+        destination_platform=Platform.TIKTOK,
+        settings=settings,
+    ) == ("highlight", None)
+
+
+def test_analysis_copy_falls_back_when_the_model_invents_a_result() -> None:
+    source = SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="example_creator_a",
+        video_url="https://example.com/grounding",
+        duration_seconds=36,
+        view_count=100_000,
+        comment_count=100,
+        save_count=10,
+        audio_id="grounding",
+        raw_transcript="Alcaraz and Sinner exchange shots in a rally",
+    )
+
+    text = strategist._grounded_analysis_text(
+        "Djokovic wins this unbelievable match point",
+        source,
+    )
+
+    assert text == "Watch how the rally shapes the point"
+
+
+def test_creative_brief_enforces_analysis_variant_contract() -> None:
+    source = SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="example_creator_a",
+        video_url="https://example.com/brief-contract",
+        duration_seconds=36,
+        view_count=100_000,
+        comment_count=100,
+        save_count=10,
+        audio_id="brief-contract",
+        raw_transcript="Alcaraz rally",
+    )
+
+    with pytest.raises(ValueError, match="requires analysis_text"):
+        CreativeBrief(
+            source=source,
+            hook_text="Alcaraz rally point",
+            format_variant="analysis",
+            experiment_id="analysis-edit-v1",
+            clips=[VideoEditClip(start_time=0, end_time=30)],
+        )
+
+
 def test_clip_planner_normalizes_subframe_source_shortfall() -> None:
     source = SourceVideoAsset(
         platform=Platform.YOUTUBE_SHORTS,

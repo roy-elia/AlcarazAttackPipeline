@@ -25,6 +25,7 @@ def settings(tmp_path) -> Settings:
         publish_ledger_path=tmp_path / "publish_ledger.sqlite",
         competitor_intelligence_ledger_path=tmp_path / "competitor.sqlite",
         youtube_performance_ledger_path=tmp_path / "performance.sqlite",
+        render_telemetry_path=tmp_path / "render-telemetry.sqlite",
         audit_runs_dir=tmp_path / "audit",
         mock_mode=True,
         _env_file=None,

@@ -1144,6 +1144,14 @@ to the phone and no API writes to it.
 TikTok's own reference says it outright: creators "must click on inbox
 notifications to continue the editing flow in TikTok and complete the post."
 
+`SEND_TO_USER_INBOX` ends only the foreground approval request. The publish id
+remains valid for `/v2/post/publish/status/fetch/`: after the creator acts, that
+endpoint reports `PUBLISH_COMPLETE` and may include a public post id; provider
+failures report `FAILED`. `tiktok_handoff_worker.py` polls each ledger row still
+marked `drafted`, promotes confirmed completions to `success`, and leaves failed
+handoffs in `needs_reconciliation`. Do not describe Inbox delivery as the last
+observable state.
+
 On 2026-08-24 a missing TikTok post was reported. Nothing had failed — ledger row
 17 (thread `1d9faaa7…`, 2026-08-16, publish id
 `v_inbox_file~v2.7674675737374509078`) recorded a clean `drafted` and the audit
@@ -1336,7 +1344,11 @@ The consent screen moved to `In production` on 2026-09-06. The missing Branding
 fields were completed with the existing public policy site at
 `https://roy-elia.github.io/alcaraz-attack-policies/`, and the operator
 attestation was then enabled in the deployed environment. The existing token
-remained healthy.
+remained healthy. On 2026-09-07 Verification Center exposed a separate branding
+failure: Google does not consider that homepage registered to the signed-in
+operator. Search Console ownership and branding re-verification are still
+required. Data Access also listed zero configured scopes, so its "verification
+not required" status did not describe the four scopes used by the working token.
 
 A fresh authorization was attempted after the transition and stopped at
 Google's unverified-app warning. That safety screen was not bypassed, so the

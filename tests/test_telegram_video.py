@@ -61,7 +61,7 @@ def test_caption_stays_within_limit_and_has_no_url() -> None:
 def test_truncated_caption_is_marked_and_points_at_the_details_message() -> None:
     caption = HumanApprovalService._build_approval_caption("x" * 5000)
     assert "…" in caption
-    assert "exact post details follow in the next message" in caption
+    assert "exact post details are in the reply below" in caption
 
 
 def test_short_caption_is_not_marked_as_truncated() -> None:
@@ -104,6 +104,29 @@ def test_tiktok_publish_keyboard_uses_opaque_callback_id() -> None:
     }
     assert ".mp4" not in json.dumps(markup)
     assert "/" not in approve["callback_data"]
+
+
+def test_queued_youtube_review_names_the_actual_action() -> None:
+    markup = HumanApprovalService._reply_markup(
+        "opaque-review-id",
+        Platform.YOUTUBE_SHORTS,
+        queue_enabled=True,
+    )
+
+    assert markup["inline_keyboard"][0][0]["text"] == (
+        "Approve & Queue for YouTube"
+    )
+
+
+def test_queued_review_caption_does_not_promise_immediate_publication() -> None:
+    caption = HumanApprovalService._build_approval_caption(
+        "Hook: test",
+        Platform.YOUTUBE_SHORTS,
+        queue_enabled=True,
+    )
+
+    assert "Approve to queue" in caption
+    assert "Approve to publish" not in caption
 
 
 @pytest.mark.asyncio
@@ -207,8 +230,37 @@ def test_tiktok_publish_keyboard_is_attached_to_video_request() -> None:
     keyboard = markup["inline_keyboard"][0]
     assert keyboard[0]["callback_data"] == "approve:abc123"
     assert keyboard[1]["callback_data"] == "reject:abc123"
-    feedback_button = markup["inline_keyboard"][1][0]
+    metadata_button = markup["inline_keyboard"][1][0]
+    assert metadata_button["callback_data"] == "reason:bad_metadata:abc123"
+    feedback_button = markup["inline_keyboard"][2][0]
     assert feedback_button["callback_data"] == "feedback:abc123"
+
+
+def test_review_keyboard_offers_backup_only_when_one_is_available() -> None:
+    markup = HumanApprovalService._reply_markup(
+        "abc123",
+        Platform.YOUTUBE_SHORTS,
+        alternate_source_count=2,
+    )
+    shortcuts = markup["inline_keyboard"][1]
+
+    assert [button["text"] for button in shortcuts] == [
+        "Revise metadata",
+        "Use backup (2)",
+    ]
+    assert shortcuts[1]["callback_data"] == "reason:boring_source:abc123"
+
+
+def test_final_review_round_removes_revision_shortcuts() -> None:
+    markup = HumanApprovalService._reply_markup(
+        "abc123",
+        Platform.YOUTUBE_SHORTS,
+        rounds_remaining=0,
+        alternate_source_count=2,
+    )
+
+    assert len(markup["inline_keyboard"]) == 2
+    assert markup["inline_keyboard"][1][0]["callback_data"] == "feedback:abc123"
 
 
 @pytest.mark.asyncio
@@ -380,6 +432,64 @@ async def test_failed_details_message_retracts_the_live_approval_keyboard(
         "message_id": 11,
         "reply_markup": {"inline_keyboard": []},
     }
+
+
+@pytest.mark.asyncio
+async def test_timed_out_review_retracts_the_old_approval_keyboard(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = HumanApprovalService(settings=_settings(tmp_path))
+    video = _mp4(tmp_path)
+    discarded: list[int] = []
+
+    async def fake_send_video(**_kwargs: object) -> dict[str, Any]:
+        return {"message_id": 11}
+
+    async def fake_send_text(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {"message_id": 12}
+
+    async def fake_wait(*_args: object, **_kwargs: object) -> TelegramReviewOutcome:
+        raise TimeoutError("review expired")
+
+    async def fake_discard(message_id: int) -> None:
+        discarded.append(message_id)
+
+    monkeypatch.setattr(service, "_send_approval_video", fake_send_video)
+    monkeypatch.setattr(service, "_send_text", fake_send_text)
+    monkeypatch.setattr(service, "_wait_for_review", fake_wait)
+    monkeypatch.setattr(service, "_discard_review_keyboard", fake_discard)
+
+    with pytest.raises(TimeoutError, match="expired"):
+        await service.send_for_publish_review(
+            video_path=str(video),
+            brief_summary="Hook: test",
+            expected_sha256=sha256_file(video),
+            publish_target=Platform.YOUTUBE_SHORTS,
+        )
+    await service.aclose()
+
+    assert discarded == [11]
+
+
+def test_queue_action_summary_names_window_and_timezone(tmp_path) -> None:
+    service = HumanApprovalService(
+        settings=_settings(
+            tmp_path,
+            candidate_queue_enabled=True,
+            scheduler_posting_window_enabled=True,
+            scheduler_posting_window_start="09:30",
+            scheduler_posting_window_end="11:00",
+            scheduler_timezone="America/Toronto",
+        )
+    )
+
+    summary = service._publication_action_summary(Platform.YOUTUBE_SHORTS)
+
+    assert summary == (
+        "Approval action: queue for YouTube; publish during the next "
+        "09:30-11:00 America/Toronto posting window."
+    )
 
 
 @pytest.mark.asyncio

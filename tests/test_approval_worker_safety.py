@@ -446,11 +446,16 @@ def test_review_status_message_reports_terminal_decision() -> None:
     assert approval_worker._review_status_message(
         approved=True,
         current_stage="published",
-    ) == "Successfully Published ✅"
-    assert approval_worker._review_status_message(
+    ) == (
+        "[PIPELINE UPDATE] Run complete\n\n"
+        "Update: Published successfully."
+    )
+    rejected = approval_worker._review_status_message(
         approved=False,
         current_stage="rejected",
-    ) == "Rejected ❌"
+    )
+    assert rejected.startswith("[PIPELINE UPDATE] Review complete")
+    assert "nothing was published" in rejected
 
 
 @pytest.mark.asyncio
@@ -547,9 +552,10 @@ async def test_publish_timeout_is_not_retried_and_updates_review_status(
 
     assert exit_code == approval_worker.EXIT_PIPELINE_ERROR
     assert app.calls == 1
-    assert status_messages[0] == (77, "Publishing...")
+    assert status_messages[0][0] == 77
+    assert status_messages[0][1].startswith("[PIPELINE UPDATE] Publishing")
     assert status_messages[1][0] == 77
-    assert "No automatic retry" in status_messages[1][1]
+    assert "no automatic retry" in status_messages[1][1].casefold()
     assert events[-1]["event_type"] == "approval_worker_resume_failed"
 
 
@@ -702,6 +708,9 @@ def test_worker_environment_addresses_the_parent_run_scoped_stores(
     assert child["TELEGRAM_REVIEW_REGISTRY_PATH"] == str(
         runs_dir / "telegram_reviews.sqlite"
     )
+    assert child["TELEGRAM_NOTIFICATION_STATE_PATH"] == str(
+        runs_dir / "telegram_notifications.sqlite"
+    )
 
 
 def test_a_draft_reads_as_a_draft_on_the_review_card() -> None:
@@ -725,11 +734,12 @@ def test_a_draft_reads_as_a_draft_on_the_review_card() -> None:
     assert "Inbox" in message
     assert "notification" in message
     assert "not under Drafts" in message
-    # The default is unchanged for a real publication.
-    assert approval_worker._review_status_message(
+    published = approval_worker._review_status_message(
         approved=True,
         current_stage="published",
-    ) == "Successfully Published ✅"
+    )
+    assert published.startswith("[PIPELINE UPDATE] Run complete")
+    assert "Published successfully" in published
 
 
 def test_only_a_drafted_publication_result_counts_as_a_draft() -> None:

@@ -304,6 +304,13 @@ class PreflightService:
                 "live publishing requires ALLOW_PUBLIC_POSTS=true for public visibility"
             )
         if platform == Platform.YOUTUBE_SHORTS:
+            if (
+                not is_safe_visibility(self.settings, platform)
+                and self.settings.environment != "production"
+            ):
+                raise ValueError(
+                    "public publishing requires ENVIRONMENT=production before discovery"
+                )
             if not self.settings.youtube_expected_channel_id:
                 raise ValueError(
                     "live YouTube publishing requires YOUTUBE_EXPECTED_CHANNEL_ID"

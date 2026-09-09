@@ -79,8 +79,8 @@ README says so on purpose.
 | Subscribers gained across those | 29 → **0.032 % conversion** |
 | Mean retention | 71.5 % average-view-percentage |
 | Render success rate, all time | 65 of 131 attempts (**50 %**) |
-| Tests | 1,840 passed, 2 skipped across 121 files; `ruff check .` green |
-| Config surface | 378 settings in `config.py` |
+| Tests | 1,889 passed, 2 skipped across 124 files; `ruff check .` green |
+| Config surface | 399 settings in `config.py` |
 | Python LOC | 62,213 (repo, excl. tests) + 49,903 (tests) |
 
 At the 2026-09-06 deployment validation, the named-profile
@@ -112,13 +112,14 @@ supervisor.py  (per cycle)
         feedback_worker.py · performance_worker.py · publish_queue_worker.py
         source_health_worker.py · source_prospect_worker.py
         competitor_worker.py · youtube_oauth_health_worker.py
+        tiktok_handoff_worker.py
         operations.py serve (dashboard on 127.0.0.1:8787)
 ```
 
 The **scheduler** is the money and machine gate. It decides using only free local
 state whether a cycle may proceed, in this order (`scheduler.evaluate_cycle`):
 
-1. `machine_saturated` — free disk below `RESOURCE_MIN_FREE_DISK_GB` (4.0), load
+1. `machine_saturated` — free disk below `RESOURCE_MIN_FREE_DISK_GB` (8.0), load
    per core above `RESOURCE_MAX_LOAD_PER_CORE`, or on battery when
    `SCHEDULER_PAUSE_ON_BATTERY` is on (it is currently off). First, deliberately:
    a saturated box then costs nothing.
@@ -204,6 +205,10 @@ Produces a `CreativeBrief`: which source, which clips with source-relative
 timestamps and roles (`primary` / `replay`), a grounded 3–7 word hook, and fact
 checks. The LLM chooses only the hook text — clip timing is deterministic, which
 keeps the prompt small and malformed timelines impossible.
+When the opt-in analysis experiment is active for YouTube, the same source key
+receives a stable control/treatment assignment. Treatment adds one grounded
+3–12 word visible-action observation; unsupported names, scores, outcomes,
+contacts, and hype fall back to deterministic copy.
 
 ### render — `render_node` (Agent 3, `services/renderer.py`)
 The largest and most failure-prone stage. 4,107 lines. It transcodes the source
@@ -212,6 +217,10 @@ Remotion through `watermark/scripts/renderEdit.mjs` to produce a 1080×1920 H.26
 file at 30 fps with `colorSpace: "bt709"` and `jpegQuality: 100`. Output is
 validated as a decodable 1080×1920, 30–45 second video with audio before anything
 downstream sees it. Audio is loudness-normalised.
+Before rendering, deterministic source dimensions, bitrate, technical quality,
+local vision, and account-specific watermark work produce a 0–100 renderability
+score shown to the reviewer. Terminal production attempts record elapsed time,
+retry count, outcome, and the score in a private 30-day ledger.
 
 ### trend_intelligence — `agents/trend_intelligence.py`
 Ranks public metadata already in the discovery pool and hands Agent 4 sanitized
@@ -238,6 +247,9 @@ messages: the rendered video carrying the Approve / Reject / Add feedback
 keyboard, and a reply to it holding the untruncated post details. The resume is
 bound to SHA-256 digests of both the video bytes and those exact post details, so
 nothing can change between the human's eyes and the upload.
+While another revision remains, the first card also offers direct metadata
+revision and, when available, alternate-source actions. The buttons route through
+the existing fixed feedback categories; they do not bypass approval.
 
 ### revision — `revision_node`, `services/brief_revision.py`
 A rejection with a named reason routes to the narrowest node that can repair it:
@@ -315,6 +327,8 @@ would auto-approve the entire pipeline.
 - Self-hosted Remotion 4.0.486 project in `watermark/`, React 19 + Tailwind 4.
 - 1080×1920, 30 fps, uniform contain scaling, clean letterboxing, no zoom.
 - Optional generated titles (1.25 s) and clip labels (capped at 1.5 s).
+- Opt-in grounded analysis callout (2.2 s), placed near mid-edit without
+  overlapping opening or channel-brand windows.
 - Channel sign-off: `AlcarazAttack_watermark_ALPHA.mov`, ProRes 4444 + alpha,
   1215×2160, 60 fps, 286 frames, built in DaVinci Resolve/Fusion — composited by
   `AlcarazEdit`, placed at a quiet moment in the frame.
@@ -333,6 +347,9 @@ would auto-approve the entire pipeline.
 - Trend intelligence agent, advisory, bounded, sanitized.
 - Owned-post performance collection at 24 h and 72 h from the YouTube Analytics
   **day series** (historical, so a window never closes unmeasured).
+- Pre-registered highlight/analysis experiment joined to settled 72 h metrics;
+  conversion winner withheld until both cohorts meet the sample floor and the
+  retention guardrail.
 - Competitor intelligence: 17 channels configured, 12 with captured data;
   patterns ranked by **within-channel outperformance** so channel size cancels.
 - Weekly digest (`digest_worker.py`) producing an offline HTML report plus a
@@ -341,13 +358,16 @@ would auto-approve the entire pipeline.
   private SQLite; only aggregate rules reach prompts, never raw prose.
 
 ### Review and control
-- Two-message Telegram review with digest-bound resume.
+- Reply-grouped Telegram review with digest-bound resume, editable status cards,
+  and one-hour grouping for identical operational alerts.
 - Reject-with-reason revision loop, 2 rounds, cost-ranked repairs.
 - Telegram commands: `/status`, `/search`, `/report`, `/help` run immediately;
   `/approve`, `/reject`, `/retry` require a confirmation button.
 - Approved-candidate queue: prepare early, publish inside the audience window,
   with atomic leasing and digest revalidation.
 - Operations dashboard on loopback only, allowlisted counters, no state changes.
+- Action center for pending reviews, queue depth, TikTok Inbox/SLA, and OAuth;
+  bounded Telegram reminders for unfinished TikTok Inbox handoffs.
 - Uptime heartbeat to healthchecks.io per LaunchAgent.
 - Encrypted AES-256-GCM private-state backups (`backup_private_state.py`).
 
@@ -661,6 +681,20 @@ Two opt-in integration suites that render real frames:
 .venv/bin/python watermark_canary.py status
 ```
 
+Before installing, run the non-mutating deployment contract with the exact label,
+route, discovery mode, primary accounts, and backups:
+
+```bash
+.venv/bin/python manage_launch_agent.py \
+  --label com.alcarazattack.pipeline.tiktok-to-youtube \
+  verify --route tiktok_to_youtube --discovery-mode profiles \
+  --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c
+```
+
+This refuses unknown settings-shaped `.env` keys, runs route preflight, the
+watermark inventory and isolated queue canary, and prints a non-secret effective
+configuration manifest. It does not stop or restart either supervisor.
+
 ### Exit codes
 | Code | Meaning |
 |---|---|
@@ -752,6 +786,8 @@ All SQLite, all under `runs/.alcaraz-attack-pipeline-*/`, all gitignored.
 | `discovery_funnel.sqlite` | per-run discovery outcomes and reason codes |
 | `source_registry.sqlite` | source health, prospects, retry backoff |
 | `youtube_performance.sqlite` | immutable 24 h / 72 h snapshots |
+| `creative_experiments.sqlite` | immutable format assignment and settled 72 h outcome |
+| `render_telemetry.sqlite` | 30-day render SLO and source-risk outcomes |
 | `competitor_intelligence.sqlite` | competitor titles, tags, views, geometry |
 | `run_budget.sqlite` | daily reservations and settlements |
 | `youtube_oauth_health.sqlite` | secret-free OAuth verdict cache |

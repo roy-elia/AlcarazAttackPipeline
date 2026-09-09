@@ -79,6 +79,7 @@ def _force_isolated_mock_environment(root: Path, *, local_llm: bool) -> None:
     os.environ.update(
         {
             "AUDIT_ENABLED": "false",
+            "ENVIRONMENT": "development",
             "LANGGRAPH_STRICT_MSGPACK": "true",
             "MOCK_MODE": "true",
             "MOCK_SCRAPER": "true",
@@ -95,6 +96,9 @@ def _force_isolated_mock_environment(root: Path, *, local_llm: bool) -> None:
             "RENDER_OUTPUT_DIR": str(root / "runs"),
             "SCRAPER_CACHE_DIR": str(root / "scraper-cache"),
             "SOURCE_CACHE_DIR": str(root / "source-cache"),
+            "TELEGRAM_NOTIFICATION_STATE_PATH": str(
+                root / "telegram-notifications.sqlite"
+            ),
             "TELEGRAM_POLL_LOCK_PATH": str(root / "telegram.lock"),
         }
     )

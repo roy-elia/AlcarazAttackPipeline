@@ -1,8 +1,31 @@
 # Google OAuth scope verification
 
-Current as of 2026-09-06. The OAuth audience is in Production, but Google has
-not verified the requested YouTube scopes. The existing token is healthy; do
-not revoke or replace it merely to test the warning screen.
+Current as of 2026-09-07. The OAuth audience is in Production, but Google has
+not verified the branding or the requested YouTube scopes. The existing token
+is healthy; do not revoke or replace it merely to test the warning screen.
+
+## Current console state
+
+- Branding contains the app name, support email, homepage, privacy policy,
+  terms, authorized domain and developer contact. Google's current issue is
+  narrower: the homepage is not registered to the signed-in operator. Verify
+  the exact `https://roy-elia.github.io/alcaraz-attack-policies/` URL-prefix
+  property in Google Search Console, then request branding re-verification.
+  Search Console permits a URL-prefix property to include this path and offers
+  HTML file or `<meta>` tag verification. Keep the selected verification token
+  deployed after approval. See Google's
+  [ownership instructions](https://support.google.com/webmasters/answer/9008080).
+- Data Access currently lists no non-sensitive, sensitive or restricted scopes.
+  Add the four scopes below before preparing the scope-verification submission.
+- Verification Center consequently says data-access verification is not
+  required. That describes the empty console scope list, not the permissions
+  used by the pipeline's existing token.
+- No continuous verification demo is stored in this repository yet. Record it
+  only after branding ownership and the console scope list are correct.
+
+Do not mark either attestation complete from this checklist alone. Branding
+re-verification, scope changes and the final submission are operator-visible
+Google account changes.
 
 ## Exact scopes
 

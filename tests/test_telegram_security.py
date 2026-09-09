@@ -87,18 +87,19 @@ async def test_operational_alert_posts_sendmessage() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
         await send_operational_alert(
-            "[error] boom", settings=_alert_settings(), client=client
+            "boom", kind="error", settings=_alert_settings(), client=client
         )
     finally:
         await client.aclose()
 
     assert captured["url"].endswith("/bot123:secret/sendMessage")
-    # Alerts are formatted now, so the payload carries a parse mode. What this
-    # still pins is the routing and that text with nothing to escape reaches the
-    # wire byte for byte.
+    # Raw operational prose now gets the same human-readable update template.
     assert captured["payload"] == {
         "chat_id": "-100999",
-        "text": "[error] boom",
+        "text": (
+            "<b>[ERROR] Pipeline error</b>\n"
+            "<b>Problem:</b> boom"
+        ),
         "parse_mode": "HTML",
     }
 

@@ -32,6 +32,7 @@ from models import (
 )
 from services.audit import AuditService, active_pipeline_thread_ids
 from services.checkpoint_security import private_sqlite_checkpointer
+from services.candidate_queue import CandidateQueue
 from services.cache_maintenance import (
     CacheMaintenanceService,
     render_scratch_roots,
@@ -364,6 +365,14 @@ def _startup_maintenance(
 
     cache = CacheMaintenanceService(settings=settings)
     active_threads = active_pipeline_thread_ids()
+    if active_threads is not None and settings.candidate_queue_enabled:
+        # An approved render can wait in the publication queue longer than the
+        # audit stale-run grace period. It has no live process while queued, but
+        # its checkpoint and render are still active pipeline state.
+        active_threads = frozenset(
+            set(active_threads)
+            | CandidateQueue(settings, runs_dir=runs_dir).active_thread_ids()
+        )
     return {
         "stale_runs_reconciled": (
             audit.reconcile_stale_runs(active_thread_ids=active_threads)

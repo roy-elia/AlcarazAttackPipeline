@@ -96,9 +96,49 @@ def test_render_props_do_not_include_watermark_handle(tmp_path) -> None:
     assert props["sourceHeight"] == 1800
     assert props["hookText"] == ""
     assert props["contextText"] == ""
+    assert props["analysisText"] == ""
     assert props["clips"][0]["role"] == "primary"
     assert props["clips"][0]["playbackRate"] == 1.0
     assert "handle" not in props
+
+
+def test_analysis_variant_maps_grounded_callout_into_remotion_props(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        _env_file=None,
+    )
+    brief = _brief().model_copy(
+        update={
+            "format_variant": "analysis",
+            "experiment_id": "analysis-edit-v1",
+            "analysis_text": "Track the shot exchange",
+        }
+    )
+
+    props = VideoRenderService(settings=settings)._map_brief_to_props(
+        brief,
+        "source.mp4",
+    )
+
+    assert props["analysisText"] == "Track the shot exchange"
+
+
+def test_tiktok_render_props_disable_channel_branding(tmp_path) -> None:
+    renderer = VideoRenderService(
+        settings=Settings(mock_mode=True, render_output_dir=tmp_path, _env_file=None)
+    )
+
+    props = renderer._map_brief_to_props(
+        _brief(),
+        "source.mp4",
+        show_channel_branding=False,
+    )
+
+    assert props["showChannelBranding"] is False
 
 
 def test_configured_source_account_gets_bounded_cleanup_interval(

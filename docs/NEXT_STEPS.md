@@ -1,6 +1,6 @@
 # Next steps
 
-Current as of 2026-09-06. This file is the short operational queue. Keep measured
+Current as of 2026-09-07. This file is the short operational queue. Keep measured
 history and expensive investigations in `FIELD_NOTES.md`; keep the architecture
 map in `PIPELINE_REFERENCE.md`.
 
@@ -39,6 +39,10 @@ the viable unaudited path: it requires `video.upload`, leaves final publication
 to the operator through TikTok's Inbox notification, and records the pipeline
 result as `drafted`, not `success`. Check the Inbox for each approved upload;
 Profile -> Drafts remains empty for this API flow.
+
+The handoff worker now sends a bounded action reminder after 15 minutes and no
+more than hourly after that. Operations separately reports the one-hour SLA.
+This reduces missed handoffs but does not perform the creator-only final step.
 
 ## LaunchAgent topology
 
@@ -141,6 +145,23 @@ The 2026-09-05 remediation closed the code-owned backlog:
     approval-bound request shape, but pipeline preflight rejects Direct Post for
     this cross-platform product. The live Inbox handoff remains the supported
     route.
+15. Every production render records source risk, wall time, attempts, and a
+    terminal outcome in a 30-day private ledger. Operations reports the 85%
+    success and 12-minute p95 targets; source ranking uses only a capped account
+    adjustment after three real attempts.
+16. The Telegram review card exposes direct **Revise metadata** and conditional
+    **Use backup** actions while a revision remains. Operations includes pending
+    reviews, queue readiness, TikTok handoffs, and OAuth scope work in one action
+    center.
+17. The analysis-edit experiment is implemented but remains off. It assigns a
+    stable YouTube-only control/treatment, renders one grounded mid-edit callout,
+    joins the result to settled 72-hour owned-post metrics, and withholds a
+    winner until both cohorts meet the configured sample floor and retention
+    guardrail.
+18. `manage_launch_agent.py verify` now exercises runtime files, the exact route
+    preflight, watermark inventory, isolated queue transitions, unknown `.env`
+    keys, and a non-secret effective configuration manifest without changing
+    launchd. Install runs the same additional queue gate.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use
@@ -164,6 +185,15 @@ preflight with the exact accounts and destination configuration before installin
 or restarting a production supervisor. Keep the private inventory current with
 `watermark_canary.py inventory` and `install`; deployment runs it automatically
 once `SOURCE_WATERMARK_CANARY_ENABLED=true`.
+
+Run the combined non-mutating deployment check before install:
+
+```bash
+.venv/bin/python manage_launch_agent.py \
+  --label com.alcarazattack.pipeline.tiktok-to-youtube \
+  verify --route tiktok_to_youtube --discovery-mode profiles \
+  --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c
+```
 
 ## Sources of truth
 

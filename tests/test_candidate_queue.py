@@ -287,6 +287,27 @@ def test_active_thread_ids_cover_only_unfinished_publications(tmp_path: Path) ->
     }
 
 
+def test_completed_inbox_handoff_promotes_drafted_candidate(tmp_path: Path) -> None:
+    queue, runs_dir, checkpoint = _queue(tmp_path)
+    candidate_id = _enqueue(queue, runs_dir, checkpoint, suffix="ab")
+    claimed = queue.claim_next(Platform.YOUTUBE_SHORTS, now=NOW)
+    assert claimed is not None
+    # Reproduce a TikTok queue row without coupling this state transition test
+    # to the destination-specific claim query.
+    with queue._connection() as connection:
+        connection.execute(
+            """
+            UPDATE approved_candidates
+            SET destination_platform = ?, state = 'drafted'
+            WHERE candidate_id = ?
+            """,
+            (Platform.TIKTOK.value, candidate_id),
+        )
+
+    assert queue.mark_inbox_published("thread-ab") is True
+    assert queue.get_for_thread("thread-ab").state == "published"  # type: ignore[union-attr]
+
+
 def test_failed_candidate_can_be_requeued_by_the_operator(tmp_path: Path) -> None:
     """A candidate whose stage failed for a fixed cause is retryable in place.
 

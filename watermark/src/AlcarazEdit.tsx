@@ -22,6 +22,7 @@ import {
 } from "./editTiming";
 import type { AlcarazEditClip, ChannelMarkAnchor } from "./editTiming";
 import { subscribeCueFrames, subscribeCueStartFrame } from "./subscribeCue";
+import { analysisCalloutStartFrame } from "./analysisTiming";
 import { coverPlacement, coverWindowInFrames } from "./channelMarkCover";
 import { markPlacement } from "./channelMarkAsset";
 import markSrc from "../assets/channel-mark.webm";
@@ -85,6 +86,7 @@ const CHANNEL_MARK_HEIGHT = MARK.bandHeight;
 const CONTEXT_SECONDS = 1.25;
 const REPLAY_LABEL_SECONDS = 0.9;
 const CLIP_OVERLAY_SECONDS = 1.5;
+const ANALYSIS_CALLOUT_SECONDS = 2.2;
 const MIN_SAFE_LETTERBOX_HEIGHT = 140;
 const PREMOUNT_FRAMES = 15;
 const TEXT_FONT = "Arial, Helvetica, sans-serif";
@@ -101,7 +103,11 @@ export type AlcarazEditProps = {
   clips: AlcarazEditClip[];
   hookText: string;
   contextText: string;
+  /** Grounded mid-edit observation for the analysis experiment variant. */
+  analysisText: string;
   muteSource: boolean;
+  /** Whether the channel sign-off and subscribe cue may be composited. */
+  showChannelBranding: boolean;
   /**
    * Output frame the sign-off tag appears on, chosen upstream as the calmest
    * stretch of the edit. Clamped so the tag always finishes; 0 means "as early
@@ -130,7 +136,9 @@ export const DEFAULT_ALCARAZ_EDIT_PROPS: AlcarazEditProps = {
   sourceHeight: 1080,
   hookText: "",
   contextText: "",
+  analysisText: "",
   muteSource: false,
+  showChannelBranding: true,
   markStartInFrames: 0,
   markAnchor: "bottom",
   channelMarkCover: null,
@@ -390,7 +398,9 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
   clips,
   hookText,
   contextText,
+  analysisText,
   muteSource,
+  showChannelBranding,
   markStartInFrames,
   markAnchor,
   channelMarkCover,
@@ -427,6 +437,25 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
     markFrames,
   );
   const openingText = contextText || hookText;
+  const analysisFrames = Math.min(
+    Math.round(ANALYSIS_CALLOUT_SECONDS * ALCARAZ_EDIT_FPS),
+    Math.max(1, totalDurationInFrames(segments)),
+  );
+  const analysisStart = analysisText
+    ? analysisCalloutStartFrame(
+        Math.max(1, totalDurationInFrames(segments)),
+        analysisFrames,
+        [
+          {start: 0, duration: openingText ? contextFrames : 0},
+          ...(showChannelBranding
+            ? [
+                {start: markStart, duration: markFrames},
+                {start: cueStart, duration: cueFrames},
+              ]
+            : []),
+        ],
+      )
+    : null;
 
   return (
     <AbsoluteFill style={{ backgroundColor: "#000000" }}>
@@ -511,7 +540,25 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
         </Sequence>
       ) : null}
 
-      {channelMarkCover === null ? (
+      {analysisText && analysisStart !== null ? (
+        <Sequence
+          from={analysisStart}
+          durationInFrames={analysisFrames}
+          layout="none"
+        >
+          {hasSafeLetterbox ? (
+            <LetterboxContext
+              text={analysisText}
+              durationInFrames={analysisFrames}
+              barHeight={topLetterboxHeight}
+            />
+          ) : (
+            <ClipOverlay text={analysisText} durationInFrames={analysisFrames} />
+          )}
+        </Sequence>
+      ) : null}
+
+      {showChannelBranding && channelMarkCover === null ? (
         <Sequence
           from={markStart}
           durationInFrames={markFrames}
@@ -527,7 +574,7 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
             )}
           />
         </Sequence>
-      ) : (
+      ) : showChannelBranding && channelMarkCover !== null ? (
         /* Another creator's mark was taken out of these pixels, so ours stands
            in its place rather than on the letterbox bar. The plate is what
            makes an imperfect repair shippable: it is on for exactly as long as
@@ -570,24 +617,44 @@ export const AlcarazEdit: React.FC<AlcarazEditProps> = ({
             </div>
           </AbsoluteFill>
         </Sequence>
-      )}
+      ) : !showChannelBranding && channelMarkCover?.opaque ? (
+        /* A repair may require an opaque plate over disturbed pixels. Keep that
+           safety cover, but never put the channel's mark on a TikTok render. */
+        <Sequence
+          {...coverWindowInFrames(channelMarkCover, ALCARAZ_EDIT_FPS)}
+          layout="none"
+        >
+          <div
+            style={{
+              position: "absolute",
+              left: channelMarkCover.x,
+              top: channelMarkCover.y,
+              width: channelMarkCover.width,
+              height: channelMarkCover.height,
+              backgroundColor: PLATE,
+            }}
+          />
+        </Sequence>
+      ) : null}
 
       {/* The ask. Placed against the sign-off's window rather than beside it,
           so the two never share seconds; see subscribeCue for the rule. It is
           anchored to the opposite edge from the tag as a second guard, because
           a short edit can still force them together in time. */}
-      <Sequence from={cueStart} durationInFrames={cueFrames} layout="none">
-        <AlcarazSubscribe
-          durationInFrames={cueFrames}
-          height={SUBSCRIBE_CUE_HEIGHT}
-          topOffset={channelMarkTopOffset(
-            topLetterboxHeight,
-            ALCARAZ_EDIT_HEIGHT,
-            SUBSCRIBE_CUE_HEIGHT,
-            markAnchor === "bottom" ? "top" : "bottom",
-          )}
-        />
-      </Sequence>
+      {showChannelBranding ? (
+        <Sequence from={cueStart} durationInFrames={cueFrames} layout="none">
+          <AlcarazSubscribe
+            durationInFrames={cueFrames}
+            height={SUBSCRIBE_CUE_HEIGHT}
+            topOffset={channelMarkTopOffset(
+              topLetterboxHeight,
+              ALCARAZ_EDIT_HEIGHT,
+              SUBSCRIBE_CUE_HEIGHT,
+              markAnchor === "bottom" ? "top" : "bottom",
+            )}
+          />
+        </Sequence>
+      ) : null}
     </AbsoluteFill>
   );
 };

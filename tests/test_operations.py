@@ -384,7 +384,7 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 7
+    assert snapshot["schema_version"] == 10
     assert snapshot["subscribe_cue"]["status"] == "collecting"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
     assert snapshot["safety"]["youtube_oauth_scope_verification_complete"] is False
@@ -440,6 +440,22 @@ def test_scope_verification_is_distinct_from_google_production_status(
         "youtube_oauth_scope_verification_required"
     ]
     assert "docs/google-oauth-verification.md" in blockers[0]["action"]
+
+
+def test_public_youtube_reports_nonproduction_environment_blocker(tmp_path: Path) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "environment": "development",
+            "youtube_privacy_status": "public",
+            "allow_public_posts": True,
+        }
+    )
+
+    blockers = operations_status.operator_blockers(settings)
+
+    assert blockers[0]["code"] == "public_posts_require_production_environment"
+    assert "ENVIRONMENT=production" in blockers[0]["action"]
 
 
 def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
@@ -657,6 +673,58 @@ def test_status_reports_renders_that_are_failing(
     assert snapshot["render"]["failed"] == 2
     assert snapshot["render"]["failure_share"] == 0.4
     assert "renders_failing" in snapshot["alerts"]
+
+
+def test_status_reports_metadata_fallback_share(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    audit = AuditService(settings, runs_dir=runs_dir)
+    audit.record_event(
+        "fallback",
+        "optimize_completed",
+        stage="rendering",
+        payload={
+            "metadata_grounded": False,
+            "schema_repaired": True,
+            "fallback_used": True,
+        },
+    )
+    audit.record_event(
+        "generated",
+        "optimize_completed",
+        stage="rendering",
+        payload={
+            "metadata_grounded": True,
+            "schema_repaired": False,
+            "fallback_used": False,
+        },
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    metadata = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()[
+        "metadata"
+    ]
+
+    assert metadata == {
+        "generated": 2,
+        "fallback": 1,
+        "fallback_share": 0.5,
+        "schema_repaired": 1,
+        "window_days": 7,
+    }
 
 
 def test_status_stays_quiet_when_renders_are_landing(

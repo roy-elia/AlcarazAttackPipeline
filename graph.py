@@ -7,6 +7,9 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
+import time
+import unicodedata
 from collections import deque
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -75,7 +78,9 @@ from services.niche_trend_guidance import build_niche_trend_guidance
 from services.preflight import PreflightService
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
+from services.render_telemetry import RenderTelemetryStore, assess_renderability
 from services.candidate_queue import CandidateQueue
+from services.creative_experiments import CreativeExperimentStore
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.watermark_policy import watermark_repair_policy_fingerprint
 from services.watermark_quality import avoided_source_mark_auto_approval_enabled
@@ -1209,6 +1214,11 @@ async def render_node(state: PipelineState) -> dict:
     render_parent = settings.render_output_dir / _safe_thread_component(
         _audit_thread_id()
     )
+    renderability = assess_renderability(
+        state.active_brief.source,
+        settings=settings,
+    )
+    render_started_at = time.monotonic()
     # A render reaching this point has already cost preflight, discovery, every
     # quality gate, the rights ledger, local vision and the strategist. The
     # failures are overwhelmingly timeouts under machine contention rather than
@@ -1257,6 +1267,7 @@ async def render_node(state: PipelineState) -> dict:
             )
 
     failed = _render_produced_nothing(rendered_asset)
+    elapsed_seconds = round(max(0.0, time.monotonic() - render_started_at), 3)
     if failed and rendered_asset.source_mark_unrepairable:
         # Nothing else records a render failure anywhere durable, so without
         # this the scout re-picks this exact clip on the next cycle and pays the
@@ -1376,8 +1387,31 @@ async def render_node(state: PipelineState) -> dict:
             "repair_policy_fingerprint": watermark_repair_policy_fingerprint(
                 settings
             ),
+            "elapsed_seconds": elapsed_seconds,
+            "source_account": state.active_brief.source.origin_account,
+            "source_key": source_key,
+            "renderability": renderability.as_dict(),
         },
     )
+    if settings.render_telemetry_enabled and _audit_thread_id() != "local":
+        try:
+            RenderTelemetryStore(settings).record_outcome(
+                render_id=rendered_asset.render_id,
+                thread_id=_audit_thread_id(),
+                source_platform=state.active_brief.source.platform,
+                source_key=source_key,
+                origin_account=state.active_brief.source.origin_account,
+                destination_platform=state.destination_platform,
+                success=not failed,
+                failure_kind=rendered_asset.failure_kind,
+                elapsed_seconds=elapsed_seconds,
+                attempts=attempts,
+                assessment=renderability,
+            )
+        except (OSError, sqlite3.Error, ValueError):
+            # Telemetry is advisory. Losing it must never discard a valid render
+            # or prevent a source-specific failover that is already in motion.
+            pass
     return update
 
 
@@ -1462,6 +1496,19 @@ def human_approval_node(state: PipelineState) -> dict:
         )
         return update
 
+    active_source_key = (
+        canonical_source_key(state.active_brief.source)
+        if state.active_brief is not None
+        else None
+    )
+    alternate_source_count = len(
+        {
+            canonical_source_key(video)
+            for video in state.scouted_videos
+            if canonical_source_key(video) != active_source_key
+            and canonical_source_key(video) not in state.excluded_source_keys
+        }
+    )
     approval_response = interrupt(
         {
             "output_path": state.render_output.output_path,
@@ -1487,10 +1534,9 @@ def human_approval_node(state: PipelineState) -> dict:
                 else None
             ),
             "source_key": (
-                canonical_source_key(state.active_brief.source)
-                if state.active_brief is not None
-                else None
+                active_source_key
             ),
+            "alternate_source_count": alternate_source_count,
             "brief_summary": _brief_summary(state),
             # Carried so the worker can tell an unchanged revision from a real
             # one without reloading graph state to do it.
@@ -1654,6 +1700,7 @@ async def optimize_node(state: PipelineState) -> dict:
             _shape_caption_for_platform(
                 mock_metadata,
                 state.destination_platform == Platform.YOUTUBE_SHORTS,
+                state=state,
             ),
             state,
             settings,
@@ -1674,7 +1721,12 @@ async def optimize_node(state: PipelineState) -> dict:
             "optimize_completed",
             state,
             update,
-            {"metadata": metadata},
+            {
+                "metadata": metadata,
+                "schema_repaired": False,
+                "metadata_grounded": True,
+                "fallback_used": False,
+            },
         )
         return update
 
@@ -1810,17 +1862,20 @@ async def optimize_node(state: PipelineState) -> dict:
         ),
     ]
     metadata_repaired = False
+    fallback_used = False
     try:
         metadata = await structured_llm.ainvoke(prompt)
     except OutputParserException as exc:
         metadata = _repair_optimizer_output(exc.llm_output, state)
         metadata_repaired = True
+        fallback_used = not _optimizer_output_is_object(exc.llm_output)
     if not isinstance(metadata, OptimizedMetadata):
         metadata = OptimizedMetadata.model_validate(metadata)
     metadata_grounded = _optimizer_metadata_is_grounded(metadata, state)
     if not metadata_grounded:
         metadata = _fallback_optimized_metadata(state)
         metadata_repaired = True
+        fallback_used = True
     # Applies to BOTH paths: the model's own output and the fallback. Whichever
     # shipped, it spends the platform's real metadata budget rather than a
     # fraction of it.
@@ -1828,6 +1883,7 @@ async def optimize_node(state: PipelineState) -> dict:
     metadata = _shape_caption_for_platform(
         metadata,
         state.destination_platform == Platform.YOUTUBE_SHORTS,
+        state=state,
     )
     metadata = _with_required_attribution(metadata, state, settings)
 
@@ -1869,6 +1925,7 @@ async def optimize_node(state: PipelineState) -> dict:
             "metadata": metadata,
             "schema_repaired": metadata_repaired,
             "metadata_grounded": metadata_grounded,
+            "fallback_used": fallback_used,
         },
     )
     return update
@@ -2156,28 +2213,104 @@ _SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+")
 def _shape_caption_for_platform(
     metadata: OptimizedMetadata,
     youtube: bool,
+    *,
+    state: PipelineState | None = None,
 ) -> OptimizedMetadata:
-    """Cut the caption to the shape each platform actually renders.
+    """Cut metadata to the shape each platform actually renders.
 
     YouTube shows two lines above the "...more" fold and TikTok shows one. The
-    model is asked for that shape, but asking is not enforcing, and a caption
-    that overruns is a hook nobody sees.
+    model is asked for that shape, but asking is not enforcing. Questions are
+    removed because the measured reference accounts use statements here, and
+    the old deterministic fallback otherwise shipped engagement bait whenever
+    the local model failed grounding.
     """
 
     if youtube:
         lines = [line.strip() for line in metadata.caption.splitlines() if line.strip()]
         if len(lines) == 1:
             lines = _split_sentences(lines[0], YOUTUBE_CAPTION_MAX_LINES)
+        lines = [line for line in lines if "?" not in line]
+        if not lines:
+            lines = [_statement_from_metadata(metadata.title)]
+        if len(lines) == 1:
+            context = _statement_from_metadata(metadata.title)
+            if context.casefold() == lines[0].casefold():
+                context = "Full tennis point from start to finish."
+            lines.append(context)
         caption = "\n".join(lines[:YOUTUBE_CAPTION_MAX_LINES])
+        title = _shape_youtube_title(metadata.title, state=state)
     else:
+        flattened = " ".join(metadata.caption.split())
+        statements = [
+            sentence
+            for sentence in _split_sentences(flattened, 20)
+            if "?" not in sentence
+        ]
         caption = _clip_to_one_line(
-            " ".join(metadata.caption.split()),
+            statements[0] if statements else _statement_from_metadata(metadata.title),
             TIKTOK_CAPTION_LINE_MAX_LENGTH,
         )
+        title = metadata.title
 
     # min_length=1 on the field, so never hand back an empty caption.
     caption = caption.strip() or metadata.caption.strip()
-    return metadata.model_copy(update={"caption": caption})
+    return metadata.model_copy(update={"title": title, "caption": caption})
+
+
+def _statement_from_metadata(value: str) -> str:
+    """Turn a title into bounded, non-interrogative caption context."""
+
+    clean = " ".join(value.replace("?", " ").split()).strip(" .!,:;-")
+    if not clean or clean.split(maxsplit=1)[0].casefold() in {
+        "who",
+        "what",
+        "when",
+        "where",
+        "why",
+        "how",
+        "which",
+    }:
+        return "Full tennis point from start to finish."
+    return f"{clean}."
+
+
+def _shape_youtube_title(
+    value: str,
+    *,
+    state: PipelineState | None,
+) -> str:
+    """Enforce the measured 4-5 word, one-emoji YouTube title pattern."""
+
+    clean = "".join(
+        character
+        for character in value
+        if unicodedata.category(character) not in {"So", "Sk"}
+        and character not in {"\ufe0f", "\u200d", "?"}
+    )
+    words = " ".join(clean.split()).strip(" .!,:;-").split()
+    grounded_players = _grounded_player_names(state)
+    if grounded_players and not any(
+        player.casefold() in " ".join(words).casefold()
+        for player in grounded_players
+    ):
+        words = [*grounded_players[0].title().split(), *words]
+    words = words[:5]
+    for filler in ("tennis", "point", "moment", "replay"):
+        if len(words) >= 4:
+            break
+        if filler.casefold() not in {word.casefold() for word in words}:
+            words.append(filler)
+    if not words:
+        words = ["Tennis", "point", "worth", "watching"]
+    title = " ".join(words)
+    if len(title) > OPTIMIZED_TITLE_MAX_LENGTH - 2:
+        per_word_limit = max(
+            1,
+            (OPTIMIZED_TITLE_MAX_LENGTH - len(words) - 1) // len(words),
+        )
+        words = [word[:per_word_limit] for word in words]
+        title = " ".join(words)
+    return f"{title} 🔥"
 
 
 def _split_sentences(text: str, max_parts: int) -> list[str]:
@@ -2282,6 +2415,41 @@ def _repair_optimizer_output(
     )
 
 
+def _optimizer_output_is_object(llm_output: str | None) -> bool:
+    """Return whether parser recovery had a metadata object to normalize."""
+
+    try:
+        return isinstance(json.loads(llm_output or ""), dict)
+    except (TypeError, json.JSONDecodeError):
+        return False
+
+
+def _grounded_player_names(state: PipelineState | None) -> list[str]:
+    """Return source-backed player labels in deterministic display order."""
+
+    if state is None or state.active_brief is None:
+        return []
+    brief = state.active_brief
+    analysis = brief.source.media_analysis
+    searchable_text = " ".join(
+        (
+            brief.hook_text or "",
+            brief.source.raw_transcript or "",
+            brief.source.audio_id or "",
+            " ".join(analysis.visible_player_names) if analysis is not None else "",
+        )
+    )
+    compact = _compact_text(searchable_text)
+    visible_players = list(analysis.visible_player_names) if analysis is not None else []
+    players: list[str] = []
+    for name in (*visible_players, *sorted(GROUNDED_PLAYER_NAMES)):
+        if not name or name.casefold() in {player.casefold() for player in players}:
+            continue
+        if name in visible_players or name in compact:
+            players.append(name)
+    return players
+
+
 def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
     """Build metadata from facts the source itself states.
 
@@ -2315,15 +2483,7 @@ def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
     # Names vision actually read off the screen are grounded by definition and
     # are kept verbatim, including players outside the known roster. The roster
     # then catches names that only appear in the source's caption or transcript.
-    visible_players = list(analysis.visible_player_names) if analysis is not None else []
-    players: list[str] = []
-    for name in (*visible_players, *sorted(GROUNDED_PLAYER_NAMES)):
-        if not name:
-            continue
-        if name.casefold() in {existing.casefold() for existing in players}:
-            continue
-        if name in visible_players or name in compact:
-            players.append(name)
+    players = _grounded_player_names(state)
     events = [name for name in sorted(GROUNDED_EVENT_NAMES) if name in compact]
 
     title = _bounded_text(
@@ -2331,15 +2491,25 @@ def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
         fallback="Tennis highlight",
         max_length=OPTIMIZED_TITLE_MAX_LENGTH,
     )
-    # Two named players in the source is a rivalry, and a side-pick question is
-    # the cheapest comment driver there is.
+    hook_statement = _statement_from_metadata(title)
     if len(players) >= 2:
         first, second = players[0].title(), players[1].title()
-        caption_body = f"{first} vs {second}. Who takes this one?"
+        lead = f"{first} vs {second}."
     elif players:
-        caption_body = f"{players[0].title()} at his best. What made this point?"
+        lead = f"{players[0].title()} in this tennis point."
     else:
-        caption_body = f"{title.rstrip(' .!?') or title}. What changed the point?"
+        lead = hook_statement
+    if state.destination_platform == Platform.YOUTUBE_SHORTS:
+        context = hook_statement
+        if context.casefold() == lead.casefold():
+            context = "Full tennis point from start to finish."
+        caption_body = f"{lead}\n{context}"
+    else:
+        caption_body = (
+            f"{lead.rstrip('.')} — {hook_statement}"
+            if hook_statement.casefold() != lead.casefold()
+            else lead
+        )
     caption = _bounded_text(
         caption_body,
         fallback=title,
@@ -2889,6 +3059,30 @@ async def _publish_node(
                     publication_result.publication_id or publication_result.post_id
                 ),
             )
+            if (
+                state.destination_platform == Platform.YOUTUBE_SHORTS
+                and state.active_brief.experiment_id is not None
+                and (publication_result.post_id or publication_result.publication_id)
+            ):
+                try:
+                    CreativeExperimentStore(settings).record_publication(
+                        experiment_id=state.active_brief.experiment_id,
+                        variant=state.active_brief.format_variant,
+                        thread_id=thread_id,
+                        video_id=str(
+                            publication_result.post_id
+                            or publication_result.publication_id
+                        ),
+                        source_key=canonical_source_key(
+                            state.active_brief.source
+                        ),
+                        origin_account=state.active_brief.source.origin_account,
+                        hook_text=state.active_brief.hook_text,
+                    )
+                except (OSError, sqlite3.Error, ValueError):
+                    # Publication is already complete. Experiment telemetry is
+                    # advisory and must never turn a real post into a failure.
+                    pass
 
     published_urls = {
         platform: str(result.share_url)
@@ -2918,6 +3112,8 @@ async def _publish_node(
         {
             "published_urls": update["published_urls"],
             "publication_results": update["publication_results"],
+            "creative_experiment_id": state.active_brief.experiment_id,
+            "creative_variant": state.active_brief.format_variant,
         },
     )
     return update
@@ -3217,17 +3413,50 @@ def _brief_summary(state: PipelineState) -> str:
         sum(clip.duration_seconds for clip in state.active_brief.clips),
         3,
     )
-    return (
-        f"Hook: {state.active_brief.hook_text}\n"
-        f"Source: {source.origin_account} on {source.platform.value}\n"
-        f"Engagement score: {source.engagement_score}\n"
-        f"Clip count: {len(state.active_brief.clips)}\n"
-        f"Target duration: {total_duration}s"
-        f"{_watermark_repair_qa_summary(state)}"
-        f"{_processing_notes_summary(state)}"
-        f"{_destination_options_summary(state)}"
-        f"{_metadata_summary(state)}"
+    visible_engagement_rate = (
+        (source.comment_count + source.save_count) / source.view_count * 100
+        if source.view_count
+        else 0.0
     )
+    technical_score = (
+        source.media_analysis.quality_score
+        if source.media_analysis is not None
+        else None
+    )
+    renderability = assess_renderability(source, settings=get_settings())
+    source_checks = (
+        "Source checks:\n"
+        f"- Account: {source.origin_account} on {source.platform.value}\n"
+        f"- Views: {source.view_count:,}\n"
+        "- Visible engagement rate: "
+        f"{visible_engagement_rate:.2f}% (comments + saves / views)\n"
+        f"- Technical score: {technical_score if technical_score is not None else 'n/a'}\n"
+        f"- Render risk: {renderability.risk} ({renderability.score}/100)\n"
+        f"- Clip count: {len(state.active_brief.clips)}\n"
+        f"- Target duration: {total_duration}s"
+    )
+    sections = (
+        _destination_options_summary(state).strip(),
+        _metadata_summary(state).strip(),
+        (
+            f"Creative format: {state.active_brief.format_variant}"
+            + (
+                f" ({state.active_brief.experiment_id})"
+                if state.active_brief.experiment_id
+                else ""
+            )
+        ),
+        f"Edit hook: {state.active_brief.hook_text}",
+        (
+            f"Analysis callout: {state.active_brief.analysis_text}"
+            if state.active_brief.analysis_text
+            else ""
+        ),
+        source_checks,
+        _watermark_repair_qa_summary(state).strip(),
+        _processing_notes_summary(state).strip(),
+    )
+    return "\n\n".join(section for section in sections if section)
 
 
 def _watermark_repair_qa_summary(state: PipelineState) -> str:

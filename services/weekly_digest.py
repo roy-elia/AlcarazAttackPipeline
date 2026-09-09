@@ -38,6 +38,8 @@ from services.digest_analysis import (
 )
 from services.digest_report import DeepReport, build_deep_report
 from services.publish_ledger import PublishLedger
+from services.render_telemetry import RenderTelemetryStore
+from services.source_scorecard import SourceAccountScore, build_source_scorecard
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.weekly_report import (
@@ -73,6 +75,7 @@ _RENDER_FAILURE_STAGES = frozenset(
 #: Per-video lines the message carries. The rest are counted and named, because
 #: a message that silently drops posts reads the same as one with fewer posts.
 MAX_SUMMARY_VIDEOS = 5
+MAX_SOURCE_ACCOUNTS = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +132,7 @@ def build_digest(
     *,
     now: datetime | None = None,
     performance_store: YouTubePerformanceStore | None = None,
+    render_telemetry_store: RenderTelemetryStore | None = None,
     competitor_store: CompetitorIntelligenceStore | None = None,
     publish_ledger: PublishLedger | None = None,
     review_registry: TelegramReviewRegistry | None = None,
@@ -146,6 +150,7 @@ def build_digest(
     settings = settings or get_settings()
     instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     performance = performance_store or YouTubePerformanceStore(settings=settings)
+    render_telemetry = render_telemetry_store or RenderTelemetryStore(settings=settings)
     competitors = competitor_store or CompetitorIntelligenceStore(settings=settings)
     ledger = publish_ledger or PublishLedger(settings=settings)
     registry = review_registry or TelegramReviewRegistry.from_settings(settings)
@@ -155,6 +160,11 @@ def build_digest(
     )
 
     snapshots = performance.snapshots(window_hours=24)
+    source_scores = build_source_scorecard(
+        performance.snapshots(window_hours=72),
+        render_telemetry.account_summaries(now=instant),
+        settings=settings,
+    )
     patterns = rank_patterns(competitors.videos(), limit=MAX_REPORTED_PATTERNS)
     deep = deep_report or build_deep_report(
         settings,
@@ -167,6 +177,7 @@ def build_digest(
         _throughput_section(ledger, instant, settings),
         _reliability_section(registry, ledger, instant, run_summary),
         _owned_section(snapshots),
+        _source_section(source_scores, settings),
         _competitor_section(patterns, competitors.channel_counts()),
     ]
     return DigestReport(
@@ -332,6 +343,61 @@ def _owned_section(
             f"{MIN_OWNED_POSTS_FOR_CONFIDENCE} before these compare meaningfully"
         )
     return DigestSection(title="Your posts", lines=tuple(lines), priority=90)
+
+
+def _source_section(
+    scores: Sequence[SourceAccountScore],
+    settings: Settings,
+) -> DigestSection:
+    """Expose source quality and render cost without promoting thin samples."""
+
+    if not scores:
+        return DigestSection(
+            title="Source scorecard",
+            lines=("no settled post or render outcomes by source yet",),
+            priority=85,
+        )
+    lines: list[str] = []
+    for score in scores[:MAX_SOURCE_ACCOUNTS]:
+        subscribers = (
+            f"{score.subscribers_per_post:.2f} subs/post"
+            if score.subscribers_per_post is not None
+            else "no subscriber result"
+        )
+        retention = (
+            f"{score.average_view_percentage:.0f}% retention"
+            if score.average_view_percentage is not None
+            else "no retention result"
+        )
+        renders = (
+            f"renders {score.render_successes}/{score.render_attempts} "
+            f"({score.render_success_rate:.0%})"
+            if score.render_success_rate is not None
+            else "no render outcome"
+        )
+        if score.render_p95_seconds is not None:
+            renders += f", p95 {score.render_p95_seconds:.0f}s"
+        line = (
+            f"{score.account}: {score.mature_posts} mature posts, "
+            f"{subscribers}, {retention}; {renders}"
+        )
+        if score.status == "provisional":
+            line += (
+                " [provisional: "
+                f"{score.mature_posts}/"
+                f"{settings.youtube_performance_min_account_posts} posts, "
+                f"{score.render_attempts}/"
+                f"{settings.render_telemetry_min_account_attempts} renders]"
+            )
+        lines.append(line)
+    remainder = len(scores) - MAX_SOURCE_ACCOUNTS
+    if remainder > 0:
+        lines.append(f"+{remainder} more source accounts in the ledgers")
+    return DigestSection(
+        title="Source scorecard",
+        lines=tuple(lines),
+        priority=85,
+    )
 
 
 def _actions_section(

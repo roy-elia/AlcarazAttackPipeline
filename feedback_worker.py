@@ -233,7 +233,7 @@ async def _default_alerter(message: str, *, settings: Any) -> None:
     """Page the operator once; a failed page must not end feedback capture."""
 
     try:
-        await send_operational_alert(f"[error] {message}", settings=settings)
+        await send_operational_alert(message, kind="error", settings=settings)
     except Exception:  # noqa: BLE001 - the alert is best effort by design
         print(
             json.dumps({"feedback_worker": "alert_failed"}),

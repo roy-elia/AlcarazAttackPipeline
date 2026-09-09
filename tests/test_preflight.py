@@ -336,6 +336,48 @@ async def test_preflight_rejects_public_without_opt_in(tmp_path) -> None:
             preflight._validate_publisher(state)
 
 
+def test_preflight_rejects_public_posts_from_development_environment(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    now = datetime.now(timezone.utc)
+    ledger.add(
+        RightsGrant(
+            source_account="example_creator_e",
+            source_platform=Platform.TIKTOK,
+            destination_platforms=frozenset({Platform.YOUTUBE_SHORTS}),
+            licensor="Authorized rights holder",
+            evidence_reference="contract-v1 stored in password manager",
+            valid_from=now - timedelta(days=1),
+            valid_until=now + timedelta(days=30),
+            territories=frozenset({"worldwide"}),
+            derivative_edits_allowed=True,
+            commercial_use_allowed=True,
+            audio_cleared=True,
+            graphics_cleared=True,
+        )
+    )
+    settings = Settings(
+        environment="development",
+        mock_mode=False,
+        mock_telegram=False,
+        telegram_allowed_user_ids={1},
+        source_rights_confirmed=True,
+        approved_source_accounts={"example_creator_e"},
+        youtube_privacy_status="public",
+        youtube_access_token="tok",
+        allow_public_posts=True,
+        rights_ledger_path=tmp_path / "rights.sqlite",
+        _env_file=None,
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+    )
+
+    with pytest.raises(ValueError, match="ENVIRONMENT=production"):
+        PreflightService(settings=settings)._validate_publisher(state)
+
+
 def test_live_youtube_preflight_requires_expected_channel_id(tmp_path) -> None:
     ledger = RightsLedger(tmp_path / "rights.sqlite")
     ledger.add(
