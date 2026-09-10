@@ -398,6 +398,14 @@ with `manage_watermark_templates.py capture --persistent`. That pass matches the
 creator shape against a temporal-minimum image and requires it across a majority
 of samples; it does not weaken the animated detector's IoU policy.
 
+Dim or polarity-inverting marks use the independent `.wmcontrast.pgm` template
+path captured with `--local-contrast`. It thresholds absolute detail against a
+local low-pass image, so it does not lower the normal detector's global luma
+floor. Marks whose shape changes during a wipe, cursor pass, or other animation
+use repeated `--phase-timestamp` arguments; capture stores `phase-00`,
+`phase-01`, ... variants, and the detector matches each variant independently
+before merging their time-varying footprints.
+
 Successful scans, including clean results, are cached by source SHA-256, account,
 requested and fallback windows, detector version, every scalar detector parameter,
 the detector implementation bytes, and the exact installed template bytes. The
@@ -406,7 +414,9 @@ Changing detector code, thresholds, or a template therefore forces a cold scan
 without an operator clearing the cache.
 
 The local clean-plate repair decodes only the marked window plus its donor
-margins and reconstructs independent target frames across four bounded workers.
+margins, detects hard shot boundaries inside that bounded span, excludes every
+donor outside the target shot, and reconstructs independent target frames across
+four bounded workers. A repair interval that itself crosses a cut is refused.
 Before 2026-09-06 it calculated the decode bounds but still decoded the full
 source to PNG; a measured 5.75-second repair dumped 2.2 GB before reconstruction.
 The corrected production replay repaired all 301 target frames in about 210
@@ -507,14 +517,29 @@ fps. Two counter-intuitive traps, both found by measurement:
   7,967), high enough for a player's kit to fit under.
 
 `SOURCE_WATERMARK_QUALITY_PROFILE=strict` centralizes the production quality
-decision. It permits only `clean_plate_local`, requires zero guessed pixels and
-zero moving-subject contact, at least ten donor observations for every repaired
-pixel, complete subject/containment/coverage/timing evidence, human approval,
-and disables cleanup covers, crops, and the extra refinement shortcut.
-Clean-plate repair reports and the independent verifier reports are reduced to
-a secret-free QA record whose evidence digest and measurements are shown in
-Telegram and bound into the approval digest. `balanced` preserves the
-individual operator thresholds for staged comparison and canary work.
+decision. It permits only `clean_plate_local`, requires zero guessed pixels,
+same-shot donor provenance, zero moving-subject contact, no material per-frame
+residual, at least ten donor observations for every repaired pixel, and passing
+containment, coverage, timing, boundary-seam, and temporal-flicker checks. It
+also requires human approval and disables cleanup covers, crops, and the extra
+refinement shortcut. Clean-plate and verifier reports are reduced to a
+secret-free QA record whose evidence digest and measurements are shown in
+Telegram and bound into the approval digest. Bounded before/repaired/amplified-
+difference contact sheets are hash-bound, sent as replies beside the review,
+and removed locally after the decision. `balanced` preserves the individual
+operator thresholds for staged comparison and canary work.
+
+Watermark cleanup also has an account-and-policy circuit breaker. By default,
+three consecutive mechanical failures or two consecutive reviewer reports that
+a repaired video still contains the source mark quarantine cleanup for that
+account for seven days. The quarantine cannot change rights records and applies
+only to the exact repair-policy fingerprint; operations status exposes counts
+and alerts.
+
+Remotion receives a duration-aware H.264 bitrate, maximum rate, and buffer size
+on the first delivery encode, capped by `REMOTION_VIDEO_BITRATE_CAP_BPS`. The
+oversize post-render transcode remains a fail-safe, not the normal path, which
+avoids another lossy generation over repaired pixels.
 
 `SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true` scans the source interval that
 can actually reach the edit before unused footage. A clean selected interval

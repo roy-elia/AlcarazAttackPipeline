@@ -68,8 +68,10 @@ from services.video_inpainting import (
 from services.watermark_scan_cache import WatermarkScanCache, WatermarkScanCacheKey
 from services.watermark_policy import (
     watermark_cleanup_canary_ready,
+    watermark_repair_policy_fingerprint,
     watermark_scan_policy_fingerprint,
 )
+from services.watermark_quarantine import WatermarkQuarantineStore
 from services.watermark_quality import (
     effective_source_mark_cover_share,
     effective_source_mark_crop_share,
@@ -168,6 +170,13 @@ _WATERMARK_PERSIST_LUMA_MIN = 50
 _WATERMARK_PERSIST_MIN_SHARE = 0.60
 _WATERMARK_TEMPLATE_SUFFIX = ".wmtemplate.pgm"
 _WATERMARK_TEMPLATE_PREVIEW_SUFFIX = ".wmtemplate.preview.png"
+# Opt-in detector for dim grey or polarity-inverting marks. It is a separate
+# suffix so one difficult account cannot weaken the global bright/saturated
+# prefilter for every source.
+_WATERMARK_CONTRAST_SUFFIX = ".wmcontrast.pgm"
+_WATERMARK_CONTRAST_PREVIEW_SUFFIX = ".wmcontrast.preview.png"
+_WATERMARK_CONTRAST_RADIUS = 9
+_WATERMARK_CONTRAST_MIN = 18
 _WATERMARK_TEMPLATE_HANDLE_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 # Variant label for a second mark belonging to the same account, as in
 # ``<handle>@<variant>.wmtemplate.pgm``.
@@ -369,6 +378,7 @@ def _watermark_mask_filter(
     whole_frame: bool = False,
     packed: bool = True,
     persist_radius: int | None = None,
+    local_contrast: bool = False,
 ) -> str:
     """Build the ffmpeg prefilter that reduces a frame to a 1-bit mask.
 
@@ -419,6 +429,20 @@ def _watermark_mask_filter(
             f"geq=lum='if(gt(lum(X,Y),{_WATERMARK_PERSIST_LUMA_MIN}),255,0)',"
             "format=gray" + (",format=monob" if packed else "")
         )
+    if local_contrast:
+        # Absolute difference against a local low-pass image is polarity
+        # independent: a dim grey mark on dark footage and the same mark
+        # inverted over a white shirt produce the same binary geometry. This
+        # path runs only when an account has an explicit .wmcontrast template.
+        return (
+            f"fps={_WATERMARK_SCAN_FPS},"
+            f"{fit}"
+            "format=gray,split[detail][soft];"
+            f"[soft]boxblur={_WATERMARK_CONTRAST_RADIUS}:1[background];"
+            "[detail][background]blend="
+            f"all_expr='if(gt(abs(A-B),{_WATERMARK_CONTRAST_MIN}),255,0)',"
+            "format=gray" + (",format=monob" if packed else "")
+        )
     if whole_frame:
         return (
             f"fps={_WATERMARK_SCAN_FPS},"
@@ -435,6 +459,31 @@ def _watermark_mask_filter(
         "format=yuv444p,"
         f"geq=lum='if({neutral}+{saturated},255,0)':cb=128:cr=128,format=gray"
     )
+
+
+def _discard_watermark_qa_previews(
+    preview_paths: Sequence[str],
+    *,
+    beside: Path,
+) -> None:
+    """Best-effort removal without letting an adapter widen the delete scope."""
+
+    allowed_parent = beside.expanduser().resolve(strict=False).parent
+    for raw_path in preview_paths:
+        candidate = Path(raw_path).expanduser()
+        try:
+            if candidate.is_symlink():
+                continue
+            resolved = candidate.resolve(strict=True)
+            if (
+                resolved.parent != allowed_parent
+                or resolved.suffix.casefold() != ".png"
+                or ".watermark-qa-" not in resolved.name
+            ):
+                continue
+            resolved.unlink()
+        except OSError:
+            continue
 
 
 def normalize_watermark_template_handle(account: str) -> str | None:
@@ -1730,6 +1779,8 @@ class VideoRenderService:
         render_duration_seconds = sum(clip.duration_seconds for clip in render_clips)
         processing_notes: list[str] = []
         watermark_repair_qa = None
+        watermark_qa_preview_paths: list[str] = []
+        source_mark_repair_attempted = False
         failure_kind = "source_access"
 
         try:
@@ -1926,6 +1977,7 @@ class VideoRenderService:
                     # and the render that dies is the one doing no expensive
                     # work. Around the repair only, so the scan, the transcode
                     # and the crop stay parallel.
+                    source_mark_repair_attempted = True
                     async with self._remotion_lock():
                         outcome = await self._inpainting_adapter.process_asset(
                             source_path,
@@ -1955,6 +2007,9 @@ class VideoRenderService:
                     elif outcome.applied and outcome.output_path is not None:
                         mark_resolution = "repaired"
                         watermark_repair_qa = outcome.repair_qa
+                        watermark_qa_preview_paths = [
+                            str(path) for path in outcome.qa_preview_paths
+                        ]
                         render_source_path = outcome.output_path
                         source_media = await probe_media_file(
                             render_source_path,
@@ -2037,6 +2092,14 @@ class VideoRenderService:
                     # edits to footage the viewer came for, so the render fails
                     # and lets the next candidate through instead.
                     if removal_grant is None:
+                        if self._watermark_cleanup_is_quarantined(
+                            brief.source.origin_account
+                        ):
+                            raise SourceMarkUnrepairable(
+                                "detected a source watermark, but automatic cleanup "
+                                "is temporarily quarantined for this account and "
+                                "repair policy after repeated failures"
+                            )
                         raise SourceMarkUnrepairable(
                             "detected a source watermark but no active exact-source "
                             "rights grant explicitly permits watermark removal for "
@@ -2124,6 +2187,18 @@ class VideoRenderService:
                 ),
                 "timeoutMs": int(self.settings.remotion_render_timeout_seconds * 1000),
             }
+            # Size the first and normally only delivery encode for Telegram.
+            # Remotion owns the H.264 encode already; constraining it here avoids
+            # encoding the same repaired pixels a third time after render.
+            video_bitrate = min(
+                self.settings.remotion_video_bitrate_cap_bps,
+                self._delivery_video_bitrate(render_duration_seconds),
+            )
+            bitrate_kbps = math.ceil(video_bitrate / 1_000)
+            job["videoBitrate"] = f"{bitrate_kbps}K"
+            job["encodingMaxRate"] = f"{bitrate_kbps}K"
+            job["encodingBufferSize"] = f"{bitrate_kbps * 2}K"
+            job["x264Preset"] = "medium"
             bundle_cache = self.settings.remotion_bundle_cache_dir.expanduser()
             if bundle_cache.is_symlink():
                 raise ValueError("Remotion bundle cache cannot be a symlink")
@@ -2145,6 +2220,10 @@ class VideoRenderService:
             async with self._remotion_lock():
                 result = await self._invoke_remotion(job, job_path)
         except Exception as exc:  # noqa: BLE001 - surfaced as a RenderedAsset error
+            _discard_watermark_qa_previews(
+                watermark_qa_preview_paths,
+                beside=output_path,
+            )
             if isinstance(exc, SourceMarkUnrepairable):
                 failure_kind = "watermark_removal"
             return RenderedAsset(
@@ -2157,6 +2236,7 @@ class VideoRenderService:
                 failure_kind=failure_kind,
                 processing_notes=processing_notes,
                 source_mark_unrepairable=isinstance(exc, SourceMarkUnrepairable),
+                source_mark_repair_attempted=source_mark_repair_attempted,
             )
         finally:
             self._cleanup(
@@ -2167,6 +2247,10 @@ class VideoRenderService:
             )
 
         if result.get("status") != "success" or not output_path.exists():
+            _discard_watermark_qa_previews(
+                watermark_qa_preview_paths,
+                beside=output_path,
+            )
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
@@ -2175,6 +2259,7 @@ class VideoRenderService:
                 )[:1_000],
                 failure_kind="render",
                 processing_notes=processing_notes,
+                source_mark_repair_attempted=source_mark_repair_attempted,
             )
 
         try:
@@ -2199,6 +2284,10 @@ class VideoRenderService:
             )
         except Exception as exc:  # noqa: BLE001 - returned as a typed render failure
             output_path.unlink(missing_ok=True)
+            _discard_watermark_qa_previews(
+                watermark_qa_preview_paths,
+                beside=output_path,
+            )
             unrepairable = isinstance(exc, SourceMarkUnrepairable)
             # Every class keeps its text: validate_rendered_media alone raises
             # ValueError with eight different meanings (duration, resolution,
@@ -2222,6 +2311,7 @@ class VideoRenderService:
                 ),
                 processing_notes=processing_notes,
                 source_mark_unrepairable=unrepairable,
+                source_mark_repair_attempted=source_mark_repair_attempted,
             )
 
         output_path.chmod(0o600)
@@ -2231,6 +2321,8 @@ class VideoRenderService:
             render_id=render_id,
             source_mark_resolution=mark_resolution,
             watermark_repair_qa=watermark_repair_qa,
+            watermark_qa_preview_paths=watermark_qa_preview_paths,
+            source_mark_repair_attempted=source_mark_repair_attempted,
             output_path=str(output_path),
             content_sha256=sha256_file(output_path),
             duration_seconds=round(media_info.duration_seconds, 3),
@@ -2316,7 +2408,17 @@ class VideoRenderService:
             return False
         if feedback_requires_clean_source_substitution(self.settings):
             return False
-        if self._watermark_template_paths(source_account):
+        if (
+            self._watermark_template_paths(source_account)
+            or self._watermark_template_paths(
+                source_account,
+                suffix=_WATERMARK_CONTRAST_SUFFIX,
+            )
+            or self._watermark_template_paths(
+                source_account,
+                suffix=_WATERMARK_PERSIST_SUFFIX,
+            )
+        ):
             return True
 
         analysis = brief.source.media_analysis
@@ -2437,36 +2539,65 @@ class VideoRenderService:
     ) -> tuple[_WatermarkCleanupRegion, ...]:
         """Locate the account's stored mark in an already-rendered vertical MP4."""
 
-        templates = self._load_watermark_templates(source_account)
-        if not templates:
-            return ()
-        command = [
-            self.settings.ffmpeg_bin,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(output_path),
-            "-vf",
-            _watermark_mask_filter(fit_vertical=False, whole_frame=True),
-            "-an",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "monob",
-            "pipe:1",
-        ]
-        process = await spawn_process(command)
-        stdout, _stderr = await communicate_with_cleanup(
-            process,
-            timeout_seconds=self.settings.source_analysis_timeout_seconds,
-            timeout_message="source-watermark detection timed out",
+        persistent = await self._detect_persistent_watermark_regions(
+            output_path,
+            source_account=source_account,
+            duration_seconds=duration_seconds,
+            scan_start=0.0,
+            scan_end=duration_seconds,
         )
-        if process.returncode != 0:
-            raise RuntimeError("source-watermark detection failed")
-        return self._watermark_regions_for_templates(
-            stdout,
-            templates=templates,
+        templates = self._load_watermark_templates(source_account)
+        contrast_templates = self._load_watermark_templates(
+            source_account,
+            suffix=_WATERMARK_CONTRAST_SUFFIX,
+        )
+        if not templates and not contrast_templates:
+            return persistent
+
+        regions: list[_WatermarkCleanupRegion] = []
+        for selected, local_contrast in (
+            (templates, False),
+            (contrast_templates, True),
+        ):
+            if not selected:
+                continue
+            command = [
+                self.settings.ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(output_path),
+                "-vf",
+                _watermark_mask_filter(
+                    fit_vertical=False,
+                    whole_frame=True,
+                    local_contrast=local_contrast,
+                ),
+                "-an",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "monob",
+                "pipe:1",
+            ]
+            process = await spawn_process(command)
+            stdout, _stderr = await communicate_with_cleanup(
+                process,
+                timeout_seconds=self.settings.source_analysis_timeout_seconds,
+                timeout_message="source-watermark detection timed out",
+            )
+            if process.returncode != 0:
+                raise RuntimeError("source-watermark detection failed")
+            regions.extend(
+                self._watermark_regions_for_templates(
+                    stdout,
+                    templates=selected,
+                    duration_seconds=duration_seconds,
+                )
+            )
+        return self._merge_watermark_cleanup_regions(
+            (*persistent, *regions),
             duration_seconds=duration_seconds,
         )
 
@@ -2688,6 +2819,10 @@ class VideoRenderService:
             *self._watermark_template_paths(source_account),
             *self._watermark_template_paths(
                 source_account,
+                suffix=_WATERMARK_CONTRAST_SUFFIX,
+            ),
+            *self._watermark_template_paths(
+                source_account,
                 suffix=_WATERMARK_PERSIST_SUFFIX,
             ),
         )
@@ -2901,51 +3036,70 @@ class VideoRenderService:
             scan_end=window_end,
         )
         templates = self._load_watermark_templates(source_account)
-        if not templates:
+        contrast_templates = self._load_watermark_templates(
+            source_account,
+            suffix=_WATERMARK_CONTRAST_SUFFIX,
+        )
+        if not templates and not contrast_templates:
             return persistent
 
         max_frames = math.ceil(window_duration * _WATERMARK_SCAN_FPS) + 1
-        command = [
-            self.settings.ffmpeg_bin,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{window_start:.3f}",
-            "-i",
-            str(source_path),
-            "-vf",
-            _watermark_mask_filter(fit_vertical=True, whole_frame=True),
-            "-an",
-            "-frames:v",
-            str(max_frames),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "monob",
-            "pipe:1",
-        ]
-        process = await spawn_process(command)
-        stdout, _stderr = await communicate_with_cleanup(
-            process,
-            timeout_seconds=self.settings.source_analysis_timeout_seconds,
-            timeout_message="source watermark timing analysis timed out",
-        )
-        if process.returncode != 0:
-            raise RuntimeError("source watermark timing analysis failed")
-        if len(stdout) > max_frames * _WATERMARK_MASK_FRAME_BYTES:
-            raise RuntimeError("source watermark timing analysis exceeded its frame bound")
-        regions = await asyncio.to_thread(
-            self._watermark_regions_for_templates,
-            stdout,
-            templates=templates,
-            duration_seconds=window_duration,
-        )
+        regions: list[_WatermarkCleanupRegion] = []
+        for selected, local_contrast in (
+            (templates, False),
+            (contrast_templates, True),
+        ):
+            if not selected:
+                continue
+            command = [
+                self.settings.ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{window_start:.3f}",
+                "-i",
+                str(source_path),
+                "-vf",
+                _watermark_mask_filter(
+                    fit_vertical=True,
+                    whole_frame=True,
+                    local_contrast=local_contrast,
+                ),
+                "-an",
+                "-frames:v",
+                str(max_frames),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "monob",
+                "pipe:1",
+            ]
+            process = await spawn_process(command)
+            stdout, _stderr = await communicate_with_cleanup(
+                process,
+                timeout_seconds=self.settings.source_analysis_timeout_seconds,
+                timeout_message="source watermark timing analysis timed out",
+            )
+            if process.returncode != 0:
+                raise RuntimeError("source watermark timing analysis failed")
+            if len(stdout) > max_frames * _WATERMARK_MASK_FRAME_BYTES:
+                raise RuntimeError(
+                    "source watermark timing analysis exceeded its frame bound"
+                )
+            regions.extend(
+                await asyncio.to_thread(
+                    self._watermark_regions_for_templates,
+                    stdout,
+                    templates=selected,
+                    duration_seconds=window_duration,
+                )
+            )
         shifted = (
-            regions
+            tuple(regions)
             if not window_start
             else VideoRenderService._shift_watermark_regions(
-                regions,
+                tuple(regions),
                 window_start=window_start,
             )
         )
@@ -3145,7 +3299,16 @@ class VideoRenderService:
             source_account,
         ):
             return None
+        if self._watermark_cleanup_is_quarantined(source_account):
+            return None
         return grant
+
+    def _watermark_cleanup_is_quarantined(self, source_account: str) -> bool:
+        normalized = source_account.casefold().lstrip("@")
+        return WatermarkQuarantineStore(self.settings).is_quarantined(
+            normalized,
+            policy_fingerprint=watermark_repair_policy_fingerprint(self.settings),
+        )
 
     def _inpainting_licence_reference(self) -> str:
         """Return the non-secret licence basis recorded with an applied repair."""

@@ -21,13 +21,18 @@ _REPAIR_IMPLEMENTATION_FILES = (
     _PROJECT_DIR / "services" / "video_inpainting.py",
     _PROJECT_DIR / "services" / "watermark_avoidance.py",
     _PROJECT_DIR / "services" / "watermark_quality.py",
+    _PROJECT_DIR / "services" / "watermark_quarantine.py",
     _PROJECT_DIR / "services" / "media_integrity.py",
     _PROJECT_DIR / "services" / "subprocess_security.py",
     _PROJECT_DIR / "tools" / "clean_plate.py",
     _PROJECT_DIR / "tools" / "verify_removal.py",
 )
 _SCAN_IMPLEMENTATION_FILES = (_PROJECT_DIR / "services" / "renderer.py",)
-_TEMPLATE_SUFFIXES = (".wmtemplate.pgm", ".wmpersist.pgm")
+_TEMPLATE_SUFFIXES = (
+    ".wmtemplate.pgm",
+    ".wmcontrast.pgm",
+    ".wmpersist.pgm",
+)
 _CANARY_RESULT_FILENAME = "last-result.json"
 
 
@@ -75,6 +80,25 @@ def watermark_repair_policy_fingerprint(settings: Settings) -> str:
                 ),
                 "clean_plate_timeout_seconds": settings.clean_plate_timeout_seconds,
                 "clean_plate_workers": settings.clean_plate_workers,
+                "clean_plate_intermediate_crf": (
+                    settings.clean_plate_intermediate_crf
+                ),
+                "clean_plate_scene_cut_threshold": (
+                    settings.clean_plate_scene_cut_threshold
+                ),
+                "clean_plate_max_seam_excess": (
+                    settings.clean_plate_max_seam_excess
+                ),
+                "clean_plate_max_flicker_excess": (
+                    settings.clean_plate_max_flicker_excess
+                ),
+                "source_watermark_qa_preview_enabled": (
+                    settings.source_watermark_qa_preview_enabled
+                ),
+                "remotion_video_bitrate_cap_bps": (
+                    settings.remotion_video_bitrate_cap_bps
+                ),
+                "telegram_max_video_bytes": settings.telegram_max_video_bytes,
                 "source_mark_refine_per_frame": (
                     settings.source_mark_refine_per_frame
                 ),

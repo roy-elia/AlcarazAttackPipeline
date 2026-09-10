@@ -347,13 +347,36 @@ SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true
 ```
 
 `strict` refuses any repair with invented pixels, moving-subject contact,
-missing donors, donor depth below ten, incomplete preservation evidence, a
+cross-shot or missing donors, donor depth below ten, material residual frames,
+boundary seams, temporal flicker, incomplete preservation evidence, a
 non-clean-plate backend, an opaque replacement plate, or cleanup cropping. It
 also disables automatic approval. A passing repair places the independent QA
-measurements and their evidence digest in the Telegram review details, while
-the approval digest binds that QA record to the final video hash and post
-metadata. Changing the profile invalidates both repair-policy canary results
-and cached rejection verdicts.
+measurements and their evidence digest in the Telegram review details and sends
+hash-bound before/repaired/difference contact sheets beside the video. The local
+contact sheets are deleted after the review settles. Changing the profile
+invalidates both repair-policy canary results and cached rejection verdicts.
+
+For a watermark whose visible geometry changes, capture multiple phases in one
+operator-reviewed command:
+
+```bash
+.venv/bin/python manage_watermark_templates.py capture --account <handle> \
+  --video <clip.mp4> --timestamp <phase-1-seconds> \
+  --phase-timestamp <phase-2-seconds> --phase-timestamp <phase-3-seconds> \
+  --box X:Y:W:H
+```
+
+For a verified dim or polarity-inverting mark, add `--local-contrast`; this
+installs a separate `.wmcontrast.pgm` template instead of weakening the normal
+detector. Do not combine it with `--persistent`. Add marked and clean-negative
+canary fixtures for every new detector mode or phase variant before restart.
+
+Automatic cleanup is quarantined per account and current repair-policy
+fingerprint after three consecutive mechanical failures or two consecutive
+reviewer-visible watermark reports by default. Inspect `operations.py status`;
+do not bypass the quarantine by editing the rights ledger. Diagnose and change
+the detector or repair policy, add/update its private canary fixtures, rerun the
+canary, and only then restart against the new fingerprint.
 
 Before enabling a watermark-capable production supervisor, install one private,
 rights-cleared full-path fixture and prove the complete detector-to-render path.

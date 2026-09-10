@@ -476,3 +476,88 @@ def test_persistent_capture_mode_is_explicit() -> None:
     )
 
     assert namespace.persistent is True
+
+
+def test_local_contrast_capture_mode_is_explicit_and_separate() -> None:
+    namespace = cli.parse_args(
+        [
+            "capture",
+            "--account",
+            "synth_account",
+            "--video",
+            "clip.mp4",
+            "--timestamp",
+            "4",
+            "--local-contrast",
+            "--dry-run",
+        ]
+    )
+
+    assert namespace.local_contrast is True
+    assert namespace.persistent is False
+
+    with pytest.raises(SystemExit):
+        cli.parse_args(
+            [
+                "capture",
+                "--account",
+                "synth_account",
+                "--video",
+                "clip.mp4",
+                "--timestamp",
+                "4",
+                "--local-contrast",
+                "--persistent",
+            ]
+        )
+
+    with pytest.raises(SystemExit):
+        cli.parse_args(
+            [
+                "capture",
+                "--account",
+                "synth_account",
+                "--video",
+                "clip.mp4",
+                "--timestamp",
+                "4",
+                "--phase-timestamp",
+                "5",
+                "--persistent",
+            ]
+        )
+
+
+def test_phase_capture_installs_one_named_variant_per_timestamp(monkeypatch) -> None:
+    namespace = cli.parse_args(
+        [
+            "capture",
+            "--account",
+            "synth_account",
+            "--video",
+            "clip.mp4",
+            "--timestamp",
+            "1.0",
+            "--phase-timestamp",
+            "2.0",
+            "--phase-timestamp",
+            "3.0",
+            "--variant",
+            "animated",
+            "--dry-run",
+        ]
+    )
+    captured: list[tuple[float, str]] = []
+
+    def fake_capture(child) -> int:
+        captured.append((child.timestamp, child.variant))
+        return 0
+
+    monkeypatch.setattr(cli, "capture", fake_capture)
+
+    assert namespace.handler(namespace) == 0
+    assert captured == [
+        (1.0, "animated-phase-00"),
+        (2.0, "animated-phase-01"),
+        (3.0, "animated-phase-02"),
+    ]

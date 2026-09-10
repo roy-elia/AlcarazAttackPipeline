@@ -83,6 +83,10 @@ const main = async () => {
     timeoutMs,
     concurrency,
     bundleCacheDir,
+    videoBitrate,
+    encodingMaxRate,
+    encodingBufferSize,
+    x264Preset,
   } = job;
 
   if (!compositionId || !outputPath) {
@@ -136,6 +140,10 @@ const main = async () => {
     outputLocation: outputPath,
     inputProps,
     overwrite: true,
+    ...(videoBitrate ? { videoBitrate } : {}),
+    ...(encodingMaxRate ? { encodingMaxRate } : {}),
+    ...(encodingBufferSize ? { encodingBufferSize } : {}),
+    ...(x264Preset ? { x264Preset } : {}),
     ...(timeoutMs ? { timeoutInMilliseconds: timeoutMs } : {}),
     ...(concurrency ? { concurrency } : {}),
   });

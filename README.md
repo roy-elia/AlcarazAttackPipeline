@@ -233,15 +233,17 @@ SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true
 ```
 
 Strict mode fails the candidate instead of accepting invented fill,
-moving-subject contact, fewer than ten donor observations for any repaired
-pixel, an opaque replacement plate, a cleanup crop, another repair backend,
-incomplete independent QA evidence, or automatic approval. The selected source
-window is scanned first; unused footage is scanned only after a hit, when wider
-evidence is needed to shift or trim safely. Successful clean-plate repairs carry
-a hashed QA record into the Telegram details message with subject contact,
-donor coverage, guessed-pixel share, frame counts, and the independent
-containment/continuity/timing checks. The final template rescan still runs
-against the exact size-fitted bytes sent for approval.
+cross-shot donors, moving-subject contact, residual mark frames, boundary seams,
+temporal flicker, fewer than ten donor observations for any repaired pixel, an
+opaque replacement plate, a cleanup crop, another repair backend, incomplete
+independent QA evidence, or automatic approval. The selected source window is
+scanned first; unused footage is scanned only after a hit, when wider evidence
+is needed to shift or trim safely. Successful clean-plate repairs carry a hashed
+QA record into Telegram with donor provenance and all preservation checks. The
+review also receives bounded before/repaired/amplified-difference contact sheets;
+their hashes are approval-bound and the local PNGs are removed after the review
+settles. The final template rescan still runs against the exact size-fitted bytes
+sent for approval.
 
 Detection itself asks "is this THAT creator's wordmark?" and matches a stored
 mask of the mark, so nothing happens until the operator captures one template
@@ -260,6 +262,22 @@ is matched as if it were part of the mark. The captured marks are the source
 creators' own graphics, so the directory is gitignored, and neither a template
 nor a preview is ever committed. An account with no installed template is never
 scanned and never edited.
+
+Use repeated `--phase-timestamp` values for a wipe, cursor, or other animated
+mark whose visible shape changes; capture installs one independently matched
+variant per phase. Use `--local-contrast` only for a verified dim or
+polarity-inverting mark. That installs a separate `.wmcontrast.pgm` template and
+does not weaken the normal bright-mask detector. Always-on marks retain the
+separate `--persistent` / `.wmpersist.pgm` path. Every added variant needs a
+marked canary control and a clean negative from the same account.
+
+Cleanup outcomes are tracked per account and exact repair-policy fingerprint.
+Three consecutive mechanical failures, or two consecutive reviewer reports
+that a repaired video still contains the source mark, quarantine automatic
+cleanup for seven days by default. A changed, re-canary-tested repair policy
+starts a separate record; `operations.py status` reports active quarantines.
+These values are configurable with the `SOURCE_WATERMARK_QUARANTINE_*`
+settings.
 
 Production deployments can additionally require a private watermark canary
 inventory. Keep at least one 30-45 second `full` fixture to exercise cold

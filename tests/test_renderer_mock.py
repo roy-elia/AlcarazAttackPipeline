@@ -24,6 +24,8 @@ from services.publisher import validate_local_video_source
 from services.renderer import VideoRenderService
 from services.video_inpainting import InpaintingOutcome
 from services.rights_ledger import RightsGrant, RightsLedger
+from services.watermark_policy import watermark_repair_policy_fingerprint
+from services.watermark_quarantine import WatermarkQuarantineStore
 
 
 def _install_watermark_template(root: Path, handle: str = "example_creator_e") -> Path:
@@ -238,7 +240,17 @@ def test_clean_vision_assessment_blocks_cleanup_when_no_template_is_installed(
     ) is False
 
 
-def test_an_installed_template_is_evidence_on_its_own(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "template_suffix",
+    [
+        renderer_module._WATERMARK_TEMPLATE_SUFFIX,
+        renderer_module._WATERMARK_CONTRAST_SUFFIX,
+        renderer_module._WATERMARK_PERSIST_SUFFIX,
+    ],
+)
+def test_an_installed_template_is_evidence_on_its_own(
+    tmp_path, template_suffix: str
+) -> None:
     """A stored mark outranks the vision verdict.
 
     Vision cannot tell a reposting creator's wordmark from a sponsor board or a
@@ -255,7 +267,7 @@ def test_an_installed_template_is_evidence_on_its_own(tmp_path) -> None:
         for column in range(0, 84, 6):
             mask[offset + column : offset + column + 3] = b"\x01\x01\x01"
     (
-        template_dir / f"example_creator_e{renderer_module._WATERMARK_TEMPLATE_SUFFIX}"
+        template_dir / f"example_creator_e{template_suffix}"
     ).write_bytes(renderer_module.encode_watermark_template_pgm(bytes(mask)))
 
     settings = Settings(
@@ -367,6 +379,7 @@ async def test_a_surviving_watermark_fails_the_render_instead_of_cutting_it_out(
         approved_source_accounts={"example_creator_b"},
         source_watermark_cleanup_accounts={"example_creator_b"},
         rights_ledger_path=tmp_path / "rights.sqlite",
+        source_watermark_quarantine_path=tmp_path / "quarantine.sqlite",
         destination_territory="cyprus",
         reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
         _env_file=None,
@@ -437,6 +450,7 @@ async def test_a_clean_render_passes_verification_untouched(
         approved_source_accounts={"example_creator_b"},
         source_watermark_cleanup_accounts={"example_creator_b"},
         rights_ledger_path=tmp_path / "rights.sqlite",
+        source_watermark_quarantine_path=tmp_path / "quarantine.sqlite",
         destination_territory="cyprus",
         reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
         _env_file=None,
@@ -1049,6 +1063,7 @@ def test_source_inpainting_requires_exact_active_rights_grant(tmp_path: Path) ->
         source_watermark_cleanup_accounts={"licensed_source"},
         propainter_noncommercial_use_confirmed=True,
         rights_ledger_path=tmp_path / "rights.sqlite",
+        source_watermark_quarantine_path=tmp_path / "quarantine.sqlite",
         destination_territory="cyprus",
         _env_file=None,
     )
@@ -1088,6 +1103,19 @@ def test_source_inpainting_requires_exact_active_rights_grant(tmp_path: Path) ->
     )
     assert grant is not None
     assert grant.evidence_reference == "contract-2026-07"
+
+    quarantine = WatermarkQuarantineStore(settings)
+    fingerprint = watermark_repair_policy_fingerprint(settings)
+    for index in range(settings.source_watermark_quarantine_failure_threshold):
+        quarantine.record_mechanical_failure(
+            "licensed_source",
+            policy_fingerprint=fingerprint,
+            reason=f"failed cleanup {index}",
+        )
+    assert renderer._source_inpainting_grant(
+        brief,
+        destination_platform=Platform.TIKTOK,
+    ) is None
 
 
 def test_learned_text_complaints_suppress_all_overlays(
@@ -1215,6 +1243,7 @@ async def test_final_watermark_scan_and_digest_use_telegram_ready_bytes(
 ) -> None:
     service = _ladder_service(tmp_path, monkeypatch)
     events: list[str] = []
+    observed_job: dict[str, object] = {}
 
     async def repair(*_args: object, **_kwargs: object) -> InpaintingOutcome:
         repaired = tmp_path / "repaired.mp4"
@@ -1249,6 +1278,7 @@ async def test_final_watermark_scan_and_digest_use_telegram_ready_bytes(
         return ()
 
     async def invoke(job: dict, _path: Path) -> dict[str, object]:
+        observed_job.update(job)
         output = Path(job["outputPath"])
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"\x00" * 2048)
@@ -1266,6 +1296,15 @@ async def test_final_watermark_scan_and_digest_use_telegram_ready_bytes(
     assert asset.error_message is None
     assert events == ["normalize", "fit", "validate", "verify"]
     assert asset.content_sha256 == hashlib.sha256(b"telegram-ready").hexdigest()
+    expected_bitrate = min(
+        service.settings.remotion_video_bitrate_cap_bps,
+        service._delivery_video_bitrate(30.0),
+    )
+    expected_kbps = (expected_bitrate + 999) // 1_000
+    assert observed_job["videoBitrate"] == f"{expected_kbps}K"
+    assert observed_job["encodingMaxRate"] == f"{expected_kbps}K"
+    assert observed_job["encodingBufferSize"] == f"{expected_kbps * 2}K"
+    assert observed_job["x264Preset"] == "medium"
 
 
 @pytest.mark.asyncio

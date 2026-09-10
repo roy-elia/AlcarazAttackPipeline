@@ -45,6 +45,8 @@ from services.audit import AuditService
 from services.candidate_queue import CandidateQueue, QueuedCandidate
 from services.checkpoint_security import private_sqlite_checkpointer
 from services.run_budget import BudgetAmounts, BudgetExceeded, DailyCeilings, RunBudget
+from services.watermark_policy import watermark_repair_policy_fingerprint
+from services.watermark_quarantine import WatermarkQuarantineStore
 
 
 DEFAULT_CHECKPOINT_DB = Path(".langgraph_checkpoints.sqlite")
@@ -136,6 +138,9 @@ def _set_run_artifact_environment(runs_dir: Path) -> None:
             "YOUTUBE_PERFORMANCE_LEDGER_PATH": str(
                 runs_dir / "youtube_performance.sqlite"
             ),
+            "SOURCE_WATERMARK_QUARANTINE_PATH": str(
+                runs_dir / "watermark-quarantine.sqlite"
+            ),
         }
     )
 
@@ -158,6 +163,63 @@ class _ReviewRoundOutcome:
     budget_blocked: bool = False
 
 
+def _remove_watermark_qa_previews(
+    output_path: str,
+    interrupt_payload: dict[str, Any],
+) -> None:
+    """Remove local QA contact sheets after Telegram review has settled."""
+
+    render_parent = Path(output_path).expanduser().resolve(strict=False).parent
+    for raw_path in interrupt_payload.get("watermark_qa_preview_paths", ()):
+        candidate = Path(str(raw_path)).expanduser()
+        try:
+            if candidate.is_symlink():
+                continue
+            resolved = candidate.resolve(strict=True)
+            if (
+                resolved.parent != render_parent
+                or resolved.suffix.casefold() != ".png"
+                or ".watermark-qa-" not in resolved.name
+            ):
+                continue
+            resolved.unlink()
+        except OSError:
+            # The review decision is durable; retention cleanup is best effort
+            # and must not turn that settled decision into a failed run.
+            continue
+
+
+def _record_watermark_cleanup_review(
+    settings: Any,
+    interrupt_payload: dict[str, Any],
+    review: TelegramReviewOutcome,
+) -> bool:
+    """Update reviewer health only for a repair the reviewer actually saw."""
+
+    account = interrupt_payload.get("origin_account")
+    if interrupt_payload.get("source_mark_resolution") != "repaired" or not account:
+        return False
+    try:
+        store = WatermarkQuarantineStore(settings)
+        fingerprint = watermark_repair_policy_fingerprint(settings)
+        if FeedbackCategory.SOURCE_WATERMARK in review.categories:
+            health = store.record_reviewer_report(
+                str(account),
+                policy_fingerprint=fingerprint,
+            )
+            return health.quarantined()
+        if review.approved:
+            store.record_reviewer_approval(
+                str(account),
+                policy_fingerprint=fingerprint,
+            )
+    except (OSError, sqlite3.Error, ValueError):
+        # The review itself has already been persisted. Quarantine telemetry
+        # cannot rewrite the reviewer decision or lose the feedback record.
+        return False
+    return False
+
+
 async def _run_review_round(
     *,
     settings: Any,
@@ -178,6 +240,8 @@ async def _run_review_round(
 
     try:
         async with HumanApprovalService(settings=settings) as approval_service:
+            qa_payload = interrupt_payload.get("watermark_repair_qa")
+            qa_payload = qa_payload if isinstance(qa_payload, dict) else {}
             review_session = await approval_service.send_for_publish_review(
                 video_path=output_path,
                 brief_summary=brief_summary,
@@ -186,6 +250,16 @@ async def _run_review_round(
                 rounds_remaining=rounds_remaining,
                 alternate_source_count=max(
                     0, int(interrupt_payload.get("alternate_source_count") or 0)
+                ),
+                qa_preview_paths=tuple(
+                    str(path)
+                    for path in interrupt_payload.get(
+                        "watermark_qa_preview_paths", ()
+                    )
+                ),
+                qa_preview_sha256=tuple(
+                    str(digest)
+                    for digest in qa_payload.get("preview_sha256", ())
                 ),
             )
     except TimeoutError:
@@ -217,6 +291,11 @@ async def _run_review_round(
         thread_id=args.thread_id,
         interrupt_payload=interrupt_payload,
         review=review,
+    )
+    watermark_cleanup_quarantined = _record_watermark_cleanup_review(
+        settings,
+        interrupt_payload,
+        review,
     )
     if isinstance(review_message_id, int):
         TelegramReviewRegistry.from_settings(settings).register(
@@ -256,9 +335,11 @@ async def _run_review_round(
                 category.value for category in review.categories
             ],
             "feedback_length": len(review.feedback_text or ""),
+            "watermark_cleanup_quarantined": watermark_cleanup_quarantined,
             "interrupt": interrupt_payload,
         },
     )
+    _remove_watermark_qa_previews(output_path, interrupt_payload)
     if watermark_warning is not None:
         # Best effort by design: a failed warning must not hold up a decision
         # the reviewer already made.

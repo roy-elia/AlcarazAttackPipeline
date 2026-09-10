@@ -162,6 +162,12 @@ The 2026-09-05 remediation closed the code-owned backlog:
     preflight, watermark inventory, isolated queue transitions, unknown `.env`
     keys, and a non-secret effective configuration manifest without changing
     launchd. Install runs the same additional queue gate.
+19. Watermark hardening now includes opt-in local-contrast and multi-phase
+    templates, same-shot donor enforcement, strict per-frame residual blocking,
+    seam/flicker gates, digest-bound Telegram QA contact sheets, duration-aware
+    first-pass Remotion bitrate control, and an account/policy circuit breaker.
+    Repeated mechanical or reviewer-visible failures quarantine only the affected
+    cleanup policy and surface in operations status.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use

@@ -44,6 +44,8 @@ from services.renderer import (
     VERTICAL_WIDTH,
     _WATERMARK_FRAME_ROW_BYTES,
     _WATERMARK_MASK_FRAME_BYTES,
+    _WATERMARK_CONTRAST_PREVIEW_SUFFIX,
+    _WATERMARK_CONTRAST_SUFFIX,
     _WATERMARK_PERSIST_PREVIEW_SUFFIX,
     _WATERMARK_PERSIST_RADIUS_FRAMES,
     _WATERMARK_PERSIST_SUFFIX,
@@ -88,6 +90,7 @@ def _grab_masks(
     frames: int,
     ffmpeg_bin: str,
     persist_radius: int | None = None,
+    local_contrast: bool = False,
 ) -> list[bytes]:
     """Return ``frames`` consecutive scan masks centred on ``timestamp``.
 
@@ -124,6 +127,7 @@ def _grab_masks(
             fit_vertical=True,
             whole_frame=True,
             persist_radius=persist_radius,
+            local_contrast=local_contrast,
         ),
         "-an",
         "-frames:v",
@@ -386,6 +390,7 @@ def capture(namespace: argparse.Namespace) -> int:
         frames=namespace.frames,
         ffmpeg_bin=settings.ffmpeg_bin,
         persist_radius=persist_radius,
+        local_contrast=bool(getattr(namespace, "local_contrast", False)),
     )
     print(
         f"sampled {len(masks)} scan frame(s) around t={namespace.timestamp:.3f}s "
@@ -426,16 +431,15 @@ def capture(namespace: argparse.Namespace) -> int:
     root = _template_dir(namespace)
     root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o700)
-    suffix = (
-        _WATERMARK_PERSIST_SUFFIX
-        if namespace.persistent
-        else _WATERMARK_TEMPLATE_SUFFIX
-    )
-    preview_suffix = (
-        _WATERMARK_PERSIST_PREVIEW_SUFFIX
-        if namespace.persistent
-        else _WATERMARK_TEMPLATE_PREVIEW_SUFFIX
-    )
+    if namespace.persistent:
+        suffix = _WATERMARK_PERSIST_SUFFIX
+        preview_suffix = _WATERMARK_PERSIST_PREVIEW_SUFFIX
+    elif getattr(namespace, "local_contrast", False):
+        suffix = _WATERMARK_CONTRAST_SUFFIX
+        preview_suffix = _WATERMARK_CONTRAST_PREVIEW_SUFFIX
+    else:
+        suffix = _WATERMARK_TEMPLATE_SUFFIX
+        preview_suffix = _WATERMARK_TEMPLATE_PREVIEW_SUFFIX
     template_path = root / f"{stem}{suffix}"
     preview_path = root / f"{stem}{preview_suffix}"
     if template_path.exists() and not namespace.force:
@@ -458,6 +462,34 @@ def capture(namespace: argparse.Namespace) -> int:
     return 0
 
 
+def capture_phase_set(namespace: argparse.Namespace) -> int:
+    """Install distinct templates for the visible phases of an animated mark."""
+
+    timestamps = (namespace.timestamp, *namespace.phase_timestamp)
+    if len(timestamps) == 1:
+        return capture(namespace)
+    base = (namespace.variant or "").strip().casefold()
+    for index, timestamp in enumerate(timestamps):
+        label = f"phase-{index:02d}" if not base else f"{base}-phase-{index:02d}"
+        child = argparse.Namespace(
+            **{
+                **vars(namespace),
+                "timestamp": timestamp,
+                "variant": label,
+                "phase_timestamp": [],
+            }
+        )
+        result = capture(child)
+        if result:
+            return result
+    action = "validated" if namespace.dry_run else "installed"
+    print(
+        f"{action} {len(timestamps)} phase template(s); the detector will match "
+        "each independently and merge their time-varying footprints"
+    )
+    return 0
+
+
 def show(namespace: argparse.Namespace) -> int:
     """Print what an installed template actually contains."""
 
@@ -472,6 +504,8 @@ def show(namespace: argparse.Namespace) -> int:
     suffix = (
         _WATERMARK_PERSIST_SUFFIX
         if namespace.persistent
+        else _WATERMARK_CONTRAST_SUFFIX
+        if getattr(namespace, "local_contrast", False)
         else _WATERMARK_TEMPLATE_SUFFIX
     )
     path = _template_dir(namespace) / f"{stem}{suffix}"
@@ -495,7 +529,11 @@ def list_templates(namespace: argparse.Namespace) -> int:
         print(f"no template directory at {root}")
         return 0
     paths = sorted(
-        (*root.glob(f"*{_WATERMARK_TEMPLATE_SUFFIX}"), *root.glob(f"*{_WATERMARK_PERSIST_SUFFIX}"))
+        (
+            *root.glob(f"*{_WATERMARK_TEMPLATE_SUFFIX}"),
+            *root.glob(f"*{_WATERMARK_CONTRAST_SUFFIX}"),
+            *root.glob(f"*{_WATERMARK_PERSIST_SUFFIX}"),
+        )
     )
     if not paths:
         print(f"no templates installed in {root}")
@@ -503,12 +541,21 @@ def list_templates(namespace: argparse.Namespace) -> int:
     print(f"{len(paths)} template(s) in {root}")
     for path in paths:
         persistent = path.name.endswith(_WATERMARK_PERSIST_SUFFIX)
-        suffix = _WATERMARK_PERSIST_SUFFIX if persistent else _WATERMARK_TEMPLATE_SUFFIX
+        local_contrast = path.name.endswith(_WATERMARK_CONTRAST_SUFFIX)
+        suffix = (
+            _WATERMARK_PERSIST_SUFFIX
+            if persistent
+            else _WATERMARK_CONTRAST_SUFFIX
+            if local_contrast
+            else _WATERMARK_TEMPLATE_SUFFIX
+        )
         stem = path.name[: -len(suffix)]
         handle, _, variant = stem.partition("@")
         label = f"@{handle}" + (f" [{variant}]" if variant else "")
         if persistent:
             label += " [persistent]"
+        elif local_contrast:
+            label += " [local-contrast]"
         try:
             template = build_watermark_template(
                 handle,
@@ -562,6 +609,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Seconds into the clip where the mark is fully drawn.",
     )
     capture_parser.add_argument(
+        "--phase-timestamp",
+        action="append",
+        type=float,
+        default=[],
+        help=(
+            "Additional seconds showing distinct animation phases. Supplying one "
+            "or more installs phase-00, phase-01, ... variants instead of a single "
+            "template, so a travelling cursor or wipe bar has its own shape."
+        ),
+    )
+    capture_parser.add_argument(
         "--box",
         type=_parse_box,
         default=None,
@@ -598,7 +656,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "mask and install it for the persistent detector."
         ),
     )
-    capture_parser.set_defaults(handler=capture)
+    capture_parser.add_argument(
+        "--local-contrast",
+        action="store_true",
+        help=(
+            "Use the polarity-independent local-contrast detector for a dim grey "
+            "or brightness-inverting mark. This installs .wmcontrast templates and "
+            "does not lower the global bright-mask threshold."
+        ),
+    )
+    capture_parser.set_defaults(handler=capture_phase_set)
 
     show_parser = subparsers.add_parser(
         "show",
@@ -607,12 +674,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     show_parser.add_argument("--account", required=True)
     show_parser.add_argument("--variant", default=None)
     show_parser.add_argument("--persistent", action="store_true")
+    show_parser.add_argument("--local-contrast", action="store_true")
     show_parser.set_defaults(handler=show)
 
     list_parser = subparsers.add_parser("list", help="List installed templates.")
     list_parser.set_defaults(handler=list_templates)
 
     namespace = parser.parse_args(argv)
+    if getattr(namespace, "persistent", False) and getattr(
+        namespace, "local_contrast", False
+    ):
+        parser.error("--persistent and --local-contrast are separate detector modes")
+    if getattr(namespace, "persistent", False) and getattr(
+        namespace, "phase_timestamp", ()
+    ):
+        parser.error("--persistent and --phase-timestamp are separate detector modes")
     if getattr(namespace, "frames", 1) < 1:
         parser.error("--frames must be at least 1")
     return namespace

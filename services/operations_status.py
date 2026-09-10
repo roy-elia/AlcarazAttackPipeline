@@ -22,11 +22,12 @@ from services.source_registry import SourceRegistry
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.watermark_canary import load_watermark_canary_result
 from services.watermark_policy import watermark_repair_policy_fingerprint
+from services.watermark_quarantine import WatermarkQuarantineStore
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -175,6 +176,13 @@ class OperationsStatusService:
         watermark_canary, render_epoch, repair_policy_fingerprint = (
             self._watermark_canary_status()
         )
+        watermark_cleanup = WatermarkQuarantineStore(
+            self.settings,
+            runs_dir=self.runs_dir,
+        ).summary(
+            policy_fingerprint=repair_policy_fingerprint,
+            now=instant,
+        )
         render_outcomes = self._render_outcomes(
             now=instant,
             active_since=render_epoch,
@@ -233,6 +241,8 @@ class OperationsStatusService:
             and watermark_canary["status"] != "passed"
         ):
             alerts.append("watermark_canary_not_ready")
+        if watermark_cleanup["quarantined"]:
+            alerts.append("watermark_cleanup_quarantined")
         if tiktok_handoff_sla["over_sla"]:
             alerts.append("tiktok_handoff_sla_missed")
         if render_slo["status"] == "missed":
@@ -376,6 +386,7 @@ class OperationsStatusService:
                 ),
             },
             "watermark_canary": watermark_canary,
+            "watermark_cleanup": watermark_cleanup,
             "subscribe_cue": subscribe_cue,
             "operator_blockers": blockers,
             "recent_runs": self._recent_runs(limit=12),

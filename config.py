@@ -1561,6 +1561,16 @@ class Settings(BaseSettings):
         le=8,
         description="Maximum Chromium render concurrency passed to Remotion.",
     )
+    remotion_video_bitrate_cap_bps: int = Field(
+        default=10_000_000,
+        ge=1_000_000,
+        le=50_000_000,
+        description=(
+            "Maximum H.264 video bitrate selected for the first Remotion encode. "
+            "The renderer also derives a lower duration-aware Telegram limit, so "
+            "the reviewed file normally needs no second lossy delivery transcode."
+        ),
+    )
     render_burn_hook_text: bool = Field(
         default=False,
         description="Burn strategist hook text into the video; disabled to keep match footage clean.",
@@ -1835,6 +1845,81 @@ class Settings(BaseSettings):
         description=(
             "Target frames reconstructed concurrently by the clean-plate tool. "
             "OpenCV's nested worker pool is disabled during this bounded parallel loop."
+        ),
+    )
+    clean_plate_intermediate_crf: int = Field(
+        default=10,
+        ge=0,
+        le=30,
+        description=(
+            "H.264 CRF for the repaired source handed to Remotion. Ten is a "
+            "near-lossless intermediate; the final delivery bitrate is controlled "
+            "by Remotion so the repaired pixels do not accumulate avoidable loss."
+        ),
+    )
+    clean_plate_scene_cut_threshold: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=100.0,
+        description=(
+            "Downscaled luma/histogram discontinuity that closes a clean-plate "
+            "donor shot. Donors across a replay or camera cut are never used."
+        ),
+    )
+    clean_plate_max_seam_excess: float = Field(
+        default=24.0,
+        ge=0.0,
+        le=255.0,
+        description=(
+            "Maximum added luma discontinuity across a repaired region boundary."
+        ),
+    )
+    clean_plate_max_flicker_excess: float = Field(
+        default=18.0,
+        ge=0.0,
+        le=255.0,
+        description=(
+            "Maximum repaired-region temporal change beyond the source and its "
+            "surrounding motion before boiling/flicker is refused."
+        ),
+    )
+    source_watermark_qa_preview_enabled: bool = Field(
+        default=True,
+        description=(
+            "Generate owner-only before/after/difference contact sheets for repaired "
+            "regions and send them with the Telegram approval review."
+        ),
+    )
+    source_watermark_quarantine_path: Path = Field(
+        default=Path("runs/watermark-quarantine.sqlite"),
+        description=(
+            "Private per-account, per-repair-policy cleanup outcome ledger."
+        ),
+    )
+    source_watermark_quarantine_failure_threshold: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description=(
+            "Consecutive mechanical watermark-removal failures before automatic "
+            "cleanup is quarantined for that account and policy fingerprint."
+        ),
+    )
+    source_watermark_quarantine_reviewer_threshold: int = Field(
+        default=2,
+        ge=1,
+        le=20,
+        description=(
+            "Reviewer 'watermark visible' reports before cleanup is quarantined."
+        ),
+    )
+    source_watermark_quarantine_seconds: int = Field(
+        default=7 * 24 * 60 * 60,
+        ge=60,
+        le=90 * 24 * 60 * 60,
+        description=(
+            "Quarantine duration. A changed repair-policy fingerprint starts a new "
+            "record, so a verified detector or repair revision can be canaried."
         ),
     )
     vsr_python_bin: str = Field(

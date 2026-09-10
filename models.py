@@ -795,6 +795,7 @@ class WatermarkRepairQA(StrictSchema):
 
     backend: Literal["clean_plate_local"] = "clean_plate_local"
     profile: Literal["balanced", "strict"]
+    verification_schema: Literal[1, 2] = 1
     regions_checked: int = Field(..., ge=1)
     frames_checked: int = Field(..., ge=1)
     frames_repaired: int = Field(..., ge=1)
@@ -806,14 +807,32 @@ class WatermarkRepairQA(StrictSchema):
     min_donor_depth: int = Field(..., ge=0)
     donor_depth_minimum: int = Field(..., ge=1)
     checks_passed: list[
-        Literal["subject", "containment", "coverage", "timing"]
-    ] = Field(..., min_length=4, max_length=4)
+        Literal[
+            "subject",
+            "residual",
+            "containment",
+            "coverage",
+            "timing",
+            "seam",
+            "flicker",
+        ]
+    ] = Field(..., min_length=4, max_length=7)
+    max_seam_excess: float = Field(default=0.0, ge=0.0, le=255.0)
+    seam_excess_limit: float = Field(default=0.0, ge=0.0, le=255.0)
+    max_flicker_excess: float = Field(default=0.0, ge=0.0, le=255.0)
+    flicker_excess_limit: float = Field(default=0.0, ge=0.0, le=255.0)
+    shot_boundaries_respected: bool = True
+    preview_sha256: list[str] = Field(default_factory=list, max_length=8)
     evidence_sha256: str = Field(..., pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def require_a_passing_quality_record(self) -> "WatermarkRepairQA":
         required = {"subject", "containment", "coverage", "timing"}
-        if set(self.checks_passed) != required:
+        if self.verification_schema >= 2:
+            required.update({"seam", "flicker"})
+            if self.profile == "strict":
+                required.add("residual")
+        if not required.issubset(self.checks_passed):
             raise ValueError("watermark repair QA requires every preservation check")
         if self.frames_without_donor:
             raise ValueError("watermark repair QA cannot contain missing donors")
@@ -823,6 +842,14 @@ class WatermarkRepairQA(StrictSchema):
             raise ValueError("watermark repair QA exceeds its invented-fill limit")
         if self.min_donor_depth < self.donor_depth_minimum:
             raise ValueError("watermark repair QA is below its donor-depth minimum")
+        if self.max_seam_excess > self.seam_excess_limit:
+            raise ValueError("watermark repair QA exceeds its seam limit")
+        if self.max_flicker_excess > self.flicker_excess_limit:
+            raise ValueError("watermark repair QA exceeds its flicker limit")
+        if not self.shot_boundaries_respected:
+            raise ValueError("watermark repair QA crossed a shot boundary")
+        if any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in self.preview_sha256):
+            raise ValueError("watermark repair QA preview digests must be SHA-256")
         return self
 
 
@@ -899,6 +926,21 @@ class RenderedAsset(StrictSchema):
             "Independent preservation and donor-provenance evidence for a source "
             "watermark repair. The final output hash remains the binding for the "
             "exact bytes shown in Telegram."
+        ),
+    )
+    watermark_qa_preview_paths: list[str] = Field(
+        default_factory=list,
+        max_length=8,
+        description=(
+            "Owner-only before/after/difference contact sheets sent beside the "
+            "Telegram review. Their bytes are bound by watermark_repair_qa."
+        ),
+    )
+    source_mark_repair_attempted: bool = Field(
+        default=False,
+        description=(
+            "Whether a rights-gated inpainting backend actually ran. Used to keep "
+            "repair-health telemetry separate from rights and canary refusals."
         ),
     )
     source_mark_resolution: (

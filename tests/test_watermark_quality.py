@@ -93,3 +93,46 @@ def test_repair_qa_model_refuses_a_self_inconsistent_pass() -> None:
         WatermarkRepairQA(**{**values, "max_subject_pixels": 1})
     with pytest.raises(ValueError, match="donor-depth"):
         WatermarkRepairQA(**{**values, "min_donor_depth": 9})
+
+
+def test_repair_qa_schema_two_requires_artifact_checks_and_valid_visual_evidence() -> None:
+    values = {
+        "profile": "strict",
+        "verification_schema": 2,
+        "regions_checked": 1,
+        "frames_checked": 100,
+        "frames_repaired": 20,
+        "frames_without_donor": 0,
+        "max_subject_pixels": 0,
+        "subject_pixels_limit": 0,
+        "worst_guessed_share": 0.0,
+        "guessed_share_limit": 0.0,
+        "min_donor_depth": 10,
+        "donor_depth_minimum": 10,
+        "max_seam_excess": 3.0,
+        "seam_excess_limit": 4.0,
+        "max_flicker_excess": 2.0,
+        "flicker_excess_limit": 3.0,
+        "shot_boundaries_respected": True,
+        "preview_sha256": ["b" * 64],
+        "checks_passed": [
+            "subject",
+            "residual",
+            "containment",
+            "coverage",
+            "timing",
+            "seam",
+            "flicker",
+        ],
+        "evidence_sha256": "a" * 64,
+    }
+
+    WatermarkRepairQA(**values)
+    with pytest.raises(ValueError, match="seam limit"):
+        WatermarkRepairQA(**{**values, "max_seam_excess": 5.0})
+    with pytest.raises(ValueError, match="flicker limit"):
+        WatermarkRepairQA(**{**values, "max_flicker_excess": 4.0})
+    with pytest.raises(ValueError, match="shot boundary"):
+        WatermarkRepairQA(**{**values, "shot_boundaries_respected": False})
+    with pytest.raises(ValueError, match="preview digests"):
+        WatermarkRepairQA(**{**values, "preview_sha256": ["not-a-digest"]})

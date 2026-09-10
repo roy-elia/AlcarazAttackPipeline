@@ -8,12 +8,13 @@ import hashlib
 import json
 import math
 import os
+import stat
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Protocol
+from typing import Any, AsyncIterator, Callable, Protocol, Sequence
 from uuid import uuid4
 
 import httpx
@@ -234,6 +235,8 @@ class HumanApprovalService:
         publish_target: Platform | None = None,
         rounds_remaining: int = 1,
         alternate_source_count: int = 0,
+        qa_preview_paths: Sequence[str] = (),
+        qa_preview_sha256: Sequence[str] = (),
     ) -> TelegramReviewSession:
         """Send a creator-facing review and return its opaque message handle.
 
@@ -250,6 +253,11 @@ class HumanApprovalService:
             require_matching_sha256(resolved, expected_sha256)
         elif not self.settings.use_mock_telegram:
             raise ValueError("live approval requires the rendered asset SHA-256 digest")
+        qa_previews = self._validate_qa_previews(
+            resolved,
+            qa_preview_paths,
+            qa_preview_sha256,
+        )
 
         if self.settings.use_mock_telegram:
             await asyncio.sleep(1)
@@ -281,6 +289,10 @@ class HumanApprovalService:
             if not isinstance(details_message_id, int):
                 raise ValueError("Telegram approval details are missing message_id")
             try:
+                await self._send_qa_previews(
+                    qa_previews,
+                    reply_to_message_id=details_message_id,
+                )
                 summary_message = await self._send_text(
                     summary_text,
                     reply_to_message_id=details_message_id,
@@ -311,6 +323,62 @@ class HumanApprovalService:
                 outcome=outcome,
                 details_message_id=details_message_id,
             )
+
+    @staticmethod
+    def _validate_qa_previews(
+        video: Path,
+        preview_paths: Sequence[str],
+        preview_sha256: Sequence[str],
+    ) -> tuple[Path, ...]:
+        """Bind owner-only QA images to the same render directory and hashes."""
+
+        if len(preview_paths) != len(preview_sha256):
+            raise ValueError("watermark QA previews are missing digest evidence")
+        if len(preview_paths) > 8:
+            raise ValueError("watermark QA preview count exceeds its bound")
+        resolved: list[Path] = []
+        for raw, expected in zip(preview_paths, preview_sha256):
+            candidate = Path(raw).expanduser()
+            if candidate.is_symlink():
+                raise ValueError("watermark QA preview cannot be a symlink")
+            path = candidate.resolve(strict=True)
+            if (
+                path.parent != video.parent
+                or path.suffix.casefold() != ".png"
+                or ".watermark-qa-" not in path.name
+            ):
+                raise ValueError("watermark QA preview must be a PNG beside the render")
+            if stat.S_IMODE(path.stat().st_mode) & 0o077:
+                raise ValueError("watermark QA preview must be owner-only")
+            require_matching_sha256(path, expected)
+            resolved.append(path)
+        return tuple(resolved)
+
+    async def _send_qa_previews(
+        self,
+        previews: Sequence[Path],
+        *,
+        reply_to_message_id: int,
+    ) -> None:
+        """Send repair evidence privately in the configured approval chat."""
+
+        chat_id = self._require_chat_id()
+        for index, preview in enumerate(previews, start=1):
+            with preview.open("rb") as handle:
+                response = await self._post_telegram(
+                    self._telegram_method_url("sendPhoto"),
+                    data={
+                        "chat_id": chat_id,
+                        "caption": (
+                            f"Watermark QA {index}/{len(previews)}: "
+                            "original, repaired, amplified difference"
+                        ),
+                        "reply_to_message_id": str(reply_to_message_id),
+                    },
+                    files={"photo": (preview.name, handle, "image/png")},
+                )
+            _raise_for_retryable_status(response)
+            _raise_for_telegram_status(response)
 
     @retry(
         # The only outbound call that was not retried, and the most expensive
