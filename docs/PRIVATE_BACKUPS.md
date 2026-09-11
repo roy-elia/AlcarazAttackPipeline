@@ -90,6 +90,11 @@ The manifest records `"consistency": "per_file"`, and that is the honest limit.
 
 Each SQLite database is snapshotted through SQLite's own backup API and must pass
 `PRAGMA quick_check`, so no individual database is captured torn or mid-write.
+Each manifest entry records that integrity result, and extraction runs a full
+`PRAGMA integrity_check` against every restored SQLite file before accepting the
+restore. The manifest also records Python, SQLite, operating-system, and machine
+versions; dependency-manifest hashes; and the classes intentionally excluded
+from the archive.
 But the files are captured one after another, not under a single global lock. A
 backup taken while the pipeline is running can hold a publish ledger from one
 instant and a candidate queue from a slightly later one: each file internally
@@ -112,4 +117,6 @@ Extraction never overwrites live state. It requires a new output directory:
 
 Stop the supervisor before manually restoring databases. Verify the extracted
 manifest and replace live files deliberately rather than copying the whole
-directory over a running pipeline.
+directory over a running pipeline. Complete the quarterly exercise in
+[`WARM_RECOVERY.md`](WARM_RECOVERY.md) before relying on a new machine or backup
+location.

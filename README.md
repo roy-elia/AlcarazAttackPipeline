@@ -719,6 +719,14 @@ mature observations, small source-account tie-breakers and aggregate title/edit
 guidance reach the strategist and optimizer. They cannot bypass rights,
 media-quality, or human-approval gates.
 
+Collection and derived reporting are separate controls. Raw API-provided counts
+may be collected while `YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED=false`, but
+ratios, scores, rankings, experiment winners, and learned guidance stay
+suppressed. Set that attestation true only after Google accepts the applicable
+YouTube Data API Analytics and Reporting Additional Policy. Every enabled
+derived value is labelled as independently calculated and not supplied by
+YouTube.
+
 Reauthorize once with the default scopes, set
 `YOUTUBE_PERFORMANCE_ENABLED=true`, and restart the LaunchAgent. The supervisor
 runs collection as a best-effort sidecar; its failure never blocks a post.
@@ -732,6 +740,8 @@ conversion is the decision metric and average view percentage is the guardrail.
 
 ```dotenv
 YOUTUBE_PERFORMANCE_ENABLED=true
+YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED=false
+YOUTUBE_TRANSFORMATIVE_ANALYSIS_REQUIRED=true
 CREATIVE_EXPERIMENT_ENABLED=true
 CREATIVE_EXPERIMENT_ID=analysis-edit-v1
 CREATIVE_ANALYSIS_VARIANT_SHARE=0.5
@@ -743,6 +753,12 @@ CREATIVE_RETENTION_GUARDRAIL=0.75
 Change only the experiment ID when the creative treatment itself changes. Do
 not enable the experiment until YouTube performance collection is healthy;
 settings validation rejects that unmeasurable combination.
+
+The same sidecar performs a recurring authorization and stored-video existence
+check and enforces the active 30-day or conditional 36-month retention window.
+Audit it locally with `youtube_data_lifecycle.py audit`. The destructive
+`revoke-and-delete` command requires the exact confirmation token printed by its
+help and removes both the Google grant and local YouTube performance data.
 
 ### Encrypted private-state backups
 
@@ -757,7 +773,10 @@ Create an authenticated AES-256-GCM snapshot with:
 The command snapshots live SQLite databases through SQLite's backup API and
 immediately verifies the encrypted archive, leaving a private freshness receipt
 for Operations. Keep a separate copy of the key and
-the encrypted archive in different trusted locations. Recovery and verification
+the encrypted archive in different trusted locations. The manifest records the
+runtime and dependency fingerprints; extraction runs a full SQLite integrity
+check. Follow `docs/WARM_RECOVERY.md` for the quarterly recovery exercise.
+Recovery and verification
 instructions are in [`docs/PRIVATE_BACKUPS.md`](docs/PRIVATE_BACKUPS.md).
 
 To unload the service and remove only its generated plist, preserving all run

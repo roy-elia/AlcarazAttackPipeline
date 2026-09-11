@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 
 from config import Settings
-from models import OptimizedMetadata, Platform, RenderProvider, RenderedAsset
+from models import (
+    OptimizedMetadata,
+    Platform,
+    RenderProvider,
+    RenderedAsset,
+    YouTubePostDisclosure,
+)
 from services.publisher import PublishingService, TikTokPublisher, YouTubeShortsPublisher
 
 
@@ -30,6 +36,10 @@ async def test_publishing_service_mock_mode_returns_platform_urls() -> None:
             asset=asset,
             metadata=metadata,
             platforms=[Platform.YOUTUBE_SHORTS, Platform.TIKTOK],
+            youtube_post_disclosure=YouTubePostDisclosure(
+                contains_synthetic_media=False,
+                reason="Test footage is not altered or synthetic.",
+            ),
             before_external_side_effect=claimed.append,
         )
 
@@ -40,6 +50,29 @@ async def test_publishing_service_mock_mode_returns_platform_urls() -> None:
     assert result[Platform.TIKTOK].visibility == "SELF_ONLY"
     assert result[Platform.TIKTOK].share_url is None
     assert claimed == [Platform.YOUTUBE_SHORTS, Platform.TIKTOK]
+
+
+@pytest.mark.asyncio
+async def test_youtube_dispatch_requires_a_per_run_disclosure() -> None:
+    settings = Settings(mock_mode=True, _env_file=None)
+    asset = RenderedAsset(
+        provider=RenderProvider.REMOTION,
+        render_id="render-disclosure",
+        output_path="runs/render-disclosure/video.mp4",
+    )
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Grounded tennis analysis",
+        caption="Watch how the point develops.",
+    )
+
+    async with PublishingService(settings=settings) as service:
+        with pytest.raises(ValueError, match="per-run disclosure"):
+            await service.dispatch_to_platforms(
+                asset=asset,
+                metadata=metadata,
+                platforms=[Platform.YOUTUBE_SHORTS],
+            )
 
 
 @pytest.mark.asyncio

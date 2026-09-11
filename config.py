@@ -2382,6 +2382,16 @@ class Settings(BaseSettings):
             "YouTube Shorts."
         ),
     )
+    youtube_derived_metrics_compliance_accepted: bool = Field(
+        default=False,
+        description=(
+            "Operator attestation that Google accepted the YouTube Data API "
+            "Additional Policy amendment covering derived Analytics and "
+            "Reporting metrics. Until accepted, the pipeline stores and reports "
+            "only API-provided values and suppresses ratios, scores, rankings, "
+            "experiment winners, and optimization guidance derived from them."
+        ),
+    )
     youtube_subscribe_cue_enabled_at: datetime | None = Field(
         default=datetime(2026, 8, 17, tzinfo=timezone.utc),
         description=(
@@ -2408,11 +2418,32 @@ class Settings(BaseSettings):
         default=Path("runs/youtube_performance.sqlite"),
         description="Private SQLite store for owned-post performance snapshots.",
     )
+    youtube_data_lifecycle_receipt_path: Path = Field(
+        default=Path("runs/youtube_data_lifecycle.json"),
+        description=(
+            "Private receipt for the last YouTube authorization, video-existence, "
+            "and retention reconciliation."
+        ),
+    )
+    youtube_data_lifecycle_interval_days: int = Field(
+        default=30,
+        ge=1,
+        le=30,
+        description="Maximum days between YouTube API data lifecycle checks.",
+    )
     creative_experiment_enabled: bool = Field(
         default=False,
         description=(
             "Deterministically compare the normal highlight edit with a grounded "
             "analysis-callout variant and track settled owned-post outcomes."
+        ),
+    )
+    youtube_transformative_analysis_required: bool = Field(
+        default=False,
+        description=(
+            "Make grounded analysis edits the YouTube default. When the creative "
+            "experiment is enabled, its pre-registered highlight control remains "
+            "eligible until both variants reach the configured evidence floor."
         ),
     )
     creative_experiment_id: str = Field(
@@ -2471,6 +2502,14 @@ class Settings(BaseSettings):
         description=(
             "Playlist ID for 'Next Gen: Alcaraz, Sinner, Rune'. Unset means the "
             "pipeline uploads without filing the video."
+        ),
+    )
+    youtube_playlist_filing_enabled: bool = Field(
+        default=False,
+        description=(
+            "Request the optional youtube.force-ssl OAuth scope and file uploads "
+            "into configured playlists. Keep disabled unless playlist filing is "
+            "worth the additional write permission."
         ),
     )
     youtube_playlist_id_goat_moments: str | None = Field(

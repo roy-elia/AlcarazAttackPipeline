@@ -19,6 +19,7 @@ from models import PipelineStage, Platform
 from services.audit import AuditService
 from services.operations_status import OperationsStatusService
 from services.source_registry import SourceRegistry
+from services.telegram_review_registry import TelegramReviewRegistry
 from services.uptime_heartbeat import SupervisorHeartbeat
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.watermark_quarantine import WatermarkQuarantineStore
@@ -85,6 +86,37 @@ def test_status_projection_excludes_private_identifiers(
     assert "/private/secret/path" not in serialized
     assert "source_key" not in serialized
     assert "content_sha256" not in serialized
+
+
+def test_status_warns_before_telegram_update_retention_horizon(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    registry = TelegramReviewRegistry(
+        runs_dir / settings.telegram_review_registry_path.name
+    )
+    observed = datetime(2026, 9, 10, tzinfo=timezone.utc)
+    registry.record_transport_success(now=observed)
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {"healthy": False, "state": "offline"},
+    )
+
+    warning = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=observed + timedelta(hours=12)
+    )
+    critical = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=observed + timedelta(hours=20)
+    )
+
+    assert warning["telegram_transport"]["retention_horizon_state"] == "warning"
+    assert "telegram_poll_retention_warning" in warning["alerts"]
+    assert critical["telegram_transport"]["retention_horizon_state"] == "critical"
+    assert "telegram_poll_retention_critical" in critical["alerts"]
 
 
 def test_status_does_not_call_a_live_pid_route_ready_after_repeated_failures(
@@ -562,8 +594,8 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 11
-    assert snapshot["subscribe_cue"]["status"] == "collecting"
+    assert snapshot["schema_version"] == 12
+    assert snapshot["subscribe_cue"]["status"] == "compliance_blocked"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
     assert snapshot["safety"]["youtube_oauth_scope_verification_complete"] is False
     assert "youtube_oauth_consent_not_in_production" in snapshot["alerts"]

@@ -165,7 +165,11 @@ def build_digest(
         render_telemetry.account_summaries(now=instant),
         settings=settings,
     )
-    patterns = rank_patterns(competitors.videos(), limit=MAX_REPORTED_PATTERNS)
+    patterns = (
+        rank_patterns(competitors.videos(), limit=MAX_REPORTED_PATTERNS)
+        if settings.youtube_derived_metrics_compliance_accepted
+        else ()
+    )
     deep = deep_report or build_deep_report(
         settings,
         now=instant,
@@ -176,7 +180,10 @@ def build_digest(
         _actions_section(deep.actions, run_summary),
         _throughput_section(ledger, instant, settings),
         _reliability_section(registry, ledger, instant, run_summary),
-        _owned_section(snapshots),
+        _owned_section(
+            snapshots,
+            derived_allowed=settings.youtube_derived_metrics_compliance_accepted,
+        ),
         _source_section(source_scores, settings),
         _competitor_section(patterns, competitors.channel_counts()),
     ]
@@ -302,6 +309,8 @@ def _reliability_section(
 
 def _owned_section(
     snapshots: Sequence[YouTubePerformanceSnapshot],
+    *,
+    derived_allowed: bool = True,
 ) -> DigestSection:
     """Report each recent video against the channel's own median retention."""
 
@@ -318,9 +327,10 @@ def _owned_section(
         if snapshot.average_view_percentage is not None
     ]
     lines: list[str] = []
-    if retentions:
+    if retentions and derived_allowed:
         median = statistics.median(retentions)
         lines.append(f"median day-1 retention: {median:.0f}%")
+        lines.append("independently calculated; not supplied by YouTube")
     recent = sorted(snapshots, key=lambda item: item.published_at, reverse=True)[
         :MAX_SUMMARY_VIDEOS
     ]
@@ -358,6 +368,10 @@ def _source_section(
             priority=85,
         )
     lines: list[str] = []
+    if scores[0].derived_metrics_available:
+        lines.append("independently calculated; not supplied by YouTube")
+    else:
+        lines.append("derived audience ratios suppressed pending policy acceptance")
     for score in scores[:MAX_SOURCE_ACCOUNTS]:
         subscribers = (
             f"{score.subscribers_per_post:.2f} subs/post"

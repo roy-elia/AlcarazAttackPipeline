@@ -27,6 +27,7 @@ from models import (
     TikTokPostConsent,
     TikTokPrivacyLevel,
     YouTubeChannelIdentity,
+    YouTubePostDisclosure,
     YouTubePlaylist,
 )
 from services.media_integrity import require_matching_sha256
@@ -172,6 +173,7 @@ class YouTubeShortsPublisher:
         metadata: OptimizedMetadata,
         *,
         approved_channel_identity: YouTubeChannelIdentity | None = None,
+        post_disclosure: YouTubePostDisclosure | None = None,
         is_first_post: bool = True,
         revalidate_rights: Callable[[], None] | None = None,
         claim_publication: Callable[[], None] | None = None,
@@ -180,6 +182,14 @@ class YouTubeShortsPublisher:
 
         if metadata.platform != Platform.YOUTUBE_SHORTS:
             raise ValueError("YouTubeShortsPublisher requires youtube_shorts metadata")
+        if post_disclosure is None:
+            # Compatibility for direct service callers that predate the graph's
+            # digest-bound decision. The graph always supplies the per-run
+            # value; standalone callers receive the explicit operator default.
+            post_disclosure = YouTubePostDisclosure(
+                contains_synthetic_media=self.settings.youtube_contains_synthetic_media,
+                reason="Standalone publisher used the configured disclosure default.",
+            )
 
         title, description = self._ensure_shorts_marker(metadata)
         if self.settings.use_mock_publisher:
@@ -219,6 +229,7 @@ class YouTubeShortsPublisher:
             description=description,
             metadata=metadata,
             total_size=source_path.stat().st_size,
+            post_disclosure=post_disclosure,
         )
         await validate_public_source_url(
             upload_url,
@@ -366,6 +377,8 @@ class YouTubeShortsPublisher:
         playlist = metadata.playlist
         if playlist is None:
             return None, None
+        if not self.settings.youtube_playlist_filing_enabled:
+            return None, "playlist filing is disabled by least-privilege policy"
         playlist_id = self._playlist_id_for(playlist)
         if not playlist_id:
             return None, f"no playlist ID configured for {playlist.value}"
@@ -391,8 +404,8 @@ class YouTubeShortsPublisher:
             # 403 here almost always means the token predates the playlist scope.
             return None, (
                 f"playlist filing rejected with HTTP {exc.response.status_code}; "
-                "re-run authorize_youtube.py if the token predates the "
-                "youtube scope"
+                "re-run authorize_youtube.py if the token predates the optional "
+                "youtube.force-ssl scope"
             )
         except Exception as exc:  # noqa: BLE001 - see docstring
             return None, f"playlist filing failed: {type(exc).__name__}"
@@ -454,6 +467,7 @@ class YouTubeShortsPublisher:
         description: str,
         metadata: OptimizedMetadata,
         total_size: int,
+        post_disclosure: YouTubePostDisclosure,
     ) -> str:
         """Create the YouTube videos.insert resumable upload session."""
 
@@ -485,7 +499,7 @@ class YouTubeShortsPublisher:
                     "privacyStatus": self.settings.youtube_privacy_status,
                     "selfDeclaredMadeForKids": False,
                     "containsSyntheticMedia": (
-                        self.settings.youtube_contains_synthetic_media
+                        post_disclosure.contains_synthetic_media
                     ),
                     "license": self.settings.youtube_license,
                     "embeddable": self.settings.youtube_embeddable,
@@ -1308,6 +1322,7 @@ class PublishingService:
         tiktok_creator_options: TikTokCreatorOptions | None = None,
         tiktok_post_consent: TikTokPostConsent | None = None,
         youtube_channel_identity: YouTubeChannelIdentity | None = None,
+        youtube_post_disclosure: YouTubePostDisclosure | None = None,
         is_first_post_for: Callable[[Platform], bool] | None = None,
         revalidate_rights: Callable[[], None] | None = None,
         before_external_side_effect: Callable[[Platform], None] | None = None,
@@ -1335,6 +1350,7 @@ class PublishingService:
                 tiktok_creator_options=tiktok_creator_options,
                 tiktok_post_consent=tiktok_post_consent,
                 youtube_channel_identity=youtube_channel_identity,
+                youtube_post_disclosure=youtube_post_disclosure,
                 is_first_post=(
                     True if is_first_post_for is None else is_first_post_for(platform)
                 ),
@@ -1354,6 +1370,7 @@ class PublishingService:
         tiktok_creator_options: TikTokCreatorOptions | None,
         tiktok_post_consent: TikTokPostConsent | None,
         youtube_channel_identity: YouTubeChannelIdentity | None,
+        youtube_post_disclosure: YouTubePostDisclosure | None,
         *,
         is_first_post: bool = True,
         revalidate_rights: Callable[[], None] | None = None,
@@ -1362,6 +1379,10 @@ class PublishingService:
         platform_metadata = metadata.model_copy(update={"platform": platform})
 
         if platform == Platform.YOUTUBE_SHORTS:
+            if youtube_post_disclosure is None:
+                raise ValueError(
+                    "YouTube dispatch requires a per-run disclosure decision"
+                )
             publisher = YouTubeShortsPublisher(
                 settings=self.settings,
                 client=self._client,
@@ -1370,6 +1391,7 @@ class PublishingService:
                 video_path,
                 platform_metadata,
                 approved_channel_identity=youtube_channel_identity,
+                post_disclosure=youtube_post_disclosure,
                 is_first_post=is_first_post,
                 revalidate_rights=revalidate_rights,
                 claim_publication=(

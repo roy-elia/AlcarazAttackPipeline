@@ -16,6 +16,7 @@ from services.youtube_performance import (
     AnalyticsNotEnabledError,
     YouTubePerformanceService,
 )
+from services.youtube_data_lifecycle import YouTubeDataLifecycleService
 
 
 DEFAULT_LOCK_PATH = Path("runs/youtube_performance_worker.lock")
@@ -48,17 +49,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
-async def collect_once() -> dict[str, int]:
+async def collect_once() -> dict[str, object]:
     settings = get_settings()
     async with YouTubePerformanceService(settings=settings) as service:
         summary = await service.collect_due()
-    return {
+    result: dict[str, object] = {
         "due": summary.due,
         "collected": summary.collected,
         "missing": summary.missing,
         "degraded": summary.degraded,
         "repaired": summary.repaired,
     }
+    async with YouTubeDataLifecycleService(settings=settings) as lifecycle:
+        audit = lifecycle.audit()
+        if audit["reconciliation_due"]:
+            result["data_lifecycle"] = await lifecycle.reconcile(apply=True)
+        else:
+            result["data_lifecycle"] = audit
+    return result
 
 
 async def main(argv: Sequence[str] | None = None) -> int:

@@ -722,8 +722,6 @@ class CreativeBrief(StrictSchema):
             raise ValueError("analysis format requires analysis_text")
         if self.format_variant == "highlight" and self.analysis_text is not None:
             raise ValueError("highlight format cannot carry analysis_text")
-        if self.experiment_id is None and self.format_variant != "highlight":
-            raise ValueError("an experimental format requires experiment_id")
         if self.analysis_text and PROMOTIONAL_CONTACT_PATTERN.search(self.analysis_text):
             raise ValueError("analysis text cannot contain links, handles, or addresses")
         return self
@@ -1219,6 +1217,13 @@ class YouTubeChannelIdentity(StrictSchema):
     custom_url: str | None = Field(default=None, max_length=200)
 
 
+class YouTubePostDisclosure(StrictSchema):
+    """Per-run altered/synthetic-media decision bound to human approval."""
+
+    contains_synthetic_media: bool
+    reason: str = Field(..., min_length=1, max_length=300)
+
+
 class TikTokPostConsent(StrictSchema):
     """Per-run TikTok post choices bound to the human approval digest."""
 
@@ -1450,6 +1455,13 @@ class PipelineState(StrictSchema):
         default=None,
         description="Authenticated YouTube channel identity shown at approval.",
     )
+    youtube_post_disclosure: YouTubePostDisclosure | None = Field(
+        default=None,
+        description=(
+            "Per-run YouTube altered/synthetic-media decision shown at approval "
+            "and bound to the upload payload."
+        ),
+    )
     logs: list[str] = Field(
         default_factory=list,
         max_length=500,
@@ -1630,6 +1642,20 @@ class PipelineState(StrictSchema):
         ):
             raise ValueError(
                 f"{self.current_stage.value} YouTube state requires channel identity"
+            )
+        if (
+            self.current_stage
+            in {
+                PipelineStage.AWAITING_APPROVAL,
+                PipelineStage.APPROVED,
+                PipelineStage.PUBLISHED,
+            }
+            and self.destination_platform == Platform.YOUTUBE_SHORTS
+            and self.youtube_post_disclosure is None
+        ):
+            raise ValueError(
+                f"{self.current_stage.value} YouTube state requires a per-run "
+                "synthetic-media disclosure decision"
             )
 
         for platform, result in self.publication_results.items():

@@ -22,6 +22,7 @@ from models import (
     TikTokCreatorOptions,
     TikTokPostConsent,
     YouTubeChannelIdentity,
+    YouTubePostDisclosure,
     YouTubePlaylist,
 )
 from services.publisher import (
@@ -1000,6 +1001,10 @@ async def test_youtube_upload_declares_the_settable_video_details(tmp_path) -> N
         str(video),
         metadata,
         approved_channel_identity=_channel_identity(),
+        post_disclosure=YouTubePostDisclosure(
+            contains_synthetic_media=True,
+            reason="Test render contains synthesized replacement pixels.",
+        ),
     )
     await publisher.aclose()
 
@@ -1009,7 +1014,7 @@ async def test_youtube_upload_declares_the_settable_video_details(tmp_path) -> N
     assert bodies[0]["status"] == {
         "privacyStatus": "private",
         "selfDeclaredMadeForKids": False,
-        "containsSyntheticMedia": False,
+        "containsSyntheticMedia": True,
         "license": "youtube",
         "embeddable": True,
     }
@@ -1023,6 +1028,7 @@ async def test_youtube_upload_files_the_video_in_its_playlist(tmp_path) -> None:
         tmp_path,
         youtube_access_token="tok",
         youtube_playlist_id_next_gen="PLnextgen",
+        youtube_playlist_filing_enabled=True,
     )
     playlist_bodies: list[dict] = []
 
@@ -1072,6 +1078,7 @@ async def test_youtube_upload_survives_a_rejected_playlist_call(tmp_path) -> Non
         tmp_path,
         youtube_access_token="tok",
         youtube_playlist_id_next_gen="PLnextgen",
+        youtube_playlist_filing_enabled=True,
     )
 
     def content_put(request: httpx.Request, _content_range: str) -> httpx.Response:
@@ -1110,7 +1117,11 @@ async def test_youtube_upload_survives_a_rejected_playlist_call(tmp_path) -> Non
 async def test_youtube_upload_reports_an_unconfigured_playlist(tmp_path) -> None:
     video = tmp_path / "render.mp4"
     video.write_bytes(b"A" * 10_000)
-    settings = _live_settings(tmp_path, youtube_access_token="tok")
+    settings = _live_settings(
+        tmp_path,
+        youtube_access_token="tok",
+        youtube_playlist_filing_enabled=True,
+    )
     playlist_calls: list[httpx.Request] = []
 
     def content_put(request: httpx.Request, _content_range: str) -> httpx.Response:
@@ -1304,6 +1315,7 @@ async def test_a_published_short_is_filed_into_the_playlists_its_title_earns(
         youtube_access_token="tok",
         youtube_playlist_id_goat_moments="PL_goat",
         youtube_playlist_id_next_gen="PL_nextgen",
+        youtube_playlist_filing_enabled=True,
     )
     calls: list[dict] = []
     client = httpx.AsyncClient(transport=httpx.MockTransport(_youtube_upload_handler(calls)))
@@ -1349,6 +1361,7 @@ async def test_a_playlist_refusal_never_fails_a_video_that_published(
         tmp_path,
         youtube_access_token="tok",
         youtube_playlist_id_goat_moments="PL_goat",
+        youtube_playlist_filing_enabled=True,
     )
     calls: list[dict] = []
     client = httpx.AsyncClient(

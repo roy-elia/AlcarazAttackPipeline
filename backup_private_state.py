@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import shutil
 import sqlite3
 import stat
@@ -49,6 +50,7 @@ class BackupEntry:
     size: int
     sha256: str
     kind: str
+    integrity: str
 
 
 def initialize_key(path: Path) -> bool:
@@ -181,13 +183,33 @@ def create_backup(
                     size=staged.stat().st_size,
                     sha256=_sha256_file(staged),
                     kind=kind,
+                    integrity=("quick_check:ok" if kind == "sqlite" else "sha256"),
                 )
             )
 
+        dependency_files = {}
+        for name in ("pyproject.toml", "requirements.txt", "package-lock.json"):
+            candidate = root / name
+            if candidate.is_file() and not candidate.is_symlink():
+                dependency_files[name] = _sha256_file(candidate)
         manifest: dict[str, object] = {
             "format_version": FORMAT_VERSION,
             "created_at": timestamp.isoformat(),
             "consistency": "per_file",
+            "machine_restore": {
+                "python": platform.python_version(),
+                "sqlite": sqlite3.sqlite_version,
+                "system": platform.system(),
+                "release": platform.release(),
+                "machine": platform.machine(),
+                "dependency_file_sha256": dependency_files,
+            },
+            "excluded_by_design": [
+                "backup encryption key",
+                "rendered and downloaded media",
+                "application logs without durable state",
+                "model weights and caches",
+            ],
             "entries": [asdict(entry) for entry in entries],
         }
         manifest_bytes = json.dumps(
@@ -235,6 +257,8 @@ def extract_backup(path: Path, key_path: Path, output_dir: Path) -> dict[str, ob
             target = destination.joinpath(*relative.parts)
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _write_private_file(target, payloads[archive_path.as_posix()])
+            if entry.get("kind") == "sqlite":
+                _verify_restored_sqlite(target)
         _write_private_file(
             destination / "manifest.json",
             json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8"),
@@ -280,6 +304,19 @@ def _snapshot_sqlite(source: Path, destination: Path) -> None:
     if result != ("ok",):
         raise ValueError(f"SQLite snapshot failed integrity check: {source.name}")
     os.chmod(destination, 0o600)
+
+
+def _verify_restored_sqlite(path: Path) -> None:
+    """Run a full integrity check before a restored database is accepted."""
+
+    uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+    try:
+        with sqlite3.connect(uri, uri=True, timeout=30) as connection:
+            result = connection.execute("PRAGMA integrity_check").fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError(f"restored SQLite state is unreadable: {path.name}") from exc
+    if result != ("ok",):
+        raise ValueError(f"restored SQLite state failed integrity check: {path.name}")
 
 
 def _copy_regular_file(source: Path, destination: Path) -> None:
@@ -396,6 +433,7 @@ def _verify_manifest(
         size = raw_entry.get("size")
         sha256 = raw_entry.get("sha256")
         kind = raw_entry.get("kind")
+        integrity = raw_entry.get("integrity")
         if (
             not isinstance(path, str)
             or not isinstance(size, int)
@@ -403,6 +441,12 @@ def _verify_manifest(
             or not isinstance(sha256, str)
             or len(sha256) != 64
             or kind not in {"file", "sqlite"}
+            or integrity
+            not in (
+                {None, "sha256", "quick_check:ok"}
+                if kind == "sqlite"
+                else {None, "sha256"}
+            )
         ):
             raise ValueError("backup manifest entry fields are invalid")
         archive_path = _safe_archive_name(path)

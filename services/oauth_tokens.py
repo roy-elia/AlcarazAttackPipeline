@@ -285,6 +285,54 @@ class OAuthTokenStore:
         with self._synchronous_lock():
             self._save_locked(record)
 
+    def delete(self, provider: Provider) -> bool:
+        """Atomically remove one provider record while preserving every other one."""
+
+        with self._synchronous_lock():
+            payload = self._read_payload()
+            if provider not in payload:
+                return False
+            del payload[provider]
+            encoded = (
+                json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
+            ).encode("utf-8")
+            directory_fd = self._open_parent_fd()
+            temp_name = f".{self.path.name}.{uuid4().hex}.tmp"
+            fd: int | None = None
+            try:
+                self._validate_existing_target(directory_fd)
+                fd = os.open(
+                    temp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=directory_fd,
+                )
+                _write_all(fd, encoded)
+                os.fsync(fd)
+                os.close(fd)
+                fd = None
+                os.replace(
+                    temp_name,
+                    self.path.name,
+                    src_dir_fd=directory_fd,
+                    dst_dir_fd=directory_fd,
+                )
+                os.fsync(directory_fd)
+            except OSError:
+                raise TokenStorageError(
+                    "OAuth token record could not be deleted safely"
+                ) from None
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                try:
+                    os.unlink(temp_name, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
+                finally:
+                    os.close(directory_fd)
+            return True
+
     def _save_bootstrap(self, record: TokenRecord, *, overwrite: bool) -> bool:
         with self._synchronous_lock():
             if self.load(record.provider) is not None and not overwrite:

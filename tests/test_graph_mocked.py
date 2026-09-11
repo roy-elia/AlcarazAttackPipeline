@@ -31,6 +31,8 @@ from models import (
     TikTokPrivacyLevel,
     VideoEditClip,
     WatermarkRepairQA,
+    YouTubeChannelIdentity,
+    YouTubePostDisclosure,
     YouTubePlaylist,
 )
 from services.audit import AuditService
@@ -3408,9 +3410,10 @@ async def test_graph_interrupts_and_resumes_with_mocks(
             platforms: list[Platform],
             *,
             tiktok_creator_options: object = None,
-            tiktok_post_consent: object = None,
-            youtube_channel_identity: object = None,
-            is_first_post_for: object = None,
+                tiktok_post_consent: object = None,
+                youtube_channel_identity: object = None,
+                youtube_post_disclosure: object = None,
+                is_first_post_for: object = None,
             revalidate_rights: object = None,
             before_external_side_effect: object = None,
         ) -> dict[Platform, PublicationResult]:
@@ -3691,6 +3694,100 @@ def test_approval_digest_covers_per_run_tiktok_consent() -> None:
     )
 
     assert pipeline_graph._approval_payload_sha256(disabled_state) != enabled_digest
+
+
+def test_approval_digest_covers_per_run_youtube_disclosure() -> None:
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        youtube_post_disclosure=YouTubePostDisclosure(
+            contains_synthetic_media=False,
+            reason="No generated media.",
+        ),
+    )
+    original = pipeline_graph._approval_payload_sha256(state)
+    changed = state.model_copy(
+        update={
+            "youtube_post_disclosure": YouTubePostDisclosure(
+                contains_synthetic_media=True,
+                reason="Replacement pixels were synthesized.",
+            )
+        }
+    )
+
+    assert pipeline_graph._approval_payload_sha256(changed) != original
+
+
+@pytest.mark.asyncio
+async def test_youtube_publication_options_disclose_repaired_pixels(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    class FakeYouTubePublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeYouTubePublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_channel_identity(self) -> YouTubeChannelIdentity:
+            return YouTubeChannelIdentity(
+                channel_id="UC-test",
+                channel_title="Test channel",
+            )
+
+    monkeypatch.setattr(pipeline_graph, "YouTubeShortsPublisher", FakeYouTubePublisher)
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(mock_mode=True, audit_enabled=False, _env_file=None),
+    )
+    source = SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="creator",
+        video_url="https://example.com/source",
+        duration_seconds=40,
+        view_count=100,
+        comment_count=2,
+        save_count=1,
+        audio_id="audio",
+        raw_transcript="A complete tennis rally ends with a passing shot.",
+    )
+    brief = CreativeBrief(
+        source=source,
+        hook_text="Watch the passing shot",
+        clips=[VideoEditClip(start_time=0, end_time=30)],
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[source],
+        active_brief=brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-repaired",
+            output_path="/tmp/render.mp4",
+            content_sha256="a" * 64,
+            source_mark_resolution="repaired",
+        ),
+        optimized_metadata={
+            Platform.YOUTUBE_SHORTS: OptimizedMetadata(
+                platform=Platform.YOUTUBE_SHORTS,
+                title="Passing shot",
+                caption="Watch the point develop.",
+            )
+        },
+    )
+
+    update = await pipeline_graph.publication_options_node(state)
+
+    assert update["youtube_post_disclosure"]["contains_synthetic_media"] is True
+    assert "replacement pixels" in update["youtube_post_disclosure"]["reason"]
 
 
 @pytest.mark.asyncio

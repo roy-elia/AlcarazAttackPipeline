@@ -147,6 +147,7 @@ class CreativeExperimentStore:
                 """,
                 (selected_id,),
             ).fetchall()
+        derived_allowed = self.settings.youtube_derived_metrics_compliance_accepted
         variants: dict[str, dict[str, Any]] = {}
         for row in rows:
             views = int(row["views"] or 0)
@@ -156,15 +157,19 @@ class CreativeExperimentStore:
                 "settled": int(row["settled"] or 0),
                 "views": views,
                 "subscribers": subscribers,
-                "subscriber_conversion": subscribers / views if views else None,
+                "subscriber_conversion": (
+                    subscribers / views if views and derived_allowed else None
+                ),
                 "conversion_target_met": (
                     subscribers / views
                     >= self.settings.creative_subscriber_conversion_target
-                    if views
+                    if views and derived_allowed
                     else None
                 ),
                 "retention": (
-                    float(row["retention"]) if row["retention"] is not None else None
+                    float(row["retention"])
+                    if row["retention"] is not None and derived_allowed
+                    else None
                 ),
                 "comments": int(row["comments"] or 0),
             }
@@ -181,7 +186,7 @@ class CreativeExperimentStore:
             and values["subscriber_conversion"] is not None
         }
         winner = None
-        if ready and eligible:
+        if ready and eligible and derived_allowed:
             winner = max(
                 eligible,
                 key=lambda variant: eligible[variant]["subscriber_conversion"],
@@ -195,7 +200,47 @@ class CreativeExperimentStore:
             "retention_guardrail": self.settings.creative_retention_guardrail,
             "variants": variants,
             "winner": winner,
+            "derived_metrics_available": derived_allowed,
+            "derived_metrics_label": (
+                "Independently calculated; not supplied by YouTube."
+                if derived_allowed
+                else None
+            ),
         }
+
+    def delete_video_ids(self, video_ids: set[str]) -> int:
+        """Delete experiment projections for unavailable YouTube videos."""
+
+        normalized = sorted(video_id[:300] for video_id in video_ids if video_id)
+        if not normalized:
+            return 0
+        placeholders = ",".join("?" for _ in normalized)
+        with self._connection() as connection:
+            cursor = connection.execute(
+                f"DELETE FROM creative_experiment_posts "  # noqa: S608
+                f"WHERE video_id IN ({placeholders})",
+                normalized,
+            )
+        return cursor.rowcount
+
+    def delete_published_before(self, cutoff: datetime) -> int:
+        """Delete experiment rows outside the YouTube retention window."""
+
+        if cutoff.tzinfo is None:
+            raise ValueError("YouTube retention cutoff must be timezone-aware")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM creative_experiment_posts WHERE published_at < ?",
+                (cutoff.astimezone(timezone.utc).isoformat(),),
+            )
+        return cursor.rowcount
+
+    def delete_all(self) -> int:
+        """Delete every locally stored YouTube experiment projection."""
+
+        with self._connection() as connection:
+            cursor = connection.execute("DELETE FROM creative_experiment_posts")
+        return cursor.rowcount
 
     def _prepare_database(self) -> None:
         ensure_dedicated_storage_directory(self.requested_path.parent, "ledgers")

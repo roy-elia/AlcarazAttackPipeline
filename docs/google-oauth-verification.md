@@ -16,7 +16,9 @@ is healthy; do not revoke or replace it merely to test the warning screen.
   deployed after approval. See Google's
   [ownership instructions](https://support.google.com/webmasters/answer/9008080).
 - Data Access currently lists no non-sensitive, sensitive or restricted scopes.
-  Add the four scopes below before preparing the scope-verification submission.
+  Add the three default scopes below before preparing the scope-verification
+  submission. Add the optional playlist scope only if playlist filing remains
+  enabled for the reviewed product.
 - Verification Center consequently says data-access verification is not
   required. That describes the empty console scope list, not the permissions
   used by the pipeline's existing token.
@@ -36,11 +38,10 @@ Submit exactly the defaults in `services/youtube_oauth.py`:
 | `https://www.googleapis.com/auth/youtube.upload` | Upload the exact human-approved MP4 to the operator's channel. | Telegram approval, content digest, resumable upload, processing poll. |
 | `https://www.googleapis.com/auth/youtube.readonly` | Confirm the authenticated channel before upload and read public statistics for pipeline-owned posts. | Expected-channel mismatch refusal and bounded `channels.list`/`videos.list` requests. |
 | `https://www.googleapis.com/auth/yt-analytics.readonly` | Read 24-hour and 72-hour retention and subscriber metrics for pipeline-owned posts. | Performance worker query and local aggregate report. |
-| `https://www.googleapis.com/auth/youtube` | Insert a successfully published Short into one configured channel playlist; `youtube.upload` does not authorize `playlistItems.insert`. | Playlist classification, configured playlist IDs, and the post-upload insert request. |
+| `https://www.googleapis.com/auth/youtube.force-ssl` (optional) | Insert a successfully published Short into one configured channel playlist. It is requested only when `YOUTUBE_PLAYLIST_FILING_ENABLED=true`. | Opt-in configuration, playlist classification, configured playlist IDs, and the post-upload insert request. |
 
-The broad `youtube` scope is used only for playlist insertion. If automatic
-playlist filing is removed, remove this scope from the authorization defaults
-before submitting rather than justifying access the product no longer uses.
+The broad `youtube` scope is no longer requested. Keep playlist filing disabled
+unless its value justifies the additional `youtube.force-ssl` permission.
 
 ## Console submission
 
@@ -55,9 +56,10 @@ before submitting rather than justifying access the product no longer uses.
    or advertise from Google user data.
 4. Record one continuous demo: sign in, select the account, show the channel
    identity check, review the exact video in Telegram, approve it, upload it,
-   show provider completion, show playlist filing, then show the bounded
-   performance report. Redact client secrets and tokens, but leave scope names,
-   channel identity, and the approval-to-upload sequence visible.
+   show provider completion, then show the bounded performance report. If the
+   optional playlist scope is included, also show playlist filing. Redact client
+   secrets and tokens, but leave scope names, channel identity, and the
+   approval-to-upload sequence visible.
 5. Submit for verification. Set
    `YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true` only after Google reports
    approval for the exact active scopes.
@@ -76,6 +78,10 @@ Attach or retain these items with the submission:
 - Public homepage, privacy-policy, and terms links.
 - A redacted audit event sequence showing the render digest, explicit approval,
   channel recheck, upload, playlist filing, and terminal publication ID.
+- A separate YouTube Data API compliance-audit submission for the Analytics and
+  Reporting Additional Policy. Keep
+  `YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED=false` until written acceptance;
+  the product suppresses every derived metric while it is false.
 
 Google's current verification overview and sensitive-scope requirements are:
 

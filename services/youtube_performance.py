@@ -164,7 +164,7 @@ class CollectionSummary:
 
 @dataclass(frozen=True, slots=True)
 class SubscribeCueMeasurement:
-    status: Literal["disabled", "collecting", "ready"]
+    status: Literal["disabled", "compliance_blocked", "collecting", "ready"]
     enabled_at: datetime | None
     minimum_posts: int
     before_posts: int
@@ -176,6 +176,7 @@ class SubscribeCueMeasurement:
     before_conversion_rate: float | None
     after_conversion_rate: float | None
     relative_lift: float | None
+    derived_metrics_label: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -192,6 +193,7 @@ class SubscribeCueMeasurement:
             "before_conversion_rate": self.before_conversion_rate,
             "after_conversion_rate": self.after_conversion_rate,
             "relative_lift": self.relative_lift,
+            "derived_metrics_label": self.derived_metrics_label,
         }
 
 
@@ -427,10 +429,61 @@ class YouTubePerformanceStore:
             snapshots.append(YouTubePerformanceSnapshot.model_validate(payload))
         return snapshots
 
+    def delete_video_ids(self, video_ids: set[str]) -> int:
+        """Delete API-derived snapshots for videos no longer available."""
+
+        normalized = sorted(
+            video_id for video_id in video_ids if YOUTUBE_VIDEO_ID_PATTERN.fullmatch(video_id)
+        )
+        if not normalized:
+            return 0
+        placeholders = ",".join("?" for _ in normalized)
+        with self._connection() as connection:
+            cursor = connection.execute(
+                f"DELETE FROM youtube_performance_snapshots "  # noqa: S608
+                f"WHERE video_id IN ({placeholders})",
+                normalized,
+            )
+        return cursor.rowcount
+
+    def delete_fetched_before(self, cutoff: datetime) -> int:
+        """Delete snapshots outside the currently permitted retention window."""
+
+        if cutoff.tzinfo is None:
+            raise ValueError("YouTube retention cutoff must be timezone-aware")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM youtube_performance_snapshots WHERE fetched_at < ?",
+                (cutoff.astimezone(timezone.utc).isoformat(),),
+            )
+        return cursor.rowcount
+
+    def delete_all(self) -> int:
+        """Delete every locally stored YouTube performance snapshot."""
+
+        with self._connection() as connection:
+            cursor = connection.execute("DELETE FROM youtube_performance_snapshots")
+        return cursor.rowcount
+
     def subscribe_cue_measurement(self) -> SubscribeCueMeasurement:
         """Compare settled 72-hour subscriber conversion around the cue rollout."""
 
         enabled_at = self.settings.youtube_subscribe_cue_enabled_at
+        if not self.settings.youtube_derived_metrics_compliance_accepted:
+            return SubscribeCueMeasurement(
+                status="compliance_blocked",
+                enabled_at=enabled_at,
+                minimum_posts=self.settings.youtube_subscribe_cue_minimum_posts,
+                before_posts=0,
+                after_posts=0,
+                before_views=0,
+                after_views=0,
+                before_subscribers=0,
+                after_subscribers=0,
+                before_conversion_rate=None,
+                after_conversion_rate=None,
+                relative_lift=None,
+            )
         minimum = self.settings.youtube_subscribe_cue_minimum_posts
         if enabled_at is None:
             return SubscribeCueMeasurement(
@@ -481,10 +534,16 @@ class YouTubePerformanceStore:
             before_conversion_rate=before_rate,
             after_conversion_rate=after_rate,
             relative_lift=lift,
+            derived_metrics_label=(
+                "Independently calculated; not supplied by YouTube."
+            ),
         )
 
     def account_scores(self) -> dict[str, float]:
         """Return small, relative source-account bonuses from mature snapshots."""
+
+        if not self.settings.youtube_derived_metrics_compliance_accepted:
+            return {}
 
         grouped_snapshots: dict[str, list[YouTubePerformanceSnapshot]] = defaultdict(
             list
@@ -527,6 +586,9 @@ class YouTubePerformanceStore:
 
     def learned_instructions(self) -> tuple[str, ...]:
         """Return conservative aggregate guidance only after enough mature posts."""
+
+        if not self.settings.youtube_derived_metrics_compliance_accepted:
+            return ()
 
         snapshots = self.snapshots(window_hours=72)
         if len(snapshots) < 3:

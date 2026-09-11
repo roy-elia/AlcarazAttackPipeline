@@ -88,11 +88,16 @@ def _header(report: DeepReport) -> str:
         f"{report.period_start.isoformat()} to {report.period_end.isoformat()}"
     )
     generated = report.generated_at.strftime("%Y-%m-%d %H:%M UTC")
+    derived_label = (
+        f"<br>{escape(report.derived_metrics_label)}"
+        if report.derived_metrics_label
+        else ""
+    )
     return (
         "<h1>Weekly digest</h1>\n"
         f'<p class="meta">{escape(period)}<br>'
         f"Generated {escape(generated)}<br>"
-        f"Baseline: {report.baseline_posts:,} measured posts</p>"
+        f"Baseline: {report.baseline_posts:,} measured posts{derived_label}</p>"
     )
 
 

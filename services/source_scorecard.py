@@ -27,6 +27,8 @@ class SourceAccountScore:
     performance_ready: bool
     render_ready: bool
     status: Literal["ready", "provisional"]
+    derived_metrics_available: bool
+    derived_metrics_label: str | None
 
 
 def build_source_scorecard(
@@ -64,10 +66,11 @@ def build_source_scorecard(
             for snapshot in posts
             if snapshot.average_view_percentage is not None
         ]
-        retention = _weighted_retention(retentions)
+        derived_allowed = settings.youtube_derived_metrics_compliance_accepted
+        retention = _weighted_retention(retentions) if derived_allowed else None
         subscribers_per_post = (
             sum(snapshot.subscribers_gained or 0 for snapshot in posts) / len(posts)
-            if posts
+            if posts and derived_allowed
             else None
         )
         render_attempts = render.attempts if render else 0
@@ -92,6 +95,12 @@ def build_source_scorecard(
                 status="ready"
                 if performance_ready and render_ready
                 else "provisional",
+                derived_metrics_available=derived_allowed,
+                derived_metrics_label=(
+                    "Independently calculated; not supplied by YouTube."
+                    if derived_allowed
+                    else None
+                ),
             )
         )
     return tuple(

@@ -1,6 +1,6 @@
 # Alcaraz Attack Pipeline Privacy Policy
 
-Effective date: September 6, 2026
+Effective date: September 11, 2026
 
 Alcaraz Attack Pipeline is a private content-management and publishing tool run
 by a single operator on their own machine. This policy explains the information
@@ -14,10 +14,11 @@ account identifier returned by the platform, OAuth access and refresh tokens, th
 videos and captions selected for publishing, and publishing results.
 
 The service requests permissions for account connection, content posting,
-channel identity checks, playlist filing, and read-only analytics for posts it
-owns. The exact Google scopes and their uses are listed in
-`google-oauth-verification.md`. It does not sell personal information or use
-connected account data for targeted advertising.
+channel identity checks, and read-only analytics for posts it owns. Optional
+playlist filing is disabled by default and requests a separate permission only
+when the operator enables that feature. The exact Google scopes and their uses
+are listed in `google-oauth-verification.md`. It does not sell personal
+information or use connected account data for targeted advertising.
 
 **Third-party creators.** The pipeline reads publicly listed videos from source
 accounts the operator has named. It records the creator's public account handle,
@@ -75,6 +76,16 @@ leave the operator's machine.
 Encrypted backups of this state can be created with AES-256-GCM; the encryption
 key is held by the operator.
 
+## YouTube API Services
+
+The YouTube integration uses YouTube API Services. By connecting a YouTube
+account or using the integration, the account holder also agrees to the
+[YouTube Terms of Service](https://www.youtube.com/t/terms). Google's handling
+of data is described in the
+[Google Privacy Policy](https://policies.google.com/privacy). The account holder
+can review or remove the app's Google permissions at
+[Google Account security permissions](https://security.google.com/settings/security/permissions).
+
 ## Retention and deletion
 
 Some records are pruned automatically. The defaults, all operator-configurable:
@@ -85,19 +96,26 @@ Some records are pruned automatically. The defaults, all operator-configurable:
 | Approved but unpublished candidates | `CANDIDATE_QUEUE_RETENTION_DAYS` | 7 days |
 | Run artifact directories and audit trail | `AUDIT_RETENTION_DAYS` | 30 days |
 | Telegram reviewer feedback | `REVIEWER_FEEDBACK_RETENTION_DAYS` | 365 days |
+| Non-statistical YouTube API data | lifecycle reconciliation | refreshed or deleted within 30 days |
+| YouTube API statistics | lifecycle reconciliation | 30 days by default; up to 36 months only after the applicable Additional Policy acceptance and recurring authorization/video checks |
+| YouTube data after revocation or a deletion request | revoke-and-delete workflow | within 7 days |
 
-Other records have **no automatic expiry** and persist until the operator deletes
-them: the publication-history ledger, the source-account health and prospect
-registry, and the published-video performance snapshots. These are retained so
-that a source video is never republished and so ranking decisions stay
-reproducible.
+Raw API-provided counts may be stored for the permitted period. Ratios, scores,
+rankings, experiment winners, and other independently calculated YouTube metrics
+are disabled until Google accepts the applicable Analytics and Reporting
+Additional Policy. When enabled, the product labels them as independently
+calculated and not supplied by YouTube.
 
-Deletion is manual. Tokens can be revoked through TikTok or YouTube, which ends
-the pipeline's access to the connected account. Local records are deleted by the
-operator removing the relevant rows or SQLite files under `runs/`. There is no
-automated request-and-erase workflow, and no way for a third party to delete
-records directly; a creator who wants their handle and the associated public
-metadata removed should contact the operator using the details below.
+The account holder can revoke Google access through the security-permissions
+link above. The operator can also run the documented
+`youtube_data_lifecycle.py revoke-and-delete` workflow, which revokes the token,
+removes the local YouTube
+OAuth record, and deletes locally stored YouTube API performance and experiment
+data. Requests sent through the contact method below are completed within seven
+days. Source-account and publication provenance that did not come from the
+connected user's YouTube API account may be retained where needed to prevent an
+unauthorized or duplicate publication; it is not used to reconstruct deleted
+YouTube account data.
 
 ## Security
 

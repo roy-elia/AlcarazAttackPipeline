@@ -43,6 +43,7 @@ def _snapshot(
 def test_scorecard_joins_only_comparable_mature_posts_with_render_evidence() -> None:
     settings = Settings(
         mock_mode=True,
+        youtube_derived_metrics_compliance_accepted=True,
         youtube_performance_min_account_posts=2,
         render_telemetry_min_account_attempts=2,
         _env_file=None,
@@ -98,3 +99,29 @@ def test_scorecard_joins_only_comparable_mature_posts_with_render_evidence() -> 
     assert one.status == "ready"
     assert two.mature_posts == 0
     assert two.status == "provisional"
+
+
+def test_scorecard_suppresses_ratios_without_compliance_acceptance() -> None:
+    settings = Settings(
+        mock_mode=True,
+        youtube_derived_metrics_compliance_accepted=False,
+        _env_file=None,
+    )
+    scores = build_source_scorecard(
+        (
+            _snapshot(
+                "VideoE12345",
+                account="source-one",
+                views=100,
+                retention=60,
+                subscribers=2,
+            ),
+        ),
+        (),
+        settings=settings,
+    )
+
+    assert scores[0].mature_posts == 1
+    assert scores[0].subscribers_per_post is None
+    assert scores[0].average_view_percentage is None
+    assert scores[0].derived_metrics_available is False

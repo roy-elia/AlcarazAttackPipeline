@@ -361,9 +361,12 @@ def _creative_format_assignment(
     """Assign one stable variant without network state or post-hoc selection."""
 
     if (
-        not getattr(settings, "creative_experiment_enabled", False)
-        or destination_platform != Platform.YOUTUBE_SHORTS
+        destination_platform != Platform.YOUTUBE_SHORTS
     ):
+        return "highlight", None
+    if not getattr(settings, "creative_experiment_enabled", False):
+        if getattr(settings, "youtube_transformative_analysis_required", False):
+            return "analysis", None
         return "highlight", None
     experiment_id = str(getattr(settings, "creative_experiment_id"))
     share = float(getattr(settings, "creative_analysis_variant_share"))
