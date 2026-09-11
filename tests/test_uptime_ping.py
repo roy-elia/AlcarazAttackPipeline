@@ -42,6 +42,19 @@ def test_a_beat_reaches_the_check_for_this_route() -> None:
     ]
 
 
+def test_cycle_start_and_route_failure_have_distinct_monitor_signals() -> None:
+    requests: list[httpx.Request] = []
+    ping = UptimePing(BASE_URL, "youtube-to-tiktok", client=_recording_client(requests))
+
+    ping.start()
+    ping.fail()
+
+    assert [str(request.url) for request in requests] == [
+        f"{BASE_URL}/youtube-to-tiktok/start",
+        f"{BASE_URL}/youtube-to-tiktok/fail",
+    ]
+
+
 def _refused(url: str, capsys) -> str:
     """Build a ping with a bad URL, beat, and return what the operator was told."""
 

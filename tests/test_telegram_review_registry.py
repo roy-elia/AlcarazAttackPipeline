@@ -247,6 +247,15 @@ def test_an_unknown_review_status_is_still_refused(tmp_path) -> None:
         registry.update_status(152, "delivered")
 
 
+def test_legacy_superseded_review_rows_remain_readable(tmp_path) -> None:
+    registry = _registry(tmp_path)
+    registry.register(_link())
+
+    registry.update_status(152, "superseded")
+
+    assert registry.get(152).status == "superseded"
+
+
 def test_cursor_never_moves_backwards(tmp_path) -> None:
     """The offset is shared by two poll consumers, so it may only advance.
 
@@ -264,3 +273,73 @@ def test_cursor_never_moves_backwards(tmp_path) -> None:
 
     registry.advance_cursor(901)
     assert registry.cursor() == 901
+
+
+def test_attention_summary_separates_stale_pending_reviews(tmp_path) -> None:
+    registry = _registry(tmp_path)
+    now = datetime(2026, 9, 11, 12, 0, tzinfo=timezone.utc)
+    registry.register(
+        _link().model_copy(update={"created_at": now - timedelta(days=2)})
+    )
+    registry.register(
+        _link().model_copy(
+            update={
+                "message_id": 153,
+                "thread_id": "thread-2",
+                "render_id": "render-2",
+                "content_sha256": "b" * 64,
+                "status": "drafted",
+                "created_at": now - timedelta(hours=2),
+            }
+        )
+    )
+
+    summary = registry.attention_summary(now=now)
+
+    assert summary == {"pending": 1, "stale_pending": 1, "drafted": 1}
+    assert [link.status for link in registry.attention_links()] == [
+        "drafted",
+        "pending",
+    ]
+
+
+def test_pending_expiration_is_a_preview_until_explicitly_applied(tmp_path) -> None:
+    registry = _registry(tmp_path)
+    now = datetime(2026, 9, 11, 12, 0, tzinfo=timezone.utc)
+    registry.register(
+        _link().model_copy(update={"created_at": now - timedelta(days=2)})
+    )
+
+    preview = registry.expire_pending_before(now - timedelta(days=1))
+    assert [link.message_id for link in preview] == [152]
+    assert registry.get(152).status == "pending"
+
+    registry.expire_pending_before(now - timedelta(days=1), apply=True)
+    assert registry.get(152).status == "expired"
+
+
+def test_transport_health_tracks_failure_streak_and_recovery(tmp_path) -> None:
+    registry = _registry(tmp_path)
+    now = datetime(2026, 9, 11, 12, 0, tzinfo=timezone.utc)
+
+    registry.record_transport_failure("connecterror", now=now)
+    registry.record_transport_failure(
+        "readtimeout",
+        now=now + timedelta(minutes=1),
+    )
+    failed = registry.transport_health()
+    assert failed["consecutive_failures"] == 2
+    assert failed["reason_code"] == "readtimeout"
+
+    registry.record_transport_success(now=now + timedelta(minutes=2))
+    recovered = registry.transport_health()
+    assert recovered["consecutive_failures"] == 0
+    assert recovered["reason_code"] == "ready"
+    assert recovered["last_successful_poll_at"] is not None
+
+    first_success = recovered["last_successful_poll_at"]
+    registry.record_transport_success(now=now + timedelta(minutes=2, seconds=10))
+    assert registry.transport_health()["last_successful_poll_at"] == first_success
+
+    registry.record_transport_success(now=now + timedelta(minutes=3, seconds=1))
+    assert registry.transport_health()["last_successful_poll_at"] != first_success

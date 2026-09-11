@@ -1356,6 +1356,21 @@ working token was left intact. Scope verification is still needed to remove the
 warning from future authorization flows; it is distinct from the now-resolved
 Testing-mode expiry risk.
 
+**The token then stopped refreshing on 2026-09-07, confirmed 2026-09-11.** Its
+access token expired and the refresh endpoint now returns `invalid_grant`, so
+the production TikTok-to-YouTube route is stopped at preflight. This is not a
+return to Testing mode: the audience remains in Production, but the current
+credential is no longer usable. Recovery requires a new operator authorization;
+scope verification remains the separate fix for the warning shown during that
+flow.
+
+The health worker now retains only an allowlisted provider reason such as
+`invalid_grant`, caches persistent operator failures for one hour, and keys that
+latch to the token revision. This prevents a bad credential from hammering the
+endpoint every cycle while ensuring a newly written token is checked
+immediately. Operations also separates a live LaunchAgent from a route that can
+actually pass its hard gates.
+
 Token health, consent-screen state, and scope-verification state are reported
 separately. Both console states are operator attestations because Google's token
 response exposes neither. `operations.py status`, the loopback dashboard, and

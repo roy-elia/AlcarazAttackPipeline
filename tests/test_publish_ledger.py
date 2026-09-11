@@ -157,6 +157,37 @@ def test_successful_publish_count_since(tmp_path) -> None:
         )
 
 
+def test_latest_successful_publish_at_is_destination_scoped(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    assert (
+        ledger.latest_successful_publish_at(
+            destination_platform=Platform.YOUTUBE_SHORTS
+        )
+        is None
+    )
+    ledger.claim(
+        thread_id="latest-success",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:latest-success",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-latest-success",
+        content_sha256="e" * 64,
+    )
+    ledger.mark_success(
+        "latest-success",
+        Platform.YOUTUBE_SHORTS,
+        "render-latest-success",
+        "https://youtube.example/latest",
+    )
+
+    observed = ledger.latest_successful_publish_at(
+        destination_platform=Platform.YOUTUBE_SHORTS
+    )
+
+    assert observed is not None
+    assert observed.tzinfo == timezone.utc
+
+
 def test_concurrent_publish_claim_has_exactly_one_winner(tmp_path) -> None:
     ledger = PublishLedger(settings=_settings(tmp_path))
 

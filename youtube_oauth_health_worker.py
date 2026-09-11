@@ -24,6 +24,25 @@ from services.youtube_performance import REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
 YOUTUBE_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 EXIT_OAUTH_UNHEALTHY_ALERT = 24
 EXIT_OAUTH_UNHEALTHY_SILENT = 25
+OPERATOR_FAILURE_RETRY_SECONDS = 3600.0
+_OPERATOR_FAILURE_CODES = frozenset(
+    {
+        "expected_channel_missing",
+        "refresh_disabled",
+        "refresh_token_missing",
+        "scopes_unknown",
+        "upload_scope_missing",
+        "performance_scope_missing",
+        "oauth_invalid_client",
+        "oauth_invalid_grant",
+        "oauth_invalid_request",
+        "oauth_invalid_scope",
+        "oauth_unauthorized_client",
+        "oauth_unsupported_grant_type",
+        "oauth_refresh_rejected",
+        "provider_auth_rejected",
+    }
+)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -97,7 +116,13 @@ async def main(argv: Sequence[str] | None = None) -> int:
         reason = "ready"
     except _HealthFailure as exc:
         reason = exc.reason_code
-    except (OAuthRefreshError, OAuthTokenError):
+    except OAuthRefreshError as exc:
+        reason = (
+            f"oauth_{exc.reason_code}"
+            if exc.reason_code is not None
+            else "oauth_refresh_rejected"
+        )
+    except OAuthTokenError:
         reason = "oauth_refresh_rejected"
     except httpx.HTTPStatusError as exc:
         reason = (
@@ -116,6 +141,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
         expected_channel_id=expected,
         observed_channel_id=observed,
         token_revision=revision,
+        ttl_seconds=(
+            OPERATOR_FAILURE_RETRY_SECONDS
+            if not ready and reason in _OPERATOR_FAILURE_CODES
+            else None
+        ),
     )
     alert = store.consume_notification_transition(health)
     print(

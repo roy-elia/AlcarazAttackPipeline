@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
-from services.uptime_heartbeat import SupervisorHeartbeat
+from services.uptime_heartbeat import SupervisorHeartbeat, route_exit_is_ready
 from services.uptime_ping import UptimePing
 from scheduler import (
     AlreadyRunningError,
@@ -822,6 +822,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _report_heartbeat(heartbeat, notify=notify)
                 _beat_uptime(uptime_ping)
                 result = run_supervised_cycle(config, notify=notify)
+                heartbeat.record_cycle_outcome(result)
+                _complete_uptime(
+                    uptime_ping,
+                    route_ready=route_exit_is_ready(result),
+                )
                 if config.once or config.dry_run:
                     return result
                 consecutive_no_candidate_cycles = _next_no_candidate_streak(
@@ -1034,11 +1039,31 @@ def _report_heartbeat(heartbeat: SupervisorHeartbeat, *, notify: NotifyHook) -> 
 
 
 def _beat_uptime(ping: Any) -> None:
-    """Report life outward. Nothing about the monitor may stop a cycle."""
+    """Report a cycle start outward. Nothing about the monitor may stop it."""
 
     try:
-        ping.beat()
+        start = getattr(ping, "start", None)
+        if callable(start):
+            start()
+        else:
+            ping.beat()
     except Exception:  # noqa: BLE001 - liveness reporting never stops a cycle
+        return
+
+
+def _complete_uptime(ping: Any, *, route_ready: bool) -> None:
+    """Separate route failure from a dead supervisor on the existing monitor."""
+
+    try:
+        if route_ready:
+            ping.beat()
+        else:
+            fail = getattr(ping, "fail", None)
+            if callable(fail):
+                fail()
+            else:
+                ping.beat()
+    except Exception:  # noqa: BLE001 - reporting never changes the cycle result
         return
 
 

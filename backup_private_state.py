@@ -31,6 +31,7 @@ NONCE_BYTES = 12
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 DEFAULT_KEY_PATH = Path("runs/.secrets/private-backup.key")
 DEFAULT_OUTPUT_DIR = Path("runs/backups")
+VERIFICATION_RECEIPT = ".last_verified.json"
 _SQLITE_SUFFIXES = frozenset({".sqlite", ".sqlite3", ".db"})
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -459,6 +460,44 @@ def _write_private_file(path: Path, payload: bytes) -> None:
         os.close(fd)
 
 
+def _write_verification_receipt(
+    backup: Path,
+    *,
+    action: str,
+    manifest: dict[str, object],
+) -> None:
+    """Atomically leave a secret-free freshness receipt beside a verified archive."""
+
+    directory = _absolute_path(backup).parent
+    _ensure_private_directory(directory)
+    payload = json.dumps(
+        {
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+            "archive_name": backup.name,
+            "action": action,
+            "manifest_created_at": manifest.get("created_at"),
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{VERIFICATION_RECEIPT}.",
+        dir=directory,
+    )
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, 0o600)
+        _write_all(descriptor, payload)
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = -1
+        os.replace(temporary, directory / VERIFICATION_RECEIPT)
+        (directory / VERIFICATION_RECEIPT).chmod(0o600)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+
+
 def _write_all(fd: int, payload: bytes) -> None:
     offset = 0
     while offset < len(payload):
@@ -511,13 +550,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 key_path=args.key_file,
                 output_dir=args.output_dir,
             )
+            verified = bool(verify_backup(backup, args.key_file))
+            if verified:
+                _write_verification_receipt(
+                    backup,
+                    action="create",
+                    manifest=manifest,
+                )
             result = {
                 "backup": str(backup),
                 "entries": len(manifest["entries"]),
-                "verified": bool(verify_backup(backup, args.key_file)),
+                "verified": verified,
             }
         elif args.command == "verify":
             manifest = verify_backup(args.backup, args.key_file)
+            _write_verification_receipt(
+                args.backup,
+                action="verify",
+                manifest=manifest,
+            )
             result = {
                 "backup": str(args.backup),
                 "entries": len(manifest["entries"]),
@@ -525,6 +576,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
         else:
             manifest = extract_backup(args.backup, args.key_file, args.output_dir)
+            _write_verification_receipt(
+                args.backup,
+                action="extract",
+                manifest=manifest,
+            )
             result = {
                 "output_dir": str(args.output_dir),
                 "entries": len(manifest["entries"]),

@@ -108,3 +108,58 @@ def test_a_backwards_clock_is_not_an_outage(tmp_path: Path) -> None:
     assert heartbeat.observe_cycle(
         now=START - timedelta(hours=5)
     ).outage_gap is None
+
+
+def test_cycle_outcomes_separate_liveness_from_route_readiness(tmp_path: Path) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+
+    failed = heartbeat.record_cycle_outcome(21, now=START + timedelta(minutes=1))
+    failed_twice = heartbeat.record_cycle_outcome(
+        21,
+        now=START + timedelta(minutes=16),
+    )
+
+    assert failed.consecutive_route_failures == 1
+    assert failed_twice.consecutive_route_failures == 2
+    assert failed_twice.last_productive_cycle_at is None
+    assert failed_twice.last_route_ready_at is None
+    assert failed_twice.last_exit_code == 21
+
+    recovered = heartbeat.record_cycle_outcome(
+        0,
+        now=START + timedelta(minutes=31),
+    )
+    assert recovered.consecutive_route_failures == 0
+    assert recovered.last_route_ready_at == START + timedelta(minutes=31)
+    assert recovered.last_productive_cycle_at == START + timedelta(minutes=31)
+
+
+def test_expected_empty_and_budget_cycles_prove_route_readiness(tmp_path: Path) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.record_cycle_outcome(21, now=START)
+
+    no_candidate = heartbeat.record_cycle_outcome(
+        20,
+        now=START + timedelta(minutes=15),
+    )
+    budget_spent = heartbeat.record_cycle_outcome(
+        75,
+        now=START + timedelta(minutes=30),
+    )
+
+    assert no_candidate.consecutive_route_failures == 0
+    assert no_candidate.last_productive_cycle_at is None
+    assert budget_spent.consecutive_route_failures == 0
+    assert budget_spent.last_route_ready_at == START + timedelta(minutes=30)
+
+
+def test_cycle_state_reports_safe_ages(tmp_path: Path) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+    state = heartbeat.record_cycle_outcome(0, now=START + timedelta(minutes=1))
+
+    payload = state.as_dict(now=START + timedelta(minutes=11))
+
+    assert payload["last_productive_cycle_age_seconds"] == 600
+    assert payload["last_cycle_age_seconds"] == 660

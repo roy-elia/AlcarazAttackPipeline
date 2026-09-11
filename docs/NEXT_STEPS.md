@@ -1,6 +1,6 @@
 # Next steps
 
-Current as of 2026-09-07. This file is the short operational queue. Keep measured
+Current as of 2026-09-11. This file is the short operational queue. Keep measured
 history and expensive investigations in `FIELD_NOTES.md`; keep the architecture
 map in `PIPELINE_REFERENCE.md`.
 
@@ -13,11 +13,13 @@ Its Branding page uses the existing public policy site at
 `https://roy-elia.github.io/alcaraz-attack-policies/`, and the production
 attestation is enabled in the deployed environment.
 
-The existing token remains healthy. A fresh authorization was attempted after
-the transition and stopped at Google's unverified-app warning; that screen was
-not bypassed and the working token was left intact. Verification is required to
-remove that warning for future authorizations, but it does not put the current
-single-operator token back into Testing mode.
+The token stopped refreshing after its access token expired on 2026-09-07. The
+provider now returns `invalid_grant`; the TikTok-to-YouTube route remains paused
+at preflight until the operator completes a new authorization. A fresh
+authorization had been attempted after the transition and stopped at Google's
+unverified-app warning; that screen was not bypassed and the previous token was
+left intact. Verification is required to remove that warning from future
+authorization flows.
 
 The exact scope justifications, evidence manifest, and console checklist are in
 `docs/google-oauth-verification.md`. Keep
@@ -162,6 +164,34 @@ The 2026-09-05 remediation closed the code-owned backlog:
     preflight, watermark inventory, isolated queue transitions, unknown `.env`
     keys, and a non-secret effective configuration manifest without changing
     launchd. Install runs the same additional queue gate.
+19. Supervisor health separates the launchd process from route readiness. The
+    operations snapshot reports consecutive hard-gate failures, last productive
+    cycle, last confirmed YouTube publish, and the blocker preventing queue
+    replenishment. The existing uptime monitor receives `/start`, success, and
+    `/fail` signals instead of treating a live failure loop as healthy.
+20. OAuth endpoint failures retain only an allowlisted reason code. Persistent
+    operator failures are cached for one hour against the token revision; a new
+    token invalidates the latch immediately.
+21. Telegram polling records last success and its current failure streak, with
+    bounded jittered backoff reaching five minutes during a long outage.
+    `/actions` lists actionable cards and gives TikTok Inbox rows explicit
+    Published/Failed reconciliation controls.
+22. Optimizer audit rows distinguish malformed, ungrounded, regeneration, and
+    platform-rule fallback. One constrained regeneration is permitted before a
+    source-derived fallback, and deterministic platform validation runs after
+    either path.
+23. Backup creation and verification leave a private freshness receipt.
+    Operations reports archive age and warns while the default key remains next
+    to the ciphertext.
+
+Preview stale Telegram review reconciliation before changing any card:
+
+```bash
+.venv/bin/python reconcile_reviews.py --runs-dir runs
+```
+
+After checking the exact render references, apply the projection and remove the
+obsolete Telegram keyboards with `--apply --clear-keyboards`.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use

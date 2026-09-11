@@ -19,6 +19,8 @@ from feedback_worker import (
     feedback_from_update,
     main,
     run_feedback_loop,
+    _handle_tiktok_handoff_callback,
+    _transport_retry_delay,
 )
 from models import Platform
 from services.telegram import (
@@ -140,6 +142,14 @@ async def test_continuous_worker_recovers_after_retryable_telegram_timeout() -> 
 
     assert calls == 2
     assert delays == [2.0]
+
+
+def test_transport_backoff_reaches_a_bounded_slow_probe(monkeypatch) -> None:
+    monkeypatch.setattr("feedback_worker.random.uniform", lambda _low, _high: 1.0)
+
+    assert _transport_retry_delay(4, interval=2) == 16
+    assert _transport_retry_delay(8, interval=2) == 256
+    assert _transport_retry_delay(20, interval=2) == 300
 
 
 @pytest.mark.asyncio
@@ -297,6 +307,7 @@ def _command_settings(tmp_path) -> Settings:
         telegram_allowed_user_ids={555000111},
         telegram_review_registry_path=tmp_path / "telegram-reviews.sqlite",
         publish_ledger_path=tmp_path / "publish_ledger.sqlite",
+        candidate_queue_path=tmp_path / "candidate_queue.sqlite",
         _env_file=None,
     )
 
@@ -322,6 +333,78 @@ def _command_parts(tmp_path):
         TelegramReviewRegistry.from_settings(settings),
         PublishLedger(settings),
     )
+
+
+@pytest.mark.asyncio
+async def test_tiktok_action_button_reconciles_without_stealing_approval_callbacks(
+    tmp_path,
+) -> None:
+    settings = _command_settings(tmp_path)
+    registry = TelegramReviewRegistry.from_settings(settings)
+    from services.publish_ledger import PublishLedger
+
+    ledger = PublishLedger(settings)
+    render_id = "remotion-a1b2c3d4e5f6"
+    registry.register(
+        TelegramReviewLink(
+            message_id=152,
+            thread_id="thread-1",
+            render_id=render_id,
+            content_sha256="a" * 64,
+            approved=True,
+            status="drafted",
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+        )
+    )
+    ledger.claim(
+        thread_id="thread-1",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube:source-1",
+        destination_platform=Platform.TIKTOK,
+        render_id=render_id,
+        content_sha256="a" * 64,
+    )
+    ledger.mark_drafted("thread-1", Platform.TIKTOK, render_id, "publish-1")
+
+    class Service:
+        answers: list[str] = []
+        cleared = False
+        replies: list[str] = []
+
+        def _callback_is_authorized(self, _callback) -> bool:
+            return True
+
+        async def _answer_callback_query(self, _callback_id, message) -> None:
+            self.answers.append(message)
+
+        async def _clear_inline_keyboard(self, _message) -> None:
+            self.cleared = True
+
+        async def send_rendered(self, rendered) -> None:
+            self.replies.append(rendered.plain)
+
+    service = Service()
+    handled = await _handle_tiktok_handoff_callback(
+        {
+            "callback_query": {
+                "id": "callback-1",
+                "data": "tiktok_published:a1b2c3d4e5f6",
+                "message": {"message_id": 99, "chat": {"id": 555000111}},
+            }
+        },
+        service=service,
+        registry=registry,
+        ledger=ledger,
+        settings=settings,
+    )
+
+    record = ledger.record_for("thread-1", Platform.TIKTOK, render_id)
+    assert handled is True
+    assert record is not None and record["status"] == "success"
+    assert service.answers == ["Recorded"]
+    assert service.cleared is True
+    assert "published" in service.replies[0]
 
 
 def test_an_authorized_command_gets_an_answer(tmp_path) -> None:

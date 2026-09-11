@@ -29,6 +29,10 @@ OUTAGE_CYCLE_MULTIPLIER = 3.0
 MIN_OUTAGE_SECONDS = 45.0 * 60.0
 #: How often to say "still running" when nothing is wrong.
 HEARTBEAT_INTERVAL = timedelta(days=1)
+#: Content exhaustion and a spent daily budget are normal cycle outcomes. They
+#: prove the route made it through its gates even though no review was created.
+#: Everything else non-zero is a route failure worth counting consecutively.
+_ROUTE_READY_EXIT_CODES = frozenset({0, 20, 75})
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +64,48 @@ class HeartbeatOutcome:
         """Severity for the notifier."""
 
         return "error" if self.outage_gap is not None else "info"
+
+
+@dataclass(frozen=True, slots=True)
+class SupervisorCycleState:
+    """Secret-free result of the latest supervised publishing cycle."""
+
+    last_cycle_at: datetime | None
+    last_productive_cycle_at: datetime | None
+    last_route_ready_at: datetime | None
+    last_exit_code: int | None
+    consecutive_route_failures: int
+
+    def as_dict(self, *, now: datetime | None = None) -> dict[str, object]:
+        instant = _utc(now or datetime.now(timezone.utc))
+
+        def age(value: datetime | None) -> float | None:
+            if value is None:
+                return None
+            return max(0.0, (instant - value).total_seconds())
+
+        return {
+            "last_cycle_at": (
+                self.last_cycle_at.isoformat() if self.last_cycle_at else None
+            ),
+            "last_cycle_age_seconds": age(self.last_cycle_at),
+            "last_productive_cycle_at": (
+                self.last_productive_cycle_at.isoformat()
+                if self.last_productive_cycle_at
+                else None
+            ),
+            "last_productive_cycle_age_seconds": age(
+                self.last_productive_cycle_at
+            ),
+            "last_route_ready_at": (
+                self.last_route_ready_at.isoformat()
+                if self.last_route_ready_at
+                else None
+            ),
+            "last_route_ready_age_seconds": age(self.last_route_ready_at),
+            "last_exit_code": self.last_exit_code,
+            "consecutive_route_failures": self.consecutive_route_failures,
+        }
 
 
 class SupervisorHeartbeat:
@@ -96,7 +142,7 @@ class SupervisorHeartbeat:
                 outage = gap
 
         daily_due = last_daily is None or instant - last_daily >= HEARTBEAT_INTERVAL
-        self._write(
+        state.update(
             {
                 "last_cycle_at": instant.isoformat(),
                 "last_daily_at": (
@@ -106,10 +152,69 @@ class SupervisorHeartbeat:
                 ),
             }
         )
+        self._write(state)
         # An outage report is the day's message; do not send both at once.
         return HeartbeatOutcome(
             outage_gap=outage,
             daily_due=daily_due and outage is None,
+        )
+
+    def record_cycle_outcome(
+        self,
+        exit_code: int,
+        *,
+        now: datetime | None = None,
+    ) -> SupervisorCycleState:
+        """Record whether a completed loop proved the route operational.
+
+        This stays in the heartbeat file because it already has the correct
+        lifecycle, permissions and one-writer ownership. A live PID is liveness;
+        this result is readiness. Keeping both lets Operations tell them apart.
+        """
+
+        instant = _utc(now or datetime.now(timezone.utc))
+        state = self._read()
+        prior_failures = _non_negative_int(state.get("consecutive_route_failures"))
+        route_ready = route_exit_is_ready(exit_code)
+        consecutive_failures = 0 if route_ready else prior_failures + 1
+        state.update(
+            {
+                "last_exit_code": int(exit_code),
+                "consecutive_route_failures": consecutive_failures,
+                "last_route_ready_at": (
+                    instant.isoformat()
+                    if route_ready
+                    else state.get("last_route_ready_at")
+                ),
+                "last_productive_cycle_at": (
+                    instant.isoformat()
+                    if exit_code == 0
+                    else state.get("last_productive_cycle_at")
+                ),
+            }
+        )
+        self._write(state)
+        return self.cycle_state()
+
+    def cycle_state(self) -> SupervisorCycleState:
+        """Read the current public cycle result, tolerating old state files."""
+
+        state = self._read()
+        exit_code = state.get("last_exit_code")
+        return SupervisorCycleState(
+            last_cycle_at=_parse(state.get("last_cycle_at")),
+            last_productive_cycle_at=_parse(
+                state.get("last_productive_cycle_at")
+            ),
+            last_route_ready_at=_parse(state.get("last_route_ready_at")),
+            last_exit_code=(
+                int(exit_code)
+                if isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                else None
+            ),
+            consecutive_route_failures=_non_negative_int(
+                state.get("consecutive_route_failures")
+            ),
         )
 
     def _read(self) -> dict[str, object]:
@@ -119,7 +224,7 @@ class SupervisorHeartbeat:
             return {}
         return payload if isinstance(payload, dict) else {}
 
-    def _write(self, payload: dict[str, str]) -> None:
+    def _write(self, payload: dict[str, object]) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -144,8 +249,22 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _non_negative_int(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return max(0, value)
+    return 0
+
+
+def route_exit_is_ready(exit_code: int) -> bool:
+    """Say whether a cycle result proves the route passed its hard gates."""
+
+    return exit_code in _ROUTE_READY_EXIT_CODES
+
+
 __all__ = [
     "HEARTBEAT_FILENAME",
     "HeartbeatOutcome",
     "SupervisorHeartbeat",
+    "SupervisorCycleState",
+    "route_exit_is_ready",
 ]

@@ -903,8 +903,14 @@ def test_every_loop_iteration_reports_life_to_the_external_monitor(
         def __init__(self, base_url: object, slug: str, **_kwargs: object) -> None:
             self.slug = slug
 
+        def start(self) -> None:
+            beats.append(f"{self.slug}:start")
+
         def beat(self) -> None:
-            beats.append(self.slug)
+            beats.append(f"{self.slug}:success")
+
+        def fail(self) -> None:
+            beats.append(f"{self.slug}:fail")
 
     @contextmanager
     def fake_lock(_path: Path):
@@ -920,7 +926,22 @@ def test_every_loop_iteration_reports_life_to_the_external_monitor(
         ["--once", "--ping-slug", "youtube-to-tiktok", "--", "--accounts", "example_creator_a"]
     )
 
-    assert beats == ["youtube-to-tiktok"]
+    assert beats == ["youtube-to-tiktok:start", "youtube-to-tiktok:success"]
+
+
+def test_route_failure_is_reported_to_the_existing_uptime_monitor() -> None:
+    outcomes: list[str] = []
+
+    class _Recorder:
+        def beat(self) -> None:
+            outcomes.append("success")
+
+        def fail(self) -> None:
+            outcomes.append("fail")
+
+    supervisor._complete_uptime(_Recorder(), route_ready=False)
+
+    assert outcomes == ["fail"]
 
 
 def test_the_approval_window_covers_every_revision_round() -> None:

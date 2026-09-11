@@ -72,6 +72,7 @@ class RenderedMessage:
     #: The same message with no markup, for resending if Telegram rejects the
     #: entities. Built alongside the HTML rather than parsed back out of it.
     plain: str = ""
+    reply_markup: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)

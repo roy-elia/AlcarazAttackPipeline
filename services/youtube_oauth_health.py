@@ -84,16 +84,21 @@ class YouTubeOAuthHealthStore:
         observed_channel_id: str | None,
         token_revision: str,
         now: datetime | None = None,
+        ttl_seconds: float | None = None,
     ) -> YouTubeOAuthHealth:
         instant = self._utc(now)
         reason = reason_code.strip()[:80]
         if not reason or not expected_channel_id or not token_revision:
             raise ValueError("YouTube OAuth health fields cannot be blank")
-        ttl = (
-            self.settings.youtube_oauth_health_success_ttl_seconds
-            if ready
-            else self.settings.youtube_oauth_health_failure_ttl_seconds
-        )
+        ttl = ttl_seconds
+        if ttl is None:
+            ttl = (
+                self.settings.youtube_oauth_health_success_ttl_seconds
+                if ready
+                else self.settings.youtube_oauth_health_failure_ttl_seconds
+            )
+        if ttl <= 0:
+            raise ValueError("YouTube OAuth health TTL must be positive")
         valid_until = instant + timedelta(seconds=ttl)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")

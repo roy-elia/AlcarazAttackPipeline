@@ -21,6 +21,7 @@ def stores(tmp_path):
     settings = Settings(
         telegram_review_registry_path=tmp_path / "telegram-reviews.sqlite",
         publish_ledger_path=tmp_path / "publish_ledger.sqlite",
+        candidate_queue_path=tmp_path / "candidate_queue.sqlite",
         mock_mode=True,
         _env_file=None,
     )
@@ -64,6 +65,75 @@ def test_help_lists_what_can_actually_be_typed(stores) -> None:
 
     assert "/status" in reply.plain
     assert "/search" in reply.plain
+    assert "/actions" in reply.plain
+
+
+def test_actions_lists_only_work_that_still_needs_the_operator(stores) -> None:
+    registry, _ledger = stores
+    registry.register(
+        _link(1, "remotion-a1b2c3d4e5f6", status="pending").model_copy(
+            update={"created_at": NOW}
+        )
+    )
+    registry.register(
+        _link(2, "remotion-b2c3d4e5f6a7", status="drafted").model_copy(
+            update={"created_at": NOW}
+        )
+    )
+    registry.register(_link(3, "remotion-c3d4e5f6a7b8", status="published"))
+
+    reply = _respond(stores, "/actions")
+
+    assert "a1b2c3" in reply.plain
+    assert "review" in reply.plain
+    assert "b2c3d4" in reply.plain
+    assert "TikTok Inbox" in reply.plain
+    assert "c3d4e5" not in reply.plain
+    assert reply.reply_markup is not None
+    buttons = reply.reply_markup["inline_keyboard"][0]
+    assert buttons[0]["callback_data"].startswith("tiktok_published:")
+    assert buttons[1]["callback_data"].startswith("tiktok_failed:")
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_status"),
+    [
+        ("/tiktok_published a1b2c3", "success"),
+        ("/tiktok_failed a1b2c3", "needs_reconciliation"),
+    ],
+)
+def test_tiktok_handoff_can_be_reconciled_from_operator_command(
+    stores,
+    command: str,
+    expected_status: str,
+) -> None:
+    registry, ledger = stores
+    render_id = "remotion-a1b2c3d4e5f6"
+    registry.register(_link(1, render_id, status="drafted"))
+    ledger.claim(
+        thread_id="thread-1",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube:source-1",
+        destination_platform=Platform.TIKTOK,
+        render_id=render_id,
+        content_sha256="a" * 64,
+    )
+    ledger.mark_drafted(
+        "thread-1",
+        Platform.TIKTOK,
+        render_id,
+        "publish-1",
+    )
+
+    reply = _respond(stores, command)
+
+    record = ledger.record_for("thread-1", Platform.TIKTOK, render_id)
+    assert record is not None
+    assert record["status"] == expected_status
+    assert registry.get(1).status == (
+        "published" if expected_status == "success" else "failed"
+    )
+    assert "recorded" in reply.plain
 
 
 def test_report_answers_with_the_one_combined_digest(stores) -> None:

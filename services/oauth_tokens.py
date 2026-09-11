@@ -27,6 +27,16 @@ DEFAULT_TOKEN_LIFETIME = timedelta(hours=1)
 DEFAULT_EXPIRY_SKEW = timedelta(minutes=5)
 YOUTUBE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 TIKTOK_TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
+_SAFE_OAUTH_ERROR_CODES = frozenset(
+    {
+        "invalid_client",
+        "invalid_grant",
+        "invalid_request",
+        "invalid_scope",
+        "unauthorized_client",
+        "unsupported_grant_type",
+    }
+)
 
 
 class OAuthTokenError(RuntimeError):
@@ -39,6 +49,12 @@ class TokenStorageError(OAuthTokenError):
 
 class OAuthRefreshError(OAuthTokenError):
     """Raised when an OAuth token cannot be refreshed safely."""
+
+    def __init__(self, message: str, *, reason_code: str | None = None) -> None:
+        super().__init__(message)
+        self.reason_code = (
+            reason_code if reason_code in _SAFE_OAUTH_ERROR_CODES else None
+        )
 
 
 def _utc(value: datetime) -> datetime:
@@ -984,8 +1000,10 @@ def _response_payload(response: httpx.Response, provider: Provider) -> dict[str,
     if response.status_code == 429 or 500 <= response.status_code <= 599:
         raise _TransientOAuthError(f"transient HTTP {response.status_code}")
     if response.status_code >= 400:
+        reason_code = _safe_oauth_error_code(response)
         raise OAuthRefreshError(
-            f"{provider} OAuth refresh was rejected (HTTP {response.status_code})"
+            f"{provider} OAuth refresh was rejected (HTTP {response.status_code})",
+            reason_code=reason_code,
         )
     try:
         payload = response.json()
@@ -994,6 +1012,24 @@ def _response_payload(response: httpx.Response, provider: Provider) -> dict[str,
     if not isinstance(payload, dict):
         raise OAuthRefreshError(f"{provider} OAuth response was invalid")
     return cast(dict[str, Any], payload)
+
+
+def _safe_oauth_error_code(response: httpx.Response) -> str | None:
+    """Return only a fixed OAuth code, never provider prose or token material."""
+
+    try:
+        payload = response.json()
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    candidate = payload.get("error")
+    if isinstance(candidate, dict):
+        candidate = candidate.get("status") or candidate.get("code")
+    if not isinstance(candidate, str):
+        return None
+    normalized = candidate.strip().casefold()
+    return normalized if normalized in _SAFE_OAUTH_ERROR_CODES else None
 
 
 def _required_response_secret(payload: dict[str, Any], key: str, provider: Provider) -> str:

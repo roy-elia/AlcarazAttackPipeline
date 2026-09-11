@@ -344,6 +344,10 @@ would auto-approve the entire pipeline.
 - Grounded hook and metadata generation via local Ollama `qwen2.5:7b`; text
   requests use a 300-second transport deadline so a stalled response cannot
   occupy the 30-minute scheduler budget indefinitely.
+- Ungrounded model output receives one constrained regeneration before the
+  source-derived fallback. Final title, caption, tag and hashtag limits are
+  validated deterministically, and audit rows retain the bounded fallback
+  reason, attempt count and platform-rule failures.
 - Trend intelligence agent, advisory, bounded, sanitized.
 - Owned-post performance collection at 24 h and 72 h from the YouTube Analytics
   **day series** (historical, so a window never closes unmeasured).
@@ -361,15 +365,19 @@ would auto-approve the entire pipeline.
 - Reply-grouped Telegram review with digest-bound resume, editable status cards,
   and one-hour grouping for identical operational alerts.
 - Reject-with-reason revision loop, 2 rounds, cost-ranked repairs.
-- Telegram commands: `/status`, `/search`, `/report`, `/help` run immediately;
-  `/approve`, `/reject`, `/retry` require a confirmation button.
+- Telegram commands: `/status`, `/actions`, `/search`, `/report`, `/help` run
+  immediately; `/approve`, `/reject`, `/retry` require a confirmation button.
+  The action center gives pending TikTok Inbox handoffs explicit Published and
+  Failed reconciliation controls.
 - Approved-candidate queue: prepare early, publish inside the audience window,
   with atomic leasing and digest revalidation.
 - Operations dashboard on loopback only, allowlisted counters, no state changes.
 - Action center for pending reviews, queue depth, TikTok Inbox/SLA, and OAuth;
   bounded Telegram reminders for unfinished TikTok Inbox handoffs.
-- Uptime heartbeat to healthchecks.io per LaunchAgent.
-- Encrypted AES-256-GCM private-state backups (`backup_private_state.py`).
+- Uptime heartbeat to healthchecks.io per LaunchAgent, with `/start`, success
+  and `/fail` signals plus local route-readiness and failure-streak state.
+- Encrypted AES-256-GCM private-state backups (`backup_private_state.py`) with a
+  private verification receipt used for freshness reporting.
 
 ---
 
@@ -681,6 +689,14 @@ This refuses unknown settings-shaped `.env` keys, runs route preflight, the
 watermark inventory and isolated queue canary, and prints a non-secret effective
 configuration manifest. It does not stop or restart either supervisor.
 
+`operations.py status` distinguishes a loaded process from a route-ready cycle.
+It reports the latest cycle, last gate-passing cycle, last productive cycle,
+consecutive hard failures, last confirmed YouTube publish, Telegram transport
+health, stale reviews, queue replenishment blockers, metadata fallback reasons,
+and private-backup freshness. Use `reconcile_reviews.py` without flags to preview
+stale Telegram cards; only `--apply --clear-keyboards` changes the durable review
+projection and removes obsolete buttons.
+
 ### Exit codes
 | Code | Meaning |
 |---|---|
@@ -778,6 +794,7 @@ All SQLite, all under `runs/.alcaraz-attack-pipeline-*/`, all gitignored.
 | `.alcaraz-attack-pipeline-feedback/` | sanitized reviewer feedback + categories |
 | `.alcaraz-attack-pipeline-telegram-reviews/` | review registry, shared update cursor |
 | `.alcaraz-attack-pipeline-audit/<thread>/` | `events.jsonl` + `latest_state.json` |
+| `supervisor_heartbeat.json` | last cycle, route-ready/productive timestamps and failure streak |
 
 **Two traps in the audit store.** The top-level `runs/audit.sqlite` is empty — a
 decoy. And the test suite writes to the same per-thread store under

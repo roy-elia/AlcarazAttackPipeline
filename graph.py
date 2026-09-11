@@ -1852,19 +1852,49 @@ async def optimize_node(state: PipelineState) -> dict:
     ]
     metadata_repaired = False
     fallback_used = False
+    fallback_reason: str | None = None
+    generation_attempts = 1
     try:
         metadata = await structured_llm.ainvoke(prompt)
     except OutputParserException as exc:
         metadata = _repair_optimizer_output(exc.llm_output, state)
         metadata_repaired = True
         fallback_used = not _optimizer_output_is_object(exc.llm_output)
+        if fallback_used:
+            fallback_reason = "parser_non_object"
     if not isinstance(metadata, OptimizedMetadata):
         metadata = OptimizedMetadata.model_validate(metadata)
     metadata_grounded = _optimizer_metadata_is_grounded(metadata, state)
+    if not metadata_grounded and not fallback_used:
+        generation_attempts = 2
+        correction_prompt = [
+            *prompt,
+            (
+                "human",
+                "Your previous response used a player, tournament, action, or "
+                "outcome absent from the supplied source facts. Try once more. "
+                "Use only the names listed in HARD NAMING LIMITS, generic tennis "
+                "terms, and actions stated in the hook or source description.",
+            ),
+        ]
+        try:
+            regenerated = await structured_llm.ainvoke(correction_prompt)
+            if not isinstance(regenerated, OptimizedMetadata):
+                regenerated = OptimizedMetadata.model_validate(regenerated)
+        except (OutputParserException, TypeError, ValueError):
+            fallback_reason = "regeneration_invalid"
+        else:
+            if _optimizer_metadata_is_grounded(regenerated, state):
+                metadata = regenerated
+                metadata_grounded = True
+                metadata_repaired = True
+            else:
+                fallback_reason = "regeneration_ungrounded"
     if not metadata_grounded:
         metadata = _fallback_optimized_metadata(state)
         metadata_repaired = True
         fallback_used = True
+        fallback_reason = fallback_reason or "ungrounded"
     # Applies to BOTH paths: the model's own output and the fallback. Whichever
     # shipped, it spends the platform's real metadata budget rather than a
     # fraction of it.
@@ -1875,6 +1905,24 @@ async def optimize_node(state: PipelineState) -> dict:
         state=state,
     )
     metadata = _with_required_attribution(metadata, state, settings)
+    platform_rule_failures = _metadata_platform_rule_failures(metadata, state)
+    if platform_rule_failures and not fallback_used:
+        metadata = _fallback_optimized_metadata(state)
+        metadata = _expand_metadata_for_reach(metadata, state)
+        metadata = _shape_caption_for_platform(
+            metadata,
+            state.destination_platform == Platform.YOUTUBE_SHORTS,
+            state=state,
+        )
+        metadata = _with_required_attribution(metadata, state, settings)
+        metadata_repaired = True
+        fallback_used = True
+        fallback_reason = "platform_rule_failed"
+        platform_rule_failures = _metadata_platform_rule_failures(metadata, state)
+    if platform_rule_failures:
+        raise ValueError(
+            "optimizer metadata could not satisfy deterministic platform rules"
+        )
 
     if not metadata_grounded:
         optimizer_log = (
@@ -1915,6 +1963,9 @@ async def optimize_node(state: PipelineState) -> dict:
             "schema_repaired": metadata_repaired,
             "metadata_grounded": metadata_grounded,
             "fallback_used": fallback_used,
+            "fallback_reason": fallback_reason,
+            "generation_attempts": generation_attempts,
+            "platform_rule_failures": platform_rule_failures,
         },
     )
     return update
@@ -2300,6 +2351,48 @@ def _shape_youtube_title(
         words = [word[:per_word_limit] for word in words]
         title = " ".join(words)
     return f"{title} 🔥"
+
+
+def _metadata_platform_rule_failures(
+    metadata: OptimizedMetadata,
+    state: PipelineState,
+) -> list[str]:
+    """Return bounded rule codes after every shaping and fallback step."""
+
+    failures: list[str] = []
+    if metadata.platform != state.destination_platform:
+        failures.append("platform_mismatch")
+    if state.destination_platform == Platform.YOUTUBE_SHORTS:
+        title_words = metadata.title.removesuffix(" 🔥").split()
+        if not 4 <= len(title_words) <= 5:
+            failures.append("youtube_title_word_count")
+        if not metadata.title.endswith(" 🔥"):
+            failures.append("youtube_title_emoji")
+        caption_lines = [
+            line for line in metadata.caption.splitlines() if line.strip()
+        ]
+        if len(caption_lines) != YOUTUBE_CAPTION_MAX_LINES:
+            failures.append("youtube_caption_lines")
+        if "?" in metadata.title or "?" in metadata.caption:
+            failures.append("youtube_question")
+        if len(metadata.tags) > YOUTUBE_TAG_COUNT:
+            failures.append("youtube_tag_count")
+        if len(",".join(metadata.tags)) > YOUTUBE_TAG_FIELD_LIMIT:
+            failures.append("youtube_tag_field_length")
+        if len(metadata.hashtags) > YOUTUBE_HASHTAG_COUNT:
+            failures.append("youtube_hashtag_count")
+        if not any(tag.casefold() == "#shorts" for tag in metadata.hashtags):
+            failures.append("youtube_shorts_hashtag")
+    else:
+        if "\n" in metadata.caption:
+            failures.append("tiktok_caption_lines")
+        if len(metadata.caption) > TIKTOK_CAPTION_LINE_MAX_LENGTH:
+            failures.append("tiktok_caption_length")
+        if len(metadata.hashtags) > TIKTOK_HASHTAG_COUNT:
+            failures.append("tiktok_hashtag_count")
+    if any(not tag.startswith("#") for tag in metadata.hashtags):
+        failures.append("hashtag_prefix")
+    return failures
 
 
 def _split_sentences(text: str, max_parts: int) -> list[str]:
