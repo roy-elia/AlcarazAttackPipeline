@@ -44,7 +44,11 @@ METADATA_FALLBACK_ALERT_MINIMUM = 3
 METADATA_FALLBACK_ALERT_SHARE = 0.5
 
 
-def operator_blockers(settings: Settings) -> list[dict[str, str]]:
+def operator_blockers(
+    settings: Settings,
+    *,
+    tiktok_inbox_waiting: int = 0,
+) -> list[dict[str, str]]:
     """Return external account-state blockers that code cannot clear itself."""
 
     blockers: list[dict[str, str]] = []
@@ -104,17 +108,21 @@ def operator_blockers(settings: Settings) -> list[dict[str, str]]:
             }
         )
     if settings.tiktok_publish_enabled and settings.tiktok_draft_route_enabled:
-        blockers.append(
-            {
-                "code": "tiktok_inbox_completion_required",
-                "platform": "tiktok",
-                "summary": "TikTok uploads stop in the creator Inbox for manual completion.",
-                "action": (
-                    "Open TikTok's Inbox notifications, continue the editing flow, "
-                    "verify the caption and visibility, and publish each approved upload."
-                ),
-            }
-        )
+        if tiktok_inbox_waiting > 0:
+            blockers.append(
+                {
+                    "code": "tiktok_inbox_completion_required",
+                    "platform": "tiktok",
+                    "summary": (
+                        "TikTok uploads stop in the creator Inbox for manual completion."
+                    ),
+                    "action": (
+                        "Open TikTok's Inbox notifications, continue the editing flow, "
+                        "verify the caption and visibility, and publish each approved "
+                        "upload."
+                    ),
+                }
+            )
     elif settings.tiktok_publish_enabled:
         blockers.append(
             {
@@ -198,10 +206,13 @@ class OperationsStatusService:
         subscribe_cue = YouTubePerformanceStore(
             self.settings
         ).subscribe_cue_measurement().as_dict()
-        blockers = operator_blockers(self.settings)
         publish_ledger = PublishLedger(self.settings, runs_dir=self.runs_dir)
         tiktok_handoffs = publish_ledger.tiktok_handoff_summary()
         tiktok_handoff_sla = publish_ledger.tiktok_handoff_sla_summary(now=instant)
+        blockers = operator_blockers(
+            self.settings,
+            tiktok_inbox_waiting=int(tiktok_handoff_sla["waiting"]),
+        )
         latest_youtube_publish = publish_ledger.latest_successful_publish_at(
             destination_platform=Platform.YOUTUBE_SHORTS
         )
