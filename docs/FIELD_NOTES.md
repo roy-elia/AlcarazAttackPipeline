@@ -771,6 +771,35 @@ for the test. Either deploy a verified repair policy before re-enabling the
 account, or disable the full-path canary for as long as cleanup itself remains
 disabled. The two settings must express one coherent policy before restart.
 
+### The current `example_creator_b_0` catalogue has no strict repair control
+
+Measured 2026-09-11 in an isolated worktree with the production detector,
+`clean_plate_local`, the exact installed template, the active exact-route rights
+grant, and `SOURCE_WATERMARK_QUALITY_PROFILE=strict`. All 16 currently cached
+profile entries long enough to supply a 30-second edit were downloaded and cold
+scanned. Six contained the creator mark and ten were clean. The existing two
+private marked fixtures already failed strict repair. Three additional real
+marked sources were run through the complete repair verifier:
+
+- TikTok `7618947961103371542`: 73 subject-contact frames, 68.87% overall
+  removal, 85 area-residual frames, 155 contrast-residual frames, 16 seam
+  frames, 10 flicker frames, and three coverage gaps.
+- TikTok `7635603766514814230`: all 316 marked frames failed subject and
+  containment checks, peaking at 17,262 subject pixels and 99,259 pixels beyond
+  the allowed box margin.
+- TikTok `7626716265473756438`: the closest result at 99.51% overall removal,
+  but it still changed subject pixels in 39 frames, left contrast residue in 31
+  frames, and introduced seams in 19 frames.
+
+The remaining marked long source, TikTok `7581841751250308374`, carries the
+mark twice over player close-ups and is not a plausible strict clean-plate
+control. Do not weaken the gates or promote one of these fixtures. The next
+useful input is an exact, time-aligned clean master for a marked source (the
+closest candidate is `7626716265473756438`), or a new licensed real marked clip
+whose mark does not overlap a player, scoreboard, court lettering, or a cut.
+Keep cleanup and the production canary disabled until that input passes the full
+repair/render/rescan gate.
+
 ### The clean-plate backend, and every knob it derives
 
 Deployed 2026-08-23 (`c4dcdf8`, merge `9a01b2f`).
