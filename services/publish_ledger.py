@@ -566,7 +566,13 @@ class PublishLedger:
         """Record the creator's explicit final result for an Inbox handoff."""
 
         record = self.record_for(thread_id, Platform.TIKTOK, render_id)
-        if record is None or record.get("status") != "drafted":
+        if record is None:
+            return False
+        corrects_expiry = (
+            record.get("status") == "needs_reconciliation"
+            and record.get("handoff_status") == "EXPIRED"
+        )
+        if record.get("status") != "drafted" and not corrects_expiry:
             return False
         publish_id = str(record.get("publication_id") or "")
         if not publish_id:
@@ -597,6 +603,7 @@ class PublishLedger:
             "SEND_TO_USER_INBOX",
             "PUBLISH_COMPLETE",
             "FAILED",
+            "EXPIRED",
         }:
             raise ValueError("unsupported TikTok Inbox handoff status")
         normalized_post_id = self._bounded_optional_text(post_id, "post_id", 300)
@@ -604,18 +611,23 @@ class PublishLedger:
             failure_reason, "failure_reason", 200
         )
         now = self._now()
-        status = (
-            "success"
-            if normalized_status == "PUBLISH_COMPLETE"
-            else "needs_reconciliation"
-            if normalized_status == "FAILED"
-            else "drafted"
-        )
-        error_message = (
-            f"TikTok Inbox handoff failed: {normalized_reason or 'unknown'}"
-            if normalized_status == "FAILED"
-            else None
-        )
+        if normalized_status == "PUBLISH_COMPLETE":
+            status = "success"
+            error_message = None
+        elif normalized_status == "FAILED":
+            status = "needs_reconciliation"
+            error_message = (
+                f"TikTok Inbox handoff failed: {normalized_reason or 'unknown'}"
+            )
+        elif normalized_status == "EXPIRED":
+            status = "needs_reconciliation"
+            error_message = (
+                "TikTok Inbox handoff expired without a confirmed publication outcome: "
+                f"{normalized_reason or 'operator action window elapsed'}"
+            )
+        else:
+            status = "drafted"
+            error_message = None
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
@@ -626,7 +638,15 @@ class PublishLedger:
                     updated_at = CASE WHEN ? = 'SEND_TO_USER_INBOX'
                         THEN updated_at ELSE ? END
                 WHERE thread_id = ? AND destination_platform = ? AND render_id = ?
-                  AND publication_id = ? AND status = 'drafted'
+                  AND publication_id = ?
+                  AND (
+                    status = 'drafted'
+                    OR (
+                        status = 'needs_reconciliation'
+                        AND handoff_status = 'EXPIRED'
+                        AND ? IN ('PUBLISH_COMPLETE', 'FAILED')
+                    )
+                  )
                 """,
                 (
                     status,
@@ -641,6 +661,7 @@ class PublishLedger:
                     Platform.TIKTOK.value,
                     render_id,
                     publish_id,
+                    normalized_status,
                 ),
             )
             connection.commit()

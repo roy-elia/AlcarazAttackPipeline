@@ -44,7 +44,10 @@ Profile -> Drafts remains empty for this API flow.
 
 The handoff worker now sends a bounded action reminder after 15 minutes and no
 more than hourly after that. Operations separately reports the one-hour SLA.
-This reduces missed handoffs but does not perform the creator-only final step.
+After seven days without a provider or operator result, it records `EXPIRED`,
+keeps the source blocked from reuse, and still permits a later explicit operator
+correction. This reduces missed handoffs but does not perform the creator-only
+final step.
 
 ## LaunchAgent topology
 
@@ -213,6 +216,18 @@ obsolete Telegram keyboards with `--apply --clear-keyboards`.
     first-pass Remotion bitrate control, and an account/policy circuit breaker.
     Repeated mechanical or reviewer-visible failures quarantine only the affected
     cleanup policy and surface in operations status.
+25. Rights checks fail closed when a legacy active grant still contains the
+    literal `FILL IN` licensor or evidence sentinel. `manage_rights.py audit`
+    reports those rows alongside unsanctioned timezone-naive writes, and source
+    re-enablement rechecks current rights instead of trusting old registration.
+26. TikTok Inbox handoffs expire after seven unresolved days into a distinct
+    `EXPIRED` status. Expiry closes reminder noise without claiming publication,
+    preserves deduplication, and remains correctable through the existing
+    Published/Failed operator actions.
+27. The private-backup key defaults outside the project tree under macOS
+    Application Support. Archive verification and isolated extraction remain
+    required; an off-device or password-manager key copy is still an operator
+    responsibility.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use

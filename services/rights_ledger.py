@@ -30,6 +30,12 @@ def _is_naive_timestamp(value: str) -> bool:
         return True
 
 
+def _is_placeholder_evidence(value: str) -> bool:
+    """Recognize the legacy sentinel that never represented permission evidence."""
+
+    return value.strip().casefold() == "fill in"
+
+
 class RightsGrant(StrictSchema):
     """A documented permission grant for one source account."""
 
@@ -167,6 +173,14 @@ class RightsGrant(StrictSchema):
             raise ValueError("attribution_text requires attribution_required")
         return self
 
+    @property
+    def has_placeholder_evidence(self) -> bool:
+        """Return whether the grant still carries a legacy placeholder."""
+
+        return _is_placeholder_evidence(self.licensor) or _is_placeholder_evidence(
+            self.evidence_reference
+        )
+
     def is_active_for(
         self,
         destination_platform: Platform,
@@ -184,6 +198,7 @@ class RightsGrant(StrictSchema):
             raise ValueError("destination territory must be explicit")
         return (
             self.revoked_at is None
+            and not self.has_placeholder_evidence
             and self.valid_from <= checked_at < self.valid_until
             and destination_platform in self.destination_platforms
             and ("worldwide" in self.territories or territory in self.territories)
@@ -353,6 +368,15 @@ class RightsLedger:
                 """
             ).fetchall()
         return [dict(row) for row in rows if _is_naive_timestamp(row["created_at"])]
+
+    def active_grants_with_placeholder_evidence(self) -> list[RightsGrant]:
+        """Return active legacy rows whose licensor or evidence was never completed."""
+
+        return [
+            grant
+            for grant in self.list_grants(include_revoked=False)
+            if grant.has_placeholder_evidence
+        ]
 
     def active_grant_for(
         self,

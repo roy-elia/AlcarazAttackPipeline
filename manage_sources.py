@@ -142,7 +142,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     account = SourceRegistry.normalize_account(args.account)
-    if args.command == "add":
+    if args.command in {"add", "enable"}:
         if account not in settings.approved_source_accounts:
             raise ValueError("source is not in APPROVED_SOURCE_ACCOUNTS")
         grant = RightsLedger(settings.rights_ledger_path).active_grant_for(
@@ -153,6 +153,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if grant is None:
             raise ValueError("source lacks an active rights grant for this route")
+    if args.command == "add":
         registry.register_many(
             [account],
             source_platform=source,

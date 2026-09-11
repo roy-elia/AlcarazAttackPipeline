@@ -305,7 +305,10 @@ class CandidateQueue:
                 SET state = 'published', lease_expires_at = NULL,
                     last_error_type = NULL, updated_at = ?
                 WHERE thread_id = ? AND destination_platform = ?
-                  AND state = 'drafted'
+                  AND (
+                    state = 'drafted'
+                    OR (state = 'failed' AND last_error_type = 'operator_handoff_expired')
+                  )
                 """,
                 (
                     self._utc(datetime.now(timezone.utc)).isoformat(),
@@ -330,7 +333,10 @@ class CandidateQueue:
                 SET state = 'failed', lease_expires_at = NULL,
                     last_error_type = ?, updated_at = ?
                 WHERE thread_id = ? AND destination_platform = ?
-                  AND state = 'drafted'
+                  AND (
+                    state = 'drafted'
+                    OR (state = 'failed' AND last_error_type = 'operator_handoff_expired')
+                  )
                 """,
                 (
                     normalized,
@@ -341,6 +347,11 @@ class CandidateQueue:
             )
             connection.commit()
         return cursor.rowcount == 1
+
+    def mark_inbox_expired(self, thread_id: str) -> bool:
+        """Close an abandoned handoff without claiming a publish outcome."""
+
+        return self.mark_inbox_failed(thread_id, "operator_handoff_expired")
 
     def queued_source_keys(
         self,

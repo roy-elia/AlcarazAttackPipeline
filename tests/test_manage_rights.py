@@ -181,3 +181,14 @@ def test_existing_grant_clarification_requires_an_explicit_attestation() -> None
 
 def test_audit_subcommand_takes_no_arguments() -> None:
     assert manage_rights.parse_args(["audit-unvalidated"]).command == "audit-unvalidated"
+    assert manage_rights.parse_args(["audit"]).command == "audit"
+
+
+@pytest.mark.parametrize("field", ["--licensor", "--evidence-reference"])
+def test_add_rejects_placeholder_permission_evidence(field: str) -> None:
+    arguments = _bulk_arguments("example_creator_a")
+    arguments[arguments.index(field) + 1] = "FILL IN"
+    args = manage_rights.parse_args(arguments)
+
+    with pytest.raises(ValueError, match="real licensor and evidence"):
+        manage_rights.build_bulk_grants(args)

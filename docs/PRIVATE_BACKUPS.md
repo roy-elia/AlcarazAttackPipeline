@@ -13,19 +13,16 @@ verification to fail.
 
 ## Keep the key and the archives apart
 
-Both defaults live inside the project directory:
+The defaults keep the key outside the project tree:
 
-- key: `runs/.secrets/private-backup.key`
+- key: `~/Library/Application Support/AlcarazAttackPipeline/private-backup.key`
 - archives: `runs/backups/`
 
-That is convenient, and it is the one thing that can quietly undo the encryption.
-Anything that copies the project tree wholesale — a Time Machine run, an rsync to
-an external disk, a "copy the whole folder before I upgrade" — carries the
-ciphertext and the key that opens it in the same copy. At that point the archives
-are obfuscated, not encrypted, and their security is the security of whatever disk
-or cloud account received the copy.
+The separate default prevents a whole-project copy from carrying the ciphertext
+and the key together. It does not protect against loss of the entire Mac. Keep a
+second copy of the key in a password manager or on a separate trusted volume.
 
-`backup_private_state.py create` detects this and prints
+`backup_private_state.py create` still detects a colocated override and prints
 `{"warning": "backup_key_stored_with_archives", ...}` to stderr whenever the key
 and the output directory share the project root. That warning is not noise.
 
@@ -44,15 +41,15 @@ Keep them apart — put the key on a different volume from the archives:
 in a password manager: if the only copy lives on the machine being backed up, the
 backups are worthless in exactly the scenario they exist for.
 
-### macOS: exclude `runs/.secrets` from Time Machine
+### macOS: exclude the key from Time Machine
 
 Time Machine backs up the project directory by default, which is precisely what
 puts the key next to the ciphertext inside one restorable snapshot. Exclude the
 secrets directory:
 
 ```bash
-sudo tmutil addexclusion ~/AlcarazAttackPipeline/runs/.secrets
-tmutil isexcluded ~/AlcarazAttackPipeline/runs/.secrets
+sudo tmutil addexclusion "$HOME/Library/Application Support/AlcarazAttackPipeline"
+tmutil isexcluded "$HOME/Library/Application Support/AlcarazAttackPipeline"
 ```
 
 The second command should report `[Excluded]`. Do this **after** a password
@@ -64,7 +61,9 @@ manager holds a copy of the key — once excluded, Time Machine will not restore
 .venv/bin/python backup_private_state.py init-key
 ```
 
-The default key is `runs/.secrets/private-backup.key`, with mode `0600`.
+The default key is
+`~/Library/Application Support/AlcarazAttackPipeline/private-backup.key`, with
+mode `0600`.
 
 ## Create and verify a backup
 
