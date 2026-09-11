@@ -24,10 +24,24 @@ from services.checkpoint_security import (
 #: creator's drafts and only they can turn it into a post, so folding the two
 #: together would credit a review with an audience the video does not have.
 ReviewStatus = Literal[
-    "pending", "queued", "published", "drafted", "rejected", "failed"
+    "pending",
+    "queued",
+    "published",
+    "drafted",
+    "rejected",
+    "failed",
+    "superseded",
 ]
 _REVIEW_STATUSES = frozenset(
-    ("pending", "queued", "published", "drafted", "rejected", "failed")
+    (
+        "pending",
+        "queued",
+        "published",
+        "drafted",
+        "rejected",
+        "failed",
+        "superseded",
+    )
 )
 
 
@@ -65,39 +79,52 @@ class TelegramReviewRegistry:
 
         normalized = TelegramReviewLink.model_validate(link)
         with self._connection() as connection:
-            connection.execute(
-                """
-                INSERT INTO telegram_review_links (
-                    message_id, thread_id, render_id, content_sha256, approved,
-                    status, source_platform, destination_platform, origin_account,
-                    source_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(message_id) DO UPDATE SET
-                    thread_id = excluded.thread_id,
-                    render_id = excluded.render_id,
-                    content_sha256 = excluded.content_sha256,
-                    approved = excluded.approved,
-                    status = excluded.status,
-                    source_platform = excluded.source_platform,
-                    destination_platform = excluded.destination_platform,
-                    origin_account = excluded.origin_account,
-                    source_id = excluded.source_id,
-                    created_at = excluded.created_at
-                """,
-                (
-                    normalized.message_id,
-                    normalized.thread_id,
-                    normalized.render_id,
-                    normalized.content_sha256,
-                    int(normalized.approved),
-                    normalized.status,
-                    normalized.source_platform.value,
-                    normalized.destination_platform.value,
-                    normalized.origin_account,
-                    normalized.source_id,
-                    normalized.created_at.astimezone(timezone.utc).isoformat(),
-                ),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    """
+                    UPDATE telegram_review_links SET status = 'superseded'
+                    WHERE thread_id = ? AND message_id != ? AND status = 'pending'
+                    """,
+                    (normalized.thread_id, normalized.message_id),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO telegram_review_links (
+                        message_id, thread_id, render_id, content_sha256, approved,
+                        status, source_platform, destination_platform, origin_account,
+                        source_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        thread_id = excluded.thread_id,
+                        render_id = excluded.render_id,
+                        content_sha256 = excluded.content_sha256,
+                        approved = excluded.approved,
+                        status = excluded.status,
+                        source_platform = excluded.source_platform,
+                        destination_platform = excluded.destination_platform,
+                        origin_account = excluded.origin_account,
+                        source_id = excluded.source_id,
+                        created_at = excluded.created_at
+                    """,
+                    (
+                        normalized.message_id,
+                        normalized.thread_id,
+                        normalized.render_id,
+                        normalized.content_sha256,
+                        int(normalized.approved),
+                        normalized.status,
+                        normalized.source_platform.value,
+                        normalized.destination_platform.value,
+                        normalized.origin_account,
+                        normalized.source_id,
+                        normalized.created_at.astimezone(timezone.utc).isoformat(),
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def get(self, message_id: int) -> TelegramReviewLink | None:
         """Return the link for a Telegram message, if it is registered."""
@@ -139,6 +166,57 @@ class TelegramReviewRegistry:
             )
             if cursor.rowcount != 1:
                 raise ValueError("Telegram review message is not registered")
+
+    def reconcile_terminal_threads(self, terminal_stages: dict[str, str]) -> int:
+        """Settle pending links for runs whose audit snapshot is terminal.
+
+        A revision can leave an older review message behind, and a killed worker
+        can miss the normal registry update entirely. The audit snapshot is the
+        durable run outcome; a newer non-pending link makes the old message
+        superseded, otherwise the terminal run stage supplies its final status.
+        """
+
+        stage_status: dict[str, ReviewStatus] = {
+            "published": "published",
+            "rejected": "rejected",
+            "failed": "failed",
+        }
+        normalized = {
+            thread_id: stage_status[stage]
+            for thread_id, stage in terminal_stages.items()
+            if thread_id and stage in stage_status
+        }
+        if not normalized:
+            return 0
+        reconciled = 0
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                for thread_id, status in normalized.items():
+                    replacement = connection.execute(
+                        """
+                        SELECT 1 FROM telegram_review_links
+                        WHERE thread_id = ? AND status != 'pending'
+                        LIMIT 1
+                        """,
+                        (thread_id,),
+                    ).fetchone()
+                    cursor = connection.execute(
+                        """
+                        UPDATE telegram_review_links SET status = ?
+                        WHERE thread_id = ? AND status = 'pending'
+                        """,
+                        (
+                            "superseded" if replacement is not None else status,
+                            thread_id,
+                        ),
+                    )
+                    reconciled += cursor.rowcount
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return reconciled
 
     def status_counts(
         self,

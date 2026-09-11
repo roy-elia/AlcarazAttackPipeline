@@ -811,12 +811,28 @@ class PublishLedger:
             )
             self._ensure_context_columns(connection)
             self._ensure_draft_status(connection)
+            self._backfill_inbox_handoff_status(connection)
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS publish_attempt_thread_idx
                 ON publish_attempts (thread_id, destination_platform, render_id)
                 """
             )
+
+    @staticmethod
+    def _backfill_inbox_handoff_status(connection: sqlite3.Connection) -> None:
+        """Make drafts created before handoff tracking visible as Inbox work."""
+
+        connection.execute(
+            """
+            UPDATE publish_attempts
+            SET handoff_status = 'SEND_TO_USER_INBOX',
+                handoff_checked_at = COALESCE(handoff_checked_at, updated_at)
+            WHERE destination_platform = ? AND status = 'drafted'
+              AND publication_id IS NOT NULL AND handoff_status IS NULL
+            """,
+            (Platform.TIKTOK.value,),
+        )
 
     @staticmethod
     def _ensure_draft_status(connection: sqlite3.Connection) -> None:

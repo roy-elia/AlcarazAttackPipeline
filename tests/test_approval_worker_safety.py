@@ -463,7 +463,11 @@ async def test_publish_timeout_is_not_retried_and_updates_review_status(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    settings = Settings(mock_mode=True, _env_file=None)
+    settings = Settings(
+        mock_mode=True,
+        telegram_review_registry_path=tmp_path / "telegram_reviews.sqlite",
+        _env_file=None,
+    )
 
     def fake_get_settings() -> Settings:
         return settings

@@ -62,7 +62,7 @@ before submitting rather than justifying access the product no longer uses.
    `YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true` only after Google reports
    approval for the exact active scopes.
 6. Run `authorize_youtube.py` only when a replacement token is actually needed.
-   Then run `youtube_oauth_health_worker.py --once` and `operations.py status`.
+   Then run `youtube_oauth_health_worker.py` and `operations.py status`.
 
 ## Evidence manifest
 

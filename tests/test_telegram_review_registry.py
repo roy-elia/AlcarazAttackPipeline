@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import sqlite3
 
 import pytest
 
@@ -50,6 +51,57 @@ def test_registry_round_trips_review_links_and_cursor(tmp_path) -> None:
     assert registry.get(999) is None
     with pytest.raises(ValueError, match="not registered"):
         registry.update_status(999, "queued")
+
+
+def test_registering_a_new_review_supersedes_the_prior_pending_link(tmp_path) -> None:
+    registry = _registry(tmp_path)
+    registry.register(_link())
+    registry.register(
+        _link().model_copy(
+            update={"message_id": 153, "render_id": "render-revised"}
+        )
+    )
+
+    assert registry.get(152).status == "superseded"
+    assert registry.get(153).status == "pending"
+
+
+def test_terminal_audit_stage_reconciles_abandoned_and_superseded_links(
+    tmp_path,
+) -> None:
+    registry = _registry(tmp_path)
+    registry.register(_link())
+    registry.register(
+        _link().model_copy(
+            update={
+                "message_id": 153,
+                "render_id": "render-final",
+                "status": "rejected",
+            }
+        )
+    )
+    with sqlite3.connect(registry.path) as connection:
+        connection.execute(
+            "UPDATE telegram_review_links SET status = 'pending' WHERE message_id = 152"
+        )
+    registry.register(
+        _link().model_copy(
+            update={
+                "message_id": 154,
+                "thread_id": "abandoned",
+                "render_id": "render-abandoned",
+            }
+        )
+    )
+
+    changed = registry.reconcile_terminal_threads(
+        {"thread-1": "rejected", "abandoned": "failed", "active": "rendering"}
+    )
+
+    assert changed == 2
+    assert registry.get(152).status == "superseded"
+    assert registry.get(153).status == "rejected"
+    assert registry.get(154).status == "failed"
 
 
 def test_registry_returns_only_same_route_recent_rejections(tmp_path) -> None:

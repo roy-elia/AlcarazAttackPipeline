@@ -342,6 +342,7 @@ def test_startup_maintenance_keeps_queued_candidate_audit_state(tmp_path) -> Non
 
     latest = json.loads((run_dir / "latest_state.json").read_text(encoding="utf-8"))
     assert maintenance["stale_runs_reconciled"] == 0
+    assert maintenance["stale_reviews_reconciled"] == 0
     assert latest["current_stage"] == "awaiting_approval"
 
 

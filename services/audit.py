@@ -255,6 +255,42 @@ class AuditService:
             reconciled += 1
         return reconciled
 
+    def terminal_run_stages(self) -> dict[str, str]:
+        """Return the durable terminal stage for each readable production run."""
+
+        if not self.settings.audit_enabled:
+            return {}
+        try:
+            run_dirs = [
+                path
+                for path in self.runs_dir.iterdir()
+                if path.is_dir()
+                and not path.is_symlink()
+                and path.name != "local"
+            ]
+        except (FileNotFoundError, NotADirectoryError, PermissionError, OSError):
+            return {}
+        stages: dict[str, str] = {}
+        for run_dir in run_dirs:
+            latest_path = run_dir / "latest_state.json"
+            if latest_path.is_symlink():
+                continue
+            try:
+                state = json.loads(latest_path.read_text(encoding="utf-8"))
+            except (
+                FileNotFoundError,
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+            ):
+                continue
+            if not isinstance(state, dict):
+                continue
+            stage = str(state.get("current_stage") or "")
+            if stage in _TERMINAL_RUN_STAGES:
+                stages[run_dir.name] = stage
+        return stages
+
     def rotate_worker_logs(self) -> int:
         """Bound the supervisor and LaunchAgent logs that no writer rotates itself.
 

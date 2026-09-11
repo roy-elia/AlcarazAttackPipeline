@@ -82,6 +82,8 @@ def test_stale_nonterminal_run_is_reconciled_but_active_run_is_not(tmp_path) -> 
         audit_root / "abandoned" / "events.jsonl"
     ).read_text(encoding="utf-8")
 
+    assert audit.terminal_run_stages() == {"abandoned": "failed"}
+
 
 def test_active_thread_ids_are_read_from_process_arguments(monkeypatch) -> None:
     completed = subprocess.CompletedProcess(
