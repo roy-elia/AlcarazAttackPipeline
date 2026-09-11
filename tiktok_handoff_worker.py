@@ -38,6 +38,7 @@ async def reconcile_handoffs(
         "pending": 0,
         "published": 0,
         "failed": 0,
+        "expired": 0,
         "reminded": 0,
     }
     ledger = PublishLedger(settings, runs_dir=runs_dir)
@@ -58,6 +59,7 @@ async def reconcile_handoffs(
     queue = CandidateQueue(settings, runs_dir=runs_dir)
     audit = AuditService(settings, runs_dir=runs_dir)
     reminder_due: list[dict[str, Any]] = []
+    expired_references: list[str] = []
     for record in records:
         publish_id = str(record.get("publication_id") or "")
         thread_id = str(record.get("thread_id") or "")
@@ -109,6 +111,29 @@ async def reconcile_handoffs(
                     payload={"reason": reason},
                 )
         else:
+            delivered_at = datetime.fromisoformat(
+                str(record.get("updated_at"))
+            ).astimezone(timezone.utc)
+            age = (instant.astimezone(timezone.utc) - delivered_at).total_seconds()
+            if age >= settings.tiktok_handoff_expiry_seconds:
+                reason = "operator did not confirm the final result before expiry"
+                if ledger.record_draft_handoff_status(
+                    thread_id=thread_id,
+                    render_id=render_id,
+                    publish_id=publish_id,
+                    handoff_status="EXPIRED",
+                    failure_reason=reason,
+                ):
+                    queue.mark_inbox_expired(thread_id)
+                    counts["expired"] += 1
+                    expired_references.append(short_render_id(render_id))
+                    audit.record_event(
+                        thread_id,
+                        "tiktok_handoff_expired",
+                        stage=PipelineStage.FAILED.value,
+                        payload={"reason": "operator_handoff_expired"},
+                    )
+                continue
             ledger.record_draft_handoff_status(
                 thread_id=thread_id,
                 render_id=render_id,
@@ -117,16 +142,12 @@ async def reconcile_handoffs(
             )
             counts["pending"] += 1
             if settings.tiktok_handoff_reminder_enabled:
-                delivered_at = datetime.fromisoformat(
-                    str(record.get("updated_at"))
-                ).astimezone(timezone.utc)
                 reminded_raw = record.get("handoff_reminded_at")
                 reminded_at = (
                     datetime.fromisoformat(str(reminded_raw)).astimezone(timezone.utc)
                     if reminded_raw
                     else None
                 )
-                age = (instant.astimezone(timezone.utc) - delivered_at).total_seconds()
                 due = (
                     age >= settings.tiktok_handoff_first_reminder_seconds
                     if reminded_at is None
@@ -137,6 +158,12 @@ async def reconcile_handoffs(
                 )
                 if due:
                     reminder_due.append({**record, "age_seconds": max(0.0, age)})
+    if expired_references and alerter is not None:
+        await alerter(
+            "TikTok handoff expired without a confirmed publication outcome: "
+            f"{', '.join(expired_references[:5])}. The source remains blocked from "
+            "reuse. If a post is later confirmed, use /tiktok_published <id>."
+        )
     if reminder_due and alerter is not None:
         oldest = max(float(record["age_seconds"]) for record in reminder_due)
         over_sla = sum(

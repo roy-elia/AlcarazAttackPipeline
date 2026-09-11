@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from config import Settings
 from models import Platform, SourceVideoAsset
+import manage_sources
 import services.source_prospect_discovery as prospect_discovery
+from services.rights_ledger import RightsGrant, RightsLedger
 from services.source_registry import SourceRegistry
 
 
@@ -149,6 +152,65 @@ def test_prospect_registry_rejects_raw_provider_errors(tmp_path: Path) -> None:
             reason_code="HTTP 403 from private provider URL",
             discovery_basis="official_tennis_ecosystem",
         )
+
+
+def test_enabling_a_registered_source_rechecks_current_rights(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    settings = Settings(
+        mock_mode=True,
+        approved_source_accounts={"licensed"},
+        rights_ledger_path=runs_dir / "rights.sqlite",
+        source_registry_path=runs_dir / "source_registry.sqlite",
+        _env_file=None,
+    )
+    monkeypatch.setattr(manage_sources, "get_settings", lambda: settings)
+    registry = SourceRegistry(settings, runs_dir=runs_dir)
+    registry.register_many(
+        ["licensed"],
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+    registry.set_enabled(
+        "licensed",
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        enabled=False,
+    )
+
+    with pytest.raises(ValueError, match="active rights grant"):
+        manage_sources.main(
+            ["enable", "licensed", "--runs-dir", str(runs_dir)]
+        )
+
+    now = datetime.now(timezone.utc)
+    RightsLedger(settings.rights_ledger_path).add(
+        RightsGrant(
+            source_account="licensed",
+            source_platform=Platform.TIKTOK,
+            destination_platforms=frozenset({Platform.YOUTUBE_SHORTS}),
+            licensor="Authorized rights holder",
+            evidence_reference="agreement-2026-01",
+            valid_from=now - timedelta(days=1),
+            valid_until=now + timedelta(days=30),
+            territories=frozenset({"worldwide"}),
+            derivative_edits_allowed=True,
+            commercial_use_allowed=True,
+            audio_cleared=True,
+            graphics_cleared=True,
+        )
+    )
+
+    assert manage_sources.main(
+        ["enable", "licensed", "--runs-dir", str(runs_dir)]
+    ) == 0
+    assert registry.get(
+        "licensed",
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    ).enabled is True
 
 
 @pytest.mark.asyncio

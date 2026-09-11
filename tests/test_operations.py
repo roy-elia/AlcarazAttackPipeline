@@ -19,9 +19,9 @@ from models import PipelineStage, Platform
 from services.audit import AuditService
 from services.operations_status import OperationsStatusService
 from services.source_registry import SourceRegistry
-from services.watermark_quarantine import WatermarkQuarantineStore
 from services.uptime_heartbeat import SupervisorHeartbeat
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
+from services.watermark_quarantine import WatermarkQuarantineStore
 
 
 def _settings(tmp_path: Path) -> Settings:

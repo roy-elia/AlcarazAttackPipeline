@@ -718,6 +718,35 @@ def test_failed_inbox_handoff_requires_reconciliation(tmp_path) -> None:
     assert "video_pull_failed" in record["error_message"]
 
 
+def test_expired_inbox_handoff_can_be_corrected_by_the_operator(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    _claim_tiktok(ledger, thread_id="one", digest="b" * 64)
+    ledger.mark_drafted(
+        thread_id="one",
+        platform=Platform.TIKTOK,
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.expired",
+    )
+
+    assert ledger.record_draft_handoff_status(
+        thread_id="one",
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.expired",
+        handoff_status="EXPIRED",
+        failure_reason="operator action window elapsed",
+    )
+    assert ledger.record_operator_draft_outcome(
+        thread_id="one",
+        render_id="render-one",
+        published=True,
+    )
+
+    record = ledger.record_for("one", Platform.TIKTOK, "render-one")
+    assert record is not None
+    assert record["status"] == "success"
+    assert record["handoff_status"] == "PUBLISH_COMPLETE"
+
+
 def test_an_existing_ledger_migrates_to_accept_drafts(tmp_path) -> None:
     """The live ledger predates the draft state and its CHECK forbids it.
 

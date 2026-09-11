@@ -29,7 +29,13 @@ FORMAT_VERSION = 1
 KEY_BYTES = 32
 NONCE_BYTES = 12
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
-DEFAULT_KEY_PATH = Path("runs/.secrets/private-backup.key")
+DEFAULT_KEY_PATH = (
+    Path.home()
+    / "Library"
+    / "Application Support"
+    / "AlcarazAttackPipeline"
+    / "private-backup.key"
+)
 DEFAULT_OUTPUT_DIR = Path("runs/backups")
 VERIFICATION_RECEIPT = ".last_verified.json"
 _SQLITE_SUFFIXES = frozenset({".sqlite", ".sqlite3", ".db"})

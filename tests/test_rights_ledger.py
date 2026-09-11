@@ -73,6 +73,23 @@ def test_incomplete_or_expired_grant_fails_closed(tmp_path, updates) -> None:
         )
 
 
+@pytest.mark.parametrize("field", ["licensor", "evidence_reference"])
+def test_placeholder_evidence_never_authorizes_publication(tmp_path, field) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    grant = ledger.add(_grant(**{field: "FILL IN"}))
+
+    assert grant.has_placeholder_evidence is True
+    assert ledger.active_grant_for(
+        source_account="example_creator_a",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        destination_territory="cyprus",
+    ) is None
+    assert [item.grant_id for item in ledger.active_grants_with_placeholder_evidence()] == [
+        grant.grant_id
+    ]
+
+
 def test_revocation_is_auditable_and_blocks_use(tmp_path) -> None:
     ledger = RightsLedger(tmp_path / "rights.sqlite")
     grant = ledger.add(_grant())

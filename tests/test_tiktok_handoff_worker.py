@@ -69,6 +69,7 @@ async def test_worker_promotes_completed_inbox_upload(tmp_path: Path) -> None:
         "pending": 0,
         "published": 1,
         "failed": 0,
+        "expired": 0,
         "reminded": 0,
     }
     assert record is not None
@@ -99,6 +100,7 @@ async def test_worker_keeps_inbox_delivery_pending(tmp_path: Path) -> None:
         "pending": 1,
         "published": 0,
         "failed": 0,
+        "expired": 0,
         "reminded": 0,
     }
     assert record is not None
@@ -172,8 +174,52 @@ async def test_worker_records_provider_failure_for_reconciliation(tmp_path: Path
         "pending": 0,
         "published": 0,
         "failed": 1,
+        "expired": 0,
         "reminded": 0,
     }
     assert record is not None
     assert record["status"] == "needs_reconciliation"
     assert record["handoff_status"] == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_worker_expires_an_abandoned_inbox_handoff(tmp_path: Path) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={"tiktok_handoff_expiry_seconds": 24 * 60 * 60}
+    )
+    runs_dir = tmp_path / "runs"
+    ledger = PublishLedger(settings, runs_dir=runs_dir)
+    _draft(ledger)
+    delivered_at = datetime.now(timezone.utc)
+
+    class Publisher:
+        async def fetch_upload_status(self, _publish_id: str) -> dict[str, str]:
+            return {"status": "SEND_TO_USER_INBOX"}
+
+    alerts: list[str] = []
+
+    async def alert(message: str) -> None:
+        alerts.append(message)
+
+    result = await reconcile_handoffs(
+        settings,
+        runs_dir=runs_dir,
+        publisher=Publisher(),
+        alerter=alert,
+        now=delivered_at + timedelta(days=2),
+    )
+
+    record = ledger.record_for("draft-thread", Platform.TIKTOK, "render-1")
+    assert result == {
+        "checked": 1,
+        "pending": 0,
+        "published": 0,
+        "failed": 0,
+        "expired": 1,
+        "reminded": 0,
+    }
+    assert record is not None
+    assert record["status"] == "needs_reconciliation"
+    assert record["handoff_status"] == "EXPIRED"
+    assert len(alerts) == 1
+    assert "remains blocked from reuse" in alerts[0]

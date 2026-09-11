@@ -431,6 +431,7 @@ class OperationsStatusService:
                 ),
                 "publish_complete": tiktok_handoffs.get("PUBLISH_COMPLETE", 0),
                 "failed": tiktok_handoffs.get("FAILED", 0),
+                "expired": tiktok_handoffs.get("EXPIRED", 0),
                 "over_sla": tiktok_handoff_sla["over_sla"],
                 "oldest_age_seconds": tiktok_handoff_sla["oldest_age_seconds"],
                 "sla_seconds": tiktok_handoff_sla["sla_seconds"],

@@ -126,6 +126,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "audit-unvalidated",
         help="List grants whose created_at is timezone-naive, i.e. written outside this CLI.",
     )
+    subparsers.add_parser(
+        "audit",
+        help="Report unsanctioned timestamps and active placeholder evidence.",
+    )
     args = parser.parse_args(argv)
     if (
         args.command == "authorize-watermark-removal"
@@ -141,7 +145,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def build_grant(args: argparse.Namespace, source_account: str) -> RightsGrant:
     """Build one validated grant for a source account from the shared arguments."""
 
-    return RightsGrant(
+    grant = RightsGrant(
         source_account=source_account,
         source_platform=Platform(args.source_platform),
         destination_platforms=frozenset(
@@ -160,6 +164,9 @@ def build_grant(args: argparse.Namespace, source_account: str) -> RightsGrant:
         attribution_required=args.attribution_required,
         attribution_text=args.attribution_text,
     )
+    if grant.has_placeholder_evidence:
+        raise ValueError("permission grants require real licensor and evidence values")
+    return grant
 
 
 def build_bulk_grants(args: argparse.Namespace) -> list[RightsGrant]:
@@ -201,6 +208,25 @@ def main() -> None:
         return
     if args.command == "audit-unvalidated":
         print(json.dumps(ledger.grants_with_naive_created_at(), indent=2))
+        return
+    if args.command == "audit":
+        placeholders = ledger.active_grants_with_placeholder_evidence()
+        print(
+            json.dumps(
+                {
+                    "naive_created_at": ledger.grants_with_naive_created_at(),
+                    "active_placeholder_evidence": [
+                        {
+                            "grant_id": grant.grant_id,
+                            "source_account": grant.source_account,
+                            "source_platform": grant.source_platform.value,
+                        }
+                        for grant in placeholders
+                    ],
+                },
+                indent=2,
+            )
+        )
         return
     grants = ledger.list_grants(include_revoked=not args.active_only)
     print(json.dumps([grant.model_dump(mode="json") for grant in grants], indent=2))

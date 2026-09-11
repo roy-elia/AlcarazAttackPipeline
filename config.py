@@ -2648,6 +2648,15 @@ class Settings(BaseSettings):
         le=7 * 24 * 60 * 60,
         description="Target time for the creator to finish an approved Inbox upload.",
     )
+    tiktok_handoff_expiry_seconds: int = Field(
+        default=7 * 24 * 60 * 60,
+        ge=24 * 60 * 60,
+        le=30 * 24 * 60 * 60,
+        description=(
+            "Age after which an unresolved Inbox handoff is closed as expired while "
+            "its source remains blocked from reuse."
+        ),
+    )
     tiktok_allow_comment: bool = Field(
         default=False,
         description="Request comments when the current creator account allows them.",
