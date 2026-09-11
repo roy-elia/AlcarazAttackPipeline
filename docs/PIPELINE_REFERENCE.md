@@ -930,10 +930,11 @@ Testing-mode refresh tokens expired every 7 days. This caused one lost cycle
 returned `oauth_refresh_rejected` and both supervisors skipped every cycle).
 The Google Auth audience now reports `In production`; Branding uses the existing
 public policy site at `https://roy-elia.github.io/alcaraz-attack-policies/`, and
-`YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true` is deployed. The current token remains
-healthy. A fresh authorization was stopped at Google's unverified-app warning,
-so scope verification remains necessary before future authorizations can avoid
-that warning, but the consent screen is no longer in Testing. The exact scope
+`YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true` is deployed. The prior token returned
+`invalid_grant` from 2026-09-07 until a replacement authorization restored a
+`ready` health verdict on 2026-09-11. Scope verification remains necessary
+before future authorizations can avoid Google's unverified-app warning, but the
+consent screen is no longer in Testing. The exact scope
 justifications and submission evidence are in
 `docs/google-oauth-verification.md`; keep
 `YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false` until approval.

@@ -13,13 +13,13 @@ Its Branding page uses the existing public policy site at
 `https://roy-elia.github.io/alcaraz-attack-policies/`, and the production
 attestation is enabled in the deployed environment.
 
-The token stopped refreshing after its access token expired on 2026-09-07. The
-provider now returns `invalid_grant`; the TikTok-to-YouTube route remains paused
-at preflight until the operator completes a new authorization. A fresh
-authorization had been attempted after the transition and stopped at Google's
-unverified-app warning; that screen was not bypassed and the previous token was
-left intact. Verification is required to remove that warning from future
-authorization flows.
+The token stopped refreshing after its access token expired on 2026-09-07 and
+the provider returned `invalid_grant`. A replacement authorization restored the
+route on 2026-09-11; the health worker now reports `ready`. The earlier attempt
+had stopped at Google's unverified-app warning, which is why scope verification
+is still required even though the replacement token works. Verification removes
+that warning from future authorization flows; it is not the current publishing
+gate.
 
 The exact scope justifications, evidence manifest, and console checklist are in
 `docs/google-oauth-verification.md`. Keep

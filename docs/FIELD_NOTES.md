@@ -1356,13 +1356,13 @@ working token was left intact. Scope verification is still needed to remove the
 warning from future authorization flows; it is distinct from the now-resolved
 Testing-mode expiry risk.
 
-**The token then stopped refreshing on 2026-09-07, confirmed 2026-09-11.** Its
-access token expired and the refresh endpoint now returns `invalid_grant`, so
-the production TikTok-to-YouTube route is stopped at preflight. This is not a
-return to Testing mode: the audience remains in Production, but the current
-credential is no longer usable. Recovery requires a new operator authorization;
-scope verification remains the separate fix for the warning shown during that
-flow.
+**The token then stopped refreshing on 2026-09-07, confirmed and recovered
+2026-09-11.** Its access token expired and the refresh endpoint returned
+`invalid_grant`, stopping the production TikTok-to-YouTube route at preflight.
+This was not a return to Testing mode: the audience remained in Production, but
+that credential was no longer usable. A replacement operator authorization was
+written on 2026-09-11 and the health worker returned `ready`; scope verification
+remains the separate fix for the warning shown during authorization.
 
 The health worker now retains only an allowlisted provider reason such as
 `invalid_grant`, caches persistent operator failures for one hour, and keys that
