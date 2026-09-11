@@ -21,6 +21,7 @@ from services.operations_status import OperationsStatusService
 from services.source_registry import SourceRegistry
 from services.uptime_heartbeat import SupervisorHeartbeat
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
+from services.watermark_quarantine import WatermarkQuarantineStore
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -639,6 +640,7 @@ def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    policy_fingerprint = "c" * 64
     settings = _settings(tmp_path).model_copy(
         update={
             "source_watermark_canary_enabled": True,
@@ -682,7 +684,7 @@ def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
             "checked_at": "2026-09-06T12:00:00+00:00",
             "elapsed_seconds": 212.5,
             "source_mark_resolution": "repaired",
-            "policy_fingerprint": "current-policy",
+            "policy_fingerprint": policy_fingerprint,
             "fixture_count": 3,
             "full_path_count": 1,
             "detection_count": 1,
@@ -694,7 +696,7 @@ def test_status_alerts_when_enabled_watermark_canary_has_not_passed(
     monkeypatch.setattr(
         operations_status,
         "watermark_repair_policy_fingerprint",
-        lambda settings: "current-policy",
+        lambda settings: policy_fingerprint,
     )
     passed = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()
 
@@ -719,6 +721,7 @@ def test_render_alert_uses_only_events_from_the_current_canary_policy(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    policy_fingerprint = "c" * 64
     settings = _settings(tmp_path).model_copy(
         update={
             "source_watermark_canary_enabled": True,
@@ -748,7 +751,7 @@ def test_render_alert_uses_only_events_from_the_current_canary_policy(
     monkeypatch.setattr(
         operations_status,
         "watermark_repair_policy_fingerprint",
-        lambda settings: "current-policy",
+        lambda settings: policy_fingerprint,
     )
     epoch = datetime.now(timezone.utc) + timedelta(seconds=1)
     monkeypatch.setattr(
@@ -757,7 +760,7 @@ def test_render_alert_uses_only_events_from_the_current_canary_policy(
         lambda settings: {
             "status": "passed",
             "checked_at": epoch.isoformat(),
-            "policy_fingerprint": "current-policy",
+            "policy_fingerprint": policy_fingerprint,
         },
     )
 
@@ -782,7 +785,7 @@ def test_render_alert_uses_only_events_from_the_current_canary_policy(
                     "stage": "failed",
                     "payload": {
                         "error_message": "current renderer failure",
-                        "repair_policy_fingerprint": "current-policy",
+                        "repair_policy_fingerprint": policy_fingerprint,
                     },
                 }
             )
@@ -1087,3 +1090,36 @@ def test_render_status_preserves_reported_failure_kind(
     assert snapshot["render"]["failure_categories"]["source_access"] == 1
     assert snapshot["render"]["failure_categories"]["render"] == 0
     assert snapshot["render"]["latest_failure"]["category"] == "source_access"
+
+
+def test_status_surfaces_account_watermark_cleanup_quarantine(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+    service = OperationsStatusService(settings, runs_dir=runs_dir)
+    _canary, _epoch, fingerprint = service._watermark_canary_status()
+    store = WatermarkQuarantineStore(settings, runs_dir=runs_dir)
+    for number in range(settings.source_watermark_quarantine_failure_threshold):
+        store.record_mechanical_failure(
+            "licensed_source",
+            policy_fingerprint=fingerprint,
+            reason=f"failed QA {number}",
+        )
+
+    snapshot = service.snapshot()
+
+    assert snapshot["watermark_cleanup"]["quarantined"] == 1
+    assert "watermark_cleanup_quarantined" in snapshot["alerts"]

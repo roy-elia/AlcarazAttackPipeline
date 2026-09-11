@@ -207,6 +207,12 @@ Preview stale Telegram review reconciliation before changing any card:
 
 After checking the exact render references, apply the projection and remove the
 obsolete Telegram keyboards with `--apply --clear-keyboards`.
+24. Watermark hardening now includes opt-in local-contrast and multi-phase
+    templates, same-shot donor enforcement, strict per-frame residual blocking,
+    seam/flicker gates, digest-bound Telegram QA contact sheets, duration-aware
+    first-pass Remotion bitrate control, and an account/policy circuit breaker.
+    Repeated mechanical or reviewer-visible failures quarantine only the affected
+    cleanup policy and surface in operations status.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use

@@ -147,5 +147,37 @@ def test_grants_added_without_the_flags_carry_no_attribution() -> None:
     assert grants[0].attribution_text is None
 
 
+def test_watermark_removal_permission_is_separate_and_explicit() -> None:
+    ordinary = manage_rights.build_bulk_grants(
+        manage_rights.parse_args(_bulk_arguments("example_creator_a"))
+    )[0]
+    permitted = manage_rights.build_bulk_grants(
+        manage_rights.parse_args(
+            [*_bulk_arguments("example_creator_a"), "--watermark-removal-allowed"]
+        )
+    )[0]
+
+    assert ordinary.watermark_removal_allowed is False
+    assert permitted.watermark_removal_allowed is True
+
+
+def test_existing_grant_clarification_requires_an_explicit_attestation() -> None:
+    grant_id = "0123456789abcdef"
+
+    with pytest.raises(SystemExit):
+        manage_rights.parse_args(["authorize-watermark-removal", grant_id])
+
+    args = manage_rights.parse_args(
+        [
+            "authorize-watermark-removal",
+            grant_id,
+            "--confirm-existing-evidence-covers-watermark-removal",
+        ]
+    )
+
+    assert args.grant_id == [grant_id]
+    assert args.confirm_existing_evidence_covers_watermark_removal is True
+
+
 def test_audit_subcommand_takes_no_arguments() -> None:
     assert manage_rights.parse_args(["audit-unvalidated"]).command == "audit-unvalidated"

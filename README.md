@@ -209,9 +209,45 @@ VSR_LICENSE_REFERENCE=reviewed-vsr-and-backend-license-record
 ```
 
 `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` only names the accounts that are allowed to
-be cleaned. Detection itself asks "is this THAT creator's wordmark?" and matches
-a stored mask of the mark, so nothing happens until the operator captures one
-template per source account, from a clip where the mark is fully drawn:
+be cleaned. The active rights grant must also carry
+`watermark_removal_allowed=true`, recorded only when the agreement explicitly
+permits removing or replacing the creator's identifying mark. General
+derivative-edit permission is not enough. Add that permission with
+`manage_rights.py add ... --watermark-removal-allowed` (or `bulk-add`); grants
+created before this field existed default to false. When an existing grant's
+cited evidence already covers removal, append an auditable clarification without
+rewriting it:
+
+```bash
+.venv/bin/python manage_rights.py authorize-watermark-removal <grant-id> \
+  --confirm-existing-evidence-covers-watermark-removal
+```
+
+For quality-first production, use the clean-plate backend and enable the strict
+policy only after the private canary passes for every configured account:
+
+```dotenv
+VIDEO_INPAINTING_BACKEND=clean_plate_local
+SOURCE_WATERMARK_QUALITY_PROFILE=strict
+SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true
+```
+
+Strict mode fails the candidate instead of accepting invented fill,
+cross-shot donors, moving-subject contact, residual mark frames, boundary seams,
+temporal flicker, fewer than ten donor observations for any repaired pixel, an
+opaque replacement plate, a cleanup crop, another repair backend, incomplete
+independent QA evidence, or automatic approval. The selected source window is
+scanned first; unused footage is scanned only after a hit, when wider evidence
+is needed to shift or trim safely. Successful clean-plate repairs carry a hashed
+QA record into Telegram with donor provenance and all preservation checks. The
+review also receives bounded before/repaired/amplified-difference contact sheets;
+their hashes are approval-bound and the local PNGs are removed after the review
+settles. The final template rescan still runs against the exact size-fitted bytes
+sent for approval.
+
+Detection itself asks "is this THAT creator's wordmark?" and matches a stored
+mask of the mark, so nothing happens until the operator captures one template
+per source account, from a clip where the mark is fully drawn:
 
 ```bash
 .venv/bin/python manage_watermark_templates.py capture --account <handle> \
@@ -227,11 +263,29 @@ creators' own graphics, so the directory is gitignored, and neither a template
 nor a preview is ever committed. An account with no installed template is never
 scanned and never edited.
 
+Use repeated `--phase-timestamp` values for a wipe, cursor, or other animated
+mark whose visible shape changes; capture installs one independently matched
+variant per phase. Use `--local-contrast` only for a verified dim or
+polarity-inverting mark. That installs a separate `.wmcontrast.pgm` template and
+does not weaken the normal bright-mask detector. Always-on marks retain the
+separate `--persistent` / `.wmpersist.pgm` path. Every added variant needs a
+marked canary control and a clean negative from the same account.
+
+Cleanup outcomes are tracked per account and exact repair-policy fingerprint.
+Three consecutive mechanical failures, or two consecutive reviewer reports
+that a repaired video still contains the source mark, quarantine automatic
+cleanup for seven days by default. A changed, re-canary-tested repair policy
+starts a separate record; `operations.py status` reports active quarantines.
+These values are configurable with the `SOURCE_WATERMARK_QUARANTINE_*`
+settings.
+
 Production deployments can additionally require a private watermark canary
 inventory. Keep at least one 30-45 second `full` fixture to exercise cold
 detection, real repair, Remotion, final media validation, and a clean output
-rescan. Add short `detection` fixtures for other marked profiles/variants and
-`negative` fixtures to catch false positives. Fixtures are immutable,
+rescan. Every templated account in `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` must have
+at least one marked `full`/`detection` fixture and one verified-clean `negative`
+fixture; otherwise the canary fails before rendering. Add marked controls for
+each additional watermark variant. Fixtures are immutable,
 hash-bound, owner-only, and never committed. `watermark_canary.py inventory`
 lists sanitized coverage; `remove` refuses to delete the final full-path
 fixture. Once `SOURCE_WATERMARK_CANARY_ENABLED=true`, every LaunchAgent install

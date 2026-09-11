@@ -1635,6 +1635,45 @@ def test_persistent_pass_reads_temporal_minimum_instead_of_brightness() -> None:
     assert "tmedian" not in animated
 
 
+def test_local_contrast_is_an_explicit_polarity_independent_detector() -> None:
+    normal = renderer_module._watermark_mask_filter(
+        fit_vertical=True,
+        whole_frame=True,
+    )
+    contrast = renderer_module._watermark_mask_filter(
+        fit_vertical=True,
+        whole_frame=True,
+        local_contrast=True,
+    )
+
+    assert "boxblur=" not in normal
+    assert "blend=all_expr='if(gt(abs(A-B)" not in normal
+    assert "boxblur=" in contrast
+    assert "blend=all_expr='if(gt(abs(A-B)" in contrast
+    assert str(renderer_module._WATERMARK_CONTRAST_MIN) in contrast
+
+
+def test_local_contrast_variants_are_loaded_only_for_the_exact_account(
+    tmp_path: Path,
+) -> None:
+    template_dir = tmp_path / "templates"
+    template_dir.mkdir()
+    own = template_dir / f"creator@dim{renderer_module._WATERMARK_CONTRAST_SUFFIX}"
+    other = template_dir / f"other@dim{renderer_module._WATERMARK_CONTRAST_SUFFIX}"
+    own.write_bytes(b"P5\n1 1\n255\n\xff")
+    other.write_bytes(b"P5\n1 1\n255\n\xff")
+    service = VideoRenderService(
+        Settings(
+            source_watermark_template_dir=template_dir,
+            _env_file=None,
+        )
+    )
+
+    assert service._watermark_template_paths(
+        "@Creator", suffix=renderer_module._WATERMARK_CONTRAST_SUFFIX
+    ) == (own,)
+
+
 def test_persistent_mark_produces_whole_source_region_with_exact_footprint() -> None:
     template = replace(
         _template(),
@@ -1667,6 +1706,60 @@ def test_mark_absent_from_most_frames_is_not_persistent() -> None:
     )
 
     assert regions == ()
+
+
+@pytest.mark.asyncio
+async def test_final_render_scan_includes_persistent_templates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = VideoRenderService(
+        Settings(
+            source_watermark_template_dir=tmp_path / "templates",
+            _env_file=None,
+        )
+    )
+    persistent = (_region_at(100, 1400, 200, 80),)
+    observed: dict[str, object] = {}
+
+    async def fake_persistent(
+        source_path: Path,
+        *,
+        source_account: str,
+        duration_seconds: float,
+        scan_start: float,
+        scan_end: float,
+    ) -> tuple[renderer_module._WatermarkCleanupRegion, ...]:
+        observed.update(
+            source_path=source_path,
+            source_account=source_account,
+            duration_seconds=duration_seconds,
+            scan_start=scan_start,
+            scan_end=scan_end,
+        )
+        return persistent
+
+    monkeypatch.setattr(
+        service,
+        "_detect_persistent_watermark_regions",
+        fake_persistent,
+    )
+    output = tmp_path / "render.mp4"
+
+    regions = await service._detect_watermark_cleanup_regions(
+        output,
+        source_account="creator",
+        duration_seconds=30.0,
+    )
+
+    assert regions == persistent
+    assert observed == {
+        "source_path": output,
+        "source_account": "creator",
+        "duration_seconds": 30.0,
+        "scan_start": 0.0,
+        "scan_end": 30.0,
+    }
 
 
 @pytest.mark.asyncio

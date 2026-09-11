@@ -35,6 +35,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Covered territory; repeat for multiple values or pass 'worldwide'.",
     )
     add.add_argument("--derivative-edits-allowed", action="store_true")
+    add.add_argument(
+        "--watermark-removal-allowed",
+        action="store_true",
+        help=(
+            "Record that the agreement explicitly permits removing or replacing "
+            "the source creator's watermark."
+        ),
+    )
     add.add_argument("--commercial-use-allowed", action="store_true")
     add.add_argument("--audio-cleared", action="store_true")
     add.add_argument("--graphics-cleared", action="store_true")
@@ -74,6 +82,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Covered territory; repeat for multiple values or pass 'worldwide'.",
     )
     bulk_add.add_argument("--derivative-edits-allowed", action="store_true")
+    bulk_add.add_argument(
+        "--watermark-removal-allowed",
+        action="store_true",
+        help=(
+            "Record that the agreement explicitly permits removing or replacing "
+            "the source creators' watermarks."
+        ),
+    )
     bulk_add.add_argument("--commercial-use-allowed", action="store_true")
     bulk_add.add_argument("--audio-cleared", action="store_true")
     bulk_add.add_argument("--graphics-cleared", action="store_true")
@@ -86,6 +102,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     revoke = subparsers.add_parser("revoke", help="Revoke a permission grant.")
     revoke.add_argument("grant_id")
 
+    authorize_removal = subparsers.add_parser(
+        "authorize-watermark-removal",
+        help=(
+            "Append explicit watermark-removal authorization to existing "
+            "immutable grants whose cited evidence already covers it."
+        ),
+    )
+    authorize_removal.add_argument("grant_id", nargs="+")
+    authorize_removal.add_argument(
+        "--confirm-existing-evidence-covers-watermark-removal",
+        action="store_true",
+        help=(
+            "Required attestation that each cited agreement already permits "
+            "removing or replacing the source creator's watermark."
+        ),
+    )
+
     listing = subparsers.add_parser("list", help="List permission records.")
     listing.add_argument("--active-only", action="store_true")
 
@@ -93,7 +126,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "audit-unvalidated",
         help="List grants whose created_at is timezone-naive, i.e. written outside this CLI.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if (
+        args.command == "authorize-watermark-removal"
+        and not args.confirm_existing_evidence_covers_watermark_removal
+    ):
+        parser.error(
+            "authorize-watermark-removal requires "
+            "--confirm-existing-evidence-covers-watermark-removal"
+        )
+    return args
 
 
 def build_grant(args: argparse.Namespace, source_account: str) -> RightsGrant:
@@ -111,6 +153,7 @@ def build_grant(args: argparse.Namespace, source_account: str) -> RightsGrant:
         valid_until=datetime.fromisoformat(args.valid_until),
         territories=frozenset(args.territory),
         derivative_edits_allowed=args.derivative_edits_allowed,
+        watermark_removal_allowed=args.watermark_removal_allowed,
         commercial_use_allowed=args.commercial_use_allowed,
         audio_cleared=args.audio_cleared,
         graphics_cleared=args.graphics_cleared,
@@ -143,6 +186,18 @@ def main() -> None:
     if args.command == "revoke":
         grant = ledger.revoke(args.grant_id)
         print(json.dumps(grant.model_dump(mode="json"), indent=2))
+        return
+    if args.command == "authorize-watermark-removal":
+        clarified = [
+            ledger.add_watermark_removal_authorization(grant_id)
+            for grant_id in args.grant_id
+        ]
+        print(
+            json.dumps(
+                [grant.model_dump(mode="json") for grant in clarified],
+                indent=2,
+            )
+        )
         return
     if args.command == "audit-unvalidated":
         print(json.dumps(ledger.grants_with_naive_created_at(), indent=2))

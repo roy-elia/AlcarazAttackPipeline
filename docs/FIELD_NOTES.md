@@ -584,9 +584,13 @@ a pixel on `lum>170` with neutral chroma, or `lum>60` with strong chroma.
 PRO4TEIN is neutral grey peaking at **luma 73–104** against a surround of 19–57 —
 genuinely light-on-dark, but nowhere near 170, so zero qualifying pixels on almost
 every frame. It also inverts polarity: on bright scenes it is *darker* than its
-surroundings (205 vs 224). Neither capture nor detection can work without lowering
-the brightness floor or adding a local-contrast term, which changes behaviour for
-every account and risks firing on broadcast furniture. Not done.
+surroundings (205 vs 224). Lowering the brightness floor globally is unsafe: it
+changes every account and risks firing on broadcast furniture. The supported
+path is now an explicit per-account `.wmcontrast.pgm` template captured with
+`--local-contrast`; it uses absolute local detail and leaves the normal detector
+unchanged. This is capability, not calibration evidence: do not enable it for
+`example_creator_i` until its captured mask, marked controls, and same-account clean
+negative have passed the private canary.
 
 **Do not capture templates for the accounts marked "nothing to remove".** Their
 persistent screen-fixed content is the broadcaster's graphics or the edit's own

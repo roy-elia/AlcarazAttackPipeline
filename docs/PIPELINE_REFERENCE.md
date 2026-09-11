@@ -406,6 +406,14 @@ with `manage_watermark_templates.py capture --persistent`. That pass matches the
 creator shape against a temporal-minimum image and requires it across a majority
 of samples; it does not weaken the animated detector's IoU policy.
 
+Dim or polarity-inverting marks use the independent `.wmcontrast.pgm` template
+path captured with `--local-contrast`. It thresholds absolute detail against a
+local low-pass image, so it does not lower the normal detector's global luma
+floor. Marks whose shape changes during a wipe, cursor pass, or other animation
+use repeated `--phase-timestamp` arguments; capture stores `phase-00`,
+`phase-01`, ... variants, and the detector matches each variant independently
+before merging their time-varying footprints.
+
 Successful scans, including clean results, are cached by source SHA-256, account,
 requested and fallback windows, detector version, every scalar detector parameter,
 the detector implementation bytes, and the exact installed template bytes. The
@@ -414,7 +422,9 @@ Changing detector code, thresholds, or a template therefore forces a cold scan
 without an operator clearing the cache.
 
 The local clean-plate repair decodes only the marked window plus its donor
-margins and reconstructs independent target frames across four bounded workers.
+margins, detects hard shot boundaries inside that bounded span, excludes every
+donor outside the target shot, and reconstructs independent target frames across
+four bounded workers. A repair interval that itself crosses a cut is refused.
 Before 2026-09-06 it calculated the decode bounds but still decoded the full
 source to PNG; a measured 5.75-second repair dumped 2.2 GB before reconstruction.
 The corrected production replay repaired all 301 target frames in about 210
@@ -444,24 +454,23 @@ and stay under the distance to unrelated residue (341 px measured).
    never on. Free and perfect. Fails when the clean run is shorter than the clip
    needs.
 2. **`_clean_window_trim`** — shorten onto clean footage.
-3. **`frame_crop_clearing`** — crop the mark out of frame, bounded by
-   `SOURCE_MARK_MAX_CROP_SHARE` (0.2).
-4. **`source_mark_cover`** — put the channel's own sign-off where the source mark
-   was.
-5. **Repair** — synthesise pixels, and only here.
-6. **Fail the render.** A mark that cannot be dealt with is never blurred over or
+3. **Repair** — reconstruct only the marked region, with the channel sign-off
+   covering damage the repair gate explicitly tolerated.
+4. **`frame_crop_clearing`** — if repair fails, crop the mark out of frame when
+   allowed by `SOURCE_MARK_MAX_CROP_SHARE`.
+5. **Fail the render.** A mark that cannot be dealt with is never blurred over or
    cut around, because a Short with footage missing must never reach a
    destination.
 
-Only step 5 produces something a reviewer must judge, which is exactly why steps
-1–4 can auto-approve and step 5 cannot.
+Steps 3 and 4 require an active exact-route grant that explicitly permits
+watermark removal. Every result still passes the Telegram human gate.
 
 ### Private deployment canary
 Production keeps a versioned, owner-only fixture inventory under
 `SOURCE_WATERMARK_CANARY_DIR`. At least one 30-45 second `full` fixture is
-required. Add short `detection` controls for other marked profiles or template
-variants and `negative` controls for manually verified clean clips from those
-same accounts:
+required. Every templated cleanup account also requires a marked `full` or
+`detection` control and a `negative` control from manually verified clean
+footage. Add further detection controls for other template variants:
 
 ```bash
 .venv/bin/python watermark_canary.py install \
@@ -514,6 +523,36 @@ fps. Two counter-intuitive traps, both found by measurement:
 - Derive the component cap from one timeline span, not the union footprint. The
   union covers a travelling bar's whole path (10,321 px against a widest span of
   7,967), high enough for a player's kit to fit under.
+
+`SOURCE_WATERMARK_QUALITY_PROFILE=strict` centralizes the production quality
+decision. It permits only `clean_plate_local`, requires zero guessed pixels,
+same-shot donor provenance, zero moving-subject contact, no material per-frame
+residual, at least ten donor observations for every repaired pixel, and passing
+containment, coverage, timing, boundary-seam, and temporal-flicker checks. It
+also requires human approval and disables cleanup covers, crops, and the extra
+refinement shortcut. Clean-plate and verifier reports are reduced to a
+secret-free QA record whose evidence digest and measurements are shown in
+Telegram and bound into the approval digest. Bounded before/repaired/amplified-
+difference contact sheets are hash-bound, sent as replies beside the review,
+and removed locally after the decision. `balanced` preserves the individual
+operator thresholds for staged comparison and canary work.
+
+Watermark cleanup also has an account-and-policy circuit breaker. By default,
+three consecutive mechanical failures or two consecutive reviewer reports that
+a repaired video still contains the source mark quarantine cleanup for that
+account for seven days. The quarantine cannot change rights records and applies
+only to the exact repair-policy fingerprint; operations status exposes counts
+and alerts.
+
+Remotion receives a duration-aware H.264 bitrate, maximum rate, and buffer size
+on the first delivery encode, capped by `REMOTION_VIDEO_BITRATE_CAP_BPS`. The
+oversize post-render transcode remains a fail-safe, not the normal path, which
+avoids another lossy generation over repaired pixels.
+
+`SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true` scans the source interval that
+can actually reach the edit before unused footage. A clean selected interval
+returns immediately. A detected mark escalates to the affordable wider source
+window so a later shift or trim never treats unscanned footage as clean.
 
 `CLEAN_PLATE_MAX_SUBJECT_PIXELS` is deliberately 0. It cannot be inferred: a
 sound repair peaked at 1,665 px across 20 frames while the erasure the gate
@@ -744,7 +783,9 @@ Reasons are written only on a **barren** run (`exit 20`), so this fills slowly.
 - **`SOURCE_RIGHTS_CONFIRMED` + `APPROVED_SOURCE_ACCOUNTS` + an active
   rights-ledger grant** are all required, per account, per route, per territory.
   The grant must explicitly cover derivative editing, commercial use, audio and
-  graphics; `manage_rights.py` refuses incomplete records.
+  graphics; `manage_rights.py` refuses incomplete records. Cropping, covering,
+  or repairing a creator watermark additionally requires the grant's explicit
+  `watermark_removal_allowed` permission, which defaults to false for old grants.
 - **Discovery and authorization are separate by design.** Prospect discovery
   never edits `.env`, never creates a grant, never enables a disabled source.
 - **Visibility is gated three ways**: `ALLOW_PUBLIC_POSTS`,

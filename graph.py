@@ -83,6 +83,8 @@ from services.candidate_queue import CandidateQueue
 from services.creative_experiments import CreativeExperimentStore
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.watermark_policy import watermark_repair_policy_fingerprint
+from services.watermark_quality import avoided_source_mark_auto_approval_enabled
+from services.watermark_quarantine import WatermarkQuarantineStore
 from services.youtube_performance import learned_youtube_performance_instructions
 from services.source_quality import (
     canonical_source_key,
@@ -1267,6 +1269,37 @@ async def render_node(state: PipelineState) -> dict:
 
     failed = _render_produced_nothing(rendered_asset)
     elapsed_seconds = round(max(0.0, time.monotonic() - render_started_at), 3)
+    repair_policy_fingerprint = watermark_repair_policy_fingerprint(settings)
+    if _audit_thread_id() != "local":
+        try:
+            cleanup_health = WatermarkQuarantineStore(settings)
+            account = state.active_brief.source.origin_account
+            if (
+                rendered_asset.source_mark_repair_attempted
+                and rendered_asset.source_mark_resolution == "repaired"
+                and not failed
+            ):
+                cleanup_health.record_success(
+                    account,
+                    policy_fingerprint=repair_policy_fingerprint,
+                )
+            elif rendered_asset.source_mark_repair_attempted and (
+                rendered_asset.source_mark_unrepairable
+                or rendered_asset.source_mark_resolution == "cropped"
+            ):
+                cleanup_health.record_mechanical_failure(
+                    account,
+                    policy_fingerprint=repair_policy_fingerprint,
+                    reason=(
+                        rendered_asset.error_message
+                        or "source watermark repair failed closed"
+                    ),
+                )
+        except (OSError, sqlite3.Error, ValueError):
+            # The render result itself is already durable. A metrics write must
+            # not turn a safe failure, or a valid human-reviewed file, into a
+            # different outcome.
+            pass
     if failed and rendered_asset.source_mark_unrepairable:
         # Nothing else records a render failure anywhere durable, so without
         # this the scout re-picks this exact clip on the next cycle and pays the
@@ -1378,9 +1411,16 @@ async def render_node(state: PipelineState) -> dict:
             "failure_kind": rendered_asset.failure_kind,
             "source_failover": source_failover,
             "source_mark_unrepairable": rendered_asset.source_mark_unrepairable,
-            "repair_policy_fingerprint": watermark_repair_policy_fingerprint(
-                settings
+            "source_mark_repair_attempted": (
+                rendered_asset.source_mark_repair_attempted
             ),
+            "source_mark_resolution": rendered_asset.source_mark_resolution,
+            "watermark_repair_qa": (
+                rendered_asset.watermark_repair_qa.model_dump(mode="json")
+                if rendered_asset.watermark_repair_qa is not None
+                else None
+            ),
+            "repair_policy_fingerprint": repair_policy_fingerprint,
             "elapsed_seconds": elapsed_seconds,
             "source_account": state.active_brief.source.origin_account,
             "source_key": source_key,
@@ -1509,6 +1549,15 @@ def human_approval_node(state: PipelineState) -> dict:
             "render_id": state.render_output.render_id,
             "content_sha256": state.render_output.content_sha256,
             "approval_sha256": approval_sha256,
+            "watermark_repair_qa": (
+                state.render_output.watermark_repair_qa.model_dump(mode="json")
+                if state.render_output.watermark_repair_qa is not None
+                else None
+            ),
+            "watermark_qa_preview_paths": list(
+                state.render_output.watermark_qa_preview_paths
+            ),
+            "source_mark_resolution": state.render_output.source_mark_resolution,
             "source_platform": state.source_platform.value,
             "destination_platform": state.destination_platform.value,
             "target_platform": state.destination_platform.value,
@@ -3343,7 +3392,7 @@ def _auto_approval_grant(state: PipelineState) -> str | None:
     """
 
     settings = get_settings()
-    if not settings.auto_approve_avoided_source_marks:
+    if not avoided_source_mark_auto_approval_enabled(settings):
         return None
     rendered = state.render_output
     if rendered is None or rendered.error_message:
@@ -3452,6 +3501,12 @@ def _approval_payload_sha256(state: PipelineState) -> str:
         "content_sha256": (
             state.render_output.content_sha256 if state.render_output is not None else None
         ),
+        "watermark_repair_qa": (
+            state.render_output.watermark_repair_qa.model_dump(mode="json")
+            if state.render_output is not None
+            and state.render_output.watermark_repair_qa is not None
+            else None
+        ),
         "metadata": metadata.model_dump(mode="json") if metadata is not None else None,
         "tiktok_creator_options": (
             state.tiktok_creator_options.model_dump(mode="json")
@@ -3529,9 +3584,43 @@ def _brief_summary(state: PipelineState) -> str:
             else ""
         ),
         source_checks,
+        _watermark_repair_qa_summary(state).strip(),
         _processing_notes_summary(state).strip(),
     )
     return "\n\n".join(section for section in sections if section)
+
+
+def _watermark_repair_qa_summary(state: PipelineState) -> str:
+    """Show the repair evidence beside the exact video awaiting approval."""
+
+    qa = (
+        state.render_output.watermark_repair_qa
+        if state.render_output is not None
+        else None
+    )
+    if qa is None:
+        return ""
+    checks = ", ".join(qa.checks_passed)
+    return (
+        "\n\nIndependent watermark-repair QA:\n"
+        f"- Profile: {qa.profile}\n"
+        f"- Checked {qa.regions_checked} region(s) across "
+        f"{qa.frames_checked} source frame(s); repaired {qa.frames_repaired}; "
+        f"missing donors {qa.frames_without_donor}\n"
+        f"- Moving-subject contact: {qa.max_subject_pixels}px "
+        f"(limit {qa.subject_pixels_limit}px)\n"
+        f"- Invented fill: {qa.worst_guessed_share:.3%} "
+        f"(limit {qa.guessed_share_limit:.3%}); minimum donor depth "
+        f"{qa.min_donor_depth} (required {qa.donor_depth_minimum})\n"
+        f"- Boundary seam excess: {qa.max_seam_excess:.2f} "
+        f"(limit {qa.seam_excess_limit:.2f}); temporal flicker excess: "
+        f"{qa.max_flicker_excess:.2f} (limit {qa.flicker_excess_limit:.2f})\n"
+        f"- Donors stayed within the target shot: "
+        f"{'yes' if qa.shot_boundaries_respected else 'no'}; "
+        f"visual evidence sheets: {len(qa.preview_sha256)}\n"
+        f"- Preservation checks: {checks}\n"
+        f"- Evidence SHA-256: {qa.evidence_sha256}"
+    )
 
 
 def _processing_notes_summary(state: PipelineState) -> str:

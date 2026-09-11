@@ -239,6 +239,9 @@ class SourceRejectionCache:
                 ),
                 "rights_confirmed": self.settings.source_rights_confirmed,
                 "inpainting_backend": self.settings.video_inpainting_backend,
+                "watermark_quality_profile": (
+                    self.settings.source_watermark_quality_profile
+                ),
                 "watermark_cleanup_accounts": sorted(
                     self.settings.source_watermark_cleanup_accounts
                 ),

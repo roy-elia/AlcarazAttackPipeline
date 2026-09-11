@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import Field, field_validator, model_validator
 
 from config import Settings, get_settings
+from services.watermark_quality import watermark_repair_backend_allowed
 from models import (
     MAX_FEEDBACK_CATEGORIES,
     MAX_FEEDBACK_TEXT_LENGTH,
@@ -671,6 +672,7 @@ def feedback_requires_clean_source_substitution(
     if (
         resolved.source_rights_confirmed
         and resolved.video_inpainting_backend in REPAIRING_INPAINTING_BACKENDS
+        and watermark_repair_backend_allowed(resolved)
     ):
         return False
     return feedback_requires_watermark_scan(resolved)

@@ -1,9 +1,12 @@
 """Watermark policy fingerprints follow exact code and template inputs."""
 
+import json
+
 import services.watermark_policy as watermark_policy
 
 from config import Settings
 from services.watermark_policy import (
+    watermark_cleanup_canary_ready,
     watermark_repair_policy_fingerprint,
     watermark_scan_policy_fingerprint,
 )
@@ -69,3 +72,50 @@ def test_repair_policy_changes_with_runtime_settings(tmp_path) -> None:
     assert watermark_repair_policy_fingerprint(
         base
     ) != watermark_repair_policy_fingerprint(changed)
+
+
+def test_enabled_canary_requires_current_two_sided_account_coverage(tmp_path) -> None:
+    canary = tmp_path / "canary"
+    canary.mkdir(mode=0o700)
+    settings = Settings(
+        mock_mode=True,
+        source_watermark_canary_enabled=True,
+        source_watermark_canary_dir=canary,
+        source_watermark_template_dir=tmp_path / "templates",
+        _env_file=None,
+    )
+    result = canary / "last-result.json"
+    payload = {
+        "status": "passed",
+        "policy_fingerprint": watermark_repair_policy_fingerprint(settings),
+        "automatic_cleanup_accounts": ["example_creator_b_0"],
+        "marked_control_accounts": ["example_creator_b_0"],
+        "negative_control_accounts": [],
+    }
+    result.write_text(json.dumps(payload), encoding="utf-8")
+    result.chmod(0o600)
+
+    assert watermark_cleanup_canary_ready(settings, "example_creator_b_0") is False
+
+    payload["negative_control_accounts"] = ["example_creator_b_0"]
+    result.write_text(json.dumps(payload), encoding="utf-8")
+    result.chmod(0o600)
+    assert watermark_cleanup_canary_ready(settings, "@example_creator_b_0") is True
+
+    result.write_text(
+        json.dumps({**payload, "policy_fingerprint": "stale"}),
+        encoding="utf-8",
+    )
+    result.chmod(0o600)
+    assert watermark_cleanup_canary_ready(settings, "example_creator_b_0") is False
+
+
+def test_disabled_canary_does_not_gate_local_cleanup(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        source_watermark_canary_enabled=False,
+        source_watermark_canary_dir=tmp_path / "missing",
+        _env_file=None,
+    )
+
+    assert watermark_cleanup_canary_ready(settings, "example_creator_b_0") is True

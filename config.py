@@ -1561,6 +1561,16 @@ class Settings(BaseSettings):
         le=8,
         description="Maximum Chromium render concurrency passed to Remotion.",
     )
+    remotion_video_bitrate_cap_bps: int = Field(
+        default=10_000_000,
+        ge=1_000_000,
+        le=50_000_000,
+        description=(
+            "Maximum H.264 video bitrate selected for the first Remotion encode. "
+            "The renderer also derives a lower duration-aware Telegram limit, so "
+            "the reviewed file normally needs no second lossy delivery transcode."
+        ),
+    )
     render_burn_hook_text: bool = Field(
         default=False,
         description="Burn strategist hook text into the video; disabled to keep match footage clean.",
@@ -1570,8 +1580,27 @@ class Settings(BaseSettings):
     ] = Field(
         default_factory=frozenset,
         description=(
-            "Explicit source accounts whose known center-bottom editor mark is "
-            "cleaned during its learned rendered-timeline interval."
+            "Explicit source accounts whose known creator mark may be cleaned. "
+            "Only list accounts whose agreement separately permits watermark "
+            "removal; a stored template and canary controls are also required."
+        ),
+    )
+    source_watermark_quality_profile: Literal["balanced", "strict"] = Field(
+        default="balanced",
+        description=(
+            "Watermark cleanup quality policy. 'strict' refuses opaque covers, "
+            "cleanup crops, invented clean-plate pixels, moving-subject contact, "
+            "weak donor evidence, non-clean-plate repair backends, and automatic "
+            "approval. It trades source yield for a cleaner, human-reviewed result."
+        ),
+    )
+    source_watermark_selected_window_first: bool = Field(
+        default=True,
+        description=(
+            "Scan the exact source window used by the edit before scanning unused "
+            "footage. A clean selected window ends the scan; a detected mark "
+            "escalates to the affordable wider window so shifting and trimming "
+            "remain based only on footage that was actually checked."
         ),
     )
     source_watermark_max_scan_seconds: float = Field(
@@ -1579,11 +1608,11 @@ class Settings(BaseSettings):
         ge=0.0,
         le=3600.0,
         description=(
-            "Scan the whole source for the creator's watermark animation when the "
-            "source is no longer than this. The animation can appear anywhere in a "
-            "clip, so anything within budget is scanned end to end. Longer sources "
-            "fall back to scanning the approved window plus the detector's own "
-            "lead/tail margin, which is the only footage that can reach the output."
+            "Largest source window eligible for a wider creator-watermark scan. "
+            "Selected-window-first mode checks only footage used by the edit when "
+            "it is clean, then expands up to this bound after a mark is found so "
+            "shift and trim decisions have complete evidence. Longer sources use "
+            "the approved window plus the detector's lead/tail margin."
         ),
     )
     source_watermark_detection_budget_seconds: float = Field(
@@ -1597,8 +1626,8 @@ class Settings(BaseSettings):
             "cheap for a short clip and two minutes of the posting window for a "
             "long one. This converts to a number of seconds of footage at the "
             "measured scan rate, and whichever bound is tighter decides the "
-            "window. Raising it buys deeper scanning of long sources; lowering it "
-            "buys more candidates evaluated per window."
+            "window. Raising it buys deeper escalation after a selected-window hit; "
+            "lowering it buys more candidates evaluated per posting window."
         ),
     )
     source_watermark_template_dir: Path = Field(
@@ -1630,8 +1659,8 @@ class Settings(BaseSettings):
     source_watermark_canary_enabled: bool = Field(
         default=False,
         description=(
-            "Require the installed private marked-source fixture to pass detection, "
-            "repair, final rendering, and verification before a LaunchAgent deploy."
+            "Require marked and clean controls for every templated cleanup account, "
+            "plus a full repair/render fixture, before a LaunchAgent deploy."
         ),
     )
     source_watermark_canary_dir: Path = Field(
@@ -1816,6 +1845,81 @@ class Settings(BaseSettings):
         description=(
             "Target frames reconstructed concurrently by the clean-plate tool. "
             "OpenCV's nested worker pool is disabled during this bounded parallel loop."
+        ),
+    )
+    clean_plate_intermediate_crf: int = Field(
+        default=10,
+        ge=0,
+        le=30,
+        description=(
+            "H.264 CRF for the repaired source handed to Remotion. Ten is a "
+            "near-lossless intermediate; the final delivery bitrate is controlled "
+            "by Remotion so the repaired pixels do not accumulate avoidable loss."
+        ),
+    )
+    clean_plate_scene_cut_threshold: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=100.0,
+        description=(
+            "Downscaled luma/histogram discontinuity that closes a clean-plate "
+            "donor shot. Donors across a replay or camera cut are never used."
+        ),
+    )
+    clean_plate_max_seam_excess: float = Field(
+        default=24.0,
+        ge=0.0,
+        le=255.0,
+        description=(
+            "Maximum added luma discontinuity across a repaired region boundary."
+        ),
+    )
+    clean_plate_max_flicker_excess: float = Field(
+        default=18.0,
+        ge=0.0,
+        le=255.0,
+        description=(
+            "Maximum repaired-region temporal change beyond the source and its "
+            "surrounding motion before boiling/flicker is refused."
+        ),
+    )
+    source_watermark_qa_preview_enabled: bool = Field(
+        default=True,
+        description=(
+            "Generate owner-only before/after/difference contact sheets for repaired "
+            "regions and send them with the Telegram approval review."
+        ),
+    )
+    source_watermark_quarantine_path: Path = Field(
+        default=Path("runs/watermark-quarantine.sqlite"),
+        description=(
+            "Private per-account, per-repair-policy cleanup outcome ledger."
+        ),
+    )
+    source_watermark_quarantine_failure_threshold: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description=(
+            "Consecutive mechanical watermark-removal failures before automatic "
+            "cleanup is quarantined for that account and policy fingerprint."
+        ),
+    )
+    source_watermark_quarantine_reviewer_threshold: int = Field(
+        default=2,
+        ge=1,
+        le=20,
+        description=(
+            "Reviewer 'watermark visible' reports before cleanup is quarantined."
+        ),
+    )
+    source_watermark_quarantine_seconds: int = Field(
+        default=7 * 24 * 60 * 60,
+        ge=60,
+        le=90 * 24 * 60 * 60,
+        description=(
+            "Quarantine duration. A changed repair-policy fingerprint starts a new "
+            "record, so a verified detector or repair revision can be canaried."
         ),
     )
     vsr_python_bin: str = Field(

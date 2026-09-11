@@ -164,6 +164,69 @@ def test_grants_default_to_no_attribution_condition() -> None:
     assert grant.attribution_text is None
 
 
+def test_grants_default_to_no_watermark_removal_permission() -> None:
+    grant = _grant()
+
+    assert grant.watermark_removal_allowed is False
+
+
+def test_watermark_removal_requires_its_own_explicit_permission(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    ledger.add(_grant())
+
+    ordinary = ledger.active_grant_for(
+        source_account="example_creator_a",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        destination_territory="cyprus",
+    )
+    removal = ledger.active_grant_for(
+        source_account="example_creator_a",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        destination_territory="cyprus",
+        watermark_removal_required=True,
+    )
+
+    assert ordinary is not None
+    assert removal is None
+
+    ledger.add(_grant(watermark_removal_allowed=True))
+    assert ledger.active_grant_for(
+        source_account="example_creator_a",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        destination_territory="cyprus",
+        watermark_removal_required=True,
+    ) is not None
+
+
+def test_existing_evidence_can_be_clarified_without_rewriting_the_grant(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    original = ledger.add(_grant())
+
+    clarified = ledger.add_watermark_removal_authorization(original.grant_id)
+    repeated = ledger.add_watermark_removal_authorization(original.grant_id)
+    records = {grant.grant_id: grant for grant in ledger.list_grants()}
+
+    assert clarified.grant_id != original.grant_id
+    assert clarified.supplements_grant_id == original.grant_id
+    assert clarified.watermark_removal_allowed is True
+    assert repeated.grant_id == clarified.grant_id
+    assert len(records) == 2
+    assert records[original.grant_id].watermark_removal_allowed is False
+    assert records[original.grant_id].supplements_grant_id is None
+
+
+def test_revoked_grant_cannot_gain_a_watermark_removal_clarification(tmp_path) -> None:
+    ledger = RightsLedger(tmp_path / "rights.sqlite")
+    original = ledger.add(_grant())
+    ledger.revoke(original.grant_id)
+
+    with pytest.raises(PermissionError, match="revoked"):
+        ledger.add_watermark_removal_authorization(original.grant_id)
+
+
 @pytest.mark.parametrize(
     "updates",
     [
@@ -186,6 +249,16 @@ def test_grants_stored_before_attribution_existed_still_load() -> None:
 
     assert restored.attribution_required is False
     assert restored.attribution_text is None
+
+
+def test_grants_stored_before_watermark_permission_existed_fail_closed() -> None:
+    payload = _grant(watermark_removal_allowed=True).model_dump(mode="json")
+    payload.pop("watermark_removal_allowed")
+
+    restored = RightsGrant.model_validate_json(json.dumps(payload))
+
+    assert restored.watermark_removal_allowed is False
+    assert restored.supplements_grant_id is None
 
 
 def test_ledger_uses_dedicated_leaf_without_chmodding_configured_parent(tmp_path) -> None:

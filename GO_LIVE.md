@@ -290,8 +290,10 @@ uses additional disk, memory, and compute.
 A detected creator mark is repaired or the render fails; it is never cut around
 or blurred over, so a short with footage missing can never reach a destination.
 Repair needs an exact source account with an active rights-ledger grant covering
-derivative edits and graphics, plus a separately installed ProPainter or VSR
-environment to paint the bounded overlay region out before Remotion renders:
+derivative edits and graphics and explicitly setting
+`watermark_removal_allowed=true`. A general edit grant does not authorize
+removing creator attribution. The separately installed ProPainter or VSR
+environment then paints the bounded overlay region out before Remotion renders:
 
 ```dotenv
 SOURCE_RIGHTS_CONFIRMED=true
@@ -313,9 +315,14 @@ permission. No CUDA GPU, missing files, timeout, incomplete output, or CUDA OOM 
 fall back to the existing clean timeline cut plan.
 
 Listing an account in `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` only permits cleanup;
-it does not define what gets cleaned. Detection matches a stored mask of that one
-creator's wordmark, so for every listed account the operator must first capture a
-template, from a clip where the mark is fully drawn:
+it neither grants watermark-removal permission nor defines what gets cleaned.
+Pass `--watermark-removal-allowed` to `manage_rights.py add` or `bulk-add` only
+when the cited agreement says so. For an existing immutable grant whose evidence
+already covers removal, use `manage_rights.py authorize-watermark-removal
+<grant-id> --confirm-existing-evidence-covers-watermark-removal`; this appends a
+linked clarification and leaves the original record unchanged. Detection matches
+a stored mask of that one creator's wordmark, so for every listed account the
+operator must first capture a template, from a clip where the mark is fully drawn:
 
 ```bash
 .venv/bin/python manage_watermark_templates.py capture --account <handle> \
@@ -331,8 +338,50 @@ creators' own graphics, so the directory is gitignored, and neither a template
 nor a preview is ever committed. An account with no installed template is never
 scanned and never edited, whichever inpainting backend is configured.
 
+Use the quality-first profile for the production canary and eventual supervisor:
+
+```dotenv
+VIDEO_INPAINTING_BACKEND=clean_plate_local
+SOURCE_WATERMARK_QUALITY_PROFILE=strict
+SOURCE_WATERMARK_SELECTED_WINDOW_FIRST=true
+```
+
+`strict` refuses any repair with invented pixels, moving-subject contact,
+cross-shot or missing donors, donor depth below ten, material residual frames,
+boundary seams, temporal flicker, incomplete preservation evidence, a
+non-clean-plate backend, an opaque replacement plate, or cleanup cropping. It
+also disables automatic approval. A passing repair places the independent QA
+measurements and their evidence digest in the Telegram review details and sends
+hash-bound before/repaired/difference contact sheets beside the video. The local
+contact sheets are deleted after the review settles. Changing the profile
+invalidates both repair-policy canary results and cached rejection verdicts.
+
+For a watermark whose visible geometry changes, capture multiple phases in one
+operator-reviewed command:
+
+```bash
+.venv/bin/python manage_watermark_templates.py capture --account <handle> \
+  --video <clip.mp4> --timestamp <phase-1-seconds> \
+  --phase-timestamp <phase-2-seconds> --phase-timestamp <phase-3-seconds> \
+  --box X:Y:W:H
+```
+
+For a verified dim or polarity-inverting mark, add `--local-contrast`; this
+installs a separate `.wmcontrast.pgm` template instead of weakening the normal
+detector. Do not combine it with `--persistent`. Add marked and clean-negative
+canary fixtures for every new detector mode or phase variant before restart.
+
+Automatic cleanup is quarantined per account and current repair-policy
+fingerprint after three consecutive mechanical failures or two consecutive
+reviewer-visible watermark reports by default. Inspect `operations.py status`;
+do not bypass the quarantine by editing the rights ledger. Diagnose and change
+the detector or repair policy, add/update its private canary fixtures, rerun the
+canary, and only then restart against the new fingerprint.
+
 Before enabling a watermark-capable production supervisor, install one private,
-rights-cleared full-path fixture and prove the complete detector-to-render path:
+rights-cleared full-path fixture and prove the complete detector-to-render path.
+Each templated cleanup account also needs a marked control and a clean negative
+control; the deployment canary fails if either side is missing:
 
 ```bash
 .venv/bin/python watermark_canary.py install \

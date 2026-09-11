@@ -46,6 +46,7 @@ from services.reviewer_feedback import (
     load_feedback_watermarked_source_keys,
     sanitize_feedback_text,
 )
+from services.watermark_quality import watermark_repair_backend_allowed
 from services.source_matcher import SameMomentMatcher, SameMomentProfile
 from services.subprocess_security import communicate_with_cleanup, spawn_process
 # The tournament vocabulary lives with the calendar, which depends on nothing,
@@ -713,6 +714,7 @@ class SourceMediaAnalysisService:
             and account in self.settings.source_watermark_cleanup_accounts
             and self.settings.video_inpainting_backend
             in REPAIRING_INPAINTING_BACKENDS
+            and watermark_repair_backend_allowed(self.settings)
         )
 
     def _source_rejection_reason(
