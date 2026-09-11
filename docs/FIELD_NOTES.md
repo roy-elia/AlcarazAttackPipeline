@@ -752,6 +752,21 @@ tail damage is the same size (mean |d| 7.02 vs 7.39, 4.2 % vs 4.1 % of pixels
 changed) — the plate only changes *what* replaces the erased text, restoring real
 "TRÉAL" instead of cv2.inpaint mush. Keep it on.
 
+### A full-path canary cannot pass with an empty cleanup allowlist
+
+Measured 2026-09-11. The three-fixture private inventory passed its cold
+detector far enough to recover the expected `example_creator_b_0` region, then the full
+renderer returned no `source_mark_resolution`. The configuration explained the
+apparent disagreement: `SOURCE_WATERMARK_CANARY_ENABLED=true` while
+`SOURCE_WATERMARK_CLEANUP_ACCOUNTS` is empty. The direct cold check bypasses the
+runtime allowlist; `render_video` correctly does not.
+
+`manage_launch_agent.py verify` failed with `canary did not exercise repair` and
+left the running service untouched. Do not fix this by adding `example_creator_b_0` solely
+for the test. Either deploy a verified repair policy before re-enabling the
+account, or disable the full-path canary for as long as cleanup itself remains
+disabled. The two settings must express one coherent policy before restart.
+
 ### The clean-plate backend, and every knob it derives
 
 Deployed 2026-08-23 (`c4dcdf8`, merge `9a01b2f`).

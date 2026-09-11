@@ -69,6 +69,21 @@ wrong route, defaults to profile discovery, and never invents account names.
 The old `youtube-to-tiktok` label must remain unloaded unless a separate eligible
 creator-original product replaces that route.
 
+### Current deployment gate — watermark cleanup disabled
+
+The 2026-09-11 deployment check refused a restart because the private full-path
+canary correctly found the `example_creator_b_0` mark in its cold detector check, while the
+live `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` allowlist is empty. The renderer
+therefore resolved the same fixture as clean instead of exercising repair. The
+running service was left untouched.
+
+Do not add an account back merely to clear the gate: that would re-enable a
+destructive edit policy. Finish and verify the separate watermark-hardening
+change, or deliberately disable the canary while cleanup remains disabled, then
+rerun `manage_launch_agent.py verify` before restarting the supervisor. Until
+then, code merged after the current process started is on disk but not loaded by
+that long-lived process or its sidecars.
+
 ## Failure triage
 
 Run these before reading raw logs:
