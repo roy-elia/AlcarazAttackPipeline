@@ -812,12 +812,25 @@ def test_draft_route_reports_inbox_completion_instead_of_audit(
         }
     )
 
-    blockers = operations_status.operator_blockers(draft)
+    blockers = operations_status.operator_blockers(draft, tiktok_inbox_waiting=1)
 
     assert [item["code"] for item in blockers] == [
         "tiktok_inbox_completion_required"
     ]
     assert "Inbox notifications" in blockers[0]["action"]
+
+
+def test_draft_route_does_not_request_completion_when_inbox_is_empty(
+    tmp_path: Path,
+) -> None:
+    draft = _settings(tmp_path).model_copy(
+        update={
+            "tiktok_publish_enabled": True,
+            "tiktok_draft_route_enabled": True,
+        }
+    )
+
+    assert operations_status.operator_blockers(draft) == []
 
 
 def test_status_reports_renders_that_are_failing(
