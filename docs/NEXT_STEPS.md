@@ -72,20 +72,28 @@ wrong route, defaults to profile discovery, and never invents account names.
 The old `youtube-to-tiktok` label must remain unloaded unless a separate eligible
 creator-original product replaces that route.
 
-### Current deployment gate — watermark cleanup disabled
+### Current deployment state — hardening live, cleanup disabled
 
-The 2026-09-11 deployment check refused a restart because the private full-path
-canary correctly found the `example_creator_b_0` mark in its cold detector check, while the
-live `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` allowlist is empty. The renderer
-therefore resolved the same fixture as clean instead of exercising repair. The
-running service was left untouched.
+The 2026-09-11 strict staging gate rejected both available `example_creator_b_0` marked
+fixtures. The first repair changed moving-subject pixels in 147 frames, left
+contrast residue in 152 frames, and added seams in 33 frames. The second changed
+moving-subject pixels in 225 frames, left contrast residue in 112 frames, and
+added seams in 31 frames. Neither fixture is acceptable as a full-path repair
+control.
 
-Do not add an account back merely to clear the gate: that would re-enable a
-destructive edit policy. Finish and verify the separate watermark-hardening
-change, or deliberately disable the canary while cleanup remains disabled, then
-rerun `manage_launch_agent.py verify` before restarting the supervisor. Until
-then, code merged after the current process started is on disk but not loaded by
-that long-lived process or its sidecars.
+The verified watermark-hardening change is now merged and loaded, but
+`SOURCE_WATERMARK_CLEANUP_ACCOUNTS` remains empty. Its dormant quality policy is
+`strict`, and the deployment canary is deliberately disabled only while cleanup
+is disabled. The live TikTok-to-YouTube registry has one enabled source,
+`example_creator_d`; `example_creator_b_0`, uncanaried sources, and placeholder-evidence sources
+remain disabled. Fourteen immutable watermark-removal supplements record the
+operator-confirmed `REV-2026-9948X` authority without changing the original
+grants; `FILL IN` grants remain unauthorized.
+
+Do not re-enable cleanup or its canary until a licensed 30–45 second marked
+fixture passes the strict full repair/render/rescan gate and the same account
+also has a clean negative control. Re-enable one account at a time and retain
+human review for the first repaired outputs.
 
 ## Failure triage
 
@@ -201,21 +209,13 @@ The 2026-09-05 remediation closed the code-owned backlog:
 23. Backup creation and verification leave a private freshness receipt.
     Operations reports archive age and warns while the default key remains next
     to the ciphertext.
-
-Preview stale Telegram review reconciliation before changing any card:
-
-```bash
-.venv/bin/python reconcile_reviews.py --runs-dir runs
-```
-
-After checking the exact render references, apply the projection and remove the
-obsolete Telegram keyboards with `--apply --clear-keyboards`.
 24. Watermark hardening now includes opt-in local-contrast and multi-phase
     templates, same-shot donor enforcement, strict per-frame residual blocking,
     seam/flicker gates, digest-bound Telegram QA contact sheets, duration-aware
     first-pass Remotion bitrate control, and an account/policy circuit breaker.
     Repeated mechanical or reviewer-visible failures quarantine only the affected
     cleanup policy and surface in operations status.
+
 25. Rights checks fail closed when a legacy active grant still contains the
     literal `FILL IN` licensor or evidence sentinel. `manage_rights.py audit`
     reports those rows alongside unsanctioned timezone-naive writes, and source
@@ -228,6 +228,15 @@ obsolete Telegram keyboards with `--apply --clear-keyboards`.
     Application Support. Archive verification and isolated extraction remain
     required; an off-device or password-manager key copy is still an operator
     responsibility.
+
+Preview stale Telegram review reconciliation before changing any card:
+
+```bash
+.venv/bin/python reconcile_reviews.py --runs-dir runs
+```
+
+After checking the exact render references, apply the projection and remove the
+obsolete Telegram keyboards with `--apply --clear-keyboards`.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use
