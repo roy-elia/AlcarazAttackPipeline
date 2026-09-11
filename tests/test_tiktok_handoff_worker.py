@@ -146,6 +146,8 @@ async def test_worker_reminds_once_then_respects_the_repeat_window(
     assert len(alerts) == 1
     assert "TikTok action required" in alerts[0]
     assert "exceed the 60-minute SLA" in alerts[0]
+    assert "sha aaaaaaaa" in alerts[0]
+    assert "source unknown" in alerts[0]
     record = ledger.record_for("draft-thread", Platform.TIKTOK, "render-1")
     assert record is not None
     assert record["handoff_reminded_at"] is not None

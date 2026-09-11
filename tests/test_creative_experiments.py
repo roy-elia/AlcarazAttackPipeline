@@ -19,6 +19,7 @@ def _settings(tmp_path: Path) -> Settings:
         mock_mode=True,
         creative_experiment_enabled=True,
         youtube_performance_enabled=True,
+        youtube_derived_metrics_compliance_accepted=True,
         creative_experiment_ledger_path=(
             tmp_path / "runs" / "creative_experiments.sqlite"
         ),
@@ -156,3 +157,40 @@ def test_settled_youtube_snapshot_attaches_to_its_registered_variant(
     assert analysis["settled"] == 1
     assert analysis["views"] == 2_000
     assert analysis["retention"] == 0.82
+
+
+def test_experiment_keeps_raw_counts_but_suppresses_derived_results_without_acceptance(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={"youtube_derived_metrics_compliance_accepted": False}
+    )
+    store = CreativeExperimentStore(settings)
+    instant = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    store.record_publication(
+        experiment_id=settings.creative_experiment_id,
+        variant="analysis",
+        thread_id="thread-blocked",
+        video_id="video-blocked",
+        source_key="source-blocked",
+        origin_account="source",
+        hook_text="Grounded tennis analysis",
+        published_at=instant,
+    )
+    store.record_outcome(
+        video_id="video-blocked",
+        views=1_000,
+        subscribers_gained=4,
+        average_view_percentage=82.0,
+        comments=12,
+        settled_at=instant + timedelta(hours=72),
+    )
+
+    summary = store.summary()
+
+    assert summary["variants"]["analysis"]["views"] == 1_000
+    assert summary["variants"]["analysis"]["subscribers"] == 4
+    assert summary["variants"]["analysis"]["subscriber_conversion"] is None
+    assert summary["variants"]["analysis"]["retention"] is None
+    assert summary["winner"] is None
+    assert summary["derived_metrics_available"] is False

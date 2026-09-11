@@ -270,7 +270,7 @@ comes back byte-identical is detected by fingerprint and ends the run saying the
 note could not be applied.
 
 ### publish — `publish_node` (Agent 5, `services/publisher.py`)
-Resumable chunked upload to YouTube (with playlist filing and processing polling)
+Resumable chunked upload to YouTube (with opt-in playlist filing and processing polling)
 or TikTok Direct Post / Inbox draft. Every attempt is written to a transactional
 `publish_attempts` ledger with `UNIQUE (source_platform, source_key,
 destination_platform)` and `UNIQUE (destination_platform, content_sha256)`, so
@@ -278,6 +278,12 @@ the same source or the same bytes can never reach one destination twice, across
 process restarts and checkpoint resumes. A killed publish leaves a
 `needs_reconciliation` row that only `retry_publish.py --confirm-not-published`
 can clear.
+
+The approval digest also binds a per-run YouTube altered/synthetic-media
+decision. A render that synthesized replacement pixels is disclosed even when
+the global default is false. Playlist filing is disabled by default; enabling it
+adds `youtube.force-ssl` to the next authorization instead of requesting the
+broad `youtube` scope.
 
 ### Auto-approval, the one exception
 `_auto_approval_grant` allows exactly one case to publish unreviewed: a source

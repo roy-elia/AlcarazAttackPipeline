@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from config import get_settings
 from services.oauth_tokens import OAuthTokenError
 from services.youtube_oauth import (
-    DEFAULT_YOUTUBE_OAUTH_SCOPES,
     YouTubeDesktopOAuthService,
 )
 
@@ -30,10 +29,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--scopes",
         nargs="+",
-        default=list(DEFAULT_YOUTUBE_OAUTH_SCOPES),
+        default=None,
         help=(
             "YouTube OAuth scopes; defaults include upload, channel-read, and "
-            "read-only analytics access."
+            "read-only analytics access, plus the optional playlist scope only "
+            "when playlist filing is enabled."
         ),
     )
     return parser.parse_args(argv)

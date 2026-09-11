@@ -95,6 +95,18 @@ Do not copy the production template into an active deployment until all required
 OAuth, Telegram, scraper, rights-ledger, and local worker settings have been
 verified.
 
+Before merging or deploying a change, classify it and run the render error-budget
+guard against production state:
+
+```bash
+.venv/bin/python release_guard.py --change-class feature
+```
+
+When the render SLO is missed, feature changes stop. Reliability, security,
+compliance, observability, and emergency changes remain allowed so the system can
+recover. A collecting sample permits work but is not evidence that rendering is
+stable.
+
 ### macOS login service
 
 After the continuous supervisor command passes locally, install it as a
@@ -595,7 +607,11 @@ After authorization succeeds, enable it with:
 
 ```dotenv
 YOUTUBE_PERFORMANCE_ENABLED=true
+YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED=false
+YOUTUBE_TRANSFORMATIVE_ANALYSIS_REQUIRED=true
+CREATIVE_EXPERIMENT_ENABLED=true
 YOUTUBE_PERFORMANCE_LEDGER_PATH=runs/youtube_performance.sqlite
+YOUTUBE_DATA_LIFECYCLE_INTERVAL_DAYS=30
 YOUTUBE_PERFORMANCE_POLL_INTERVAL_SECONDS=3600
 YOUTUBE_PERFORMANCE_MAX_ITEMS_PER_POLL=20
 ```
@@ -604,6 +620,11 @@ The supervisor checks local state on each cycle but contacts Google only when a
 pipeline-published Short is inside its 24-hour or 72-hour observation window.
 Collection failures alert through Telegram and never block discovery, approval,
 or publication.
+
+Do not set `YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED=true` from an internal
+review. Google must accept the applicable Additional Policy first. Until then,
+the ledger keeps raw provider values and the product suppresses all calculated
+ratios, rankings, winners, and performance-derived guidance.
 
 For TikTok, add Login Kit for Desktop and the Content Posting API to the
 developer app, request the `video.publish` scope, and register the redirect URI

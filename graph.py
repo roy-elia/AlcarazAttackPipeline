@@ -45,6 +45,7 @@ from models import (
     SourceVideoAsset,
     TikTokPostConsent,
     TikTokPrivacyLevel,
+    YouTubePostDisclosure,
     YouTubePlaylist,
 )
 from services.renderer import VideoRenderService
@@ -2836,8 +2837,34 @@ async def publication_options_node(state: PipelineState) -> dict:
             }
             _audit_transition("publication_options_failed", state, update)
             return update
+        repaired_pixels = (
+            state.render_output is not None
+            and state.render_output.source_mark_resolution == "repaired"
+        )
+        contains_synthetic_media = (
+            settings.youtube_contains_synthetic_media or repaired_pixels
+        )
+        if settings.youtube_contains_synthetic_media:
+            disclosure_reason = (
+                "The run configuration declares altered or synthetic media."
+            )
+        elif repaired_pixels:
+            disclosure_reason = (
+                "The renderer synthesized replacement pixels during an approved "
+                "source-mark repair."
+            )
+        else:
+            disclosure_reason = (
+                "The edit uses recorded source footage with cuts, reframing, and "
+                "captions only; no generated video, audio, or replacement pixels."
+            )
+        disclosure = YouTubePostDisclosure(
+            contains_synthetic_media=contains_synthetic_media,
+            reason=disclosure_reason,
+        )
         update = {
             "youtube_channel_identity": channel_identity.model_dump(mode="json"),
+            "youtube_post_disclosure": disclosure.model_dump(mode="json"),
             "current_stage": PipelineStage.AWAITING_APPROVAL.value,
             "logs": [
                 *state.logs,
@@ -2848,7 +2875,11 @@ async def publication_options_node(state: PipelineState) -> dict:
             "publication_options_completed",
             state,
             update,
-            {"youtube_channel_id": channel_identity.channel_id},
+            {
+                "youtube_channel_id": channel_identity.channel_id,
+                "youtube_contains_synthetic_media": contains_synthetic_media,
+                "youtube_disclosure_reason": disclosure_reason,
+            },
         )
         return update
 
@@ -3092,6 +3123,7 @@ async def _publish_node(
                 tiktok_creator_options=state.tiktok_creator_options,
                 tiktok_post_consent=state.tiktok_post_consent,
                 youtube_channel_identity=state.youtube_channel_identity,
+                youtube_post_disclosure=state.youtube_post_disclosure,
                 is_first_post_for=lambda _platform: is_first_post,
                 revalidate_rights=revalidate_rights,
                 before_external_side_effect=claim_before_external_side_effect,
@@ -3523,6 +3555,11 @@ def _approval_payload_sha256(state: PipelineState) -> str:
             if state.youtube_channel_identity is not None
             else None
         ),
+        "youtube_post_disclosure": (
+            state.youtube_post_disclosure.model_dump(mode="json")
+            if state.youtube_post_disclosure is not None
+            else None
+        ),
         "youtube_privacy_status": (
             get_settings().youtube_privacy_status
             if state.destination_platform == Platform.YOUTUBE_SHORTS
@@ -3579,7 +3616,7 @@ def _brief_summary(state: PipelineState) -> str:
         ),
         f"Edit hook: {state.active_brief.hook_text}",
         (
-            f"Analysis callout: {state.active_brief.analysis_text}"
+            f"Original-value analysis: {state.active_brief.analysis_text}"
             if state.active_brief.analysis_text
             else ""
         ),
@@ -3706,10 +3743,21 @@ def _destination_options_summary(state: PipelineState) -> str:
         if identity is None:
             return "\n\nYouTube channel identity is unavailable."
         custom_url = f" ({identity.custom_url})" if identity.custom_url else ""
+        disclosure = state.youtube_post_disclosure
+        disclosure_text = (
+            "unavailable"
+            if disclosure is None
+            else (
+                "yes" if disclosure.contains_synthetic_media else "no"
+            )
+        )
+        disclosure_reason = disclosure.reason if disclosure is not None else ""
         return (
             f"\n\nYouTube channel: {identity.channel_title}{custom_url}\n"
             f"Channel ID: {identity.channel_id}\n"
-            f"Privacy: {get_settings().youtube_privacy_status}"
+            f"Privacy: {get_settings().youtube_privacy_status}\n"
+            f"Altered or synthetic media: {disclosure_text}\n"
+            f"Disclosure basis: {disclosure_reason}"
         )
     if state.destination_platform != Platform.TIKTOK:
         return ""

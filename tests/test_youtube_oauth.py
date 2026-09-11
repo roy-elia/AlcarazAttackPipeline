@@ -17,6 +17,7 @@ from config import Settings
 from services.oauth_tokens import OAuthTokenStore
 from services.youtube_oauth import (
     DEFAULT_YOUTUBE_OAUTH_SCOPES,
+    YOUTUBE_PLAYLIST_SCOPE,
     YouTubeDesktopOAuthService,
 )
 
@@ -64,6 +65,20 @@ async def test_authorization_request_uses_loopback_state_pkce_and_default_scopes
         ).rstrip(b"=").decode("ascii")
     ]
     assert "youtube-client-secret" not in request.url
+
+
+@pytest.mark.asyncio
+async def test_playlist_scope_is_requested_only_when_filing_is_enabled(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path, _available_loopback_port()).model_copy(
+        update={"youtube_playlist_filing_enabled": True}
+    )
+    async with YouTubeDesktopOAuthService(settings=settings) as service:
+        request = service.create_authorization_request()
+
+    assert request.scopes == (*DEFAULT_YOUTUBE_OAUTH_SCOPES, YOUTUBE_PLAYLIST_SCOPE)
+    assert "https://www.googleapis.com/auth/youtube" not in request.scopes
 
 
 @pytest.mark.asyncio

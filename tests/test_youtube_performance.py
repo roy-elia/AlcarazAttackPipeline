@@ -30,6 +30,7 @@ def _settings(tmp_path: Path, **overrides: object) -> Settings:
         "mock_optimizer": True,
         "mock_publisher": True,
         "youtube_performance_enabled": True,
+        "youtube_derived_metrics_compliance_accepted": True,
         "youtube_access_token": "test-access-token",
         "publish_ledger_path": tmp_path / "publish.sqlite",
         "youtube_performance_ledger_path": tmp_path / "performance.sqlite",
@@ -952,3 +953,20 @@ def test_subscribe_cue_measurement_waits_for_minimum_then_reports_lift(
     assert ready.before_conversion_rate == 0.001
     assert ready.after_conversion_rate == 0.002
     assert ready.relative_lift == 1.0
+    assert ready.derived_metrics_label == (
+        "Independently calculated; not supplied by YouTube."
+    )
+
+
+def test_derived_performance_outputs_are_blocked_until_compliance_acceptance(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(
+        tmp_path,
+        youtube_derived_metrics_compliance_accepted=False,
+    )
+    store = YouTubePerformanceStore(settings=settings)
+
+    assert store.subscribe_cue_measurement().status == "compliance_blocked"
+    assert store.account_scores() == {}
+    assert store.learned_instructions() == ()

@@ -22,6 +22,7 @@ NOW = datetime(2026, 8, 18, 9, 0, tzinfo=timezone.utc)
 def _settings(tmp_path) -> Settings:
     return Settings(
         mock_mode=True,
+        youtube_derived_metrics_compliance_accepted=True,
         competitor_intelligence_ledger_path=tmp_path / "competitor.sqlite",
         youtube_performance_ledger_path=tmp_path / "performance.sqlite",
         publish_ledger_path=tmp_path / "publish_ledger.sqlite",
@@ -38,6 +39,23 @@ def test_an_empty_deployment_reports_its_limits_instead_of_advice(tmp_path) -> N
     assert report.actions == ()
     assert report.videos == ()
     assert any("not enough" in gap.lower() for gap in report.gaps)
+
+
+def test_report_suppresses_derived_youtube_analysis_without_acceptance(
+    tmp_path,
+) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={"youtube_derived_metrics_compliance_accepted": False}
+    )
+    store = YouTubePerformanceStore(settings)
+    store.record(_snapshot("blocked", days_ago=1))
+
+    report = build_deep_report(settings, now=NOW, performance_store=store)
+
+    assert report.derived_metrics_available is False
+    assert report.actions == ()
+    assert report.videos[0].retention_delta is None
+    assert "suppressed" in report.method_notes[0]
 
 
 def _snapshot(video_id: str, *, days_ago: int) -> YouTubePerformanceSnapshot:

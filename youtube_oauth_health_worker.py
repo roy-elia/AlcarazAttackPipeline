@@ -18,6 +18,7 @@ from services.oauth_tokens import (
 )
 from services.publisher import YouTubeShortsPublisher
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
+from services.youtube_oauth import YOUTUBE_PLAYLIST_SCOPE
 from services.youtube_performance import REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
 
 
@@ -33,6 +34,7 @@ _OPERATOR_FAILURE_CODES = frozenset(
         "scopes_unknown",
         "upload_scope_missing",
         "performance_scope_missing",
+        "playlist_scope_missing",
         "oauth_invalid_client",
         "oauth_invalid_grant",
         "oauth_invalid_request",
@@ -109,6 +111,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
             }
             if not required.issubset(granted):
                 raise _HealthFailure("performance_scope_missing")
+        if (
+            settings.youtube_playlist_filing_enabled
+            and YOUTUBE_PLAYLIST_SCOPE.casefold() not in granted
+        ):
+            raise _HealthFailure("playlist_scope_missing")
         async with YouTubeShortsPublisher(settings=settings) as publisher:
             identity = await publisher.fetch_channel_identity()
         observed = identity.channel_id

@@ -65,6 +65,8 @@ class DeepReport:
     fading: tuple[Finding, ...] = field(default=())
     method_notes: tuple[str, ...] = field(default=())
     gaps: tuple[str, ...] = field(default=())
+    derived_metrics_available: bool = False
+    derived_metrics_label: str | None = None
 
 
 def build_deep_report(
@@ -84,28 +86,45 @@ def build_deep_report(
     period_start = (instant - timedelta(days=DIGEST_PERIOD_DAYS)).date()
     period_end = instant.date()
 
+    derived_allowed = settings.youtube_derived_metrics_compliance_accepted
     retentions = [
         snapshot.average_view_percentage
         for snapshot in snapshots
         if snapshot.average_view_percentage is not None
     ]
-    median_retention = statistics.median(retentions) if retentions else None
+    median_retention = (
+        statistics.median(retentions) if retentions and derived_allowed else None
+    )
     durations = [
         snapshot.duration_seconds
         for snapshot in snapshots
         if snapshot.duration_seconds is not None
     ]
-    median_duration = statistics.median(durations) if durations else None
+    median_duration = (
+        statistics.median(durations) if durations and derived_allowed else None
+    )
 
-    patterns = rank_patterns(videos, limit=MAX_REPORTED_PATTERNS)
+    patterns = (
+        rank_patterns(videos, limit=MAX_REPORTED_PATTERNS)
+        if derived_allowed
+        else ()
+    )
     our_titles = [
         snapshot.metadata_title for snapshot in snapshots if snapshot.metadata_title
     ]
-    title_tips = title_pattern_findings(patterns, our_titles=our_titles)
-    length_tip = duration_finding(videos, our_median_duration=median_duration)
-    hooks = hook_findings(snapshots)
-    sources = source_findings(snapshots)
-    rising, fading = trend_findings(videos, now=instant)
+    title_tips = (
+        title_pattern_findings(patterns, our_titles=our_titles)
+        if derived_allowed
+        else ()
+    )
+    length_tip = (
+        duration_finding(videos, our_median_duration=median_duration)
+        if derived_allowed
+        else None
+    )
+    hooks = hook_findings(snapshots) if derived_allowed else ()
+    sources = source_findings(snapshots) if derived_allowed else ()
+    rising, fading = trend_findings(videos, now=instant) if derived_allowed else ((), ())
 
     reviewed = [
         snapshot
@@ -141,12 +160,25 @@ def build_deep_report(
         baseline_posts=len(snapshots),
         actions=actions,
         videos=reviews,
-        channels=_channels(videos),
+        channels=_channels(videos) if derived_allowed else (),
         patterns=tuple(patterns),
         rising=rising,
         fading=fading,
-        method_notes=_method_notes(),
+        method_notes=(
+            _method_notes()
+            if derived_allowed
+            else (
+                "Derived YouTube metrics and recommendations are suppressed "
+                "pending Additional Policy acceptance.",
+            )
+        ),
         gaps=_gaps(snapshots, videos, actions),
+        derived_metrics_available=derived_allowed,
+        derived_metrics_label=(
+            "Independently calculated; not supplied by YouTube."
+            if derived_allowed
+            else None
+        ),
     )
 
 

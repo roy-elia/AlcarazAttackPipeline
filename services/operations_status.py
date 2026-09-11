@@ -18,6 +18,7 @@ from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.publish_ledger import PublishLedger
 from services.render_telemetry import RenderTelemetryStore
+from services.release_policy import assess_render_change_policy
 from services.source_registry import SourceRegistry
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.uptime_heartbeat import SupervisorHeartbeat, route_exit_is_ready
@@ -28,7 +29,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -40,6 +41,8 @@ METADATA_OUTCOME_WINDOW_DAYS = 7
 ROUTE_FAILURE_ALERT_STREAK = 2
 BACKUP_FRESHNESS_DAYS = 7
 TELEGRAM_FAILURE_ALERT_STREAK = 10
+TELEGRAM_POLL_WARNING_HOURS = 12
+TELEGRAM_POLL_CRITICAL_HOURS = 20
 METADATA_FALLBACK_ALERT_MINIMUM = 3
 METADATA_FALLBACK_ALERT_SHARE = 0.5
 
@@ -104,6 +107,26 @@ def operator_blockers(
                     "Submit the exact scopes and evidence in "
                     "docs/google-oauth-verification.md, then set "
                     "YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true only after approval."
+                ),
+            }
+        )
+    if (
+        not settings.use_mock_publisher
+        and settings.youtube_performance_enabled
+        and not settings.youtube_derived_metrics_compliance_accepted
+    ):
+        blockers.append(
+            {
+                "code": "youtube_derived_metrics_compliance_required",
+                "platform": "youtube",
+                "summary": (
+                    "Derived YouTube performance metrics are suppressed pending "
+                    "Google's Additional Policy acceptance."
+                ),
+                "action": (
+                    "Submit the Analytics and Reporting compliance audit evidence; "
+                    "set YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED=true only "
+                    "after written acceptance."
                 ),
             }
         )
@@ -220,6 +243,10 @@ class OperationsStatusService:
             self.settings,
             path=self.runs_dir / self.settings.render_telemetry_path.name,
         ).summary(now=instant)
+        render_change_policy = assess_render_change_policy(
+            render_slo,
+            change_class="feature",
+        )
         creative_experiment = CreativeExperimentStore(
             self.settings,
             path=self.runs_dir / self.settings.creative_experiment_ledger_path.name,
@@ -230,6 +257,26 @@ class OperationsStatusService:
         review_counts = review_registry.status_counts()
         review_attention = review_registry.attention_summary(now=instant)
         telegram_transport = review_registry.transport_health()
+        last_telegram_poll = self._parse_utc(
+            telegram_transport.get("last_successful_poll_at")
+        )
+        telegram_poll_age = (
+            max(0.0, (instant - last_telegram_poll).total_seconds())
+            if last_telegram_poll is not None
+            else None
+        )
+        telegram_transport["last_successful_poll_age_seconds"] = telegram_poll_age
+        telegram_transport["retention_horizon_state"] = (
+            "critical"
+            if telegram_poll_age is not None
+            and telegram_poll_age >= TELEGRAM_POLL_CRITICAL_HOURS * 3600
+            else "warning"
+            if telegram_poll_age is not None
+            and telegram_poll_age >= TELEGRAM_POLL_WARNING_HOURS * 3600
+            else "ready"
+            if telegram_poll_age is not None
+            else "unknown"
+        )
         heartbeat = SupervisorHeartbeat(
             self.runs_dir,
             interval_seconds=900.0,
@@ -300,6 +347,10 @@ class OperationsStatusService:
             >= TELEGRAM_FAILURE_ALERT_STREAK
         ):
             alerts.append("telegram_transport_unavailable")
+        if telegram_transport["retention_horizon_state"] == "warning":
+            alerts.append("telegram_poll_retention_warning")
+        elif telegram_transport["retention_horizon_state"] == "critical":
+            alerts.append("telegram_poll_retention_critical")
         route_ready = bool(
             agent_healthy
             and oauth_ready
@@ -340,6 +391,12 @@ class OperationsStatusService:
                 ),
                 "youtube_oauth_scope_verification_complete": (
                     self.settings.youtube_oauth_scope_verification_complete
+                ),
+                "youtube_derived_metrics_compliance_accepted": (
+                    self.settings.youtube_derived_metrics_compliance_accepted
+                ),
+                "youtube_playlist_filing_enabled": (
+                    self.settings.youtube_playlist_filing_enabled
                 ),
             },
             "schedule": {
@@ -435,6 +492,7 @@ class OperationsStatusService:
             # appears in neither the funnel nor the publish ledger.
             "render": render_outcomes,
             "render_slo": render_slo,
+            "render_change_policy": render_change_policy,
             "metadata": metadata_outcomes,
             "tiktok_handoffs": {
                 "waiting_in_inbox": tiktok_handoffs.get(
@@ -480,6 +538,18 @@ class OperationsStatusService:
             "recent_runs": self._recent_runs(limit=12),
             "alerts": alerts,
         }
+
+    @staticmethod
+    def _parse_utc(value: object) -> datetime | None:
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            instant = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if instant.tzinfo is None:
+            return None
+        return instant.astimezone(timezone.utc)
 
     def _backup_status(self, *, now: datetime) -> dict[str, object]:
         """Project backup freshness without exposing archive or key paths."""

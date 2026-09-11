@@ -171,8 +171,7 @@ async def reconcile_handoffs(
             for record in reminder_due
         )
         references = ", ".join(
-            short_render_id(str(record.get("render_id") or ""))
-            for record in reminder_due[:5]
+            _handoff_reference(record) for record in reminder_due[:5]
         )
         await alerter(
             "TikTok action required: "
@@ -191,6 +190,16 @@ async def reconcile_handoffs(
             ):
                 counts["reminded"] += 1
     return counts
+
+
+def _handoff_reference(record: dict[str, Any]) -> str:
+    """Identify the exact creator handoff without exposing a full digest."""
+
+    render = short_render_id(str(record.get("render_id") or ""))
+    account_raw = str(record.get("origin_account") or "unknown").strip().lstrip("@")
+    account = f"@{account_raw[:40]}" if account_raw != "unknown" else "source unknown"
+    digest = str(record.get("content_sha256") or "")[:8] or "no digest"
+    return f"{render} ({account}, sha {digest})"
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:

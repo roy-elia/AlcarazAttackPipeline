@@ -29,13 +29,8 @@ DEFAULT_YOUTUBE_OAUTH_SCOPES = (
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
     "https://www.googleapis.com/auth/yt-analytics.readonly",
-    # playlistItems.insert is not covered by youtube.upload, so filing a
-    # published Short into a playlist needs this wider write scope. Only a new
-    # authorization picks it up; the health worker checks the upload and
-    # performance scopes alone, so an already-granted token stays ready and
-    # publishing is unaffected until the operator re-runs authorize_youtube.py.
-    "https://www.googleapis.com/auth/youtube",
 )
+YOUTUBE_PLAYLIST_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
 _MAX_CALLBACK_HEADER_BYTES = 8 * 1024
 _MAX_AUTHORIZATION_CODE_LENGTH = 4096
 
@@ -79,10 +74,14 @@ class YouTubeDesktopOAuthService:
 
     def create_authorization_request(
         self,
-        scopes: Sequence[str] = DEFAULT_YOUTUBE_OAUTH_SCOPES,
+        scopes: Sequence[str] | None = None,
     ) -> YouTubeAuthorizationRequest:
         """Create a fresh state- and PKCE-protected Google authorization URL."""
 
+        if scopes is None:
+            scopes = DEFAULT_YOUTUBE_OAUTH_SCOPES
+            if self.settings.youtube_playlist_filing_enabled:
+                scopes = (*scopes, YOUTUBE_PLAYLIST_SCOPE)
         normalized_scopes = _validate_scopes(scopes)
         state = secrets.token_urlsafe(32)
         code_verifier = secrets.token_urlsafe(64)
@@ -259,6 +258,7 @@ def _single_query_value(query: dict[str, list[str]], key: str) -> str:
 
 __all__ = [
     "DEFAULT_YOUTUBE_OAUTH_SCOPES",
+    "YOUTUBE_PLAYLIST_SCOPE",
     "YouTubeAuthorizationRequest",
     "YouTubeDesktopOAuthService",
 ]

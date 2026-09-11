@@ -38,6 +38,7 @@ NOW = datetime(2026, 8, 12, 12, 0, tzinfo=timezone.utc)
 def _settings(tmp_path: Path) -> Settings:
     return Settings(
         mock_mode=True,
+        youtube_derived_metrics_compliance_accepted=True,
         audit_runs_dir=tmp_path / "audit",
         publish_ledger_path=tmp_path / "publish.sqlite",
         youtube_performance_ledger_path=tmp_path / "performance.sqlite",

@@ -95,6 +95,31 @@ def test_analysis_experiment_assignment_is_stable_and_youtube_only() -> None:
     ) == ("highlight", None)
 
 
+def test_youtube_analysis_is_the_non_experiment_default_when_required() -> None:
+    source = SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="creator",
+        video_url="https://example.com/source",
+        view_count=100,
+        comment_count=2,
+        save_count=1,
+        audio_id="audio",
+        raw_transcript="A complete tennis rally.",
+    )
+    settings = Settings(
+        mock_mode=True,
+        youtube_transformative_analysis_required=True,
+        creative_experiment_enabled=False,
+        _env_file=None,
+    )
+
+    assert strategist._creative_format_assignment(
+        source,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        settings=settings,
+    ) == ("analysis", None)
+
+
 def test_analysis_copy_falls_back_when_the_model_invents_a_result() -> None:
     source = SourceVideoAsset(
         platform=Platform.TIKTOK,

@@ -54,6 +54,13 @@ def test_create_verify_and_extract_private_state(tmp_path: Path) -> None:
     assert backup.read_bytes()[:1] != b"{"
     assert len(manifest["entries"]) == 3
     assert manifest["consistency"] == "per_file"
+    assert manifest["machine_restore"]["python"]
+    assert manifest["machine_restore"]["sqlite"]
+    assert "backup encryption key" in manifest["excluded_by_design"]
+    sqlite_entry = next(
+        entry for entry in manifest["entries"] if entry["kind"] == "sqlite"
+    )
+    assert sqlite_entry["integrity"] == "quick_check:ok"
     verified = verify_backup(backup, key_path)
     assert verified == manifest
 
