@@ -194,6 +194,29 @@ class PublishLedger:
             ).fetchone()
         return row is not None
 
+    def latest_successful_publish_at(
+        self,
+        *,
+        destination_platform: Platform,
+    ) -> datetime | None:
+        """Return the latest confirmed publication time for one destination."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT MAX(updated_at) AS published_at FROM publish_attempts
+                WHERE destination_platform = ? AND status = 'success'
+                """,
+                (destination_platform.value,),
+            ).fetchone()
+        raw = row["published_at"] if row is not None else None
+        if not raw:
+            return None
+        observed = datetime.fromisoformat(str(raw))
+        if observed.tzinfo is None:
+            observed = observed.replace(tzinfo=timezone.utc)
+        return observed.astimezone(timezone.utc)
+
     def claim(
         self,
         *,
@@ -501,6 +524,60 @@ class PublishLedger:
                 (Platform.TIKTOK.value, limit),
             ).fetchall()
         return [self._record(row) or {} for row in rows]
+
+    def drafted_publications_by_render_reference(
+        self,
+        reference: str,
+        *,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Resolve an operator-visible render suffix among pending handoffs."""
+
+        normalized = reference.strip().casefold()
+        if not normalized:
+            return []
+        with self._connection() as connection:
+            exact = connection.execute(
+                """
+                SELECT * FROM publish_attempts
+                WHERE destination_platform = ? AND status = 'drafted'
+                  AND lower(render_id) = ?
+                """,
+                (Platform.TIKTOK.value, normalized),
+            ).fetchall()
+            rows = exact or connection.execute(
+                """
+                SELECT * FROM publish_attempts
+                WHERE destination_platform = ? AND status = 'drafted'
+                  AND instr(lower(render_id), ?) > 0
+                ORDER BY updated_at ASC LIMIT ?
+                """,
+                (Platform.TIKTOK.value, normalized, max(1, min(limit, 20))),
+            ).fetchall()
+        return [self._record(row) or {} for row in rows]
+
+    def record_operator_draft_outcome(
+        self,
+        *,
+        thread_id: str,
+        render_id: str,
+        published: bool,
+    ) -> bool:
+        """Record the creator's explicit final result for an Inbox handoff."""
+
+        record = self.record_for(thread_id, Platform.TIKTOK, render_id)
+        if record is None or record.get("status") != "drafted":
+            return False
+        publish_id = str(record.get("publication_id") or "")
+        if not publish_id:
+            return False
+        return self.record_draft_handoff_status(
+            thread_id=thread_id,
+            render_id=render_id,
+            publish_id=publish_id,
+            handoff_status="PUBLISH_COMPLETE" if published else "FAILED",
+            failure_reason=None if published else "operator confirmed not published",
+        )
 
     def record_draft_handoff_status(
         self,
@@ -811,12 +888,28 @@ class PublishLedger:
             )
             self._ensure_context_columns(connection)
             self._ensure_draft_status(connection)
+            self._backfill_inbox_handoff_status(connection)
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS publish_attempt_thread_idx
                 ON publish_attempts (thread_id, destination_platform, render_id)
                 """
             )
+
+    @staticmethod
+    def _backfill_inbox_handoff_status(connection: sqlite3.Connection) -> None:
+        """Make drafts created before handoff tracking visible as Inbox work."""
+
+        connection.execute(
+            """
+            UPDATE publish_attempts
+            SET handoff_status = 'SEND_TO_USER_INBOX',
+                handoff_checked_at = COALESCE(handoff_checked_at, updated_at)
+            WHERE destination_platform = ? AND status = 'drafted'
+              AND publication_id IS NOT NULL AND handoff_status IS NULL
+            """,
+            (Platform.TIKTOK.value,),
+        )
 
     @staticmethod
     def _ensure_draft_status(connection: sqlite3.Connection) -> None:

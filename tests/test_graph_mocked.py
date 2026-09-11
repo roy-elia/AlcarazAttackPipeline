@@ -2800,6 +2800,98 @@ async def test_optimizer_rejects_unsupported_player_and_event_names(
     assert "source-derived metadata" in update["logs"][-1]
 
 
+@pytest.mark.asyncio
+async def test_optimizer_retries_one_ungrounded_answer_before_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    calls = 0
+
+    class CorrectingStructuredLlm:
+        async def ainvoke(self, _prompt: object) -> OptimizedMetadata:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return OptimizedMetadata(
+                    platform=Platform.TIKTOK,
+                    title="Nadal wins the final",
+                    caption="Nadal wins this point.",
+                    hashtags=["#Nadal"],
+                )
+            return OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title=creative_brief.hook_text,
+                caption="Alcaraz plays the full point.",
+                hashtags=["#Alcaraz", "#tennis"],
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: CorrectingStructuredLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-grounding-retry",
+            output_path="runs/render-grounding-retry/video.mp4",
+            content_sha256="f" * 64,
+        ),
+    )
+
+    update = await pipeline_graph.optimize_node(state)
+    metadata = OptimizedMetadata.model_validate(
+        update["optimized_metadata"]["tiktok"]
+    )
+
+    assert calls == 2
+    assert metadata.title == creative_brief.hook_text
+    assert "source-derived metadata" not in update["logs"][-1]
+
+
+def test_optimizer_platform_rules_cover_search_metadata_limits(
+    creative_brief: CreativeBrief,
+) -> None:
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        active_brief=creative_brief,
+    )
+    metadata = OptimizedMetadata(
+        platform=Platform.YOUTUBE_SHORTS,
+        title="Alcaraz owns this point 🔥",
+        caption="Alcaraz takes control.\nFull tennis point from start to finish.",
+        tags=[f"tag-{index}" for index in range(11)],
+        hashtags=["Alcaraz", "#tennis", "#edit", "#atp", "#viral", "#extra"],
+    )
+
+    failures = pipeline_graph._metadata_platform_rule_failures(metadata, state)
+
+    assert "youtube_tag_count" in failures
+    assert "youtube_hashtag_count" in failures
+    assert "youtube_shorts_hashtag" in failures
+    assert "hashtag_prefix" in failures
+
+
 def test_optimizer_grounds_arbitrary_player_names_in_visible_labels(
     creative_brief: CreativeBrief,
 ) -> None:

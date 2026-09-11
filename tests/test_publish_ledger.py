@@ -157,6 +157,37 @@ def test_successful_publish_count_since(tmp_path) -> None:
         )
 
 
+def test_latest_successful_publish_at_is_destination_scoped(tmp_path) -> None:
+    ledger = PublishLedger(settings=_settings(tmp_path))
+    assert (
+        ledger.latest_successful_publish_at(
+            destination_platform=Platform.YOUTUBE_SHORTS
+        )
+        is None
+    )
+    ledger.claim(
+        thread_id="latest-success",
+        source_platform=Platform.TIKTOK,
+        source_key="tiktok:latest-success",
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        render_id="render-latest-success",
+        content_sha256="e" * 64,
+    )
+    ledger.mark_success(
+        "latest-success",
+        Platform.YOUTUBE_SHORTS,
+        "render-latest-success",
+        "https://youtube.example/latest",
+    )
+
+    observed = ledger.latest_successful_publish_at(
+        destination_platform=Platform.YOUTUBE_SHORTS
+    )
+
+    assert observed is not None
+    assert observed.tzinfo == timezone.utc
+
+
 def test_concurrent_publish_claim_has_exactly_one_winner(tmp_path) -> None:
     ledger = PublishLedger(settings=_settings(tmp_path))
 
@@ -633,6 +664,33 @@ def test_inbox_handoff_can_be_reconciled_to_a_completed_post(tmp_path) -> None:
     assert record["handoff_status"] == "PUBLISH_COMPLETE"
     assert record["handoff_post_id"] == "public-post-1"
     assert ledger.drafted_publications() == []
+
+
+def test_opening_a_legacy_draft_backfills_its_inbox_handoff_status(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    _claim_tiktok(ledger, thread_id="one", digest="a" * 64)
+    ledger.mark_drafted(
+        thread_id="one",
+        platform=Platform.TIKTOK,
+        render_id="render-one",
+        publish_id="v_inbox_file~v2.legacy",
+    )
+    with sqlite3.connect(ledger.path) as connection:
+        connection.execute(
+            """
+            UPDATE publish_attempts
+            SET handoff_status = NULL, handoff_checked_at = NULL
+            WHERE thread_id = 'one'
+            """
+        )
+
+    reopened = PublishLedger(settings=settings)
+    record = reopened.record_for("one", Platform.TIKTOK, "render-one")
+
+    assert reopened.tiktok_handoff_summary() == {"SEND_TO_USER_INBOX": 1}
+    assert record is not None
+    assert record["handoff_checked_at"] == record["updated_at"]
 
 
 def test_failed_inbox_handoff_requires_reconciliation(tmp_path) -> None:

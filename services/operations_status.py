@@ -20,6 +20,7 @@ from services.publish_ledger import PublishLedger
 from services.render_telemetry import RenderTelemetryStore
 from services.source_registry import SourceRegistry
 from services.telegram_review_registry import TelegramReviewRegistry
+from services.uptime_heartbeat import SupervisorHeartbeat, route_exit_is_ready
 from services.watermark_canary import load_watermark_canary_result
 from services.watermark_policy import watermark_repair_policy_fingerprint
 from services.watermark_quarantine import WatermarkQuarantineStore
@@ -36,6 +37,11 @@ RENDER_FAILURE_ALERT_SHARE = 0.2
 RENDER_FAILURE_ALERT_MINIMUM = 2
 RENDER_OUTCOME_WINDOW_DAYS = 7
 METADATA_OUTCOME_WINDOW_DAYS = 7
+ROUTE_FAILURE_ALERT_STREAK = 2
+BACKUP_FRESHNESS_DAYS = 7
+TELEGRAM_FAILURE_ALERT_STREAK = 10
+METADATA_FALLBACK_ALERT_MINIMUM = 3
+METADATA_FALLBACK_ALERT_SHARE = 0.5
 
 
 def operator_blockers(settings: Settings) -> list[dict[str, str]]:
@@ -193,12 +199,12 @@ class OperationsStatusService:
             self.settings
         ).subscribe_cue_measurement().as_dict()
         blockers = operator_blockers(self.settings)
-        tiktok_handoffs = PublishLedger(
-            self.settings, runs_dir=self.runs_dir
-        ).tiktok_handoff_summary()
-        tiktok_handoff_sla = PublishLedger(
-            self.settings, runs_dir=self.runs_dir
-        ).tiktok_handoff_sla_summary(now=instant)
+        publish_ledger = PublishLedger(self.settings, runs_dir=self.runs_dir)
+        tiktok_handoffs = publish_ledger.tiktok_handoff_summary()
+        tiktok_handoff_sla = publish_ledger.tiktok_handoff_sla_summary(now=instant)
+        latest_youtube_publish = publish_ledger.latest_successful_publish_at(
+            destination_platform=Platform.YOUTUBE_SHORTS
+        )
         render_slo = RenderTelemetryStore(
             self.settings,
             path=self.runs_dir / self.settings.render_telemetry_path.name,
@@ -207,9 +213,19 @@ class OperationsStatusService:
             self.settings,
             path=self.runs_dir / self.settings.creative_experiment_ledger_path.name,
         ).summary()
-        review_counts = TelegramReviewRegistry(
+        review_registry = TelegramReviewRegistry(
             self.runs_dir / self.settings.telegram_review_registry_path.name
-        ).status_counts()
+        )
+        review_counts = review_registry.status_counts()
+        review_attention = review_registry.attention_summary(now=instant)
+        telegram_transport = review_registry.transport_health()
+        heartbeat = SupervisorHeartbeat(
+            self.runs_dir,
+            interval_seconds=900.0,
+        )
+        cycle_state = heartbeat.cycle_state()
+        cycle_health = cycle_state.as_dict(now=instant)
+        backup_status = self._backup_status(now=instant)
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
@@ -247,6 +263,39 @@ class OperationsStatusService:
             alerts.append("tiktok_handoff_sla_missed")
         if render_slo["status"] == "missed":
             alerts.append("render_slo_missed")
+        if (
+            int(metadata_outcomes["generated"]) >= METADATA_FALLBACK_ALERT_MINIMUM
+            and float(metadata_outcomes["fallback_share"])
+            >= METADATA_FALLBACK_ALERT_SHARE
+        ):
+            alerts.append("metadata_fallback_high")
+        if int(metadata_outcomes["platform_rule_violations"]) > 0:
+            alerts.append("metadata_platform_rules_failed")
+        if cycle_state.consecutive_route_failures >= ROUTE_FAILURE_ALERT_STREAK:
+            alerts.append("route_repeatedly_failing")
+        last_cycle_age = cycle_health["last_cycle_age_seconds"]
+        cycle_recent = bool(
+            isinstance(last_cycle_age, (int, float))
+            and last_cycle_age <= heartbeat.outage_threshold.total_seconds()
+        )
+        if agent_healthy and not cycle_recent:
+            alerts.append("route_cycle_stale")
+        if backup_status["stale"]:
+            alerts.append("private_backup_stale")
+        if backup_status["key_colocated"]:
+            alerts.append("private_backup_key_colocated")
+        if (
+            int(telegram_transport["consecutive_failures"])
+            >= TELEGRAM_FAILURE_ALERT_STREAK
+        ):
+            alerts.append("telegram_transport_unavailable")
+        route_ready = bool(
+            agent_healthy
+            and oauth_ready
+            and cycle_recent
+            and cycle_state.last_exit_code is not None
+            and route_exit_is_ready(cycle_state.last_exit_code)
+        )
         overall = (
             "healthy"
             if not alerts
@@ -307,7 +356,10 @@ class OperationsStatusService:
                 "installed": bool(agent_raw.get("installed")),
                 "loaded": bool(agent_raw.get("loaded")),
                 "healthy": agent_healthy,
+                "process_running": agent_healthy,
+                "route_ready": route_ready,
                 "state": str(agent_raw.get("state") or "unknown"),
+                **cycle_health,
             },
             "youtube_oauth": {
                 "ready": oauth_ready,
@@ -318,6 +370,15 @@ class OperationsStatusService:
             "queue": {
                 "youtube_ready": queue_depth,
                 "target_depth": self.settings.candidate_queue_target_depth,
+                "shortfall": max(
+                    0,
+                    self.settings.candidate_queue_target_depth - queue_depth,
+                ),
+                "blocked_by": (
+                    None
+                    if oauth_ready
+                    else oauth.reason_code if oauth is not None else "oauth_unknown"
+                ),
             },
             "source_health": {
                 "total": len(source_health),
@@ -377,6 +438,7 @@ class OperationsStatusService:
             "creative_experiment": creative_experiment,
             "action_center": {
                 "reviews_pending": review_counts.get("pending", 0),
+                "reviews_stale": review_attention["stale_pending"],
                 "youtube_queue_ready": queue_depth,
                 "tiktok_inbox_waiting": tiktok_handoff_sla["waiting"],
                 "tiktok_over_sla": tiktok_handoff_sla["over_sla"],
@@ -388,9 +450,84 @@ class OperationsStatusService:
             "watermark_canary": watermark_canary,
             "watermark_cleanup": watermark_cleanup,
             "subscribe_cue": subscribe_cue,
+            "publishing": {
+                "last_successful_youtube_publish_at": (
+                    latest_youtube_publish.isoformat()
+                    if latest_youtube_publish is not None
+                    else None
+                ),
+                "last_successful_youtube_publish_age_seconds": (
+                    max(0.0, (instant - latest_youtube_publish).total_seconds())
+                    if latest_youtube_publish is not None
+                    else None
+                ),
+            },
+            "private_backup": backup_status,
+            "telegram_transport": telegram_transport,
             "operator_blockers": blockers,
             "recent_runs": self._recent_runs(limit=12),
             "alerts": alerts,
+        }
+
+    def _backup_status(self, *, now: datetime) -> dict[str, object]:
+        """Project backup freshness without exposing archive or key paths."""
+
+        backup_dir = self.runs_dir / "backups"
+        try:
+            archive_times = []
+            for path in backup_dir.glob("*.aapbackup"):
+                try:
+                    if path.is_file() and not path.is_symlink():
+                        archive_times.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+        except OSError:
+            archive_times = []
+        latest_entry = max(archive_times, key=lambda item: item[0], default=None)
+        latest = latest_entry[1] if latest_entry is not None else None
+        created_at = (
+            datetime.fromtimestamp(latest_entry[0], timezone.utc)
+            if latest_entry is not None
+            else None
+        )
+        age_seconds = (
+            max(0.0, (now - created_at).total_seconds())
+            if created_at is not None
+            else None
+        )
+        local_key = self.runs_dir / ".secrets" / "private-backup.key"
+        key_colocated = local_key.is_file() and not local_key.is_symlink()
+        receipt_path = backup_dir / ".last_verified.json"
+        verified_at: datetime | None = None
+        verified_archive: str | None = None
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            verified_at = self._event_timestamp(receipt.get("verified_at"))
+            value = receipt.get("archive_name")
+            verified_archive = value if isinstance(value, str) else None
+        except (FileNotFoundError, OSError, ValueError, AttributeError):
+            verified_at = None
+        verification_current = bool(
+            latest is not None
+            and verified_at is not None
+            and verified_archive == latest.name
+            and verified_at >= created_at
+        )
+        stale = (
+            age_seconds is None
+            or age_seconds
+            > timedelta(days=BACKUP_FRESHNESS_DAYS).total_seconds()
+            or not verification_current
+        )
+        return {
+            "archives": len(archive_times),
+            "latest_created_at": created_at.isoformat() if created_at else None,
+            "latest_age_seconds": age_seconds,
+            "last_verified_at": verified_at.isoformat() if verified_at else None,
+            "verification_current": verification_current,
+            "stale": stale,
+            "freshness_days": BACKUP_FRESHNESS_DAYS,
+            "key_colocated": key_colocated,
         }
 
     def _metadata_outcomes(self, *, now: datetime) -> dict[str, object]:
@@ -398,7 +535,8 @@ class OperationsStatusService:
 
         root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir
         cutoff = now - timedelta(days=METADATA_OUTCOME_WINDOW_DAYS)
-        generated = fallback = repaired = 0
+        generated = fallback = repaired = regenerated = rule_violations = 0
+        fallback_reasons: dict[str, int] = {}
         try:
             run_dirs = [
                 path
@@ -436,11 +574,21 @@ class OperationsStatusService:
                     payload.get("fallback_used") is None
                     and payload.get("metadata_grounded") is False
                 )
+                regenerated += int(payload.get("generation_attempts") == 2)
+                reason = payload.get("fallback_reason")
+                if isinstance(reason, str) and reason:
+                    fallback_reasons[reason] = fallback_reasons.get(reason, 0) + 1
+                failures = payload.get("platform_rule_failures")
+                if isinstance(failures, list) and failures:
+                    rule_violations += 1
         return {
             "generated": generated,
             "fallback": fallback,
             "fallback_share": round(fallback / generated, 3) if generated else 0.0,
             "schema_repaired": repaired,
+            "regenerated": regenerated,
+            "fallback_reasons": fallback_reasons,
+            "platform_rule_violations": rule_violations,
             "window_days": METADATA_OUTCOME_WINDOW_DAYS,
         }
 

@@ -49,6 +49,7 @@ from services.run_budget import (
     Reservation,
     RunBudget,
 )
+from services.telegram_review_registry import TelegramReviewRegistry
 from services.preflight import PreflightService
 from services.reviewer_feedback import sanitize_feedback_text
 
@@ -373,12 +374,20 @@ def _startup_maintenance(
             set(active_threads)
             | CandidateQueue(settings, runs_dir=runs_dir).active_thread_ids()
         )
+    stale_runs_reconciled = (
+        audit.reconcile_stale_runs(active_thread_ids=active_threads)
+        if active_threads is not None
+        else 0
+    )
+    review_registry = TelegramReviewRegistry(
+        runs_dir / settings.telegram_review_registry_path.name
+    )
+    stale_reviews_reconciled = review_registry.reconcile_terminal_threads(
+        audit.terminal_run_stages()
+    )
     return {
-        "stale_runs_reconciled": (
-            audit.reconcile_stale_runs(active_thread_ids=active_threads)
-            if active_threads is not None
-            else 0
-        ),
+        "stale_runs_reconciled": stale_runs_reconciled,
+        "stale_reviews_reconciled": stale_reviews_reconciled,
         "expired_run_directories": audit.prune_expired_runs(),
         "rotated_worker_logs": audit.rotate_worker_logs(),
         **cache.prune_expired(),

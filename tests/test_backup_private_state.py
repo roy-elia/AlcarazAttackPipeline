@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -8,10 +9,12 @@ from pathlib import Path
 import pytest
 
 from backup_private_state import (
+    VERIFICATION_RECEIPT,
     create_backup,
     extract_backup,
     initialize_key,
     load_key,
+    main as backup_main,
     verify_backup,
 )
 
@@ -67,6 +70,37 @@ def test_create_verify_and_extract_private_state(tmp_path: Path) -> None:
         / "rights.sqlite"
     ) as connection:
         assert connection.execute("SELECT value FROM events").fetchone() == ("approved",)
+
+
+def test_cli_leaves_a_private_verification_freshness_receipt(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text("MOCK_MODE=true\n", encoding="utf-8")
+    key_path = tmp_path / "key"
+    output_dir = tmp_path / "backups"
+    initialize_key(key_path)
+
+    result = backup_main(
+        (
+            "create",
+            "--project-root",
+            str(project),
+            "--key-file",
+            str(key_path),
+            "--output-dir",
+            str(output_dir),
+        )
+    )
+
+    receipt = output_dir / VERIFICATION_RECEIPT
+    assert result == 0
+    assert receipt.is_file()
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    assert payload["verified_at"]
+    assert payload["action"] == "create"
+    assert payload["archive_name"].endswith(".aapbackup")
+    assert payload["manifest_created_at"]
 
 
 def test_tampered_backup_is_rejected(tmp_path: Path) -> None:

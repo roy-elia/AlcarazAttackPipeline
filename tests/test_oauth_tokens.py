@@ -495,6 +495,29 @@ async def test_non_transient_http_failures_are_not_retried(
 
 
 @pytest.mark.asyncio
+async def test_refresh_exposes_only_allowlisted_provider_error_code(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.save(_expired_youtube())
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": "invalid_grant",
+                "error_description": "revoked old-youtube-refresh",
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        manager = OAuthTokenManager(store, client=client, clock=lambda: NOW)
+        with pytest.raises(OAuthRefreshError) as exc_info:
+            await manager.get_youtube_token(_youtube_credentials())
+
+    assert exc_info.value.reason_code == "invalid_grant"
+    assert "old-youtube-refresh" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
 async def test_exhausted_transport_error_is_redacted(tmp_path: Path) -> None:
     store = _store(tmp_path)
     store.save(_expired_youtube())

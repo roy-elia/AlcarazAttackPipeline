@@ -8,10 +8,12 @@ publishes, and nothing here starts a paid cycle.
 
 from __future__ import annotations
 
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timezone
 
 from config import Settings
 from models import Platform
+from services.candidate_queue import CandidateQueue
 from services.publish_ledger import PublishLedger
 from services.telegram_commands import (
     HELP_TEXT,
@@ -38,6 +40,7 @@ _READ_ONLY = {
     CommandAction.HELP,
     CommandAction.WEEKLY_REPORT,
     CommandAction.PIPELINE_STATUS,
+    CommandAction.ACTION_CENTER,
 }
 
 
@@ -85,6 +88,18 @@ def respond_to_command(
         )
     if instruction.action is CommandAction.PIPELINE_STATUS:
         return _status(registry, instruction)
+    if instruction.action is CommandAction.ACTION_CENTER:
+        return _action_center(registry, now=now)
+    if instruction.action in {
+        CommandAction.TIKTOK_PUBLISHED,
+        CommandAction.TIKTOK_FAILED,
+    }:
+        return _reconcile_tiktok_handoff(
+            registry,
+            ledger,
+            instruction,
+            settings=settings,
+        )
     return _record(registry, instruction)
 
 
@@ -128,6 +143,13 @@ def _queue_status(registry: TelegramReviewRegistry) -> RenderedMessage:
     return render_text("\n".join(lines))
 
 
+def _callback_render_reference(render_id: str) -> str:
+    """Fit a discriminating render suffix inside Telegram's callback budget."""
+
+    tail = render_id.rsplit("-", 1)[-1] or render_id
+    return tail[:24]
+
+
 def _waiting_lines(registry: TelegramReviewRegistry) -> list[str]:
     """Name the requests still waiting on a button.
 
@@ -152,6 +174,103 @@ def _waiting_lines(registry: TelegramReviewRegistry) -> list[str]:
     if remaining > 0:
         lines.append(f"+{remaining} more")
     return lines
+
+
+def _action_center(
+    registry: TelegramReviewRegistry,
+    *,
+    now: datetime | None,
+) -> RenderedMessage:
+    """List only reviews and TikTok handoffs that still need the operator."""
+
+    instant = now or datetime.now(timezone.utc)
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    links = registry.attention_links(limit=10)
+    if not links:
+        return render_text("No review or TikTok Inbox actions are waiting.")
+    lines = ["Action center:"]
+    for link in links:
+        age_seconds = max(
+            0.0,
+            (
+                instant.astimezone(timezone.utc)
+                - link.created_at.astimezone(timezone.utc)
+            ).total_seconds(),
+        )
+        age = (
+            f"{max(1, int(age_seconds // 86400))}d"
+            if age_seconds >= 86400
+            else f"{max(1, int(age_seconds // 3600))}h"
+        )
+        action = "finish in TikTok Inbox" if link.status == "drafted" else "review"
+        lines.append(f"{_BULLET}{short_render_id(link.render_id)} — {action}, {age} old")
+    if len(links) == 10:
+        lines.append("Send /status for totals.")
+    rendered = render_text("\n".join(lines))
+    draft_links = [link for link in links if link.status == "drafted"][:5]
+    if not draft_links:
+        return rendered
+    rows: list[list[dict[str, str]]] = []
+    for link in draft_links:
+        reference = _callback_render_reference(link.render_id)
+        rows.append(
+            [
+                {
+                    "text": f"Published {short_render_id(link.render_id)}",
+                    "callback_data": f"tiktok_published:{reference}",
+                },
+                {
+                    "text": f"Failed {short_render_id(link.render_id)}",
+                    "callback_data": f"tiktok_failed:{reference}",
+                },
+            ]
+        )
+    return replace(rendered, reply_markup={"inline_keyboard": rows})
+
+
+def _reconcile_tiktok_handoff(
+    registry: TelegramReviewRegistry,
+    ledger: PublishLedger,
+    instruction: ActionInstruction,
+    *,
+    settings: Settings | None,
+) -> RenderedMessage:
+    """Apply the creator's explicit account of a manual TikTok handoff."""
+
+    reference = instruction.video_id or ""
+    matches = ledger.drafted_publications_by_render_reference(reference)
+    if not matches:
+        return render_text(f"No pending TikTok Inbox handoff matches {reference}.")
+    if len(matches) > 1:
+        return render_text(
+            f"{len(matches)} TikTok handoffs match {reference}. Use more characters."
+        )
+    record = matches[0]
+    thread_id = str(record.get("thread_id") or "")
+    render_id = str(record.get("render_id") or "")
+    published = instruction.action is CommandAction.TIKTOK_PUBLISHED
+    if not ledger.record_operator_draft_outcome(
+        thread_id=thread_id,
+        render_id=render_id,
+        published=published,
+    ):
+        return render_text("That TikTok handoff changed before it could be reconciled.")
+    queue = CandidateQueue(settings or ledger.settings)
+    if published:
+        queue.mark_inbox_published(thread_id)
+    else:
+        queue.mark_inbox_failed(thread_id, "operator_confirmed_not_published")
+    review_matches = registry.links_by_render_reference(render_id)
+    if len(review_matches) == 1:
+        registry.update_status(
+            review_matches[0].message_id,
+            "published" if published else "failed",
+        )
+    outcome = "published" if published else "failed"
+    return render_text(
+        f"TikTok handoff {short_render_id(render_id)} recorded as {outcome}."
+    )
 
 
 def _record(

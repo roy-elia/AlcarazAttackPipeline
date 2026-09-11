@@ -381,6 +381,12 @@ improve source ranking, framing, overlay suppression, hooks, and metadata. Raw
 Telegram prose is never inserted into prompts, commands, API URLs, or publish
 payloads.
 
+Send `/actions` for the oldest reviews and TikTok Inbox handoffs that still need
+a person. Pending TikTok rows include **Published** and **Failed** buttons; the
+same decisions can be recorded with `/tiktok_published <id>` and
+`/tiktok_failed <id>`. These controls reconcile local state after the creator
+checks the mobile app. They never publish a post themselves.
+
 ### Niche trend intelligence
 
 After a valid render and before metadata generation, the pipeline runs a bounded
@@ -632,7 +638,10 @@ For unattended YouTube publication, the supervisor also maintains a secret-free
 OAuth health verdict. It periodically verifies known scopes and the immutable
 destination channel, while the publisher continues to revalidate channel identity
 immediately before upload. Tokens and provider response bodies are never written
-to the health cache. This does not reveal whether Google still has the consent
+to the health cache. Allowlisted OAuth codes such as `invalid_grant` remain
+visible, and operator-owned failures are probed hourly until the token revision
+changes instead of hitting the provider every cycle. This does not reveal
+whether Google still has the consent
 screen in Testing or whether Google verified the scopes. Keep the two operator
 attestations separate: `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true` only after the
 audience is published, and `YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true` only
@@ -652,7 +661,10 @@ Run the isolated queue canary and inspect the local operations projection:
 .venv/bin/python operations.py serve --bind 127.0.0.1 --port 8787
 ```
 
-The projection includes a compact action center, TikTok handoff age/SLA,
+The projection separates a running process from a route that can publish. It
+includes consecutive route failures, last productive cycle, last confirmed
+YouTube publish, Telegram polling health, stale reviews, queue blockers, backup
+freshness/key co-location, a compact action center, TikTok handoff age/SLA,
 rolling render success and p95 targets, and the current creative experiment.
 Render outcomes are stored for 30 days and feed a capped source-account
 reliability adjustment only after three production attempts; mock and local test
@@ -743,7 +755,8 @@ Create an authenticated AES-256-GCM snapshot with:
 ```
 
 The command snapshots live SQLite databases through SQLite's backup API and
-immediately verifies the encrypted archive. Keep a separate copy of the key and
+immediately verifies the encrypted archive, leaving a private freshness receipt
+for Operations. Keep a separate copy of the key and
 the encrypted archive in different trusted locations. Recovery and verification
 instructions are in [`docs/PRIVATE_BACKUPS.md`](docs/PRIVATE_BACKUPS.md).
 

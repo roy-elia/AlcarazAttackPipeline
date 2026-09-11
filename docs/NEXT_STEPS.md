@@ -1,6 +1,6 @@
 # Next steps
 
-Current as of 2026-09-07. This file is the short operational queue. Keep measured
+Current as of 2026-09-11. This file is the short operational queue. Keep measured
 history and expensive investigations in `FIELD_NOTES.md`; keep the architecture
 map in `PIPELINE_REFERENCE.md`.
 
@@ -13,11 +13,13 @@ Its Branding page uses the existing public policy site at
 `https://roy-elia.github.io/alcaraz-attack-policies/`, and the production
 attestation is enabled in the deployed environment.
 
-The existing token remains healthy. A fresh authorization was attempted after
-the transition and stopped at Google's unverified-app warning; that screen was
-not bypassed and the working token was left intact. Verification is required to
-remove that warning for future authorizations, but it does not put the current
-single-operator token back into Testing mode.
+The token stopped refreshing after its access token expired on 2026-09-07 and
+the provider returned `invalid_grant`. A replacement authorization restored the
+route on 2026-09-11; the health worker now reports `ready`. The earlier attempt
+had stopped at Google's unverified-app warning, which is why scope verification
+is still required even though the replacement token works. Verification removes
+that warning from future authorization flows; it is not the current publishing
+gate.
 
 The exact scope justifications, evidence manifest, and console checklist are in
 `docs/google-oauth-verification.md`. Keep
@@ -66,6 +68,21 @@ supervisor, which also owns the shared sidecars:
 wrong route, defaults to profile discovery, and never invents account names.
 The old `youtube-to-tiktok` label must remain unloaded unless a separate eligible
 creator-original product replaces that route.
+
+### Current deployment gate — watermark cleanup disabled
+
+The 2026-09-11 deployment check refused a restart because the private full-path
+canary correctly found the `example_creator_b_0` mark in its cold detector check, while the
+live `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` allowlist is empty. The renderer
+therefore resolved the same fixture as clean instead of exercising repair. The
+running service was left untouched.
+
+Do not add an account back merely to clear the gate: that would re-enable a
+destructive edit policy. Finish and verify the separate watermark-hardening
+change, or deliberately disable the canary while cleanup remains disabled, then
+rerun `manage_launch_agent.py verify` before restarting the supervisor. Until
+then, code merged after the current process started is on disk but not loaded by
+that long-lived process or its sidecars.
 
 ## Failure triage
 
@@ -162,12 +179,40 @@ The 2026-09-05 remediation closed the code-owned backlog:
     preflight, watermark inventory, isolated queue transitions, unknown `.env`
     keys, and a non-secret effective configuration manifest without changing
     launchd. Install runs the same additional queue gate.
-19. Watermark hardening now includes opt-in local-contrast and multi-phase
+19. Supervisor health separates the launchd process from route readiness. The
+    operations snapshot reports consecutive hard-gate failures, last productive
+    cycle, last confirmed YouTube publish, and the blocker preventing queue
+    replenishment. The existing uptime monitor receives `/start`, success, and
+    `/fail` signals instead of treating a live failure loop as healthy.
+20. OAuth endpoint failures retain only an allowlisted reason code. Persistent
+    operator failures are cached for one hour against the token revision; a new
+    token invalidates the latch immediately.
+21. Telegram polling records last success and its current failure streak, with
+    bounded jittered backoff reaching five minutes during a long outage.
+    `/actions` lists actionable cards and gives TikTok Inbox rows explicit
+    Published/Failed reconciliation controls.
+22. Optimizer audit rows distinguish malformed, ungrounded, regeneration, and
+    platform-rule fallback. One constrained regeneration is permitted before a
+    source-derived fallback, and deterministic platform validation runs after
+    either path.
+23. Backup creation and verification leave a private freshness receipt.
+    Operations reports archive age and warns while the default key remains next
+    to the ciphertext.
+24. Watermark hardening now includes opt-in local-contrast and multi-phase
     templates, same-shot donor enforcement, strict per-frame residual blocking,
     seam/flicker gates, digest-bound Telegram QA contact sheets, duration-aware
     first-pass Remotion bitrate control, and an account/policy circuit breaker.
     Repeated mechanical or reviewer-visible failures quarantine only the affected
     cleanup policy and surface in operations status.
+
+Preview stale Telegram review reconciliation before changing any card:
+
+```bash
+.venv/bin/python reconcile_reviews.py --runs-dir runs
+```
+
+After checking the exact render references, apply the projection and remove the
+obsolete Telegram keyboards with `--apply --clear-keyboards`.
 
 Do not retune the animated watermark IoU margins until a new real-media negative
 set is assembled and checked for source duplication. The detector tests use

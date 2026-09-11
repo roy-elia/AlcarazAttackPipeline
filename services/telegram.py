@@ -1003,9 +1003,16 @@ class HumanApprovalService:
         if self.settings.use_mock_telegram:
             return
         try:
-            await self._send_text(rendered.text, parse_mode="HTML")
+            await self._send_text(
+                rendered.text,
+                parse_mode="HTML",
+                reply_markup=rendered.reply_markup,
+            )
         except TelegramEntityError:
-            await self._send_text(rendered.plain or rendered.text)
+            await self._send_text(
+                rendered.plain or rendered.text,
+                reply_markup=rendered.reply_markup,
+            )
 
     @retry(
         retry=retry_if_exception(_is_retryable_exception),

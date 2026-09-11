@@ -60,14 +60,29 @@ class UptimePing:
     def beat(self) -> None:
         """Report one live cycle, whatever the monitor is doing."""
 
+        self._post("")
+
+    def start(self) -> None:
+        """Tell the existing monitor that a supervised cycle has started."""
+
+        self._post("/start")
+
+    def fail(self) -> None:
+        """Tell the existing monitor that liveness survived but the route failed."""
+
+        self._post("/fail")
+
+    def _post(self, suffix: str) -> None:
+        """Send one Healthchecks-compatible signal without exposing its URL."""
+
         if self._url is None:
             return
         try:
             if self._client is not None:
-                self._report_refusal(self._client.post(self._url))
+                self._report_refusal(self._client.post(f"{self._url}{suffix}"))
                 return
             with httpx.Client(timeout=self._timeout_seconds) as client:
-                self._report_refusal(client.post(self._url))
+                self._report_refusal(client.post(f"{self._url}{suffix}"))
         except Exception as exc:  # noqa: BLE001 - a monitor may never stop a cycle
             # The URL is the credential, so only the fault class is reportable.
             print(

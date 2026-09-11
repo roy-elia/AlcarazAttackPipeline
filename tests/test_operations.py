@@ -20,6 +20,8 @@ from services.audit import AuditService
 from services.operations_status import OperationsStatusService
 from services.source_registry import SourceRegistry
 from services.watermark_quarantine import WatermarkQuarantineStore
+from services.uptime_heartbeat import SupervisorHeartbeat
+from services.youtube_oauth_health import YouTubeOAuthHealthStore
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -75,16 +77,191 @@ def test_status_projection_excludes_private_identifiers(
     ).snapshot()
     serialized = json.dumps(snapshot)
 
-    assert snapshot["agent"] == {
-        "installed": True,
-        "loaded": True,
-        "healthy": True,
-        "state": "running",
-    }
+    assert snapshot["agent"]["installed"] is True
+    assert snapshot["agent"]["loaded"] is True
+    assert snapshot["agent"]["process_running"] is True
+    assert snapshot["agent"]["state"] == "running"
     assert "pid" not in serialized
     assert "/private/secret/path" not in serialized
     assert "source_key" not in serialized
     assert "content_sha256" not in serialized
+
+
+def test_status_does_not_call_a_live_pid_route_ready_after_repeated_failures(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    heartbeat = SupervisorHeartbeat(runs_dir, interval_seconds=900)
+    heartbeat.record_cycle_outcome(21, now=datetime(2026, 9, 10, tzinfo=timezone.utc))
+    heartbeat.record_cycle_outcome(
+        21,
+        now=datetime(2026, 9, 10, 0, 15, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=datetime(2026, 9, 10, 0, 16, tzinfo=timezone.utc)
+    )
+
+    assert snapshot["agent"]["process_running"] is True
+    assert snapshot["agent"]["route_ready"] is False
+    assert snapshot["agent"]["consecutive_route_failures"] == 2
+    assert "route_repeatedly_failing" in snapshot["alerts"]
+
+
+def test_status_marks_route_unready_after_first_failed_cycle(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    heartbeat = SupervisorHeartbeat(runs_dir, interval_seconds=900)
+    heartbeat.observe_cycle(now=datetime(2026, 9, 10, tzinfo=timezone.utc))
+    heartbeat.record_cycle_outcome(21, now=datetime(2026, 9, 10, tzinfo=timezone.utc))
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=datetime(2026, 9, 10, 0, 1, tzinfo=timezone.utc)
+    )
+
+    assert snapshot["agent"]["route_ready"] is False
+
+
+def test_status_requires_a_recent_cycle_for_route_readiness(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    heartbeat = SupervisorHeartbeat(runs_dir, interval_seconds=900)
+    heartbeat.observe_cycle(now=datetime(2026, 9, 10, tzinfo=timezone.utc))
+    heartbeat.record_cycle_outcome(20, now=datetime(2026, 9, 10, tzinfo=timezone.utc))
+    oauth_store = YouTubeOAuthHealthStore(settings, runs_dir=runs_dir)
+    oauth_store.save(
+        ready=True,
+        reason_code="ready",
+        expected_channel_id="channel",
+        observed_channel_id="channel",
+        token_revision=oauth_store.token_revision(settings),
+        now=datetime(2026, 9, 10, tzinfo=timezone.utc),
+        ttl_seconds=7200,
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+    service = OperationsStatusService(settings, runs_dir=runs_dir)
+
+    recent = service.snapshot(
+        now=datetime(2026, 9, 10, 0, 1, tzinfo=timezone.utc)
+    )
+    stale = service.snapshot(now=datetime(2026, 9, 10, 1, 0, tzinfo=timezone.utc))
+
+    assert recent["agent"]["route_ready"] is True
+    assert stale["agent"]["route_ready"] is False
+    assert "route_cycle_stale" in stale["alerts"]
+
+
+def test_status_reports_backup_freshness_and_key_colocation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    backup_dir = runs_dir / "backups"
+    key_dir = runs_dir / ".secrets"
+    backup_dir.mkdir(parents=True)
+    key_dir.mkdir()
+    key_dir.chmod(0o700)
+    archive = backup_dir / "state.aapbackup"
+    archive.write_bytes(b"encrypted")
+    (key_dir / "private-backup.key").write_bytes(b"key")
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {"healthy": False, "state": "offline"},
+    )
+    observed = datetime.fromtimestamp(archive.stat().st_mtime, timezone.utc)
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=observed + timedelta(days=8)
+    )
+
+    assert snapshot["private_backup"]["archives"] == 1
+    assert snapshot["private_backup"]["stale"] is True
+    assert snapshot["private_backup"]["verification_current"] is False
+    assert snapshot["private_backup"]["key_colocated"] is True
+    assert "private_backup_stale" in snapshot["alerts"]
+    assert "private_backup_key_colocated" in snapshot["alerts"]
+
+
+def test_status_accepts_only_a_receipt_for_the_newest_backup(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    backup_dir = runs_dir / "backups"
+    backup_dir.mkdir(parents=True)
+    archive = backup_dir / "state.aapbackup"
+    archive.write_bytes(b"encrypted")
+    observed = datetime.fromtimestamp(archive.stat().st_mtime, timezone.utc)
+    (backup_dir / ".last_verified.json").write_text(
+        json.dumps(
+            {
+                "verified_at": (observed + timedelta(seconds=1)).isoformat(),
+                "archive_name": archive.name,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {"healthy": False, "state": "offline"},
+    )
+
+    current = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=observed + timedelta(days=1)
+    )
+    assert current["private_backup"]["verification_current"] is True
+    assert current["private_backup"]["stale"] is False
+
+    (backup_dir / "newer.aapbackup").write_bytes(b"encrypted-again")
+    mismatched = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(
+        now=datetime.now(timezone.utc)
+    )
+    assert mismatched["private_backup"]["verification_current"] is False
+    assert mismatched["private_backup"]["stale"] is True
 
 
 def test_status_projects_allowlisted_latest_discovery_failure_codes(
@@ -694,6 +871,9 @@ def test_status_reports_metadata_fallback_share(
             "metadata_grounded": False,
             "schema_repaired": True,
             "fallback_used": True,
+            "fallback_reason": "regeneration_ungrounded",
+            "generation_attempts": 2,
+            "platform_rule_failures": [],
         },
     )
     audit.record_event(
@@ -726,6 +906,9 @@ def test_status_reports_metadata_fallback_share(
         "fallback": 1,
         "fallback_share": 0.5,
         "schema_repaired": 1,
+        "regenerated": 1,
+        "fallback_reasons": {"regeneration_ungrounded": 1},
+        "platform_rule_violations": 0,
         "window_days": 7,
     }
 

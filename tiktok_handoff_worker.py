@@ -16,6 +16,7 @@ from services.candidate_queue import CandidateQueue
 from services.publish_ledger import PublishLedger
 from services.publisher import TikTokPublisher
 from services.telegram import send_operational_alert
+from services.telegram_format import short_render_id
 
 
 async def reconcile_handoffs(
@@ -142,12 +143,18 @@ async def reconcile_handoffs(
             float(record["age_seconds"]) >= settings.tiktok_handoff_sla_seconds
             for record in reminder_due
         )
+        references = ", ".join(
+            short_render_id(str(record.get("render_id") or ""))
+            for record in reminder_due[:5]
+        )
         await alerter(
             "TikTok action required: "
             f"{len(reminder_due)} approved Inbox upload(s) still need the final "
             f"creator publish step; oldest is {max(1, int(oldest // 60))} minutes old"
             f" and {over_sla} exceed the {settings.tiktok_handoff_sla_seconds // 60}-minute SLA. "
-            "Open TikTok Inbox, verify caption and visibility, then publish."
+            "Open TikTok Inbox, verify caption and visibility, then publish. "
+            f"Waiting: {references}. After checking, send "
+            "/tiktok_published <id> or /tiktok_failed <id>."
         )
         for record in reminder_due:
             if ledger.mark_handoff_reminded(

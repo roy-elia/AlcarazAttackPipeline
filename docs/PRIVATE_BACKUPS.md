@@ -73,6 +73,14 @@ The default key is `runs/.secrets/private-backup.key`, with mode `0600`.
 .venv/bin/python backup_private_state.py verify runs/backups/<archive>.aapbackup
 ```
 
+Successful `create`, `verify`, and `extract` commands write a private
+`runs/backups/.last_verified.json` receipt containing the archive name,
+verification time, action and manifest creation time. `operations.py status`
+uses that receipt and the newest archive timestamp to report backup age; it
+alerts after seven days or when no verified backup exists. The receipt is an
+operational freshness signal, not a substitute for keeping the encryption key
+on a different device or password manager.
+
 Backups default to `runs/backups/` and are excluded from Git. Copy only the
 encrypted `.aapbackup` file to a separate trusted storage location after
 creation — not the surrounding `runs/` directory.

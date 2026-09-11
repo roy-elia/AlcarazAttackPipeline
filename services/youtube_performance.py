@@ -184,6 +184,7 @@ class SubscribeCueMeasurement:
             "minimum_posts": self.minimum_posts,
             "before_posts": self.before_posts,
             "after_posts": self.after_posts,
+            "remaining_posts": max(0, self.minimum_posts - self.after_posts),
             "before_views": self.before_views,
             "after_views": self.after_views,
             "before_subscribers": self.before_subscribers,

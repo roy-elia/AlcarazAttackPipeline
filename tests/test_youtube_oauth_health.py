@@ -140,3 +140,23 @@ def test_a_healthy_state_still_alerts_only_once(tmp_path: Path) -> None:
         now=NOW + timedelta(days=3),
     )
     assert store.consume_notification_transition(later) is False
+
+
+def test_operator_failure_can_be_latched_longer_than_transient_failure(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    health = store.save(
+        ready=False,
+        reason_code="oauth_invalid_grant",
+        expected_channel_id="channel-1",
+        observed_channel_id=None,
+        token_revision="a" * 64,
+        now=NOW,
+        ttl_seconds=3600,
+    )
+
+    assert health.valid_until == NOW + timedelta(hours=1)
+    assert store.current(
+        now=NOW + timedelta(minutes=59), token_revision="a" * 64
+    ) == health

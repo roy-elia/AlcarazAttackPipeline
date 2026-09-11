@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import random
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Sequence
@@ -43,6 +44,8 @@ EXIT_ALREADY_RUNNING = 73
 EXIT_TELEGRAM_REQUEST_FAILED = 74
 EXIT_TELEGRAM_AUTH_FAILED = 76
 AUTH_FAILURE_RETRY_SECONDS = 60.0
+TRANSPORT_RETRY_MAX_SECONDS = 300.0
+TRANSPORT_RETRY_JITTER_AFTER = 4
 DEFAULT_LOCK_PATH = Path("runs/feedback_worker.lock")
 
 
@@ -160,6 +163,17 @@ async def poll_once(
             if not isinstance(update, dict):
                 continue
             if isinstance(update.get("callback_query"), dict):
+                if await _handle_tiktok_handoff_callback(
+                    update,
+                    service=service,
+                    registry=registry,
+                    ledger=resolved_ledger,
+                    settings=settings,
+                ):
+                    update_id = update.get("update_id")
+                    if isinstance(update_id, int):
+                        registry.advance_cursor(update_id + 1)
+                    continue
                 # Approve and Reject taps belong to approval_worker.py. Telegram
                 # drops every update below the offset we send, so confirming one
                 # here would delete a decision the reviewer already made before
@@ -206,6 +220,45 @@ async def poll_once(
                 registry.advance_cursor(update_id + 1)
                 _deferred_callback_update_id = None
     return recorded
+
+
+async def _handle_tiktok_handoff_callback(
+    update: dict[str, Any],
+    *,
+    service: HumanApprovalService,
+    registry: TelegramReviewRegistry,
+    ledger: PublishLedger,
+    settings: Any,
+) -> bool:
+    """Apply only action-center callbacks; approval callbacks remain deferred."""
+
+    callback = update.get("callback_query")
+    if not isinstance(callback, dict):
+        return False
+    data = str(callback.get("data") or "")
+    action, separator, reference = data.partition(":")
+    if separator != ":" or action not in {"tiktok_published", "tiktok_failed"}:
+        return False
+    callback_id = callback.get("id")
+    if not service._callback_is_authorized(callback):
+        if callback_id:
+            await service._answer_callback_query(str(callback_id), "Not authorized")
+        return True
+    reply = respond_to_command(
+        f"/{action} {reference}",
+        registry=registry,
+        ledger=ledger,
+        destination_platform=COMMAND_DESTINATION,
+        settings=settings,
+    )
+    if callback_id:
+        await service._answer_callback_query(str(callback_id), "Recorded")
+    message = callback.get("message")
+    if isinstance(message, dict):
+        await service._clear_inline_keyboard(message)
+    if reply is not None:
+        await service.send_rendered(reply)
+    return True
 
 
 async def main(argv: Sequence[str] | None = None) -> int:
@@ -262,6 +315,7 @@ async def run_feedback_loop(
             # A revoked token or removed bot never recovers by retrying, so the
             # operator is paged once and the retry slows to the backoff floor.
             consecutive_failures += 1
+            _record_transport_failure(registry, f"telegram_http_{exc.status_code}")
             if not auth_alert_sent:
                 auth_alert_sent = True
                 await _emit_auth_alert(exc, settings=settings, alerter=alerter)
@@ -277,10 +331,19 @@ async def run_feedback_loop(
             )
             if args.once:
                 return EXIT_TELEGRAM_AUTH_FAILED
-            await sleeper(max(args.interval, AUTH_FAILURE_RETRY_SECONDS))
+            await sleeper(
+                max(
+                    AUTH_FAILURE_RETRY_SECONDS,
+                    _transport_retry_delay(
+                        consecutive_failures,
+                        interval=float(args.interval),
+                    ),
+                )
+            )
             continue
         except RetryableTelegramError as exc:
             consecutive_failures += 1
+            _record_transport_failure(registry, _telegram_failure_code(exc))
             # Log the status code and the (already redacted) reason, not just
             # the class name. Approvals arrive through this poll, so when it
             # fails the whole pipeline silently stops publishing - and 229
@@ -301,9 +364,9 @@ async def run_feedback_loop(
             )
             if args.once:
                 return EXIT_RETRYABLE_TELEGRAM
-            delay = min(
-                30.0,
-                max(args.interval, float(2 ** min(consecutive_failures, 4))),
+            delay = _transport_retry_delay(
+                consecutive_failures,
+                interval=float(args.interval),
             )
             await sleeper(delay)
             continue
@@ -312,6 +375,7 @@ async def run_feedback_loop(
             # rotated or the bot is removed) needs an operator fix, not a fast
             # retry, but it must not end reviewer-feedback capture permanently.
             consecutive_failures += 1
+            _record_transport_failure(registry, "telegram_request_failed")
             print(
                 json.dumps(
                     {
@@ -324,13 +388,61 @@ async def run_feedback_loop(
             )
             if args.once:
                 return EXIT_TELEGRAM_REQUEST_FAILED
-            await sleeper(max(args.interval, AUTH_FAILURE_RETRY_SECONDS))
+            await sleeper(
+                max(
+                    AUTH_FAILURE_RETRY_SECONDS,
+                    _transport_retry_delay(
+                        consecutive_failures,
+                        interval=float(args.interval),
+                    ),
+                )
+            )
             continue
+        _record_transport_success(registry)
         consecutive_failures = 0
         auth_alert_sent = False
         if args.once:
             return 0
         await sleeper(args.interval)
+
+
+def _transport_retry_delay(attempt: int, *, interval: float) -> float:
+    """Back off long outages to five minutes, adding jitter after fast retries."""
+
+    base = min(
+        TRANSPORT_RETRY_MAX_SECONDS,
+        max(interval, float(2 ** min(max(1, attempt), 9))),
+    )
+    if attempt <= TRANSPORT_RETRY_JITTER_AFTER:
+        return base
+    return min(TRANSPORT_RETRY_MAX_SECONDS, base * random.uniform(0.8, 1.2))
+
+
+def _telegram_failure_code(exc: RetryableTelegramError) -> str:
+    if exc.status_code is not None:
+        return f"telegram_http_{exc.status_code}"
+    reason = str(exc).casefold()
+    for code in ("connecterror", "readtimeout", "readerror", "writetimeout"):
+        if code in reason:
+            return code
+    return "telegram_transport_error"
+
+
+def _record_transport_failure(
+    registry: TelegramReviewRegistry,
+    reason_code: str,
+) -> None:
+    try:
+        registry.record_transport_failure(reason_code)
+    except Exception:  # noqa: BLE001 - health telemetry cannot stop approvals
+        return
+
+
+def _record_transport_success(registry: TelegramReviewRegistry) -> None:
+    try:
+        registry.record_transport_success()
+    except Exception:  # noqa: BLE001 - health telemetry cannot stop approvals
+        return
 
 
 async def _emit_auth_alert(

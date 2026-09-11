@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
@@ -24,11 +25,29 @@ from services.checkpoint_security import (
 #: creator's drafts and only they can turn it into a post, so folding the two
 #: together would credit a review with an audience the video does not have.
 ReviewStatus = Literal[
-    "pending", "queued", "published", "drafted", "rejected", "failed"
+    "pending",
+    "queued",
+    "published",
+    "drafted",
+    "rejected",
+    "failed",
+    "expired",
+    "superseded",
 ]
 _REVIEW_STATUSES = frozenset(
-    ("pending", "queued", "published", "drafted", "rejected", "failed")
+    (
+        "pending",
+        "queued",
+        "published",
+        "drafted",
+        "rejected",
+        "failed",
+        "expired",
+        "superseded",
+    )
 )
+DEFAULT_STALE_REVIEW_AGE = timedelta(hours=24)
+TRANSPORT_SUCCESS_WRITE_INTERVAL = timedelta(minutes=1)
 
 
 class TelegramReviewLink(StrictSchema):
@@ -65,39 +84,52 @@ class TelegramReviewRegistry:
 
         normalized = TelegramReviewLink.model_validate(link)
         with self._connection() as connection:
-            connection.execute(
-                """
-                INSERT INTO telegram_review_links (
-                    message_id, thread_id, render_id, content_sha256, approved,
-                    status, source_platform, destination_platform, origin_account,
-                    source_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(message_id) DO UPDATE SET
-                    thread_id = excluded.thread_id,
-                    render_id = excluded.render_id,
-                    content_sha256 = excluded.content_sha256,
-                    approved = excluded.approved,
-                    status = excluded.status,
-                    source_platform = excluded.source_platform,
-                    destination_platform = excluded.destination_platform,
-                    origin_account = excluded.origin_account,
-                    source_id = excluded.source_id,
-                    created_at = excluded.created_at
-                """,
-                (
-                    normalized.message_id,
-                    normalized.thread_id,
-                    normalized.render_id,
-                    normalized.content_sha256,
-                    int(normalized.approved),
-                    normalized.status,
-                    normalized.source_platform.value,
-                    normalized.destination_platform.value,
-                    normalized.origin_account,
-                    normalized.source_id,
-                    normalized.created_at.astimezone(timezone.utc).isoformat(),
-                ),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    """
+                    UPDATE telegram_review_links SET status = 'superseded'
+                    WHERE thread_id = ? AND message_id != ? AND status = 'pending'
+                    """,
+                    (normalized.thread_id, normalized.message_id),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO telegram_review_links (
+                        message_id, thread_id, render_id, content_sha256, approved,
+                        status, source_platform, destination_platform, origin_account,
+                        source_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        thread_id = excluded.thread_id,
+                        render_id = excluded.render_id,
+                        content_sha256 = excluded.content_sha256,
+                        approved = excluded.approved,
+                        status = excluded.status,
+                        source_platform = excluded.source_platform,
+                        destination_platform = excluded.destination_platform,
+                        origin_account = excluded.origin_account,
+                        source_id = excluded.source_id,
+                        created_at = excluded.created_at
+                    """,
+                    (
+                        normalized.message_id,
+                        normalized.thread_id,
+                        normalized.render_id,
+                        normalized.content_sha256,
+                        int(normalized.approved),
+                        normalized.status,
+                        normalized.source_platform.value,
+                        normalized.destination_platform.value,
+                        normalized.origin_account,
+                        normalized.source_id,
+                        normalized.created_at.astimezone(timezone.utc).isoformat(),
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def get(self, message_id: int) -> TelegramReviewLink | None:
         """Return the link for a Telegram message, if it is registered."""
@@ -140,6 +172,57 @@ class TelegramReviewRegistry:
             if cursor.rowcount != 1:
                 raise ValueError("Telegram review message is not registered")
 
+    def reconcile_terminal_threads(self, terminal_stages: dict[str, str]) -> int:
+        """Settle pending links for runs whose audit snapshot is terminal.
+
+        A revision can leave an older review message behind, and a killed worker
+        can miss the normal registry update entirely. The audit snapshot is the
+        durable run outcome; a newer non-pending link makes the old message
+        superseded, otherwise the terminal run stage supplies its final status.
+        """
+
+        stage_status: dict[str, ReviewStatus] = {
+            "published": "published",
+            "rejected": "rejected",
+            "failed": "failed",
+        }
+        normalized = {
+            thread_id: stage_status[stage]
+            for thread_id, stage in terminal_stages.items()
+            if thread_id and stage in stage_status
+        }
+        if not normalized:
+            return 0
+        reconciled = 0
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                for thread_id, status in normalized.items():
+                    replacement = connection.execute(
+                        """
+                        SELECT 1 FROM telegram_review_links
+                        WHERE thread_id = ? AND status != 'pending'
+                        LIMIT 1
+                        """,
+                        (thread_id,),
+                    ).fetchone()
+                    cursor = connection.execute(
+                        """
+                        UPDATE telegram_review_links SET status = ?
+                        WHERE thread_id = ? AND status = 'pending'
+                        """,
+                        (
+                            "superseded" if replacement is not None else status,
+                            thread_id,
+                        ),
+                    )
+                    reconciled += cursor.rowcount
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return reconciled
+
     def status_counts(
         self,
         *,
@@ -168,6 +251,105 @@ class TelegramReviewRegistry:
                 tuple(parameters),
             ).fetchall()
         return {str(row["status"]): int(row["total"]) for row in rows}
+
+    def attention_summary(
+        self,
+        *,
+        now: datetime | None = None,
+        stale_after: timedelta = DEFAULT_STALE_REVIEW_AGE,
+    ) -> dict[str, int]:
+        """Count reviews that still need a person, including stale approvals."""
+
+        instant = now or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("review attention timestamps must be timezone-aware")
+        if stale_after.total_seconds() <= 0:
+            raise ValueError("stale review age must be positive")
+        threshold = (instant.astimezone(timezone.utc) - stale_after).isoformat()
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                    SUM(CASE WHEN status = 'pending' AND created_at <= ?
+                        THEN 1 ELSE 0 END) AS stale_pending,
+                    SUM(CASE WHEN status = 'drafted' THEN 1 ELSE 0 END) AS drafted
+                FROM telegram_review_links
+                """,
+                (threshold,),
+            ).fetchone()
+        return {
+            "pending": int(row["pending"] or 0) if row is not None else 0,
+            "stale_pending": (
+                int(row["stale_pending"] or 0) if row is not None else 0
+            ),
+            "drafted": int(row["drafted"] or 0) if row is not None else 0,
+        }
+
+    def attention_links(self, *, limit: int = 10) -> list["TelegramReviewLink"]:
+        """Return actionable reviews oldest first for the operator action center."""
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM telegram_review_links
+                WHERE status IN ('pending', 'drafted')
+                ORDER BY CASE status WHEN 'drafted' THEN 0 ELSE 1 END,
+                         created_at ASC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 100)),),
+            ).fetchall()
+        return [self._link(row) for row in rows]
+
+    def pending_links(self, *, limit: int = 1_000) -> list["TelegramReviewLink"]:
+        """Return pending review cards oldest first for maintenance."""
+
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM telegram_review_links
+                WHERE status = 'pending'
+                ORDER BY created_at ASC LIMIT ?
+                """,
+                (max(1, min(limit, 10_000)),),
+            ).fetchall()
+        return [self._link(row) for row in rows]
+
+    def expire_pending_before(
+        self,
+        before: datetime,
+        *,
+        apply: bool = False,
+    ) -> list["TelegramReviewLink"]:
+        """Preview or expire abandoned pending cards before a UTC cutoff.
+
+        The default is deliberately read-only. Expiration removes a card from
+        the action queue, so a caller must opt in after reviewing the exact list.
+        """
+
+        if before.tzinfo is None:
+            raise ValueError("review expiration cutoff must be timezone-aware")
+        threshold = before.astimezone(timezone.utc).isoformat()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM telegram_review_links
+                WHERE status = 'pending' AND created_at <= ?
+                ORDER BY created_at ASC
+                """,
+                (threshold,),
+            ).fetchall()
+            links = [self._link(row) for row in rows]
+            if apply and links:
+                connection.execute(
+                    """
+                    UPDATE telegram_review_links SET status = 'expired'
+                    WHERE status = 'pending' AND created_at <= ?
+                    """,
+                    (threshold,),
+                )
+        return links
 
     def links_by_render_reference(
         self,
@@ -308,6 +490,104 @@ class TelegramReviewRegistry:
                     value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))
                 """,
                 (str(next_offset),),
+            )
+
+    def record_transport_failure(
+        self,
+        reason_code: str,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Persist a bounded Telegram polling failure for Operations."""
+
+        instant = now or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("Telegram transport timestamps must be timezone-aware")
+        reason = reason_code.strip().casefold()[:40]
+        if not reason or not all(character.isalnum() or character == "_" for character in reason):
+            reason = "transport_error"
+        state = self.transport_health()
+        payload = {
+            "last_successful_poll_at": state["last_successful_poll_at"],
+            "last_failure_at": instant.astimezone(timezone.utc).isoformat(),
+            "consecutive_failures": int(state["consecutive_failures"]) + 1,
+            "reason_code": reason,
+        }
+        self._set_state("transport_health", json.dumps(payload, sort_keys=True))
+
+    def record_transport_success(self, *, now: datetime | None = None) -> None:
+        """Reset the failure streak after a successful Telegram poll."""
+
+        instant = now or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("Telegram transport timestamps must be timezone-aware")
+        state = self.transport_health()
+        last_successful = state["last_successful_poll_at"]
+        try:
+            prior_success = (
+                datetime.fromisoformat(str(last_successful))
+                if last_successful is not None
+                else None
+            )
+        except ValueError:
+            prior_success = None
+        if (
+            int(state["consecutive_failures"]) == 0
+            and prior_success is not None
+            and instant.astimezone(timezone.utc)
+            - prior_success.astimezone(timezone.utc)
+            < TRANSPORT_SUCCESS_WRITE_INTERVAL
+        ):
+            return
+        payload = {
+            "last_successful_poll_at": instant.astimezone(timezone.utc).isoformat(),
+            "last_failure_at": state["last_failure_at"],
+            "consecutive_failures": 0,
+            "reason_code": "ready",
+        }
+        self._set_state("transport_health", json.dumps(payload, sort_keys=True))
+
+    def transport_health(self) -> dict[str, object]:
+        """Return the secret-free state of Telegram update polling."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT value FROM telegram_review_state WHERE key = 'transport_health'"
+            ).fetchone()
+        try:
+            payload = json.loads(str(row["value"])) if row is not None else {}
+        except (json.JSONDecodeError, TypeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        failures = payload.get("consecutive_failures")
+        return {
+            "last_successful_poll_at": (
+                str(payload["last_successful_poll_at"])
+                if payload.get("last_successful_poll_at")
+                else None
+            ),
+            "last_failure_at": (
+                str(payload["last_failure_at"])
+                if payload.get("last_failure_at")
+                else None
+            ),
+            "consecutive_failures": (
+                max(0, failures)
+                if isinstance(failures, int) and not isinstance(failures, bool)
+                else 0
+            ),
+            "reason_code": str(payload.get("reason_code") or "unknown")[:40],
+        }
+
+    def _set_state(self, key: str, value: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO telegram_review_state (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
             )
 
     def _prepare_database(self) -> None:

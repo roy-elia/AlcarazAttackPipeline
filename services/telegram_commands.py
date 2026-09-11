@@ -33,8 +33,10 @@ _QUERY_PATTERN = re.compile(r"[A-Za-z0-9 '\-_.,]+")
 HELP_TEXT = (
     "Commands:\n"
     "/status [id] — pipeline or one video\n"
+    "/actions — reviews and Inbox handoffs needing you\n"
     "/search [keywords] — start a new video search\n"
     "/report — this week's numbers\n"
+    "/tiktok_published <id>, /tiktok_failed <id> — reconcile an Inbox handoff\n"
     "/retry <id>, /approve <id>, /reject <id> — asks you to confirm\n"
     "Reply to a video to skip typing its id. Anything else is saved as feedback."
 )
@@ -50,6 +52,9 @@ class CommandAction(str, Enum):
     APPROVE_VIDEO = "approve_video"
     REJECT_VIDEO = "reject_video"
     RETRY_VIDEO = "retry_video"
+    ACTION_CENTER = "action_center"
+    TIKTOK_PUBLISHED = "tiktok_published"
+    TIKTOK_FAILED = "tiktok_failed"
 
 
 class ActionInstruction(StrictSchema):
@@ -96,11 +101,16 @@ class _CommandSpec:
 _COMMANDS: dict[str, _CommandSpec] = {
     # Read-only or additive: safe to run the moment they are understood.
     "status": _CommandSpec(CommandAction.PIPELINE_STATUS, True, "optional"),
+    "actions": _CommandSpec(CommandAction.ACTION_CENTER, True, "none"),
     "search": _CommandSpec(
         CommandAction.SEARCH_VIDEOS, True, "none", accepts_query=True
     ),
     "report": _CommandSpec(CommandAction.WEEKLY_REPORT, True, "none"),
     "help": _CommandSpec(CommandAction.HELP, True, "none"),
+    "tiktok_published": _CommandSpec(
+        CommandAction.TIKTOK_PUBLISHED, True, "required"
+    ),
+    "tiktok_failed": _CommandSpec(CommandAction.TIKTOK_FAILED, True, "required"),
     # Outward-facing or destructive: recorded, then confirmed with a button.
     "approve": _CommandSpec(CommandAction.APPROVE_VIDEO, False, "required"),
     "reject": _CommandSpec(CommandAction.REJECT_VIDEO, False, "required"),
