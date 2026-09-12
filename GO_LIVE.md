@@ -599,10 +599,12 @@ the optional owned-post learning loop and do not grant monetary-report access.
 Before unattended use, publish the Google OAuth consent screen to Production,
 reauthorize once, and only then set
 `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true`. Token health cannot infer the
-consent-screen state. Scope verification is separate: follow
-`docs/google-oauth-verification.md` and keep
-`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false` until Google approves the
-exact active scopes.
+consent-screen state. Scope verification is separate. For the current
+single-operator app, set `YOUTUBE_OAUTH_PERSONAL_USE_ONLY=true` and keep
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false`; Google does not review
+Production personal-use apps, so a new interactive authorization retains the
+warning. Follow `docs/google-oauth-verification.md` before changing either
+attestation or expanding to external users.
 After authorization succeeds, enable it with:
 
 ```dotenv

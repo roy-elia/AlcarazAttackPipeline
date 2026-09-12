@@ -1400,17 +1400,30 @@ not required" status did not describe the four scopes used by the working token.
 
 A fresh authorization was attempted after the transition and stopped at
 Google's unverified-app warning. That safety screen was not bypassed, so the
-working token was left intact. Scope verification is still needed to remove the
-warning from future authorization flows; it is distinct from the now-resolved
-Testing-mode expiry risk.
+working token was left intact. A later isolated authorization produced a
+continuous verification demo without replacing the production token.
 
 **The token then stopped refreshing on 2026-09-07, confirmed and recovered
 2026-09-11.** Its access token expired and the refresh endpoint returned
 `invalid_grant`, stopping the production TikTok-to-YouTube route at preflight.
 This was not a return to Testing mode: the audience remained in Production, but
 that credential was no longer usable. A replacement operator authorization was
-written on 2026-09-11 and the health worker returned `ready`; scope verification
-remains the separate fix for the warning shown during authorization.
+written on 2026-09-11 and the health worker returned `ready`.
+
+On 2026-09-12 the verification package was completed: Search Console showed the
+exact homepage URL-prefix as verified, the three least-privilege scopes and
+justification were saved, and an unlisted continuous demo was attached. The
+submission questionnaire was answered truthfully as personal use because this
+is a single-operator local tool for one owner-controlled channel. Google refused
+the submission on that basis: Production personal-use apps are not reviewed and
+continue to show the unverified warning during a new authorization. The demo was
+made Private after the refusal. The supported operating state is now explicit:
+keep Production to avoid Testing's seven-day authorization expiry, set
+`YOUTUBE_OAUTH_PERSONAL_USE_ONLY=true`, keep
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false`, and revisit verification
+only if the product genuinely serves external users. This is a verification
+ineligibility, not a publishing blocker and not permission to report the scopes
+as approved.
 
 The health worker now retains only an allowlisted provider reason such as
 `invalid_grant`, caches persistent operator failures for one hour, and keys that
@@ -1419,13 +1432,14 @@ endpoint every cycle while ensuring a newly written token is checked
 immediately. Operations also separates a live LaunchAgent from a route that can
 actually pass its hard gates.
 
-Token health, consent-screen state, and scope-verification state are reported
-separately. Both console states are operator attestations because Google's token
-response exposes neither. `operations.py status`, the loopback dashboard, and
-`authorize_youtube.py` keep the remaining scope action visible through
-`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE`; the exact submission package is in
-`docs/google-oauth-verification.md`. The same surfaces report TikTok Inbox
-completion or Direct Post product ineligibility.
+Token health, consent-screen state, scope-verification state, and personal-use
+eligibility are reported separately. The console states are operator
+attestations because Google's token response exposes none of them.
+`operations.py status`, the loopback dashboard, and `authorize_youtube.py`
+suppress the inapplicable scope-verification action only when
+`YOUTUBE_OAUTH_PERSONAL_USE_ONLY=true`; they never report the scopes as approved.
+The same surfaces report TikTok Inbox completion or Direct Post product
+ineligibility.
 
 ### Relocation — resolved
 

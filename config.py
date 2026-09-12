@@ -2306,6 +2306,15 @@ class Settings(BaseSettings):
             "the unverified-app warning during a new authorization."
         ),
     )
+    youtube_oauth_personal_use_only: bool = Field(
+        default=False,
+        description=(
+            "Operator attestation that OAuth access is limited to the owner or "
+            "fewer than 100 personally known users. Google does not review "
+            "personal-use Production apps; the unverified-app warning and user "
+            "cap remain, and this flag never represents scope approval."
+        ),
+    )
     discovery_funnel_path: Path = Field(
         default=Path("runs/discovery_funnel.sqlite"),
         description=(

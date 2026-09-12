@@ -979,12 +979,14 @@ The Google Auth audience now reports `In production`; Branding uses the existing
 public policy site at `https://roy-elia.github.io/alcaraz-attack-policies/`, and
 `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true` is deployed. The prior token returned
 `invalid_grant` from 2026-09-07 until a replacement authorization restored a
-`ready` health verdict on 2026-09-11. Scope verification remains necessary
-before future authorizations can avoid Google's unverified-app warning, but the
-consent screen is no longer in Testing. The exact scope
-justifications and submission evidence are in
-`docs/google-oauth-verification.md`; keep
-`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false` until approval.
+`ready` health verdict on 2026-09-11. Google refused scope verification on
+2026-09-12 because the app truthfully qualifies as personal use. Keep the
+audience in Production, set `YOUTUBE_OAUTH_PERSONAL_USE_ONLY=true`, and leave
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false`; the warning remains for new
+interactive authorizations, but scope verification is not an operator action
+for the current one-owner product. Do not claim external use merely to enter
+review. `docs/google-oauth-verification.md` records the decision and the evidence
+to retain if the product genuinely expands.
 
 **3. ~~`example_creator_h` is a dead handle~~ — resolved.** `docs/NEXT_STEPS.md` item 4
 still lists it. It has since been removed from both `APPROVED_SOURCE_ACCOUNTS`
@@ -1128,14 +1130,11 @@ groups was discarded.
 ## 14. What still needs operator action
 
 The guarded LaunchAgent topology and code-owned review findings were remediated
-on 2026-09-05/06. Two human actions remain:
+on 2026-09-05/06. One recurring human action remains:
 
 1. **Finish Inbox handoffs in TikTok** (§13.1). This is the supported live path
    for the current repurposing product; each upload requires final caption,
    visibility, and publication choices in the TikTok app.
-2. **Submit Google OAuth scope verification** using
-   `docs/google-oauth-verification.md`. The current token is healthy and should
-   not be replaced just to revisit the warning screen.
 
 Before changing animated-detector margins, rebuild the private real-media
 negative set (§18) and verify every clip digest against known marked sources.

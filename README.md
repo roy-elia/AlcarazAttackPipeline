@@ -642,10 +642,13 @@ to the health cache. Allowlisted OAuth codes such as `invalid_grant` remain
 visible, and operator-owned failures are probed hourly until the token revision
 changes instead of hitting the provider every cycle. This does not reveal
 whether Google still has the consent
-screen in Testing or whether Google verified the scopes. Keep the two operator
+screen in Testing or whether Google verified the scopes. Keep the operator
 attestations separate: `YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true` only after the
-audience is published, and `YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true` only
-after Google approves the exact active scopes. See
+audience is published, `YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true` only
+after Google approves the exact active scopes, and
+`YOUTUBE_OAUTH_PERSONAL_USE_ONLY=true` only while access is limited to the owner
+or personally known users. Personal use suppresses an inapplicable verification
+action; it never reports the scopes as approved. See
 [`docs/google-oauth-verification.md`](docs/google-oauth-verification.md).
 
 TikTok Direct Post is disabled in route preflight because this product

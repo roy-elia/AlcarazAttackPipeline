@@ -6,7 +6,7 @@ map in `PIPELINE_REFERENCE.md`.
 
 ## External operator state
 
-### Google OAuth Production status — completed 2026-09-06
+### Google OAuth personal-use path — completed 2026-09-12
 
 The `alcarazattackpipeline` Google Auth audience now reports `In production`.
 Its Branding page uses the existing public policy site at
@@ -15,16 +15,18 @@ attestation is enabled in the deployed environment.
 
 The token stopped refreshing after its access token expired on 2026-09-07 and
 the provider returned `invalid_grant`. A replacement authorization restored the
-route on 2026-09-11; the health worker now reports `ready`. The earlier attempt
-had stopped at Google's unverified-app warning, which is why scope verification
-is still required even though the replacement token works. Verification removes
-that warning from future authorization flows; it is not the current publishing
-gate.
+route on 2026-09-11; the health worker now reports `ready`.
 
-The exact scope justifications, evidence manifest, and console checklist are in
-`docs/google-oauth-verification.md`. Keep
-`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false` until Google approves the
-active scopes; Production audience status and scope verification are separate.
+Google refused the 2026-09-12 verification submission because the truthful
+questionnaire answer is “Personal use only.” That is the product: one local
+operator and one owner-controlled channel. Do not answer otherwise merely to
+enter review. Keep the audience in Production so authorization does not return
+to Testing's seven-day expiry, leave
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false`, and set
+`YOUTUBE_OAUTH_PERSONAL_USE_ONLY=true`. A new interactive authorization may
+show the warning; the owner can continue through it. Revisit verification only
+if the product genuinely starts serving external users. The decision and future
+evidence path are in `docs/google-oauth-verification.md`.
 
 ### TikTok publication path — operator action remains
 

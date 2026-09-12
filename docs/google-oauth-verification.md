@@ -1,48 +1,44 @@
 # Google OAuth scope verification
 
-Current as of 2026-09-12. The OAuth audience is in Production. Search Console
-has auto-verified the exact public homepage URL-prefix using the deployed HTML
-meta tag, and the three least-privilege scopes and their justification are saved
-in Google Auth Platform. Google's automated branding retry still returns the
-previous ownership finding. A manual appeal with the verified-property evidence
-is staged in the combined verification form, but Google keeps `Confirm`
-disabled until the required continuous demo-video URL is supplied. The existing
-token is healthy; do not revoke or replace it merely to test the warning screen.
+Current as of 2026-09-12. The OAuth audience is in Production and the existing
+token is healthy. Google refused the completed scope-verification submission
+because the truthful pre-submission answer is “Personal use only.” That is not a
+form problem: this is one local operator using one owner-controlled channel, and
+Google does not review Production personal-use apps.
+
+Keep `YOUTUBE_OAUTH_PERSONAL_USE_ONLY=true` and
+`YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=false`. Personal use makes the
+verification action inapplicable; it does not make the scopes approved. Do not
+move back to Testing: its authorizations expire after seven days. Do not answer
+“No” to the personal-use question unless the product genuinely begins serving
+external users. A new interactive authorization may show the unverified-app
+warning; the owner can continue through it under Google's personal-use path.
 
 ## Current console state
 
 - Branding contains the app name, support email, homepage, privacy policy,
   terms, authorized domain and developer contact. The exact
-  `https://roy-elia.github.io/alcaraz-attack-policies/` URL-prefix property is
-  now registered to the signed-in operator and auto-verified by Search Console
-  using the deployed HTML meta tag. Keep that tag deployed. Branding
-  re-verification was retried after ownership succeeded, but the automated
-  check returned the previous ownership finding. The manual appeal is staged as
-  “The finding is incorrect” with the exact property, owner account and HTML-tag
-  verification evidence. Do not treat it as submitted or approved until the
-  required demo URL is added and Google accepts the combined submission. See
-  Google's
-  [ownership instructions](https://support.google.com/webmasters/answer/9008080).
+  `https://roy-elia.github.io/alcaraz-attack-policies/` URL-prefix is verified in
+  Search Console through the deployed HTML meta tag. Keep that tag deployed.
 - Data Access lists exactly the three default scopes below. The optional
   playlist scope is absent because playlist filing remains disabled. The saved
   justification describes one owner-controlled channel, digest-bound human
   approval, bounded analytics collection, 30-day raw-data retention, and the
   fail-closed derived-metric gate.
-- Verification Center now correctly reports that sensitive-scope verification
-  is required. Its combined preparation form is available, but submission is
-  blocked by the required demo-video field.
-- No continuous verification demo is stored in this repository yet. Record it
-  with the configured desktop OAuth client, upload it as an unlisted YouTube
-  video, add its URL to Data Access, and then confirm the staged appeal and
-  scope-verification submission.
+- The continuous demo was recorded, redacted, uploaded, and attached to Data
+  Access. Its YouTube copy was made Private after Google rejected the personal-
+  use submission; the reviewed source remains local for a future eligible use.
+- Verification Center may still describe the scopes as requiring verification.
+  Local operations suppress that action only through the separate personal-use
+  attestation and continue to report the scopes as unverified.
 
-Do not mark either attestation complete from this checklist alone. Branding
-re-verification, scope changes and the final submission are operator-visible
-Google account changes.
+Google's personal-use exception and audience behavior are documented at
+https://support.google.com/cloud/answer/13464323 and
+https://support.google.com/cloud/answer/15549945.
 
 ## Exact scopes
 
-Submit exactly the defaults in `services/youtube_oauth.py`:
+Keep exactly the defaults in `services/youtube_oauth.py` and Google Data Access:
 
 | Scope | Why the pipeline needs it | Evidence to show |
 | --- | --- | --- |
@@ -54,7 +50,11 @@ Submit exactly the defaults in `services/youtube_oauth.py`:
 The broad `youtube` scope is no longer requested. Keep playlist filing disabled
 unless its value justifies the additional `youtube.force-ssl` permission.
 
-## Console submission
+## If the product stops being personal use
+
+Do not resubmit merely to remove the warning. First establish a real external
+user model, update the product and public documentation to match it, and set
+`YOUTUBE_OAUTH_PERSONAL_USE_ONLY=false`. Then use this retained checklist:
 
 1. Verify ownership of the production domain used by the OAuth homepage,
    privacy-policy URL, and terms URL. All three must be public and linked from
@@ -77,7 +77,7 @@ unless its value justifies the additional `youtube.force-ssl` permission.
 6. Run `authorize_youtube.py` only when a replacement token is actually needed.
    Then run `youtube_oauth_health_worker.py` and `operations.py status`.
 
-## Evidence manifest
+## Future external-use evidence manifest
 
 Attach or retain these items with the submission:
 

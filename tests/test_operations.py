@@ -594,10 +594,11 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 12
+    assert snapshot["schema_version"] == 13
     assert snapshot["subscribe_cue"]["status"] == "compliance_blocked"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
     assert snapshot["safety"]["youtube_oauth_scope_verification_complete"] is False
+    assert snapshot["safety"]["youtube_oauth_personal_use_only"] is False
     assert "youtube_oauth_consent_not_in_production" in snapshot["alerts"]
     assert "tiktok_direct_post_product_ineligible" in snapshot["alerts"]
     assert set(blockers) == {
@@ -650,6 +651,30 @@ def test_scope_verification_is_distinct_from_google_production_status(
         "youtube_oauth_scope_verification_required"
     ]
     assert "docs/google-oauth-verification.md" in blockers[0]["action"]
+
+
+def test_personal_use_does_not_report_inapplicable_scope_verification_action(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={
+            "mock_publisher": False,
+            "youtube_oauth_consent_in_production": True,
+            "youtube_oauth_scope_verification_complete": False,
+            "youtube_oauth_personal_use_only": True,
+        }
+    )
+
+    blockers = operations_status.operator_blockers(settings)
+    snapshot = OperationsStatusService(
+        settings,
+        runs_dir=tmp_path / "runs",
+    ).snapshot()
+
+    assert blockers == []
+    assert snapshot["safety"]["youtube_oauth_personal_use_only"] is True
+    assert snapshot["safety"]["youtube_oauth_scope_verification_complete"] is False
+    assert snapshot["action_center"]["oauth_scope_verification_required"] is False
 
 
 def test_public_youtube_reports_nonproduction_environment_blocker(tmp_path: Path) -> None:

@@ -29,7 +29,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -94,6 +94,7 @@ def operator_blockers(
     elif (
         not settings.use_mock_publisher
         and not settings.youtube_oauth_scope_verification_complete
+        and not settings.youtube_oauth_personal_use_only
     ):
         blockers.append(
             {
@@ -392,6 +393,9 @@ class OperationsStatusService:
                 "youtube_oauth_scope_verification_complete": (
                     self.settings.youtube_oauth_scope_verification_complete
                 ),
+                "youtube_oauth_personal_use_only": (
+                    self.settings.youtube_oauth_personal_use_only
+                ),
                 "youtube_derived_metrics_compliance_accepted": (
                     self.settings.youtube_derived_metrics_compliance_accepted
                 ),
@@ -515,6 +519,7 @@ class OperationsStatusService:
                 "oauth_scope_verification_required": (
                     not self.settings.use_mock_publisher
                     and not self.settings.youtube_oauth_scope_verification_complete
+                    and not self.settings.youtube_oauth_personal_use_only
                 ),
             },
             "watermark_canary": watermark_canary,

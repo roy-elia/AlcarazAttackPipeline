@@ -56,6 +56,22 @@ async def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"authorized": False, "error": str(exc)}, indent=2))
         return 1
 
+    operator_action: str | None = None
+    if not settings.youtube_oauth_consent_in_production:
+        operator_action = (
+            "Publish the Google OAuth consent screen to Production, "
+            "then set YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true."
+        )
+    elif (
+        not settings.youtube_oauth_personal_use_only
+        and not settings.youtube_oauth_scope_verification_complete
+    ):
+        operator_action = (
+            "Complete Google OAuth scope verification before the next "
+            "authorization, then set "
+            "YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true."
+        )
+
     print(
         json.dumps(
             {
@@ -70,14 +86,14 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 "scope_verification_complete": (
                     settings.youtube_oauth_scope_verification_complete
                 ),
-                "operator_action": (
-                    "Publish the Google OAuth consent screen to Production, "
-                    "then set YOUTUBE_OAUTH_CONSENT_IN_PRODUCTION=true."
-                    if not settings.youtube_oauth_consent_in_production
-                    else "Complete Google OAuth scope verification before the next "
-                    "authorization, then set "
-                    "YOUTUBE_OAUTH_SCOPE_VERIFICATION_COMPLETE=true."
-                    if not settings.youtube_oauth_scope_verification_complete
+                "personal_use_only": settings.youtube_oauth_personal_use_only,
+                "operator_action": operator_action,
+                "authorization_notice": (
+                    "Personal-use app: Google does not review this configuration. "
+                    "The owner may continue through the unverified-app warning; "
+                    "the 100-new-user cap remains."
+                    if settings.youtube_oauth_personal_use_only
+                    and not settings.youtube_oauth_scope_verification_complete
                     else None
                 ),
             },
