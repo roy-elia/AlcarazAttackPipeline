@@ -4,6 +4,16 @@ Submit this only through Google's official YouTube API Services audit process.
 The operator must confirm every account, legal, and contact field; repository
 automation must not submit it.
 
+Official form:
+https://support.google.com/youtube/contact/yt_api_form?hl=en
+
+Before starting the form, the operator must supply the request type (additional
+quota or a requested re-audit), full legal name, legal/contact address, business
+classification, expected API volume, and the required public-page and product
+screenshots. The form also requires the operator to personally acknowledge the
+additional derived-metric and data-storage terms. Do not infer those fields from
+repository data or unrelated account records.
+
 ## Product statement
 
 Alcaraz Attack Pipeline is a single-operator local publishing tool for one

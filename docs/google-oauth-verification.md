@@ -1,29 +1,40 @@
 # Google OAuth scope verification
 
-Current as of 2026-09-07. The OAuth audience is in Production, but Google has
-not verified the branding or the requested YouTube scopes. The existing token
-is healthy; do not revoke or replace it merely to test the warning screen.
+Current as of 2026-09-12. The OAuth audience is in Production. Search Console
+has auto-verified the exact public homepage URL-prefix using the deployed HTML
+meta tag, and the three least-privilege scopes and their justification are saved
+in Google Auth Platform. Google's automated branding retry still returns the
+previous ownership finding. A manual appeal with the verified-property evidence
+is staged in the combined verification form, but Google keeps `Confirm`
+disabled until the required continuous demo-video URL is supplied. The existing
+token is healthy; do not revoke or replace it merely to test the warning screen.
 
 ## Current console state
 
 - Branding contains the app name, support email, homepage, privacy policy,
-  terms, authorized domain and developer contact. Google's current issue is
-  narrower: the homepage is not registered to the signed-in operator. Verify
-  the exact `https://roy-elia.github.io/alcaraz-attack-policies/` URL-prefix
-  property in Google Search Console, then request branding re-verification.
-  Search Console permits a URL-prefix property to include this path and offers
-  HTML file or `<meta>` tag verification. Keep the selected verification token
-  deployed after approval. See Google's
+  terms, authorized domain and developer contact. The exact
+  `https://roy-elia.github.io/alcaraz-attack-policies/` URL-prefix property is
+  now registered to the signed-in operator and auto-verified by Search Console
+  using the deployed HTML meta tag. Keep that tag deployed. Branding
+  re-verification was retried after ownership succeeded, but the automated
+  check returned the previous ownership finding. The manual appeal is staged as
+  “The finding is incorrect” with the exact property, owner account and HTML-tag
+  verification evidence. Do not treat it as submitted or approved until the
+  required demo URL is added and Google accepts the combined submission. See
+  Google's
   [ownership instructions](https://support.google.com/webmasters/answer/9008080).
-- Data Access currently lists no non-sensitive, sensitive or restricted scopes.
-  Add the three default scopes below before preparing the scope-verification
-  submission. Add the optional playlist scope only if playlist filing remains
-  enabled for the reviewed product.
-- Verification Center consequently says data-access verification is not
-  required. That describes the empty console scope list, not the permissions
-  used by the pipeline's existing token.
+- Data Access lists exactly the three default scopes below. The optional
+  playlist scope is absent because playlist filing remains disabled. The saved
+  justification describes one owner-controlled channel, digest-bound human
+  approval, bounded analytics collection, 30-day raw-data retention, and the
+  fail-closed derived-metric gate.
+- Verification Center now correctly reports that sensitive-scope verification
+  is required. Its combined preparation form is available, but submission is
+  blocked by the required demo-video field.
 - No continuous verification demo is stored in this repository yet. Record it
-  only after branding ownership and the console scope list are correct.
+  with the configured desktop OAuth client, upload it as an unlisted YouTube
+  video, add its URL to Data Access, and then confirm the staged appeal and
+  scope-verification submission.
 
 Do not mark either attestation complete from this checklist alone. Branding
 re-verification, scope changes and the final submission are operator-visible
