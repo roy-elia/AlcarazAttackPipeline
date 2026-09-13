@@ -963,6 +963,23 @@ occupied, which can be longer than the asset.
 
 ## Discovery and sources
 
+### The 30-second output floor became the live source-supply bottleneck
+
+Measured across the three barren production runs on 2026-09-13: 9 of the 12
+sources that reached local media analysis were rejected because the native clip
+could not supply a 30-second edit. Six of those sources were 20.4–29.5 seconds;
+they had already cleared metadata and rights and now deserve the remaining
+semantic gates. The other three were below 20 seconds and remain excluded.
+
+`SOURCE_SHORT_EDIT_RESCUE_ENABLED` therefore opens a bounded 20–30 second tier.
+Thirty-to-forty-five-second sources still rank first, long-source mining retains
+its configured 30-second target, footage is never padded or replayed, and every
+rights, technical, vision, watermark, render, and human-approval gate remains.
+The analysis and negative-verdict cache versions changed with the policy so the
+17 cached rejections visible in the latest barren run do not conceal newly
+eligible sources. YouTube's current Shorts rules accept vertical uploads up to
+three minutes and impose no 30-second minimum.
+
 ### Handle drift is per platform
 
 `example_creator_d` is a live TikTok handle that 404s on YouTube, where the channel is

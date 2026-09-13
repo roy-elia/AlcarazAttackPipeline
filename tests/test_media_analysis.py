@@ -1323,12 +1323,16 @@ def test_semantic_gate_rejects_high_quality_non_point_footage() -> None:
     )
 
 
-def _gate() -> SourceMediaAnalysisService:
+def _gate(**overrides: object) -> SourceMediaAnalysisService:
     service = object.__new__(SourceMediaAnalysisService)
+    payload: dict[str, object] = {
+        "mock_mode": True,
+        "source_analysis_min_score": 0,
+        "_env_file": None,
+    }
+    payload.update(overrides)
     service.settings = Settings(
-        mock_mode=True,
-        source_analysis_min_score=0,
-        _env_file=None,
+        **payload,
     )
     return service
 
@@ -1367,6 +1371,36 @@ def test_the_gate_admits_a_short_window_the_source_can_still_widen() -> None:
     )
 
     assert _gate()._rejection_reason(analysis) is None
+
+
+def test_short_edit_rescue_admits_a_complete_25_second_source() -> None:
+    analysis = _analysis(active_point=True).model_copy(
+        update={
+            "duration_seconds": 25.0,
+            "recommended_start_time": 0.0,
+            "recommended_end_time": 25.0,
+        }
+    )
+
+    assert _gate(
+        source_short_edit_rescue_enabled=True,
+        min_source_duration_seconds=20,
+    )._rejection_reason(analysis) is None
+
+
+def test_short_edit_rescue_still_refuses_a_source_below_its_floor() -> None:
+    analysis = _analysis(active_point=True).model_copy(
+        update={
+            "duration_seconds": 19.0,
+            "recommended_start_time": 0.0,
+            "recommended_end_time": 19.0,
+        }
+    )
+
+    assert _gate(
+        source_short_edit_rescue_enabled=True,
+        min_source_duration_seconds=20,
+    )._rejection_reason(analysis) == "source cannot supply a 20 second edit"
 
 
 def test_semantic_gate_requires_a_visible_payoff() -> None:

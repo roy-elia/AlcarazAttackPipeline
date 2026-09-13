@@ -26,6 +26,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
+    PREFERRED_TARGET_RENDER_SECONDS,
     RENDER_DURATION_TOLERANCE_SECONDS,
     Platform,
     RenderProvider,
@@ -981,6 +982,24 @@ class Settings(BaseSettings):
             "already the right length rather than discarding them unseen."
         ),
     )
+    source_short_edit_rescue_enabled: bool = Field(
+        default=False,
+        description=(
+            "Allow an otherwise qualified source shorter than the preferred "
+            "30-second floor to produce a 20-30 second edit. Normal 30-45 second "
+            "sources remain preferred, and every rescued edit keeps the same "
+            "rights, media, vision, render, and human-approval gates."
+        ),
+    )
+    source_short_edit_rescue_min_seconds: float = Field(
+        default=MIN_TARGET_RENDER_SECONDS,
+        ge=MIN_TARGET_RENDER_SECONDS,
+        lt=PREFERRED_TARGET_RENDER_SECONDS,
+        description=(
+            "Shortest complete source accepted by the opt-in short-edit rescue. "
+            "This cannot undercut the renderer's 20-second safety floor."
+        ),
+    )
     max_source_duration_seconds: float = Field(
         default=90.0,
         gt=0,
@@ -1798,18 +1817,18 @@ class Settings(BaseSettings):
         ),
     )
     source_mark_trim_min_seconds: float = Field(
-        default=MIN_TARGET_RENDER_SECONDS - RENDER_DURATION_TOLERANCE_SECONDS,
+        default=(
+            PREFERRED_TARGET_RENDER_SECONDS - RENDER_DURATION_TOLERANCE_SECONDS
+        ),
         ge=0.0,
         description=(
             "Shortest edit worth trimming to when a source mark cannot be shifted "
             "off. Below this the trim is refused and the ladder falls through to "
             "repairing instead. Zero disables trimming entirely.\n\n"
-            "The default is the publishable floor, not a taste judgement, and it has "
-            "to be: `validate_rendered_media` rejects any render outside 30-45s, so a "
-            "trim below it produces a video the pipeline then throws away. Set to 12 "
-            "at first, it trimmed a 30s edit to 13s and the render died on "
-            "'rendered video duration is outside the 30-45 second target' - the "
-            "watermark was handled correctly and the candidate was lost anyway."
+            "The default remains the preferred 30-second floor. The renderer accepts "
+            "20-45s so the separate short-source rescue can use complete native "
+            "clips, but watermark avoidance does not shorten an otherwise normal "
+            "edit merely because that rescue exists."
         ),
     )
     clean_plate_max_guessed_share: float = Field(
@@ -3643,6 +3662,16 @@ class Settings(BaseSettings):
                 "MIN_SOURCE_DURATION_SECONDS"
             )
         if (
+            self.source_short_edit_rescue_enabled
+            and self.min_source_duration_seconds
+            > self.source_short_edit_rescue_min_seconds
+        ):
+            raise ValueError(
+                "MIN_SOURCE_DURATION_SECONDS cannot exceed "
+                "SOURCE_SHORT_EDIT_RESCUE_MIN_SECONDS when short-edit rescue "
+                "is enabled"
+            )
+        if (
             self.source_segment_max_duration_seconds
             <= self.max_source_duration_seconds
         ):
@@ -3664,14 +3693,19 @@ class Settings(BaseSettings):
         # therefore accepted at startup and then rejected every single candidate
         # of every run, reported to the operator as "no suitable video". Refuse
         # it here, where the message can name the setting.
+        minimum_segment_target = (
+            self.source_short_edit_rescue_min_seconds
+            if self.source_short_edit_rescue_enabled
+            else PREFERRED_TARGET_RENDER_SECONDS
+        )
         if self.source_segment_mining_enabled and not (
-            MIN_TARGET_RENDER_SECONDS
+            minimum_segment_target
             <= self.source_segment_target_duration_seconds
             <= MAX_TARGET_RENDER_SECONDS
         ):
             raise ValueError(
                 "SOURCE_SEGMENT_TARGET_DURATION_SECONDS must be between "
-                f"{MIN_TARGET_RENDER_SECONDS} and {MAX_TARGET_RENDER_SECONDS} "
+                f"{minimum_segment_target} and {MAX_TARGET_RENDER_SECONDS} "
                 "when SOURCE_SEGMENT_MINING_ENABLED=true, because the highlight "
                 "miner rejects anything outside that range on every candidate"
             )

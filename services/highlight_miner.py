@@ -52,7 +52,11 @@ class HighlightSegmentMiner:
             <= target_duration_seconds
             <= MAX_TARGET_RENDER_SECONDS
         ):
-            raise ValueError("highlight target duration must be between 30 and 45 seconds")
+            raise ValueError(
+                "highlight target duration must be between "
+                f"{MIN_TARGET_RENDER_SECONDS:.0f} and "
+                f"{MAX_TARGET_RENDER_SECONDS:.0f} seconds"
+            )
         if scan_stride_seconds <= 0 or scan_stride_seconds > target_duration_seconds:
             raise ValueError("highlight scan stride must be positive and no longer than target")
         if max_scene_changes < 0:

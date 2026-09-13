@@ -11,6 +11,7 @@ from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_ACCEPTABLE_SOURCE_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
+    PREFERRED_TARGET_RENDER_SECONDS,
     Platform,
     SOURCE_END_TOLERANCE_SECONDS,
     SourceVideoAsset,
@@ -410,7 +411,7 @@ def source_quality_sort_key(
     known_renderable_duration = float(
         video.duration_seconds is not None
         and video.duration_seconds
-        >= MIN_TARGET_RENDER_SECONDS - SOURCE_END_TOLERANCE_SECONDS
+        >= PREFERRED_TARGET_RENDER_SECONDS - SOURCE_END_TOLERANCE_SECONDS
     )
     return (
         analysis_present,
@@ -675,11 +676,15 @@ def normalize_account_name_set(accounts: Sequence[str]) -> frozenset[str]:
 
 
 def _duration_fit_rank(duration_seconds: float | None) -> int:
-    """Rank source durations by how naturally they fit a 30-45s output."""
+    """Prefer 30-45s sources while retaining the 20-30s rescue tier."""
 
     if duration_seconds is None:
         return 0
-    if MIN_TARGET_RENDER_SECONDS <= duration_seconds <= MAX_TARGET_RENDER_SECONDS:
+    if (
+        PREFERRED_TARGET_RENDER_SECONDS
+        <= duration_seconds
+        <= MAX_TARGET_RENDER_SECONDS
+    ):
         return 3
     if duration_seconds >= MIN_TARGET_RENDER_SECONDS:
         return 2

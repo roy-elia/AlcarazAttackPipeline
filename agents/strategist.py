@@ -9,11 +9,11 @@ from typing import Mapping, Sequence
 
 from pydantic import Field
 
-from config import get_settings
+from config import Settings, get_settings
 from models import (
     CreativeBrief,
     MAX_TARGET_RENDER_SECONDS,
-    MIN_TARGET_RENDER_SECONDS,
+    PREFERRED_TARGET_RENDER_SECONDS,
     PROMOTIONAL_CONTACT_PATTERN,
     Platform,
     PipelineStage,
@@ -205,6 +205,7 @@ async def run_strategist(state: PipelineState) -> dict:
             selected_video,
             feedback_counts=feedback_counts,
             preference_profile=preference_profile,
+            settings=settings,
         )
     if settings.use_mock_strategist:
         generated_brief = CreativeBrief(
@@ -563,16 +564,23 @@ def _planned_clips(
     *,
     feedback_counts: Mapping[FeedbackCategory, int] | None = None,
     preference_profile: CreativePreferenceProfile | None = None,
+    settings: Settings | None = None,
 ) -> list[VideoEditClip]:
     """Use only the locally approved action window as one continuous sequence."""
 
+    settings = settings or Settings(_env_file=None)
     analysis = selected_video.media_analysis
+    minimum_render_seconds = (
+        settings.source_short_edit_rescue_min_seconds
+        if settings.source_short_edit_rescue_enabled
+        else PREFERRED_TARGET_RENDER_SECONDS
+    )
     if analysis is not None:
         approved_start_time = analysis.recommended_start_time
         approved_end_time = analysis.recommended_end_time
     else:
         approved_start_time = 0.0
-        known_duration = selected_video.duration_seconds or MIN_TARGET_RENDER_SECONDS
+        known_duration = selected_video.duration_seconds or minimum_render_seconds
         approved_end_time = known_duration
 
     start_time = approved_start_time
@@ -581,11 +589,12 @@ def _planned_clips(
         approved_start_time + MAX_TARGET_RENDER_SECONDS,
     )
 
-    if end_time - start_time < MIN_TARGET_RENDER_SECONDS:
+    if end_time - start_time < minimum_render_seconds:
         widened = widened_render_window(
             start_time,
             end_time,
             source_duration=selected_video.duration_seconds,
+            minimum_seconds=minimum_render_seconds,
         )
         if widened is None:
             # The source cannot supply the floor. Returning no clips refuses the
@@ -599,7 +608,7 @@ def _planned_clips(
     counts = (
         feedback_counts
         if feedback_counts is not None
-        else load_feedback_category_counts(get_settings())
+        else load_feedback_category_counts(settings)
     )
     too_short_count = counts.get(FeedbackCategory.TOO_SHORT, 0)
     too_long_count = counts.get(FeedbackCategory.TOO_LONG, 0)
@@ -611,7 +620,7 @@ def _planned_clips(
         and preference_profile.target_duration_seconds != 36.0
         else None
     )
-    if approved_duration >= MIN_TARGET_RENDER_SECONDS and too_short_count != too_long_count:
+    if approved_duration >= minimum_render_seconds and too_short_count != too_long_count:
         desired_duration = (
             min(
                 MAX_TARGET_RENDER_SECONDS,
@@ -622,12 +631,12 @@ def _planned_clips(
             else min(
                 approved_duration,
                 max(
-                    MIN_TARGET_RENDER_SECONDS,
-                    profile_target or MIN_TARGET_RENDER_SECONDS,
+                    minimum_render_seconds,
+                    profile_target or minimum_render_seconds,
                 ),
             )
         )
-        if desired_duration >= MIN_TARGET_RENDER_SECONDS:
+        if desired_duration >= minimum_render_seconds:
             midpoint = (start_time + end_time) / 2
             start_time = max(
                 approved_start_time,

@@ -113,6 +113,25 @@ def test_source_quality_sort_key_prefers_edit_friendly_duration() -> None:
     assert ranked[0].audio_id == "benchmark-shape"
 
 
+def test_source_quality_prefers_normal_duration_over_short_rescue() -> None:
+    settings = _settings()
+    normal = _source(url_id="normal", views=500_000, duration=35)
+    short_rescue = _source(
+        url_id="short-rescue",
+        views=10_000_000,
+        likes=1_000_000,
+        duration=25,
+    )
+
+    ranked = sorted(
+        [short_rescue, normal],
+        key=lambda video: source_quality_sort_key(video, settings=settings),
+        reverse=True,
+    )
+
+    assert ranked == [normal, short_rescue]
+
+
 def test_source_quality_sort_key_prefers_strong_trimmable_rally() -> None:
     settings = _settings()
     exact_but_weak = _source(

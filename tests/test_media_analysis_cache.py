@@ -157,6 +157,26 @@ def test_rejection_skip_list_reopens_a_source_after_a_gate_change(tmp_path) -> N
     assert relaxed.is_rejected(_source()) is False
 
 
+def test_rejection_skip_list_reopens_when_short_edit_rescue_is_enabled(
+    tmp_path,
+) -> None:
+    initial = _settings(tmp_path, min_source_duration_seconds=20)
+    SourceRejectionCache(initial).record(
+        _source(),
+        reason="source cannot supply a 30 second edit",
+    )
+
+    rescue = SourceRejectionCache(
+        _settings(
+            tmp_path,
+            min_source_duration_seconds=20,
+            source_short_edit_rescue_enabled=True,
+        )
+    )
+
+    assert rescue.is_rejected(_source()) is False
+
+
 @pytest.mark.parametrize(
     ("field", "changed"),
     [

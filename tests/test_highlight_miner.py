@@ -200,7 +200,7 @@ def test_no_motion_samples_fail_closed() -> None:
 
 @pytest.mark.parametrize(
     ("target", "stride"),
-    [(29.0, 3.0), (46.0, 3.0), (36.0, 0.0), (36.0, 37.0)],
+    [(19.0, 3.0), (46.0, 3.0), (36.0, 0.0), (36.0, 37.0)],
 )
 def test_invalid_miner_bounds_are_rejected(target: float, stride: float) -> None:
     with pytest.raises(ValueError):
@@ -209,3 +209,19 @@ def test_invalid_miner_bounds_are_rejected(target: float, stride: float) -> None
             scan_stride_seconds=stride,
             max_scene_changes=1,
         )
+
+
+def test_short_rescue_target_is_representable() -> None:
+    miner = HighlightSegmentMiner(
+        target_duration_seconds=22,
+        scan_stride_seconds=3,
+        max_scene_changes=1,
+    )
+
+    selected = miner.best_window(
+        duration_seconds=25,
+        motion_samples=[(float(second), 5.0) for second in range(25)],
+        audio_samples=[],
+    )
+
+    assert selected.duration_seconds == 22

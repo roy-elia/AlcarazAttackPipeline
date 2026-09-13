@@ -333,6 +333,28 @@ def test_a_source_too_short_to_reach_the_floor_never_builds_a_brief() -> None:
     assert strategist._planned_clips(source, feedback_counts={}) == []
 
 
+def test_short_edit_rescue_builds_one_native_25_second_clip() -> None:
+    source = _short_window_source(
+        source_duration=25.0, approved_start=0.0, approved_end=25.0
+    )
+    settings = Settings(
+        mock_mode=True,
+        source_short_edit_rescue_enabled=True,
+        min_source_duration_seconds=20,
+        _env_file=None,
+    )
+
+    clips = strategist._planned_clips(
+        source,
+        feedback_counts={},
+        settings=settings,
+    )
+
+    assert len(clips) == 1
+    assert clips[0].start_time == 0.0
+    assert clips[0].end_time == 25.0
+
+
 def test_aep_style_feedback_does_not_reactivate_the_replay() -> None:
     source = SourceVideoAsset(
         platform=Platform.YOUTUBE_SHORTS,

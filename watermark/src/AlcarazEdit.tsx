@@ -35,8 +35,9 @@ const SUBSCRIBE_CUE_HEIGHT = 76;
  * AlcarazEdit — the pipeline's real renderer.
  *
  * The Creative Strategist produces source-relative clip ranges totaling
- * 30-45 seconds. The normal plan preserves one complete point. This composition
- * uses contain framing so horizontal footage stays readable with black bars,
+ * 20-45 seconds. Normal plans still prefer 30-45 seconds; the lower tier rescues
+ * a complete native point when the rights-cleared source has no more footage.
+ * This composition uses contain framing so horizontal footage stays readable with black bars,
  * and it signs off with the channel mark - against the letterbox bar normally,
  * or over a removed source mark when the renderer sends a cover.
  *

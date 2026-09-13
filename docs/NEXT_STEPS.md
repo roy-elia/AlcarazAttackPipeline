@@ -76,6 +76,15 @@ creator-original product replaces that route.
 
 ### Current deployment state — hardening live, cleanup disabled
 
+The 2026-09-13 source-supply pass found that six recently analyzed,
+rights-cleared clips were 20.4–29.5 seconds and were rejected solely by the
+30-second output floor before the semantic gate could decide them. The opt-in
+short-edit rescue now accepts complete native clips down to 20 seconds while
+keeping 30–45 seconds preferred and every existing quality and approval gate.
+Deploy it with `SOURCE_SHORT_EDIT_RESCUE_ENABLED=true`; watch the first rescued
+render in Telegram and leave the 20-second floor unchanged until real retention
+evidence exists.
+
 The 2026-09-11 strict staging gate rejected both available `example_creator_b_0` marked
 fixtures. The first repair changed moving-subject pixels in 147 frames, left
 contrast residue in 152 frames, and added seams in 33 frames. The second changed

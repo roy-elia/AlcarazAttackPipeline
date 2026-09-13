@@ -18,8 +18,8 @@ from services.watermark_policy import (
 )
 
 
-ANALYSIS_CACHE_VERSION = "source-analysis-v18-window-bounded-scan"
-REJECTION_CACHE_VERSION = "source-rejection-v1"
+ANALYSIS_CACHE_VERSION = "source-analysis-v19-short-edit-rescue"
+REJECTION_CACHE_VERSION = "source-rejection-v2-short-edit-rescue"
 REJECTION_CACHE_DIRNAME = "rejected"
 
 
@@ -135,6 +135,10 @@ def _analysis_settings_fingerprint(settings: Settings) -> str:
         "segment_visual_candidates": settings.source_segment_visual_candidate_count,
         "preview_enabled": settings.source_preview_enabled,
         "preview_max_height": settings.source_preview_max_height,
+        "short_edit_rescue_enabled": settings.source_short_edit_rescue_enabled,
+        "short_edit_rescue_min_seconds": (
+            settings.source_short_edit_rescue_min_seconds
+        ),
         "min_mean_motion": settings.source_min_mean_motion,
         "max_black_ratio": settings.source_max_black_frame_ratio,
     }
@@ -262,6 +266,12 @@ class SourceRejectionCache:
                 # not leave the widened tier suppressed for a TTL.
                 "min_duration": self.settings.min_source_duration_seconds,
                 "max_duration": self.settings.max_source_duration_seconds,
+                "short_edit_rescue_enabled": (
+                    self.settings.source_short_edit_rescue_enabled
+                ),
+                "short_edit_rescue_min_seconds": (
+                    self.settings.source_short_edit_rescue_min_seconds
+                ),
                 "min_short_edge": self.settings.source_min_short_edge_pixels,
                 "min_long_edge": self.settings.source_min_long_edge_pixels,
                 "min_fps": self.settings.source_min_fps,

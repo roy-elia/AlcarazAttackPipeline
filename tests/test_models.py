@@ -6,7 +6,59 @@ import pytest
 from pydantic import ValidationError
 
 import models
-from models import DiscoveryMode, OptimizedMetadata, PipelineState, Platform
+from models import (
+    CreativeBrief,
+    DiscoveryMode,
+    OptimizedMetadata,
+    PipelineState,
+    Platform,
+    SourceVideoAsset,
+    VideoEditClip,
+)
+
+
+def test_short_rescue_window_uses_the_supported_20_second_floor() -> None:
+    assert models.widened_render_window(
+        0.0,
+        20.0,
+        source_duration=20.0,
+    ) == (0.0, 20.0)
+    assert (
+        models.widened_render_window(
+            0.0,
+            19.0,
+            source_duration=19.0,
+        )
+        is None
+    )
+
+
+def test_creative_brief_accepts_20_seconds_but_not_less() -> None:
+    source = SourceVideoAsset(
+        platform=Platform.TIKTOK,
+        origin_account="example_creator_d",
+        video_url="https://www.tiktok.com/@example_creator_d/video/1234567890",
+        duration_seconds=25,
+        view_count=500_000,
+        comment_count=500,
+        save_count=1_000,
+        audio_id="source-audio",
+        raw_transcript="Alcaraz completes a rally",
+    )
+
+    brief = CreativeBrief(
+        source=source,
+        hook_text="Alcaraz owns the baseline",
+        clips=[VideoEditClip(start_time=0, end_time=20)],
+    )
+    assert brief.clips[0].duration_seconds == 20
+
+    with pytest.raises(ValidationError, match="at least 20.0 seconds"):
+        CreativeBrief(
+            source=source,
+            hook_text="Alcaraz owns the baseline",
+            clips=[VideoEditClip(start_time=0, end_time=19)],
+        )
 
 
 @pytest.mark.parametrize(

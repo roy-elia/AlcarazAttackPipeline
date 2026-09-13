@@ -41,8 +41,9 @@ current health; use the commands in section 9 for current state.
 An approval-gated [LangGraph](https://langchain-ai.github.io/langgraph/) pipeline
 that repurposes **authorized** short-form tennis footage between YouTube Shorts
 and TikTok. It discovers candidate clips from named creator accounts, filters
-them through metadata, media and local-vision gates, cuts a 30–45 second vertical
-edit, generates a hook and platform metadata with local models, sends the exact
+them through metadata, media and local-vision gates, cuts a 20–45 second vertical
+edit (with 30–45 seconds preferred), generates a hook and platform metadata with
+local models, sends the exact
 rendered file to a human on Telegram, and publishes only after that human taps
 Approve.
 
@@ -215,8 +216,10 @@ The largest and most failure-prone stage. 4,107 lines. It transcodes the source
 if needed, runs the watermark detection and removal ladder (§6), then invokes
 Remotion through `watermark/scripts/renderEdit.mjs` to produce a 1080×1920 H.264
 file at 30 fps with `colorSpace: "bt709"` and `jpegQuality: 100`. Output is
-validated as a decodable 1080×1920, 30–45 second video with audio before anything
-downstream sees it. Audio is loudness-normalised.
+validated as a decodable 1080×1920, 20–45 second video with audio before anything
+downstream sees it. The 20–30 second tier is an opt-in starvation rescue for a
+complete native source; ranking still prefers 30–45 seconds and never pads or
+replays footage. Audio is loudness-normalised.
 Before rendering, deterministic source dimensions, bitrate, technical quality,
 local vision, and account-specific watermark work produce a 0–100 renderability
 score shown to the reviewer. Terminal production attempts record elapsed time,
@@ -1154,7 +1157,7 @@ This is calibration evidence, not a reason to weaken the current tested policy.
 
 ### Strategic, further out
 - **A separate 60–90 second creator-led analysis format.** TikTok Creator Rewards
-  requires original, high-quality, ≥1 minute video. The current 30–45 second
+  requires original, high-quality, ≥1 minute video. The current 20–45 second
   repurposing route can never qualify. This is a different content product, not a
   setting.
 - **Monetization reality check.** YouTube Shorts into YPP needs 1,000 subscribers

@@ -29,7 +29,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -378,6 +378,12 @@ class OperationsStatusService:
                 "human_approval_required": True,
                 "candidate_queue_enabled": self.settings.candidate_queue_enabled,
                 "source_registry_enabled": self.settings.source_registry_enabled,
+                "source_short_edit_rescue_enabled": (
+                    self.settings.source_short_edit_rescue_enabled
+                ),
+                "source_short_edit_rescue_min_seconds": (
+                    self.settings.source_short_edit_rescue_min_seconds
+                ),
                 "tiktok_public_ready": tiktok_public_ready,
                 "tiktok_delivery_mode": (
                     "inbox"

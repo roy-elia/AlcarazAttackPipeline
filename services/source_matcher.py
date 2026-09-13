@@ -14,7 +14,10 @@ from typing import Sequence
 from uuid import uuid4
 
 from config import Settings, get_settings
-from models import MIN_TARGET_RENDER_SECONDS, SourceVideoAsset
+from models import (
+    PREFERRED_TARGET_RENDER_SECONDS,
+    SourceVideoAsset,
+)
 from services.downloader import SourceDownloadService
 from services.subprocess_security import communicate_with_cleanup, spawn_process
 from services.tennis_calendar import OCR_EVENT_ALIASES, OCR_EVENT_NAMES
@@ -335,10 +338,15 @@ class SameMomentMatcher:
                 )
                 similarity = alignment.score
                 if similarity >= self.settings.youtube_same_moment_min_similarity:
+                    minimum_render_seconds = (
+                        self.settings.source_short_edit_rescue_min_seconds
+                        if self.settings.source_short_edit_rescue_enabled
+                        else PREFERRED_TARGET_RENDER_SECONDS
+                    )
                     window_duration = (
                         profile.window_duration_seconds
                         or max(
-                            MIN_TARGET_RENDER_SECONDS,
+                            minimum_render_seconds,
                             len(profile.fingerprints) / FINGERPRINT_SAMPLE_FPS,
                         )
                     )
@@ -351,7 +359,7 @@ class SameMomentMatcher:
                         / FINGERPRINT_SAMPLE_FPS,
                     )
                     window_end = min(scan_seconds, window_start + window_duration)
-                    if window_end - window_start < MIN_TARGET_RENDER_SECONDS:
+                    if window_end - window_start < minimum_render_seconds:
                         logs.append(
                             f"Rejected official candidate {identifier}: its verified "
                             "same-moment interval was too short to render."

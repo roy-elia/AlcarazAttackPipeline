@@ -9,7 +9,7 @@ Shorts route into YPP. YouTube also reviews the channel for reused and
 non-original content; a rights grant alone does not make a minimally changed
 repost monetizable.
 
-TikTok Creator Rewards is a different content product from the current 30-45
+TikTok Creator Rewards is a different content product from the current 20-45
 second repurposing route. Qualifying reward videos must be original,
 high-quality, and at least one minute long. Build a separate 60-90 second,
 creator-led analysis format before treating Creator Rewards as a revenue target.

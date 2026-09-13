@@ -244,8 +244,12 @@ latest YouTube Shorts. It filters for current, high-engagement point/rally/match
 footage, downloads only the strongest metadata candidates, then uses
 ffprobe/FFmpeg to reject low
 resolution, wrong duration, low frame rate, black footage, and weak motion. The
-renderer preserves a complete 30–45 second action window, uses `object-fit:
-contain`, and letterboxes horizontal footage instead of zooming away the court.
+renderer preserves a complete 20–45 second action window, prefers 30–45 seconds,
+uses `object-fit: contain`, and letterboxes horizontal footage instead of zooming
+away the court. `SOURCE_SHORT_EDIT_RESCUE_ENABLED=true` admits the 20–30 second
+tier without padding or replay while ranking every known 30–45 second source
+ahead of it; all existing rights, quality, vision, and approval gates still
+apply.
 Ranking/countdown edits, persistent decorative text, obstructive graphics, and
 ambiguous square/3:4/4:5 social crops are rejected rather than copied into a new
 post. No watermark is added. Optional generated titles are neutral white-on-black
@@ -663,7 +667,7 @@ have started.
 - Source downloads and scraper results are private local TTL caches under
   `runs/.cache/`; probing and rendering share the same acquired file.
 - Remotion reuses a persistent bundle cache and serializes bundle writes across
-  processes. Output is validated as a decodable 1080x1920, 30–45 second video
+  processes. Output is validated as a decodable 1080x1920, 20–45 second video
   with audio before approval.
 - YouTube profile discovery and TikTok/YouTube media extraction use unofficial
   `yt-dlp` with bounded, shell-free subprocesses. Discovery accepts only plain

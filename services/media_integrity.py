@@ -60,7 +60,7 @@ async def validate_rendered_media(path: Path, settings: Settings) -> MediaFileIn
         <= info.duration_seconds
         <= MAX_TARGET_RENDER_SECONDS + RENDER_DURATION_TOLERANCE_SECONDS
     ):
-        raise ValueError("rendered video duration is outside the 30-45 second target")
+        raise ValueError("rendered video duration is outside the 20-45 second target")
     if (info.width, info.height) != (VERTICAL_WIDTH, VERTICAL_HEIGHT):
         raise ValueError("rendered video must be exactly 1080x1920")
     if info.fps < settings.source_min_fps:

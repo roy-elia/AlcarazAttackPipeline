@@ -219,7 +219,7 @@ def test_the_trim_still_fires_when_only_a_shorter_run_exists() -> None:
 def test_the_trim_floor_cannot_produce_an_unpublishable_render() -> None:
     """The two numbers have to agree, and once they did not.
 
-    `validate_rendered_media` rejects any render outside 30-45s. The trim floor
+    `validate_rendered_media` rejects any render outside 20-45s. The trim floor
     was set to 12s as a judgement about what is worth posting, which meant the
     ladder would happily trim a 30s edit to 13s, hand it to the renderer, and
     have the render thrown away by a check nobody had connected it to. The
@@ -230,13 +230,16 @@ def test_the_trim_floor_cannot_produce_an_unpublishable_render() -> None:
     """
 
     from config import Settings
-    from models import MIN_TARGET_RENDER_SECONDS, RENDER_DURATION_TOLERANCE_SECONDS
+    from models import (
+        PREFERRED_TARGET_RENDER_SECONDS,
+        RENDER_DURATION_TOLERANCE_SECONDS,
+    )
 
     floor = Settings(_env_file=None).source_mark_trim_min_seconds
-    publishable = MIN_TARGET_RENDER_SECONDS - RENDER_DURATION_TOLERANCE_SECONDS
-    assert floor >= publishable, (
+    preferred = PREFERRED_TARGET_RENDER_SECONDS - RENDER_DURATION_TOLERANCE_SECONDS
+    assert floor >= preferred, (
         f"a trim to {floor}s renders a video that validate_rendered_media "
-        f"rejects (needs >= {publishable}s)"
+        f"unexpectedly shortens the preferred output below {preferred}s"
     )
 
 

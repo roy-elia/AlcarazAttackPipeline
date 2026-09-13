@@ -27,7 +27,12 @@ from pydantic import (
 
 
 MIN_ACCEPTABLE_SOURCE_SECONDS = 15.0
-MIN_TARGET_RENDER_SECONDS = 30.0
+# YouTube accepts vertical Shorts well below 30 seconds. Production still
+# prefers 30-45 seconds, but a rights-cleared complete point should not be lost
+# solely because the source ends at 20-29 seconds. The source gate keeps this
+# lower floor behind SOURCE_SHORT_EDIT_RESCUE_ENABLED.
+MIN_TARGET_RENDER_SECONDS = 20.0
+PREFERRED_TARGET_RENDER_SECONDS = 30.0
 MAX_TARGET_RENDER_SECONDS = 45.0
 # Lives here rather than in services.reviewer_feedback because that module
 # imports this one, and PipelineState needs the same bound. Re-exported there
@@ -38,7 +43,7 @@ MAX_FEEDBACK_TEXT_LENGTH = 2_000
 MAX_FEEDBACK_CATEGORIES = 8
 # Frame-rounding across up to 12 clips at 30 fps drifts at most ~0.4s, plus MP4
 # container/audio padding (~0.2s). The rendered-duration gate widens the exact
-# 30-45s clip-seconds bounds by this tolerance so a valid brief is never
+# 20-45s clip-seconds bounds by this tolerance so a valid brief is never
 # rejected after a full render.
 RENDER_DURATION_TOLERANCE_SECONDS = 0.6
 SOURCE_END_TOLERANCE_SECONDS = 0.1
@@ -49,15 +54,16 @@ def widened_render_window(
     approved_end: float,
     *,
     source_duration: float | None,
+    minimum_seconds: float = MIN_TARGET_RENDER_SECONDS,
 ) -> tuple[float, float] | None:
     """Return a window of at least the render floor, or None if the source cannot.
 
-    A local analysis may approve an action window shorter than
-    MIN_TARGET_RENDER_SECONDS: windows of 27.05s and 24.61s were both observed
-    on 2026-08-17, and each one reached CreativeBrief and raised there, failing
-    the cycle and paging the operator every few minutes. A source that has the
-    footage to spare should be widened; one that does not is a candidate to
-    refuse, not a brief to build.
+    A local analysis may approve an action window shorter than the caller's
+    minimum: windows of 27.05s and 24.61s were both observed on 2026-08-17, and
+    each one once reached CreativeBrief and raised there, failing the cycle and
+    paging the operator every few minutes. A source that has the footage to
+    spare should be widened; one that does not is a candidate to refuse unless
+    the short-edit rescue explicitly chose the lower supported floor.
 
     Footage is borrowed from *before* the approved window first. Extending the
     end pulls in whatever the creator put after the action, which on these
@@ -75,7 +81,9 @@ def widened_render_window(
     )
     start = max(0.0, approved_start)
     end = min(approved_end, limit)
-    shortfall = MIN_TARGET_RENDER_SECONDS - (end - start)
+    if not MIN_TARGET_RENDER_SECONDS <= minimum_seconds <= MAX_TARGET_RENDER_SECONDS:
+        raise ValueError("minimum render window is outside the supported range")
+    shortfall = minimum_seconds - (end - start)
     if shortfall <= 0:
         return round(start, 3), round(end, 3)
 
@@ -728,7 +736,7 @@ class CreativeBrief(StrictSchema):
 
     @model_validator(mode="after")
     def validate_total_duration(self) -> "CreativeBrief":
-        """Require a 30-45 second aggregate edit duration."""
+        """Require a 20-45 second aggregate edit duration."""
 
         total_duration = sum(clip.duration_seconds for clip in self.clips)
         if total_duration < MIN_TARGET_RENDER_SECONDS:

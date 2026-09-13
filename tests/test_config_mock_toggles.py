@@ -606,6 +606,36 @@ def test_short_action_windows_are_configurable() -> None:
     assert settings.source_segment_target_duration_seconds == 22
     assert settings.min_source_duration_seconds == 15
 
+    rescue = Settings(
+        mock_mode=True,
+        source_analysis_enabled=True,
+        source_segment_mining_enabled=True,
+        source_segment_target_duration_seconds=22,
+        source_short_edit_rescue_enabled=True,
+        min_source_duration_seconds=20,
+        _env_file=None,
+    )
+    assert rescue.source_short_edit_rescue_min_seconds == 20
+
+    with pytest.raises(ValidationError, match="between 30.0 and 45.0"):
+        Settings(
+            mock_mode=True,
+            source_analysis_enabled=True,
+            source_segment_mining_enabled=True,
+            source_segment_target_duration_seconds=22,
+            _env_file=None,
+        )
+
+    with pytest.raises(
+        ValidationError,
+        match="MIN_SOURCE_DURATION_SECONDS cannot exceed",
+    ):
+        Settings(
+            mock_mode=True,
+            source_short_edit_rescue_enabled=True,
+            _env_file=None,
+        )
+
     with pytest.raises(ValidationError):
         Settings(
             mock_mode=True,

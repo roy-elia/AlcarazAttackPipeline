@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 from models import (
     MAX_TARGET_RENDER_SECONDS,
-    MIN_TARGET_RENDER_SECONDS,
+    PREFERRED_TARGET_RENDER_SECONDS,
     CreativeBrief,
     VideoEditClip,
 )
@@ -128,7 +128,7 @@ def _plan_trim(brief: CreativeBrief) -> RevisionPlan:
     """
 
     total = sum(clip.duration_seconds for clip in brief.clips)
-    target = max(MIN_TARGET_RENDER_SECONDS, total * (1.0 - _TRIM_FRACTION))
+    target = max(PREFERRED_TARGET_RENDER_SECONDS, total * (1.0 - _TRIM_FRACTION))
     excess = total - target
     if excess <= 0:
         return RevisionPlan(route="end", brief=None, summary=_ALREADY_MINIMAL)
@@ -146,7 +146,7 @@ def _plan_trim(brief: CreativeBrief) -> RevisionPlan:
 
     new_total = sum(clip.duration_seconds for clip in trimmed)
     if new_total >= total or not (
-        MIN_TARGET_RENDER_SECONDS <= new_total <= MAX_TARGET_RENDER_SECONDS
+        PREFERRED_TARGET_RENDER_SECONDS <= new_total <= MAX_TARGET_RENDER_SECONDS
     ):
         return RevisionPlan(route="end", brief=None, summary=_ALREADY_MINIMAL)
 

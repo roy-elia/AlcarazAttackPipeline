@@ -102,7 +102,7 @@ export const slotAt = (i: number, n: number, frame: number): SlotState => {
     // actually drawn is MADEBY_DURATION - frameScale rather than
     // MADEBY_DURATION - 1 — the erase never reaches n and the tag hard-cuts
     // with its final letters still up. That needs a window under 120 frames,
-    // i.e. an edit under four seconds; production edits run 30-45 seconds, so
+    // i.e. an edit under four seconds; production edits run 20-45 seconds, so
     // it is unreachable. Fixing it properly would mean threading frameScale
     // into this module, which exists precisely to be free of the render's
     // parameters, for a case that cannot occur.

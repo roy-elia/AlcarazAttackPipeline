@@ -451,6 +451,34 @@ async def test_candidate_matching_is_bounded_and_always_discards_previews(
 
 
 @pytest.mark.asyncio
+async def test_candidate_matching_uses_short_window_only_when_rescue_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    downloader = _PreviewDownloader(tmp_path)
+    matcher = SameMomentMatcher(
+        settings=_settings(
+            tmp_path,
+            min_source_duration_seconds=20,
+            source_short_edit_rescue_enabled=True,
+        ),
+        downloader=downloader,  # type: ignore[arg-type]
+    )
+    source_frames = _fingerprints(16)
+
+    async def fake_fingerprints(_path: Path, **_kwargs: object):
+        return source_frames
+
+    monkeypatch.setattr(matcher, "_extract_fingerprints", fake_fingerprints)
+    result = await matcher.match_candidates(
+        SameMomentProfile(context_terms=(), fingerprints=source_frames),
+        [_candidate("shortmatch")],
+    )
+
+    assert result.preferred_windows[0].end_time == 20
+
+
+@pytest.mark.asyncio
 async def test_candidate_matching_returns_exact_shifted_verification_window(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

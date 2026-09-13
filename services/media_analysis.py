@@ -23,6 +23,7 @@ from config import Settings, get_settings
 from models import (
     MAX_TARGET_RENDER_SECONDS,
     MIN_TARGET_RENDER_SECONDS,
+    PREFERRED_TARGET_RENDER_SECONDS,
     SOURCE_END_TOLERANCE_SECONDS,
     VERTICAL_HEIGHT,
     VERTICAL_WIDTH,
@@ -2742,6 +2743,11 @@ class SourceMediaAnalysisService:
     def _rejection_reason(self, analysis: SourceMediaAnalysis) -> str | None:
         if analysis.quality_score < self.settings.source_analysis_min_score:
             return "combined media quality score is too low"
+        minimum_render_seconds = (
+            self.settings.source_short_edit_rescue_min_seconds
+            if self.settings.source_short_edit_rescue_enabled
+            else PREFERRED_TARGET_RENDER_SECONDS
+        )
         # The strategist widens a short approved window using the same helper,
         # so admitting a source here promises it can build a brief. Without this
         # the promise was broken quietly: the brief raised in strategy_node and
@@ -2751,11 +2757,12 @@ class SourceMediaAnalysisService:
                 analysis.recommended_start_time,
                 analysis.recommended_end_time,
                 source_duration=analysis.duration_seconds,
+                minimum_seconds=minimum_render_seconds,
             )
             is None
         ):
             return (
-                f"source cannot supply a {MIN_TARGET_RENDER_SECONDS:.0f} second edit"
+                f"source cannot supply a {minimum_render_seconds:.0f} second edit"
             )
         assessment = analysis.visual_assessment
         visual_reason = None
@@ -3219,7 +3226,10 @@ class SourceMediaAnalysisService:
         if duration <= MAX_TARGET_RENDER_SECONDS:
             return 0.0, duration
 
-        window_duration = MIN_TARGET_RENDER_SECONDS
+        # Long sources keep the preferred editorial length. The lower render
+        # floor exists only to rescue a complete native source that has no more
+        # footage to offer; it must not shorten an ordinary selectable window.
+        window_duration = PREFERRED_TARGET_RENDER_SECONDS
         latest_start = max(0.0, duration - window_duration)
         if not samples:
             return 0.0, window_duration
@@ -3295,7 +3305,11 @@ class SourceMediaAnalysisService:
         black_score = max(0.0, 10.0 * (1.0 - (black_ratio * 10.0)))
         duration_score = (
             10.0
-            if MIN_TARGET_RENDER_SECONDS <= duration <= MAX_TARGET_RENDER_SECONDS
+            if (
+                PREFERRED_TARGET_RENDER_SECONDS
+                <= duration
+                <= MAX_TARGET_RENDER_SECONDS
+            )
             else 8.0
         )
         return min(
