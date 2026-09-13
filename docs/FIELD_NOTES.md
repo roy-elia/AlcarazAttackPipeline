@@ -980,6 +980,12 @@ The analysis and negative-verdict cache versions changed with the policy so the
 eligible sources. YouTube's current Shorts rules accept vertical uploads up to
 three minutes and impose no 30-second minimum.
 
+An isolated post-deploy replay then fetched the exact previously rejected source
+`7407834889447410961`: the real media and local-vision path accepted its 29.546
+seconds at 84.2/100, and the strategist produced one 0.0–29.546 second clip at
+1.0× playback. No padding, looping, rendering, review message, or publication
+occurred in that verification.
+
 ### Handle drift is per platform
 
 `example_creator_d` is a live TikTok handle that 404s on YouTube, where the channel is

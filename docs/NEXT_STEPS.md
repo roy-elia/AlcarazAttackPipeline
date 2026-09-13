@@ -81,7 +81,9 @@ rights-cleared clips were 20.4–29.5 seconds and were rejected solely by the
 30-second output floor before the semantic gate could decide them. The opt-in
 short-edit rescue now accepts complete native clips down to 20 seconds while
 keeping 30–45 seconds preferred and every existing quality and approval gate.
-Deploy it with `SOURCE_SHORT_EDIT_RESCUE_ENABLED=true`; watch the first rescued
+It is deployed with `SOURCE_SHORT_EDIT_RESCUE_ENABLED=true`. An isolated replay
+accepted the exact formerly blocked 29.546-second source at 84.2/100 and planned
+one native-speed clip without padding or replay. Watch the first actual rescued
 render in Telegram and leave the 20-second floor unchanged until real retention
 evidence exists.
 
