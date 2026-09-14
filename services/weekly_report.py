@@ -37,6 +37,8 @@ class PipelineRunSummary:
     stopped_before_review: int
     failure_stages: tuple[tuple[str, int], ...] = field(default=())
     destinations: tuple[Platform, ...] = field(default=())
+    metadata_generated: int = 0
+    metadata_fallback: int = 0
 
 
 _PRE_REVIEW_FAILURE_EVENTS = {
@@ -122,6 +124,7 @@ def build_weekly_summary(
         rejected=counts.get("rejected", 0),
         failed=counts.get("failed", 0),
         failure_reasons=_readable_reasons(reasons),
+        handoff_expired=ledger.expired_handoff_count(since=since, until=until),
     )
 
 
@@ -148,6 +151,7 @@ def build_pipeline_run_summary(
     started_threads: set[str] = set()
     reviewed_threads: set[str] = set()
     failures: dict[str, str] = {}
+    metadata_outcomes: dict[str, bool] = {}
     destinations: set[Platform] = set()
 
     try:
@@ -178,6 +182,15 @@ def build_pipeline_run_summary(
             if event_type in _REVIEW_EVENTS:
                 reviewed_threads.add(event_thread)
                 continue
+            if event_type == "optimize_completed":
+                metadata_outcomes[event_thread] = (
+                    payload.get("fallback_used") is True
+                    or (
+                        payload.get("fallback_used") is None
+                        and payload.get("metadata_grounded") is False
+                    )
+                )
+                continue
             stage = _pre_review_failure_stage(event_type, payload)
             if stage is not None:
                 failures[event_thread] = stage
@@ -191,6 +204,11 @@ def build_pipeline_run_summary(
         failures.get(thread_id, "unclassified before review")
         for thread_id in stopped
     )
+    weekly_metadata_outcomes = {
+        thread_id: fallback
+        for thread_id, fallback in metadata_outcomes.items()
+        if thread_id in started_threads
+    }
     return PipelineRunSummary(
         period_start=start,
         period_end=end,
@@ -201,6 +219,8 @@ def build_pipeline_run_summary(
             sorted(failure_counts.items(), key=lambda item: (-item[1], item[0]))
         ),
         destinations=tuple(sorted(destinations, key=lambda item: item.value)),
+        metadata_generated=len(weekly_metadata_outcomes),
+        metadata_fallback=sum(weekly_metadata_outcomes.values()),
     )
 
 

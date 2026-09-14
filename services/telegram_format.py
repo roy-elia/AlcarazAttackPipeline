@@ -92,6 +92,10 @@ class WeeklySummary:
     # it as successful would report an audience the video does not have, and
     # leaving it out would make the total larger than the parts it lists.
     drafted: int = 0
+    # An expired Inbox handoff is operator follow-up, not a provider or pipeline
+    # failure. Keep it separate so the digest does not blame this week's runs
+    # when an older upload reaches its confirmation deadline.
+    handoff_expired: int = 0
 
 
 def escape_html(text: str) -> str:

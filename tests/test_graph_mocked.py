@@ -2808,13 +2808,12 @@ async def test_optimizer_retries_one_ungrounded_answer_before_fallback(
     tmp_path,
     creative_brief: CreativeBrief,
 ) -> None:
-    calls = 0
+    prompts: list[object] = []
 
     class CorrectingStructuredLlm:
-        async def ainvoke(self, _prompt: object) -> OptimizedMetadata:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
+        async def ainvoke(self, prompt: object) -> OptimizedMetadata:
+            prompts.append(prompt)
+            if len(prompts) == 1:
                 return OptimizedMetadata(
                     platform=Platform.TIKTOK,
                     title="Nadal wins the final",
@@ -2864,7 +2863,10 @@ async def test_optimizer_retries_one_ungrounded_answer_before_fallback(
         update["optimized_metadata"]["tiktok"]
     )
 
-    assert calls == 2
+    assert len(prompts) == 2
+    correction = str(prompts[1])
+    assert "unsupported_entity:nadal" in correction
+    assert "unsupported_outcome:wins" in correction
     assert metadata.title == creative_brief.hook_text
     assert "source-derived metadata" not in update["logs"][-1]
 

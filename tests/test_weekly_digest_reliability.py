@@ -175,6 +175,49 @@ def test_the_digest_counts_failures_before_review(settings) -> None:
     assert "6 of 8 runs that reached rendering or review" in message
 
 
+def test_the_digest_recommends_source_review_after_repeated_discovery_stops(
+    settings,
+) -> None:
+    pipeline = PipelineRunSummary(
+        period_start=(MONDAY - timedelta(days=7)).date(),
+        period_end=(MONDAY - timedelta(days=1)).date(),
+        started=9,
+        reached_review=6,
+        stopped_before_review=3,
+        failure_stages=(("discovery", 3),),
+    )
+
+    message = build_digest(
+        settings,
+        now=MONDAY,
+        pipeline_summary=pipeline,
+    ).as_message()
+
+    assert "Review the active source pool before tuning creative" in message
+    assert "3 of 9 scheduled runs stopped in discovery" in message
+
+
+def test_the_digest_recommends_fixing_frequent_metadata_fallback(settings) -> None:
+    pipeline = PipelineRunSummary(
+        period_start=(MONDAY - timedelta(days=7)).date(),
+        period_end=(MONDAY - timedelta(days=1)).date(),
+        started=5,
+        reached_review=5,
+        stopped_before_review=0,
+        metadata_generated=5,
+        metadata_fallback=4,
+    )
+
+    message = build_digest(
+        settings,
+        now=MONDAY,
+        pipeline_summary=pipeline,
+    ).as_message()
+
+    assert "Fix metadata grounding before testing titles" in message
+    assert "4 of 5 optimization runs used fallback copy" in message
+
+
 def test_the_digest_still_builds_without_a_registry(settings) -> None:
     """build_digest is called from a worker that may not pass every store."""
 

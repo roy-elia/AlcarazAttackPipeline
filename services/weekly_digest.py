@@ -296,6 +296,14 @@ def _reliability_section(
     after_review.append(f"{summary.successful} published")
     lines.append("after review: " + ", ".join(after_review))
 
+    if summary.handoff_expired:
+        lines.append(
+            "operator follow-up: "
+            f"{summary.handoff_expired} TikTok Inbox handoff"
+            f"{'s' if summary.handoff_expired != 1 else ''} reached the confirmation "
+            "deadline"
+        )
+
     # Already ordered worst-first by the summary builder.
     lines.extend(
         f"{count}x  {reason}"
@@ -429,10 +437,23 @@ def _actions_section(
         ]
         failed_renders = sum(count for _stage, count in render_failures)
         render_opportunities = failed_renders + pipeline.reached_review
+        discovery_failures = dict(pipeline.failure_stages).get("discovery", 0)
     else:
         render_failures = []
         failed_renders = 0
         render_opportunities = 0
+        discovery_failures = 0
+    if (
+        pipeline is not None
+        and discovery_failures >= 2
+        and pipeline.started
+        and discovery_failures / pipeline.started >= 0.20
+    ):
+        lines.append(
+            "Review the active source pool before tuning creative - "
+            f"{discovery_failures} of {pipeline.started} scheduled runs stopped "
+            "in discovery"
+        )
     if (
         failed_renders >= 2
         and render_opportunities
@@ -443,6 +464,17 @@ def _actions_section(
             "Fix rendering losses before tuning metadata - "
             f"{failed_renders} of {render_opportunities} runs that reached rendering "
             f"or review stopped during rendering; {count} stopped at {stage}"
+        )
+    if (
+        pipeline is not None
+        and pipeline.metadata_fallback >= 3
+        and pipeline.metadata_generated
+        and pipeline.metadata_fallback / pipeline.metadata_generated >= 0.50
+    ):
+        lines.append(
+            "Fix metadata grounding before testing titles - "
+            f"{pipeline.metadata_fallback} of {pipeline.metadata_generated} "
+            "optimization runs used fallback copy"
         )
     lines.extend(
         f"{finding.action} - {finding.evidence}"

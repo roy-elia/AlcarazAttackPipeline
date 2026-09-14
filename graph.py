@@ -1914,7 +1914,8 @@ async def optimize_node(state: PipelineState) -> dict:
             fallback_reason = "parser_non_object"
     if not isinstance(metadata, OptimizedMetadata):
         metadata = OptimizedMetadata.model_validate(metadata)
-    metadata_grounded = _optimizer_metadata_is_grounded(metadata, state)
+    grounding_failures = _optimizer_metadata_grounding_failures(metadata, state)
+    metadata_grounded = not grounding_failures
     if not metadata_grounded and not fallback_used:
         generation_attempts = 2
         correction_prompt = [
@@ -1924,7 +1925,9 @@ async def optimize_node(state: PipelineState) -> dict:
                 "Your previous response used a player, tournament, action, or "
                 "outcome absent from the supplied source facts. Try once more. "
                 "Use only the names listed in HARD NAMING LIMITS, generic tennis "
-                "terms, and actions stated in the hook or source description.",
+                "terms, and actions stated in the hook or source description. "
+                "Correct every failed check listed here: "
+                + ", ".join(grounding_failures),
             ),
         ]
         try:
@@ -1934,11 +1937,17 @@ async def optimize_node(state: PipelineState) -> dict:
         except (OutputParserException, TypeError, ValueError):
             fallback_reason = "regeneration_invalid"
         else:
-            if _optimizer_metadata_is_grounded(regenerated, state):
+            regenerated_failures = _optimizer_metadata_grounding_failures(
+                regenerated,
+                state,
+            )
+            if not regenerated_failures:
                 metadata = regenerated
                 metadata_grounded = True
                 metadata_repaired = True
+                grounding_failures = ()
             else:
+                grounding_failures = regenerated_failures
                 fallback_reason = "regeneration_ungrounded"
     if not metadata_grounded:
         metadata = _fallback_optimized_metadata(state)
@@ -2015,6 +2024,7 @@ async def optimize_node(state: PipelineState) -> dict:
             "fallback_used": fallback_used,
             "fallback_reason": fallback_reason,
             "generation_attempts": generation_attempts,
+            "grounding_failures": list(grounding_failures),
             "platform_rule_failures": platform_rule_failures,
         },
     )
@@ -2702,8 +2712,20 @@ def _optimizer_metadata_is_grounded(
 ) -> bool:
     """Reject unsupported named entities from otherwise valid model output."""
 
-    if state.active_brief is None or metadata.platform != state.destination_platform:
-        return False
+    return not _optimizer_metadata_grounding_failures(metadata, state)
+
+
+def _optimizer_metadata_grounding_failures(
+    metadata: OptimizedMetadata,
+    state: PipelineState,
+) -> tuple[str, ...]:
+    """Name bounded grounding failures so one retry can correct exact faults."""
+
+    if state.active_brief is None:
+        return ("missing_active_brief",)
+    failures: list[str] = []
+    if metadata.platform != state.destination_platform:
+        failures.append("platform_mismatch")
     source = state.active_brief.source
     analysis = source.media_analysis
     visible_players = (
@@ -2731,16 +2753,18 @@ def _optimizer_metadata_is_grounded(
     )
     normalized_source = source_text.casefold()
     normalized_candidate = candidate_text.casefold()
-    if any(
-        term in normalized_candidate and term not in normalized_source
+    failures.extend(
+        f"unsupported_outcome:{term.replace(' ', '_')}"
         for term in GROUNDED_OUTCOME_TERMS
-    ):
-        return False
-    if "alcazar" in _compact_text(candidate_text):
-        return False
-    return _grounded_entities(candidate_text).issubset(
-        _grounded_entities(source_text)
+        if term in normalized_candidate and term not in normalized_source
     )
+    if "alcazar" in _compact_text(candidate_text):
+        failures.append("misspelled_player:alcazar")
+    unsupported_entities = sorted(
+        _grounded_entities(candidate_text) - _grounded_entities(source_text)
+    )
+    failures.extend(f"unsupported_entity:{name}" for name in unsupported_entities)
+    return tuple(dict.fromkeys(failures))
 
 
 def _grounded_entities(value: str) -> set[str]:

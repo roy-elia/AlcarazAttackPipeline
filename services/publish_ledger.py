@@ -1026,11 +1026,12 @@ class PublishLedger:
         since: datetime,
         until: datetime,
     ) -> tuple[tuple[str, int], ...]:
-        """Group terminal failure messages in a half-open window by exact text.
+        """Group pipeline failure messages in a half-open window by exact text.
 
         Returned verbatim. Redaction belongs to whoever is about to display
         them, because this ledger is also read by callers that need the real
-        provider message.
+        provider message. Expired Inbox handoffs are excluded because they are
+        operator follow-up and reported separately by expired_handoff_count.
         """
 
         if since.tzinfo is None or until.tzinfo is None:
@@ -1041,6 +1042,7 @@ class PublishLedger:
                 SELECT error_message, COUNT(*) AS total FROM publish_attempts
                 WHERE destination_platform = ?
                   AND status = 'needs_reconciliation'
+                  AND COALESCE(handoff_status, '') != 'EXPIRED'
                   AND error_message IS NOT NULL AND error_message != ''
                   AND updated_at >= ? AND updated_at < ?
                 GROUP BY error_message
@@ -1054,6 +1056,31 @@ class PublishLedger:
         return tuple(
             (str(row["error_message"]), int(row["total"])) for row in rows
         )
+
+    def expired_handoff_count(
+        self,
+        *,
+        since: datetime,
+        until: datetime,
+    ) -> int:
+        """Count Inbox handoffs whose confirmation window expired this week."""
+
+        if since.tzinfo is None or until.tzinfo is None:
+            raise ValueError("handoff expiry bounds require timezone-aware values")
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS total FROM publish_attempts
+                WHERE destination_platform = ? AND handoff_status = 'EXPIRED'
+                  AND updated_at >= ? AND updated_at < ?
+                """,
+                (
+                    Platform.TIKTOK.value,
+                    since.astimezone(timezone.utc).isoformat(),
+                    until.astimezone(timezone.utc).isoformat(),
+                ),
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
 
     def last_terminal_error(
         self,

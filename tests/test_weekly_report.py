@@ -171,6 +171,40 @@ def test_pre_review_failures_are_counted_from_the_audit_stream(tmp_path) -> None
     assert summary.destinations == (Platform.YOUTUBE_SHORTS,)
 
 
+def test_pipeline_summary_counts_metadata_fallback_once_per_weekly_run(tmp_path) -> None:
+    settings = _settings(tmp_path, audit_runs_dir=tmp_path / "audit")
+    root = AuditService(settings).runs_dir
+    inside = MONDAY - timedelta(days=2)
+
+    def write(thread_id: str, event_type: str, payload: dict[str, object]) -> None:
+        run_dir = root / thread_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        with (run_dir / "events.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "timestamp": inside.isoformat(),
+                        "thread_id": thread_id,
+                        "event_type": event_type,
+                        "payload": payload,
+                    }
+                )
+                + "\n"
+            )
+
+    for thread_id in ("fallback", "grounded"):
+        write(thread_id, "pipeline_started", {})
+    write("fallback", "optimize_completed", {"metadata_grounded": False})
+    write("fallback", "optimize_completed", {"fallback_used": True})
+    write("grounded", "optimize_completed", {"fallback_used": False})
+    write("old-run", "optimize_completed", {"fallback_used": True})
+
+    summary = build_pipeline_run_summary(settings, now=MONDAY)
+
+    assert summary.metadata_generated == 2
+    assert summary.metadata_fallback == 1
+
+
 def test_pipeline_summary_excludes_local_and_out_of_window_runs(tmp_path) -> None:
     settings = _settings(tmp_path, audit_runs_dir=tmp_path / "audit")
     root = AuditService(settings).runs_dir
@@ -274,6 +308,48 @@ def test_failures_from_an_earlier_week_stay_out_of_this_report(tmp_path) -> None
     )
 
     assert dict(summary.failure_reasons) == {"quota exceeded": 1}
+
+
+def test_expired_inbox_handoffs_are_operator_follow_up_not_failure_reasons(
+    tmp_path,
+) -> None:
+    settings = _settings(tmp_path)
+    ledger = PublishLedger(settings)
+    ledger.claim(
+        thread_id="expired",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:expired",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-expired",
+        content_sha256="e" * 64,
+    )
+    ledger.mark_drafted(
+        "expired",
+        Platform.TIKTOK,
+        "render-expired",
+        "v_inbox_file~v2.expired",
+    )
+    ledger.record_draft_handoff_status(
+        thread_id="expired",
+        render_id="render-expired",
+        publish_id="v_inbox_file~v2.expired",
+        handoff_status="EXPIRED",
+    )
+    with sqlite3.connect(ledger.path) as connection:
+        connection.execute(
+            "UPDATE publish_attempts SET updated_at = ? WHERE thread_id = ?",
+            ((MONDAY - timedelta(days=2)).isoformat(), "expired"),
+        )
+
+    summary = build_weekly_summary(
+        registry=TelegramReviewRegistry.from_settings(settings),
+        ledger=ledger,
+        destination_platform=(Platform.YOUTUBE_SHORTS, Platform.TIKTOK),
+        now=MONDAY,
+    )
+
+    assert summary.handoff_expired == 1
+    assert summary.failure_reasons == ()
 
 
 def test_a_credential_in_a_failure_reason_never_reaches_the_report(tmp_path) -> None:
