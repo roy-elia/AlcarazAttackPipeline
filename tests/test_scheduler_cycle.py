@@ -327,6 +327,44 @@ def test_evaluate_cycle_runs_inside_local_audience_window(tmp_path) -> None:
     assert decision.reason == "ok"
 
 
+def test_evaluate_cycle_uses_the_local_weekday_audience_window(tmp_path) -> None:
+    config = _config(
+        tmp_path,
+        posting_window_enabled=True,
+        posting_timezone="America/Toronto",
+        posting_window_start=time(8, 0),
+        posting_window_end=time(14, 0),
+        posting_windows_by_weekday={
+            0: (time(10, 0), time(11, 0)),
+            6: (time(8, 0), time(14, 0)),
+        },
+    )
+
+    sunday = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda destination, since: 0,
+        now=datetime(2026, 7, 12, 12, 30, tzinfo=timezone.utc),
+    )
+    monday_early = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda destination, since: 0,
+        now=datetime(2026, 7, 13, 13, 30, tzinfo=timezone.utc),
+    )
+    monday_open = scheduler.evaluate_cycle(
+        config,
+        _budget(tmp_path),
+        posts_today=lambda destination, since: 0,
+        now=datetime(2026, 7, 13, 14, 30, tzinfo=timezone.utc),
+    )
+
+    assert sunday.should_run is True
+    assert monday_early.reason == "posting_window_closed"
+    assert "10:00-11:00" in monday_early.message
+    assert monday_open.should_run is True
+
+
 def test_evaluate_cycle_uses_montreal_after_timezone_transition(tmp_path) -> None:
     config = _config(
         tmp_path,

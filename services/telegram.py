@@ -1243,11 +1243,11 @@ class HumanApprovalService:
         )
         if not self.settings.candidate_queue_enabled:
             return f"Approval action: publish to {destination} immediately."
-        timezone_name = self.settings.scheduler_timezone_at(
-            datetime.now(timezone.utc)
-        )
-        start = self.settings.scheduler_posting_window_start.strftime("%H:%M")
-        end = self.settings.scheduler_posting_window_end.strftime("%H:%M")
+        now = datetime.now(timezone.utc)
+        timezone_name = self.settings.scheduler_timezone_at(now)
+        posting_start, posting_end = self.settings.scheduler_posting_window_at(now)
+        start = posting_start.strftime("%H:%M")
+        end = posting_end.strftime("%H:%M")
         return (
             f"Approval action: queue for {destination}; publish during the next "
             f"{start}-{end} {timezone_name} posting window."

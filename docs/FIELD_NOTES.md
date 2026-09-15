@@ -1337,6 +1337,21 @@ drawn from other channels; the prompt rule was measured on the accounts being
 modelled. Cross-channel movement is a reason to offer the model a choice, not a
 reason to overwrite a first-party measurement.
 
+### Viewer availability is morning-heavy and varies by weekday
+
+Measured 2026-09-15 from YouTube Studio's trailing-28-day "When your viewers
+are on YouTube" heatmap, shown in the channel's Montreal local time (GMT-0400).
+The brightest hourly blocks are Sunday 08:00–14:00, Monday 10:00–11:00,
+Tuesday 10:00–13:00, Wednesday 10:00–12:00, Thursday 10:00–11:00, Friday
+08:00–12:00, and Saturday 09:00–14:00. The intervals use an exclusive end: a
+bright 13:00 block becomes an end time of 14:00.
+
+YouTube's own note on the chart says publish time is not known to directly
+affect long-term performance. Use these windows to improve the chance of an
+active initial audience, not as a causal engagement claim. The scheduler now
+supports these as weekday overrides in `America/Toronto`; the single global
+window remains only as a fallback for an omitted day.
+
 ### The digest proposes, it never applies
 
 The scout's account list is *pooled* before ranking, so reordering `--accounts`

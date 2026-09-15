@@ -37,6 +37,7 @@ from services.tennis_calendar import normalize_tournament_name
 logger = logging.getLogger(__name__)
 
 _SETTINGS_SHAPED_ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*")
+SCHEDULER_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _DOCUMENTED_PASSTHROUGH_ENV_KEYS = frozenset(
     {
         "TIKTOK_OPEN_ID",
@@ -462,6 +463,16 @@ class Settings(BaseSettings):
     scheduler_posting_window_end: datetime_time = Field(
         default=datetime_time(hour=20),
         description="Exclusive local end of the audience-activity window.",
+    )
+    scheduler_posting_windows_by_weekday: dict[
+        str,
+        tuple[datetime_time, datetime_time],
+    ] = Field(
+        default_factory=dict,
+        description=(
+            "Optional local start/end windows keyed by mon..sun. A missing day "
+            "uses SCHEDULER_POSTING_WINDOW_START/END."
+        ),
     )
     max_daily_posts_per_destination: int = Field(
         default=2,
@@ -3198,6 +3209,26 @@ class Settings(BaseSettings):
                 "SCHEDULER_POSTING_WINDOW_START and "
                 "SCHEDULER_POSTING_WINDOW_END must differ"
             )
+        unknown_weekdays = set(self.scheduler_posting_windows_by_weekday) - set(
+            SCHEDULER_WEEKDAYS
+        )
+        if unknown_weekdays:
+            raise ValueError(
+                "SCHEDULER_POSTING_WINDOWS_BY_WEEKDAY keys must be mon..sun; "
+                f"unknown: {', '.join(sorted(unknown_weekdays))}"
+            )
+        equal_windows = sorted(
+            weekday
+            for weekday, (start, end) in (
+                self.scheduler_posting_windows_by_weekday.items()
+            )
+            if start == end
+        )
+        if equal_windows:
+            raise ValueError(
+                "weekday posting-window start and end must differ: "
+                + ", ".join(equal_windows)
+            )
         if self.candidate_queue_enabled and not self.scheduler_posting_window_enabled:
             raise ValueError(
                 "CANDIDATE_QUEUE_ENABLED=true requires "
@@ -3819,6 +3850,34 @@ class Settings(BaseSettings):
         ):
             return after_transition
         return self.scheduler_timezone
+
+    def scheduler_posting_window_at(
+        self,
+        instant: datetime,
+    ) -> tuple[datetime_time, datetime_time]:
+        """Return the audience window for the instant's configured local day."""
+
+        timezone_name = self.scheduler_timezone_at(instant)
+        local_day = instant.astimezone(ZoneInfo(timezone_name)).weekday()
+        weekday = SCHEDULER_WEEKDAYS[local_day]
+        return self.scheduler_posting_windows_by_weekday.get(
+            weekday,
+            (
+                self.scheduler_posting_window_start,
+                self.scheduler_posting_window_end,
+            ),
+        )
+
+    def scheduler_posting_windows(self) -> dict[
+        int,
+        tuple[datetime_time, datetime_time],
+    ]:
+        """Return validated weekday overrides in datetime.weekday() order."""
+
+        return {
+            SCHEDULER_WEEKDAYS.index(weekday): window
+            for weekday, window in self.scheduler_posting_windows_by_weekday.items()
+        }
 
 
 def secret_value(secret: SecretStr | str | None) -> str | None:

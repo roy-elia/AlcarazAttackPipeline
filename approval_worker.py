@@ -366,12 +366,14 @@ async def _run_review_round(
                 else None
             ),
         )
+        now = datetime.now(timezone.utc)
+        posting_start, posting_end = settings.scheduler_posting_window_at(now)
         queued_message = (
             "[PIPELINE UPDATE] Approved and queued\n\n"
             "Next: Publication is scheduled for "
-            f"{settings.scheduler_posting_window_start.strftime('%H:%M')}-"
-            f"{settings.scheduler_posting_window_end.strftime('%H:%M')} "
-            f"{settings.scheduler_timezone_at(datetime.now(timezone.utc))}."
+            f"{posting_start.strftime('%H:%M')}-"
+            f"{posting_end.strftime('%H:%M')} "
+            f"{settings.scheduler_timezone_at(now)}."
         )
         await _edit_review_status(
             settings,

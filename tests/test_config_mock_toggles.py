@@ -73,6 +73,41 @@ def test_scheduler_audience_window_parses_local_time_and_timezone() -> None:
     assert settings.scheduler_posting_window_end == time(20, 0)
 
 
+def test_scheduler_parses_and_selects_weekday_audience_windows() -> None:
+    settings = Settings(
+        scheduler_posting_window_enabled=True,
+        scheduler_timezone="America/Toronto",
+        scheduler_posting_window_start="08:00",
+        scheduler_posting_window_end="14:00",
+        scheduler_posting_windows_by_weekday={
+            "mon": ["10:00", "11:00"],
+            "sun": ["08:00", "14:00"],
+        },
+        _env_file=None,
+    )
+
+    assert settings.scheduler_posting_window_at(
+        datetime(2026, 7, 12, 14, 0, tzinfo=timezone.utc)
+    ) == (time(8, 0), time(14, 0))
+    assert settings.scheduler_posting_window_at(
+        datetime(2026, 7, 13, 14, 0, tzinfo=timezone.utc)
+    ) == (time(10, 0), time(11, 0))
+
+
+def test_scheduler_rejects_invalid_weekday_audience_windows() -> None:
+    with pytest.raises(ValueError, match="keys must be mon..sun"):
+        Settings(
+            scheduler_posting_windows_by_weekday={"monday": ["10:00", "11:00"]},
+            _env_file=None,
+        )
+
+    with pytest.raises(ValueError, match="start and end must differ"):
+        Settings(
+            scheduler_posting_windows_by_weekday={"mon": ["10:00", "10:00"]},
+            _env_file=None,
+        )
+
+
 def test_scheduler_timezone_switches_at_configured_instant() -> None:
     settings = Settings(
         scheduler_timezone="Asia/Nicosia",

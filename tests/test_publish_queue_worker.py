@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,6 +41,41 @@ def test_dispatcher_does_nothing_before_publication_window(
     result = publish_queue_worker.main(
         ["--destination", "youtube_shorts", "--runs-dir", str(runs_dir)],
         now=datetime(2026, 7, 26, 10, 0, tzinfo=timezone.utc),
+        runner=lambda command, timeout, grace: 99,
+    )
+
+    assert result == 0
+
+
+def test_dispatcher_uses_the_local_weekday_publication_window(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = Settings(
+        mock_mode=True,
+        candidate_queue_enabled=True,
+        candidate_queue_path=tmp_path / "candidate_queue.sqlite",
+        scheduler_posting_window_enabled=True,
+        scheduler_timezone="America/Toronto",
+        scheduler_posting_window_start="08:00",
+        scheduler_posting_window_end="14:00",
+        scheduler_posting_windows_by_weekday={
+            "mon": (time(10, 0), time(11, 0)),
+        },
+        _env_file=None,
+    )
+    monkeypatch.setattr(
+        publish_queue_worker,
+        "get_settings",
+        lambda: settings,
+    )
+
+    result = publish_queue_worker.main(
+        ["--destination", "youtube_shorts", "--runs-dir", str(runs_dir)],
+        # Monday 11:30 Montreal: inside the global fallback, outside Monday.
+        now=datetime(2026, 7, 13, 15, 30, tzinfo=timezone.utc),
         runner=lambda command, timeout, grace: 99,
     )
 
@@ -316,4 +351,3 @@ def test_dispatcher_default_runner_launches_the_approval_worker(
     assert result == 0
     assert launched["timeout"] == 120
     assert str(publish_queue_worker.APPROVAL_WORKER) in launched["command"]
-

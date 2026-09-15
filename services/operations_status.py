@@ -184,6 +184,9 @@ class OperationsStatusService:
         instant = self._utc(now)
         posting_timezone = self.settings.scheduler_timezone_at(instant)
         local_now = instant.astimezone(ZoneInfo(posting_timezone))
+        posting_start, posting_end = self.settings.scheduler_posting_window_at(
+            instant
+        )
         agent_raw = inspect_status(self.launch_agent_label)
         queue = CandidateQueue(self.settings, runs_dir=self.runs_dir)
         source_registry = SourceRegistry(self.settings, runs_dir=self.runs_dir)
@@ -424,11 +427,17 @@ class OperationsStatusService:
                     self.settings.candidate_preparation_window_start.strftime("%H:%M")
                 ),
                 "publication_start": (
-                    self.settings.scheduler_posting_window_start.strftime("%H:%M")
+                    posting_start.strftime("%H:%M")
                 ),
                 "publication_end": (
-                    self.settings.scheduler_posting_window_end.strftime("%H:%M")
+                    posting_end.strftime("%H:%M")
                 ),
+                "weekday_windows": {
+                    weekday: [start.strftime("%H:%M"), end.strftime("%H:%M")]
+                    for weekday, (start, end) in (
+                        self.settings.scheduler_posting_windows_by_weekday.items()
+                    )
+                },
             },
             "agent": {
                 "installed": bool(agent_raw.get("installed")),

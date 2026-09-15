@@ -124,7 +124,9 @@ state whether a cycle may proceed, in this order (`scheduler.evaluate_cycle`):
    per core above `RESOURCE_MAX_LOAD_PER_CORE`, or on battery when
    `SCHEDULER_PAUSE_ON_BATTERY` is on (it is currently off). First, deliberately:
    a saturated box then costs nothing.
-2. `posting_window_closed` — outside 17:00–20:00 in the effective timezone.
+2. `posting_window_closed` — outside the effective timezone's audience window.
+   `SCHEDULER_POSTING_WINDOWS_BY_WEEKDAY` may provide a different start/end pair
+   for each local weekday; any omitted day uses the global start/end fallback.
 3. `cadence_met` — discovery already ran its `SCHEDULER_RUNS_PER_DAY` allowance,
    or already ran in the current UTC cadence slot.
 4. `frequency_capped` — the destination already posted its daily maximum.

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -130,6 +130,10 @@ class SchedulerConfig:
     posting_timezone_transition_at: datetime | None = None
     posting_window_start: datetime_time = datetime_time(hour=17)
     posting_window_end: datetime_time = datetime_time(hour=20)
+    posting_windows_by_weekday: Mapping[
+        int,
+        tuple[datetime_time, datetime_time],
+    ] = field(default_factory=dict)
     retry_until_post: bool = False
     candidate_queue_enabled: bool = False
     candidate_queue_target_depth: int = 2
@@ -437,15 +441,21 @@ def evaluate_cycle(
     posting_timezone = _effective_posting_timezone(config, now)
     local_now = now.astimezone(ZoneInfo(posting_timezone))
     if config.posting_window_enabled:
+        posting_window_start, posting_window_end = (
+            config.posting_windows_by_weekday.get(
+                local_now.weekday(),
+                (config.posting_window_start, config.posting_window_end),
+            )
+        )
         active_window_start = (
             config.candidate_preparation_window_start
             if config.candidate_queue_enabled
-            else config.posting_window_start
+            else posting_window_start
         )
         if not _time_is_within_window(
             local_now.time(),
             start=active_window_start,
-            end=config.posting_window_end,
+            end=posting_window_end,
         ):
             return CycleDecision(
                 False,
@@ -455,7 +465,7 @@ def evaluate_cycle(
                 f"{local_now.strftime('%H:%M')} {posting_timezone}; "
                 "scheduled window is "
                 f"{active_window_start.strftime('%H:%M')}-"
-                f"{config.posting_window_end.strftime('%H:%M')}.",
+                f"{posting_window_end.strftime('%H:%M')}.",
                 0,
             )
 
@@ -1379,6 +1389,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         posting_window_start=settings.scheduler_posting_window_start,
         posting_window_end=settings.scheduler_posting_window_end,
+        posting_windows_by_weekday=settings.scheduler_posting_windows(),
         retry_until_post=retry_until_post,
         candidate_queue_enabled=settings.candidate_queue_enabled,
         candidate_queue_target_depth=settings.candidate_queue_target_depth,

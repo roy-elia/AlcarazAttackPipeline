@@ -91,10 +91,13 @@ def main(
         raise ValueError("queue worker clock must be timezone-aware")
     posting_timezone = settings.scheduler_timezone_at(instant)
     local_now = instant.astimezone(ZoneInfo(posting_timezone))
+    posting_window_start, posting_window_end = settings.scheduler_posting_window_at(
+        instant
+    )
     if not _time_is_within_window(
         local_now.time(),
-        start=settings.scheduler_posting_window_start,
-        end=settings.scheduler_posting_window_end,
+        start=posting_window_start,
+        end=posting_window_end,
     ):
         print(
             json.dumps(
