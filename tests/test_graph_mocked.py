@@ -2871,6 +2871,69 @@ async def test_optimizer_retries_one_ungrounded_answer_before_fallback(
     assert "source-derived metadata" not in update["logs"][-1]
 
 
+@pytest.mark.asyncio
+async def test_optimizer_binds_model_platform_without_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    prompts: list[object] = []
+
+    class WrongPlatformStructuredLlm:
+        async def ainvoke(self, prompt: object) -> OptimizedMetadata:
+            prompts.append(prompt)
+            return OptimizedMetadata(
+                platform=Platform.TIKTOK,
+                title="Alcaraz takes over this point 🔥",
+                caption=(
+                    "Alcaraz controls the rally.\n"
+                    "The full point shows the change in timing."
+                ),
+                tags=["Alcaraz", "tennis rally"],
+                hashtags=["#Alcaraz", "#tennis"],
+            )
+
+    monkeypatch.setattr(
+        pipeline_graph,
+        "create_structured_llm",
+        lambda *_args, **_kwargs: WrongPlatformStructuredLlm(),
+    )
+    monkeypatch.setattr(
+        pipeline_graph,
+        "get_settings",
+        lambda: Settings(
+            mock_mode=True,
+            mock_optimizer=False,
+            llm_provider="ollama",
+            audit_enabled=False,
+            audit_runs_dir=tmp_path,
+            _env_file=None,
+        ),
+    )
+    state = PipelineState(
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        target_accounts=["example_creator_e"],
+        scouted_videos=[creative_brief.source],
+        active_brief=creative_brief,
+        render_output=RenderedAsset(
+            provider=RenderProvider.REMOTION,
+            render_id="render-platform-binding",
+            output_path="runs/render-platform-binding/video.mp4",
+            content_sha256="9" * 64,
+        ),
+    )
+
+    update = await pipeline_graph.optimize_node(state)
+    metadata = OptimizedMetadata.model_validate(
+        update["optimized_metadata"]["youtube_shorts"]
+    )
+
+    assert len(prompts) == 1
+    assert metadata.platform == Platform.YOUTUBE_SHORTS
+    assert "normalized local model metadata" in update["logs"][-1]
+
+
 def test_optimizer_platform_rules_cover_search_metadata_limits(
     creative_brief: CreativeBrief,
 ) -> None:

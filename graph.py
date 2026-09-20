@@ -1914,6 +1914,8 @@ async def optimize_node(state: PipelineState) -> dict:
             fallback_reason = "parser_non_object"
     if not isinstance(metadata, OptimizedMetadata):
         metadata = OptimizedMetadata.model_validate(metadata)
+    metadata, platform_repaired = _bind_metadata_to_destination(metadata, state)
+    metadata_repaired = metadata_repaired or platform_repaired
     grounding_failures = _optimizer_metadata_grounding_failures(metadata, state)
     metadata_grounded = not grounding_failures
     if not metadata_grounded and not fallback_used:
@@ -1934,6 +1936,7 @@ async def optimize_node(state: PipelineState) -> dict:
             regenerated = await structured_llm.ainvoke(correction_prompt)
             if not isinstance(regenerated, OptimizedMetadata):
                 regenerated = OptimizedMetadata.model_validate(regenerated)
+            regenerated, _ = _bind_metadata_to_destination(regenerated, state)
         except (OutputParserException, TypeError, ValueError):
             fallback_reason = "regeneration_invalid"
         else:
@@ -2713,6 +2716,25 @@ def _optimizer_metadata_is_grounded(
     """Reject unsupported named entities from otherwise valid model output."""
 
     return not _optimizer_metadata_grounding_failures(metadata, state)
+
+
+def _bind_metadata_to_destination(
+    metadata: OptimizedMetadata,
+    state: PipelineState,
+) -> tuple[OptimizedMetadata, bool]:
+    """Make the routing-owned platform field deterministic.
+
+    The model writes creative copy, but the graph already selected the destination.
+    Treating a wrong enum as a semantic grounding failure needlessly retried and then
+    discarded otherwise valid metadata.
+    """
+
+    if metadata.platform == state.destination_platform:
+        return metadata, False
+    return (
+        metadata.model_copy(update={"platform": state.destination_platform}),
+        True,
+    )
 
 
 def _optimizer_metadata_grounding_failures(

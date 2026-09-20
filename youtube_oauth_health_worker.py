@@ -142,6 +142,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
     except Exception:  # noqa: BLE001 - diagnostics intentionally store type-free code
         reason = "channel_verification_failed"
 
+    # The provider check may refresh and rewrite the token store. Bind the verdict
+    # to the revision that exists after the check, not the stale pre-check revision
+    # used for the cache lookup.
+    revision = store.token_revision(settings)
     health = store.save(
         ready=ready,
         reason_code=reason,
