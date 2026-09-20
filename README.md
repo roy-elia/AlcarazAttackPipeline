@@ -450,6 +450,11 @@ Install the tested YouTube-to-private-TikTok supervisor as a user LaunchAgent:
   --accounts example_creator_a example_creator_b
 ```
 
+For an unattended Linux ARM64 host, follow the guarded Oracle Always Free
+runbook in [`deploy/oracle-free/README.md`](deploy/oracle-free/README.md). It
+installs a systemd service without starting it; the laptop supervisor must be
+stopped before the final cloud cutover.
+
 For scheduled, zero-cost TikTok profile discovery to public YouTube Shorts, use
 the rights-cleared profile mode. With `TIKTOK_DISCOVERY_PROVIDER=yt_dlp`, this
 never falls back to paid search. Local TikTok search is unsupported, so do not

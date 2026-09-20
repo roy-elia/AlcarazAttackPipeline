@@ -1,0 +1,32 @@
+[Unit]
+Description=Alcaraz Attack Pipeline
+Wants=network-online.target
+After=network-online.target ollama.service
+Requires=ollama.service
+
+[Service]
+Type=simple
+User=@@SERVICE_USER@@
+Group=@@SERVICE_GROUP@@
+WorkingDirectory=@@PROJECT_ROOT@@
+Environment="HOME=@@SERVICE_HOME@@"
+Environment="PATH=@@PROJECT_ROOT@@/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract"
+Environment="FFMPEG_BIN=/usr/bin/ffmpeg"
+Environment="FFPROBE_BIN=/usr/bin/ffprobe"
+Environment="REMOTION_NODE_BIN=/usr/local/bin/node"
+Environment="REMOTION_RENDER_TIMEOUT_SECONDS=3600"
+Environment="CLEAN_PLATE_TIMEOUT_SECONDS=2400"
+Environment="CLEAN_PLATE_WORKERS=1"
+Environment="TMPDIR=/var/tmp/alcaraz-attack-pipeline"
+ExecStart=@@PROJECT_ROOT@@/.venv/bin/python -u @@PROJECT_ROOT@@/supervisor.py --interval 900 --jitter 60 --pipeline-timeout 5400 --lock-path runs/com.alcarazattack.pipeline.tiktok-to-youtube.supervisor.lock --scheduler-lock-path runs/com.alcarazattack.pipeline.tiktok-to-youtube.scheduler.lock --ping-slug tiktok-to-youtube -- --route tiktok_to_youtube --discovery-mode profiles --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=45
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

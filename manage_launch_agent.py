@@ -34,6 +34,16 @@ DEFAULT_JITTER_SECONDS = 300
 LAUNCHCTL_BIN = Path("/bin/launchctl")
 PLUTIL_BIN = Path("/usr/bin/plutil")
 XATTR_BIN = Path("/usr/bin/xattr")
+_RUNTIME_ENV_PASSTHROUGH = (
+    "CLEAN_PLATE_TIMEOUT_SECONDS",
+    "CLEAN_PLATE_WORKERS",
+    "FFMPEG_BIN",
+    "FFPROBE_BIN",
+    "REMOTION_NODE_BIN",
+    "REMOTION_RENDER_TIMEOUT_SECONDS",
+    "SOURCE_CREATOR_TEXT_OCR_ENGINE",
+    "TMPDIR",
+)
 _LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{2,127}$")
 _ACCOUNT_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _ROUTE_BY_PRODUCTION_LABEL = {
@@ -808,11 +818,15 @@ def _service_target(label: str) -> str:
 
 
 def _command_environment() -> dict[str, str]:
-    return {
+    environment = {
         "HOME": str(Path.home().resolve()),
         "LANG": "en_US.UTF-8",
         "PATH": _safe_runtime_path(),
     }
+    for name in _RUNTIME_ENV_PASSTHROUGH:
+        if value := os.environ.get(name):
+            environment[name] = value
+    return environment
 
 
 def _safe_runtime_path() -> str:

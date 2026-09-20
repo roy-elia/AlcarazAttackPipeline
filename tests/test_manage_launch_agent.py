@@ -678,3 +678,17 @@ def test_verify_runs_every_local_gate_without_mutating_launchd(
         "configuration": {"environment": "development"},
     }
     assert calls == ["runtime", "preflight", "watermark", "queue", "manifest"]
+
+
+def test_command_environment_preserves_bounded_linux_runtime_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SOURCE_CREATOR_TEXT_OCR_ENGINE", "tesseract")
+    monkeypatch.setenv("CLEAN_PLATE_WORKERS", "1")
+    monkeypatch.setenv("UNRELATED_SECRET", "do-not-copy")
+
+    environment = launch_agent._command_environment()
+
+    assert environment["SOURCE_CREATOR_TEXT_OCR_ENGINE"] == "tesseract"
+    assert environment["CLEAN_PLATE_WORKERS"] == "1"
+    assert "UNRELATED_SECRET" not in environment
