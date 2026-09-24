@@ -929,6 +929,38 @@ def test_every_loop_iteration_reports_life_to_the_external_monitor(
     assert beats == ["youtube-to-tiktok:start", "youtube-to-tiktok:success"]
 
 
+def test_dry_run_never_contacts_the_external_uptime_monitor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-cost verification must not create a false monitor event."""
+
+    from contextlib import contextmanager
+
+    configured_urls: list[object] = []
+
+    class _Recorder:
+        def __init__(self, base_url: object, _slug: str, **_kwargs: object) -> None:
+            configured_urls.append(base_url)
+
+        def start(self) -> None:
+            return None
+
+        def beat(self) -> None:
+            return None
+
+    @contextmanager
+    def fake_lock(_path: Path):
+        yield
+
+    monkeypatch.setattr(supervisor.signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(supervisor, "single_instance_lock", fake_lock)
+    monkeypatch.setattr(supervisor, "default_notifier", lambda _s: lambda *_a: None)
+    monkeypatch.setattr(supervisor, "UptimePing", _Recorder)
+
+    assert supervisor.main(["--dry-run", "--", "--accounts", "example_creator_a"]) == 0
+    assert configured_urls == [None]
+
+
 def test_route_failure_is_reported_to_the_existing_uptime_monitor() -> None:
     outcomes: list[str] = []
 

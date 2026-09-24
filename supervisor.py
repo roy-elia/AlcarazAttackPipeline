@@ -786,7 +786,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     uptime_ping = UptimePing(
         (
             settings.uptime_ping_base_url.get_secret_value()
-            if settings.uptime_ping_base_url is not None
+            if settings.uptime_ping_base_url is not None and not config.dry_run
             else None
         ),
         args.ping_slug or DEFAULT_PING_SLUG,
