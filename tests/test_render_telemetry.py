@@ -77,12 +77,12 @@ def test_render_outcomes_drive_bounded_account_ranking_and_slos(
     observed_at = datetime(2026, 9, 7, tzinfo=timezone.utc)
     assessment = assess_renderability(_source(), settings=settings)
     outcomes = [
-        ("render-1", "stable", True, 100.0),
-        ("render-2", "stable", True, 200.0),
-        ("render-3", "fragile", False, 400.0),
-        ("render-4", "fragile", False, 500.0),
+        ("render-1", "stable", True, 100.0, {"render": 80.0, "watermark": 10.0}),
+        ("render-2", "stable", True, 200.0, {"render": 160.0, "watermark": 20.0}),
+        ("render-3", "fragile", False, 400.0, {"render": 390.0}),
+        ("render-4", "fragile", False, 500.0, {"render": 490.0}),
     ]
-    for render_id, account, success, elapsed in outcomes:
+    for render_id, account, success, elapsed, phase_timings in outcomes:
         assert store.record_outcome(
             render_id=render_id,
             thread_id=f"thread-{render_id}",
@@ -95,6 +95,7 @@ def test_render_outcomes_drive_bounded_account_ranking_and_slos(
             elapsed_seconds=elapsed,
             attempts=1,
             assessment=assessment,
+            phase_timings=phase_timings,
             observed_at=observed_at,
         )
     assert not store.record_outcome(
@@ -127,6 +128,11 @@ def test_render_outcomes_drive_bounded_account_ranking_and_slos(
     assert summary["success_target_met"] is False
     assert summary["p95_seconds"] == 200.0
     assert summary["p95_target_met"] is True
+    assert summary["phase_p95_seconds"] == {
+        "render": 160.0,
+        "watermark": 20.0,
+    }
+    assert summary["slowest_phase"] == "render"
 
     account_summaries = {
         item.account: item for item in store.account_summaries(now=observed_at)

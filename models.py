@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from enum import Enum
@@ -926,6 +927,11 @@ class RenderedAsset(StrictSchema):
             "or deterministic fallback selection."
         ),
     )
+    phase_timings: dict[str, float] = Field(
+        default_factory=dict,
+        max_length=12,
+        description="Bounded wall-clock seconds for renderer phases.",
+    )
     watermark_repair_qa: WatermarkRepairQA | None = Field(
         default=None,
         description=(
@@ -973,6 +979,19 @@ class RenderedAsset(StrictSchema):
             "reaches the same answer, at the cost of a second full attempt."
         ),
     )
+
+    @field_validator("phase_timings")
+    @classmethod
+    def validate_phase_timings(cls, value: dict[str, float]) -> dict[str, float]:
+        normalized: dict[str, float] = {}
+        for name, seconds in value.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", name):
+                raise ValueError("render phase names must be stable identifiers")
+            duration = float(seconds)
+            if not math.isfinite(duration) or duration < 0:
+                raise ValueError("render phase timings must be finite and non-negative")
+            normalized[name] = round(duration, 3)
+        return normalized
 
 
 class OptimizedMetadata(StrictSchema):

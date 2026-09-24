@@ -11,6 +11,7 @@ from models import Platform
 from services.publish_ledger import PublishLedger
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
 from services.audit import AuditService
+from services.optimizer_policy import optimizer_metadata_policy_fingerprint
 from services.weekly_report import (
     build_pipeline_run_summary,
     build_weekly_summary,
@@ -192,11 +193,28 @@ def test_pipeline_summary_counts_metadata_fallback_once_per_weekly_run(tmp_path)
                 + "\n"
             )
 
-    for thread_id in ("fallback", "grounded"):
+    fingerprint = optimizer_metadata_policy_fingerprint()
+    for thread_id in ("fallback", "grounded", "legacy"):
         write(thread_id, "pipeline_started", {})
-    write("fallback", "optimize_completed", {"metadata_grounded": False})
-    write("fallback", "optimize_completed", {"fallback_used": True})
-    write("grounded", "optimize_completed", {"fallback_used": False})
+    write(
+        "fallback",
+        "optimize_completed",
+        {
+            "metadata_grounded": False,
+            "optimizer_policy_fingerprint": fingerprint,
+        },
+    )
+    write(
+        "fallback",
+        "optimize_completed",
+        {"fallback_used": True, "optimizer_policy_fingerprint": fingerprint},
+    )
+    write(
+        "grounded",
+        "optimize_completed",
+        {"fallback_used": False, "optimizer_policy_fingerprint": fingerprint},
+    )
+    write("legacy", "optimize_completed", {"fallback_used": True})
     write("old-run", "optimize_completed", {"fallback_used": True})
 
     summary = build_pipeline_run_summary(settings, now=MONDAY)

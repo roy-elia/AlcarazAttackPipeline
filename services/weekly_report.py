@@ -17,6 +17,7 @@ from typing import Sequence
 from config import Settings
 from models import Platform
 from services.audit import AuditService
+from services.optimizer_policy import optimizer_metadata_policy_fingerprint
 from services.publish_ledger import PublishLedger
 from services.reviewer_feedback import sanitize_feedback_text
 from services.telegram_format import WeeklySummary
@@ -152,6 +153,7 @@ def build_pipeline_run_summary(
     reviewed_threads: set[str] = set()
     failures: dict[str, str] = {}
     metadata_outcomes: dict[str, bool] = {}
+    optimizer_fingerprint = optimizer_metadata_policy_fingerprint()
     destinations: set[Platform] = set()
 
     try:
@@ -183,6 +185,8 @@ def build_pipeline_run_summary(
                 reviewed_threads.add(event_thread)
                 continue
             if event_type == "optimize_completed":
+                if payload.get("optimizer_policy_fingerprint") != optimizer_fingerprint:
+                    continue
                 metadata_outcomes[event_thread] = (
                     payload.get("fallback_used") is True
                     or (

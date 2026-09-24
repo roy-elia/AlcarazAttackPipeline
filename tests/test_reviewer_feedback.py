@@ -119,6 +119,12 @@ def test_unknown_feedback_is_kept_as_other() -> None:
     ]
 
 
+def test_classifier_remains_polarity_blind_for_resolved_watermark_wording() -> None:
+    assert classify_feedback("The watermark is gone now") == [
+        FeedbackCategory.SOURCE_WATERMARK
+    ]
+
+
 def test_make_it_longer_maps_to_too_short() -> None:
     assert classify_feedback("We need to make it longer") == [
         FeedbackCategory.TOO_SHORT
@@ -636,6 +642,7 @@ def test_learned_instructions_never_include_raw_feedback(tmp_path) -> None:
         _review(
             feedback_text="Private prose: text covers the shots",
             categories=[FeedbackCategory.TEXT_OBSTRUCTS_ACTION],
+            reason=FeedbackCategory.TEXT_OBSTRUCTS_ACTION,
         )
     )
 
@@ -656,6 +663,7 @@ def test_creative_profile_aggregates_decisions_without_raw_prose(tmp_path) -> No
     store.record(
         _review(
             feedback_text="Private typography complaint: text covers the shots",
+            reason=FeedbackCategory.TEXT_OBSTRUCTS_ACTION,
         )
     )
     store.record(
@@ -724,6 +732,7 @@ def test_meaningful_edit_feedback_activates_fixed_instruction(tmp_path) -> None:
         _review(
             feedback_text="This good raw clip needs edits",
             categories=[FeedbackCategory.NEEDS_MEANINGFUL_EDIT],
+            reason=FeedbackCategory.NEEDS_MEANINGFUL_EDIT,
         )
     )
 
@@ -745,6 +754,7 @@ def test_aep_feedback_activates_original_story_grammar(tmp_path) -> None:
         _review(
             feedback_text="The edits should look like Alcaraz AEP",
             categories=[FeedbackCategory.AEP_STYLE_MISMATCH],
+            reason=FeedbackCategory.AEP_STYLE_MISMATCH,
         )
     )
 
@@ -765,6 +775,7 @@ def test_watermark_feedback_requests_clean_substitution_not_erasure(tmp_path) ->
         _review(
             feedback_text="A creator watermark appears briefly.",
             categories=[FeedbackCategory.SOURCE_WATERMARK],
+            reason=FeedbackCategory.SOURCE_WATERMARK,
         )
     )
 
@@ -773,6 +784,27 @@ def test_watermark_feedback_requests_clean_substitution_not_erasure(tmp_path) ->
 
     assert "substitute a clean metadata-matched copy" in combined
     assert "Never remove" in combined
+
+
+def test_approved_praise_does_not_activate_learned_complaints(tmp_path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        reviewer_feedback_path=tmp_path / "reviewer_feedback.sqlite",
+        reviewer_feedback_max_examples=10,
+        _env_file=None,
+    )
+    FeedbackStore.from_settings(settings).record(
+        _review(
+            approved=True,
+            feedback_text="The crop looks good and the watermark is gone now",
+            categories=[],
+        )
+    )
+
+    combined = " ".join(learned_preference_instructions(settings))
+
+    assert "substitute a clean metadata-matched copy" not in combined
+    assert "Preserve the source geometry" not in combined
 
 
 def test_watermark_feedback_allows_configured_rights_gated_repair(tmp_path) -> None:

@@ -162,6 +162,32 @@ async def test_a_failed_render_is_retried_before_the_candidate_is_discarded(
 
 
 @pytest.mark.asyncio
+async def test_render_phase_timings_accumulate_across_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    first = _timed_out().model_copy(
+        update={"phase_timings": {"watermark": 2.0, "render": 10.0}}
+    )
+    second = _rendered(tmp_path).model_copy(
+        update={"phase_timings": {"watermark": 3.0, "render": 20.0}}
+    )
+    _install(monkeypatch, tmp_path, [first, second])
+    events = _capture_events(monkeypatch)
+
+    update = await pipeline_graph.render_node(_state(_brief()))
+
+    assert update["render_output"]["phase_timings"] == {
+        "watermark": 5.0,
+        "render": 30.0,
+    }
+    assert events[0][1]["phase_timings"] == {
+        "watermark": 5.0,
+        "render": 30.0,
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_render_that_worked_is_never_retried(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:

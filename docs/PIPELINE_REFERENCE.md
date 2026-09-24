@@ -743,7 +743,9 @@ configuration manifest. It does not stop or restart either supervisor.
 It reports the latest cycle, last gate-passing cycle, last productive cycle,
 consecutive hard failures, last confirmed YouTube publish, Telegram transport
 health, stale reviews, queue replenishment blockers, metadata fallback reasons,
-and private-backup freshness. Use `reconcile_reviews.py` without flags to preview
+render phase p95 timings, and private-backup freshness. Metadata outcomes are
+release-fingerprinted: older optimizer events remain in the audit trail but do
+not hold the current release in alert. Use `reconcile_reviews.py` without flags to preview
 stale Telegram cards; only `--apply --clear-keyboards` changes the durable review
 projection and removes obsolete buttons.
 

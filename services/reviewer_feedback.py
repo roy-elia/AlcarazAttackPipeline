@@ -347,7 +347,6 @@ _CATEGORY_PATTERNS: tuple[tuple[FeedbackCategory, tuple[str, ...]], ...] = (
     ),
 )
 
-
 _PREFERENCE_RULES: tuple[tuple[frozenset[FeedbackCategory], str], ...] = (
     (
         frozenset(
@@ -503,7 +502,7 @@ def learned_preference_instructions(
 ) -> tuple[str, ...]:
     """Return fixed prompt rules activated by prior feedback categories."""
 
-    counts = load_feedback_category_counts(settings)
+    counts = load_rejected_feedback_reason_counts(settings)
     active = {category for category, count in counts.items() if count > 0}
     category_rules = tuple(
         instruction
@@ -549,6 +548,19 @@ def load_feedback_category_counts(
     if not os.path.lexists(requested) and not os.path.lexists(protected):
         return Counter()
     return FeedbackStore.from_settings(resolved).category_counts()
+
+
+def load_rejected_feedback_reason_counts(
+    settings: Settings | None = None,
+) -> Counter[FeedbackCategory]:
+    """Read only authoritative reasons tapped on rejected review decisions."""
+
+    resolved = settings or get_settings()
+    requested = _absolute_path(resolved.reviewer_feedback_path)
+    protected = dedicated_storage_path(requested, "feedback")
+    if not os.path.lexists(requested) and not os.path.lexists(protected):
+        return Counter()
+    return FeedbackStore.from_settings(resolved).rejected_reason_counts()
 
 
 def load_feedback_account_scores(
@@ -920,6 +932,33 @@ class FeedbackStore:
                 counts[FeedbackCategory(str(value))] += 1
         return counts
 
+    def rejected_reason_counts(
+        self,
+        *,
+        limit: int | None = None,
+    ) -> Counter[FeedbackCategory]:
+        """Aggregate authoritative tapped reasons from rejected decisions."""
+
+        resolved_limit = self.max_examples if limit is None else limit
+        if not 1 <= resolved_limit <= self.max_examples:
+            raise ValueError(f"limit must be between 1 and {self.max_examples}")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT reason FROM reviewer_feedback
+                WHERE approved = 0 AND reason IS NOT NULL
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (resolved_limit,),
+            ).fetchall()
+        counts: Counter[FeedbackCategory] = Counter()
+        for row in rows:
+            reason = _parse_stored_reason(row["reason"])
+            if reason is not None:
+                counts[reason] += 1
+        return counts
+
     def creative_preference_profile(
         self,
         *,
@@ -940,7 +979,7 @@ class FeedbackStore:
         with self._connection() as connection:
             rows = connection.execute(
                 f"""
-                SELECT approved, categories_json
+                SELECT approved, reason
                 FROM reviewer_feedback
                 {where_clause}
                 ORDER BY created_at DESC, id DESC
@@ -952,8 +991,9 @@ class FeedbackStore:
         rejected_rows = [row for row in rows if not bool(row["approved"])]
         rejected_counts: Counter[FeedbackCategory] = Counter()
         for row in rejected_rows:
-            for value in json.loads(str(row["categories_json"])):
-                rejected_counts[FeedbackCategory(str(value))] += 1
+            reason = _parse_stored_reason(row["reason"])
+            if reason is not None:
+                rejected_counts[reason] += 1
 
         text_complaints = sum(
             rejected_counts.get(category, 0)

@@ -16,6 +16,7 @@ from services.candidate_queue import CandidateQueue
 from services.creative_experiments import CreativeExperimentStore
 from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.discovery_funnel import DiscoveryFunnelLedger
+from services.optimizer_policy import optimizer_metadata_policy_fingerprint
 from services.publish_ledger import PublishLedger
 from services.render_telemetry import RenderTelemetryStore
 from services.release_policy import assess_render_change_policy
@@ -29,7 +30,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -292,6 +293,16 @@ class OperationsStatusService:
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
         healthy_sources = source_counts.get("healthy", 0)
+        queue_blocked_by: str | None = None
+        if not oauth_ready:
+            queue_blocked_by = (
+                oauth.reason_code if oauth is not None else "oauth_unknown"
+            )
+        elif queue_depth < self.settings.candidate_queue_target_depth:
+            if discovery_failure_reasons:
+                queue_blocked_by = f"discovery_{discovery_failure_reasons[0]}"
+            elif healthy_sources == 0:
+                queue_blocked_by = "no_healthy_sources"
         if not agent_healthy:
             alerts.append("scheduler_offline")
         if not oauth_ready:
@@ -461,11 +472,7 @@ class OperationsStatusService:
                     0,
                     self.settings.candidate_queue_target_depth - queue_depth,
                 ),
-                "blocked_by": (
-                    None
-                    if oauth_ready
-                    else oauth.reason_code if oauth is not None else "oauth_unknown"
-                ),
+                "blocked_by": queue_blocked_by,
             },
             "source_health": {
                 "total": len(source_health),
@@ -637,7 +644,9 @@ class OperationsStatusService:
 
         root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir
         cutoff = now - timedelta(days=METADATA_OUTCOME_WINDOW_DAYS)
+        current_fingerprint = optimizer_metadata_policy_fingerprint()
         generated = fallback = repaired = regenerated = rule_violations = 0
+        historical_ignored = 0
         fallback_reasons: dict[str, int] = {}
         try:
             run_dirs = [
@@ -670,6 +679,9 @@ class OperationsStatusService:
                     continue
                 payload = event.get("payload")
                 payload = payload if isinstance(payload, dict) else {}
+                if payload.get("optimizer_policy_fingerprint") != current_fingerprint:
+                    historical_ignored += 1
+                    continue
                 generated += 1
                 repaired += payload.get("schema_repaired") is True
                 fallback += payload.get("fallback_used") is True or (
@@ -691,6 +703,8 @@ class OperationsStatusService:
             "regenerated": regenerated,
             "fallback_reasons": fallback_reasons,
             "platform_rule_violations": rule_violations,
+            "policy_fingerprint": current_fingerprint,
+            "historical_ignored": historical_ignored,
             "window_days": METADATA_OUTCOME_WINDOW_DAYS,
         }
 

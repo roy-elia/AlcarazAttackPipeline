@@ -88,6 +88,40 @@ def test_status_projection_excludes_private_identifiers(
     assert "content_sha256" not in serialized
 
 
+def test_queue_status_names_the_discovery_blocker_when_oauth_is_ready(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    oauth_store = YouTubeOAuthHealthStore(settings, runs_dir=runs_dir)
+    now = datetime.now(timezone.utc)
+    oauth_store.save(
+        ready=True,
+        reason_code="ready",
+        expected_channel_id="channel",
+        observed_channel_id="channel",
+        token_revision=oauth_store.token_revision(settings),
+        now=now,
+        ttl_seconds=7200,
+    )
+    monkeypatch.setattr(
+        OperationsStatusService,
+        "_latest_discovery_failure_reasons",
+        lambda self: ["already_used", "previously_rejected"],
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {"healthy": True, "state": "running"},
+    )
+
+    snapshot = OperationsStatusService(settings, runs_dir=runs_dir).snapshot(now=now)
+
+    assert snapshot["queue"]["blocked_by"] == "discovery_already_used"
+
+
 def test_status_warns_before_telegram_update_retention_horizon(
     tmp_path: Path,
     monkeypatch,
@@ -594,7 +628,7 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 14
+    assert snapshot["schema_version"] == 15
     assert snapshot["subscribe_cue"]["status"] == "compliance_blocked"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
     assert snapshot["safety"]["youtube_oauth_scope_verification_complete"] is False
@@ -935,6 +969,7 @@ def test_status_reports_metadata_fallback_share(
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()
     audit = AuditService(settings, runs_dir=runs_dir)
+    fingerprint = operations_status.optimizer_metadata_policy_fingerprint()
     audit.record_event(
         "fallback",
         "optimize_completed",
@@ -946,6 +981,7 @@ def test_status_reports_metadata_fallback_share(
             "fallback_reason": "regeneration_ungrounded",
             "generation_attempts": 2,
             "platform_rule_failures": [],
+            "optimizer_policy_fingerprint": fingerprint,
         },
     )
     audit.record_event(
@@ -956,6 +992,7 @@ def test_status_reports_metadata_fallback_share(
             "metadata_grounded": True,
             "schema_repaired": False,
             "fallback_used": False,
+            "optimizer_policy_fingerprint": fingerprint,
         },
     )
     monkeypatch.setattr(
@@ -981,8 +1018,54 @@ def test_status_reports_metadata_fallback_share(
         "regenerated": 1,
         "fallback_reasons": {"regeneration_ungrounded": 1},
         "platform_rule_violations": 0,
+        "policy_fingerprint": fingerprint,
+        "historical_ignored": 0,
         "window_days": 7,
     }
+
+
+def test_metadata_status_ignores_events_from_an_older_optimizer_policy(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    audit = AuditService(settings, runs_dir=runs_dir)
+    fingerprint = operations_status.optimizer_metadata_policy_fingerprint()
+    audit.record_event(
+        "old-policy",
+        "optimize_completed",
+        stage="rendering",
+        payload={"fallback_used": True},
+    )
+    audit.record_event(
+        "current-policy",
+        "optimize_completed",
+        stage="rendering",
+        payload={
+            "fallback_used": False,
+            "optimizer_policy_fingerprint": fingerprint,
+        },
+    )
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+
+    metadata = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()[
+        "metadata"
+    ]
+
+    assert metadata["generated"] == 1
+    assert metadata["fallback"] == 0
+    assert metadata["historical_ignored"] == 1
 
 
 def test_status_stays_quiet_when_renders_are_landing(

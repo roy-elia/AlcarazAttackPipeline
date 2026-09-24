@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Iterator, Literal, Mapping
 
 from config import Settings, get_settings
 from models import Platform, SourceVideoAsset
@@ -126,6 +127,7 @@ class RenderTelemetryStore:
         elapsed_seconds: float,
         attempts: int,
         assessment: RenderabilityAssessment,
+        phase_timings: Mapping[str, float] | None = None,
         observed_at: datetime | None = None,
     ) -> bool:
         """Insert one terminal render-node outcome exactly once."""
@@ -134,6 +136,16 @@ class RenderTelemetryStore:
             raise ValueError("render elapsed time cannot be negative")
         if attempts < 1:
             raise ValueError("render attempts must be positive")
+        normalized_phase_timings: dict[str, float] = {}
+        for name, seconds in (phase_timings or {}).items():
+            if len(normalized_phase_timings) >= 12:
+                raise ValueError("render phase timings exceed their bounded size")
+            if not name or len(name) > 48 or not name.replace("_", "a").isalnum():
+                raise ValueError("render phase names must be stable identifiers")
+            duration = float(seconds)
+            if not math.isfinite(duration) or duration < 0:
+                raise ValueError("render phase timings must be finite and non-negative")
+            normalized_phase_timings[name] = round(duration, 3)
         instant = observed_at or datetime.now(timezone.utc)
         if instant.tzinfo is None:
             raise ValueError("render telemetry timestamp must be timezone-aware")
@@ -151,8 +163,8 @@ class RenderTelemetryStore:
                     render_id, thread_id, source_platform, source_key,
                     origin_account, destination_platform, success, failure_kind,
                     elapsed_seconds, attempts, renderability_score,
-                    renderability_risk, observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    renderability_risk, phase_timings_json, observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     render_id[:300],
@@ -167,6 +179,11 @@ class RenderTelemetryStore:
                     attempts,
                     assessment.score,
                     assessment.risk,
+                    json.dumps(
+                        normalized_phase_timings,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
                     instant.astimezone(timezone.utc).isoformat(),
                 ),
             )
@@ -271,7 +288,8 @@ class RenderTelemetryStore:
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT success, elapsed_seconds, attempts FROM render_attempts
+                SELECT success, elapsed_seconds, attempts, phase_timings_json
+                FROM render_attempts
                 WHERE observed_at >= ? ORDER BY elapsed_seconds
                 """,
                 (cutoff.isoformat(),),
@@ -284,6 +302,29 @@ class RenderTelemetryStore:
         if successes:
             rank = max(0, math.ceil(len(successes) * 0.95) - 1)
             p95_seconds = round(successes[rank], 3)
+        phase_seconds: dict[str, list[float]] = {}
+        for row in rows:
+            if not row["success"]:
+                continue
+            try:
+                timings = json.loads(str(row["phase_timings_json"] or "{}"))
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(timings, dict):
+                continue
+            for phase, seconds in timings.items():
+                if isinstance(phase, str) and isinstance(seconds, (int, float)):
+                    phase_seconds.setdefault(phase, []).append(float(seconds))
+        phase_p95_seconds: dict[str, float] = {}
+        for phase, durations in sorted(phase_seconds.items()):
+            durations.sort()
+            rank = max(0, math.ceil(len(durations) * 0.95) - 1)
+            phase_p95_seconds[phase] = round(durations[rank], 3)
+        slowest_phase = (
+            max(phase_p95_seconds, key=phase_p95_seconds.get)
+            if phase_p95_seconds
+            else None
+        )
         success_target_met = (
             success_rate >= self.settings.render_success_target
             if success_rate is not None
@@ -316,6 +357,8 @@ class RenderTelemetryStore:
             "p95_seconds": p95_seconds,
             "p95_target_seconds": self.settings.render_p95_target_seconds,
             "p95_target_met": p95_target_met,
+            "phase_p95_seconds": phase_p95_seconds,
+            "slowest_phase": slowest_phase,
         }
 
     def _prepare_database(self) -> None:
@@ -343,10 +386,22 @@ class RenderTelemetryStore:
                     renderability_risk TEXT NOT NULL CHECK (
                         renderability_risk IN ('low', 'medium', 'high')
                     ),
+                    phase_timings_json TEXT NOT NULL DEFAULT '{}',
                     observed_at TEXT NOT NULL
                 )
                 """
             )
+            columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(render_attempts)"
+                ).fetchall()
+            }
+            if "phase_timings_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE render_attempts ADD COLUMN "
+                    "phase_timings_json TEXT NOT NULL DEFAULT '{}'"
+                )
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS render_attempt_account_time_idx

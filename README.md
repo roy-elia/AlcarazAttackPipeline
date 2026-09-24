@@ -675,6 +675,11 @@ includes consecutive route failures, last productive cycle, last confirmed
 YouTube publish, Telegram polling health, stale reviews, queue blockers, backup
 freshness/key co-location, a compact action center, TikTok handoff age/SLA,
 rolling render success and p95 targets, and the current creative experiment.
+Metadata fallback counts are scoped to the current optimizer release, so an old
+policy cannot keep a repaired deployment in alert. Render telemetry also reports
+per-phase p95 values and the slowest measured phase; retry timings are summed
+before storage. When the queue is short, its blocker names the latest safe
+discovery reason after OAuth has been ruled out.
 Render outcomes are stored for 30 days and feed a capped source-account
 reliability adjustment only after three production attempts; mock and local test
 runs cannot influence source ranking.

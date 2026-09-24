@@ -76,6 +76,7 @@ from services.media_analysis import (
 )
 from services.media_analysis_cache import SourceRejectionCache
 from services.niche_trend_guidance import build_niche_trend_guidance
+from services.optimizer_policy import optimizer_metadata_policy_fingerprint
 from services.preflight import PreflightService
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
@@ -1229,6 +1230,7 @@ async def render_node(state: PipelineState) -> dict:
     # the single step that failed.
     max_attempts = max(1, int(settings.render_max_attempts))
     attempts = 0
+    aggregate_phase_timings: dict[str, float] = {}
     retry_logs: list[str] = []
     async with VideoRenderService(settings=settings) as renderer:
         # Keep the renderer's rights check bound to the same ledger used by
@@ -1241,6 +1243,10 @@ async def render_node(state: PipelineState) -> dict:
                 run_dir=render_parent,
                 destination_platform=state.destination_platform,
             )
+            for phase, seconds in rendered_asset.phase_timings.items():
+                aggregate_phase_timings[phase] = (
+                    aggregate_phase_timings.get(phase, 0.0) + seconds
+                )
             if not _render_produced_nothing(rendered_asset) or attempts >= max_attempts:
                 break
             if rendered_asset.failure_kind == "source_access":
@@ -1267,6 +1273,15 @@ async def render_node(state: PipelineState) -> dict:
                 f"Render attempt {attempts} of {max_attempts} produced no file "
                 f"({_render_failure_summary(rendered_asset)}); retrying."
             )
+
+    rendered_asset = rendered_asset.model_copy(
+        update={
+            "phase_timings": {
+                phase: round(seconds, 3)
+                for phase, seconds in aggregate_phase_timings.items()
+            }
+        }
+    )
 
     failed = _render_produced_nothing(rendered_asset)
     elapsed_seconds = round(max(0.0, time.monotonic() - render_started_at), 3)
@@ -1423,6 +1438,7 @@ async def render_node(state: PipelineState) -> dict:
             ),
             "repair_policy_fingerprint": repair_policy_fingerprint,
             "elapsed_seconds": elapsed_seconds,
+            "phase_timings": rendered_asset.phase_timings,
             "source_account": state.active_brief.source.origin_account,
             "source_key": source_key,
             "renderability": renderability.as_dict(),
@@ -1442,6 +1458,7 @@ async def render_node(state: PipelineState) -> dict:
                 elapsed_seconds=elapsed_seconds,
                 attempts=attempts,
                 assessment=renderability,
+                phase_timings=rendered_asset.phase_timings,
             )
         except (OSError, sqlite3.Error, ValueError):
             # Telemetry is advisory. Losing it must never discard a valid render
@@ -2029,6 +2046,7 @@ async def optimize_node(state: PipelineState) -> dict:
             "generation_attempts": generation_attempts,
             "grounding_failures": list(grounding_failures),
             "platform_rule_failures": platform_rule_failures,
+            "optimizer_policy_fingerprint": optimizer_metadata_policy_fingerprint(),
         },
     )
     return update

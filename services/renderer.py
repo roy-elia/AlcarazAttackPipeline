@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import time
 from contextlib import asynccontextmanager
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -79,6 +80,30 @@ from services.watermark_quality import (
     strict_watermark_quality,
     watermark_repair_backend_allowed,
 )
+
+
+class _RenderPhaseTimer:
+    """Small monotonic phase ledger returned with terminal render outcomes."""
+
+    def __init__(self, phase: str) -> None:
+        self._phase = phase
+        self._started_at = time.monotonic()
+        self._durations: dict[str, float] = {}
+
+    def begin(self, phase: str) -> None:
+        now = time.monotonic()
+        self._durations[self._phase] = self._durations.get(self._phase, 0.0) + (
+            now - self._started_at
+        )
+        self._phase = phase
+        self._started_at = now
+
+    def snapshot(self) -> dict[str, float]:
+        durations = dict(self._durations)
+        durations[self._phase] = durations.get(self._phase, 0.0) + (
+            time.monotonic() - self._started_at
+        )
+        return {name: round(max(0.0, value), 3) for name, value in durations.items()}
 
 
 # The only source codec the renderer is trusted to decode frame-for-frame.
@@ -1727,6 +1752,7 @@ class VideoRenderService:
 
         self._reviewer_watermark_intervals = tuple(reviewer_watermark_intervals)
         self._validate_brief_for_render(brief)
+        phase_timer = _RenderPhaseTimer("source_acquisition")
         render_id = f"mock-render-{uuid4().hex[:12]}"
         if self.settings.use_mock_renderer:
             await asyncio.sleep(1)
@@ -1749,6 +1775,7 @@ class VideoRenderService:
                 render_id=render_id,
                 output_path=str(mock_path),
                 content_sha256=sha256_file(mock_path),
+                phase_timings=phase_timer.snapshot(),
             )
 
         render_id = f"remotion-{uuid4().hex[:12]}"
@@ -1799,6 +1826,7 @@ class VideoRenderService:
                 ):
                     raise ValueError("source loader produced no safe media file")
                 source_path.chmod(0o600)
+            phase_timer.begin("source_preparation")
             failure_kind = "source_processing"
             source_media = await probe_media_file(source_path, self.settings)
             render_source_path = source_path
@@ -1826,6 +1854,7 @@ class VideoRenderService:
             # without inventing anything", never on "nothing was found".
             mark_resolution: str | None = None
             channel_mark_covers = False
+            phase_timer.begin("watermark")
             if self._should_clean_source_watermark(brief):
                 # The heaviest step in the whole chain and the first one: an
                 # ffmpeg per-pixel mask pass over every frame, on a 120s budget.
@@ -2121,6 +2150,7 @@ class VideoRenderService:
                     clip.duration_seconds for clip in render_clips
                 )
 
+            phase_timer.begin("upscale")
             # Last link in the source chain, so it composes with the transcode
             # and the inpainting rather than being overwritten by them. A source
             # narrower than the canvas would otherwise be enlarged by the
@@ -2152,6 +2182,7 @@ class VideoRenderService:
                         "downscales it instead of enlarging it."
                     )
 
+            phase_timer.begin("composition")
             draft_props = self._map_brief_to_props(
                 brief,
                 render_source_path.name,
@@ -2217,6 +2248,7 @@ class VideoRenderService:
                 job, self.render_job_path(work_dir, render_id)
             )
             failure_kind = "render"
+            phase_timer.begin("render")
             async with self._remotion_lock():
                 result = await self._invoke_remotion(job, job_path)
         except Exception as exc:  # noqa: BLE001 - surfaced as a RenderedAsset error
@@ -2237,6 +2269,7 @@ class VideoRenderService:
                 processing_notes=processing_notes,
                 source_mark_unrepairable=isinstance(exc, SourceMarkUnrepairable),
                 source_mark_repair_attempted=source_mark_repair_attempted,
+                phase_timings=phase_timer.snapshot(),
             )
         finally:
             self._cleanup(
@@ -2260,8 +2293,10 @@ class VideoRenderService:
                 failure_kind="render",
                 processing_notes=processing_notes,
                 source_mark_repair_attempted=source_mark_repair_attempted,
+                phase_timings=phase_timer.snapshot(),
             )
 
+        phase_timer.begin("delivery_validation")
         try:
             if self.settings.render_audio_normalization_enabled:
                 await self._normalize_audio(output_path)
@@ -2312,6 +2347,7 @@ class VideoRenderService:
                 processing_notes=processing_notes,
                 source_mark_unrepairable=unrepairable,
                 source_mark_repair_attempted=source_mark_repair_attempted,
+                phase_timings=phase_timer.snapshot(),
             )
 
         output_path.chmod(0o600)
@@ -2329,6 +2365,7 @@ class VideoRenderService:
             width=media_info.width,
             height=media_info.height,
             processing_notes=processing_notes,
+            phase_timings=phase_timer.snapshot(),
         )
 
     async def _verify_source_watermark_removed(
