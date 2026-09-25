@@ -276,14 +276,21 @@ def run_recovery_drill(path: Path, key_path: Path) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="aap-recovery-drill-") as temporary:
         restore_dir = Path(temporary) / "restored"
         manifest = extract_backup(backup, key_path, restore_dir)
-        restored_entries = [
-            item for item in restore_dir.rglob("*") if item.is_file()
-        ]
         expected = manifest.get("entries")
-        expected_count = len(expected) if isinstance(expected, list) else 0
-        # manifest.json is written in addition to the restored state entries.
-        if len(restored_entries) != expected_count + 1:
-            raise ValueError("recovery drill restored an unexpected file count")
+        if not isinstance(expected, list):
+            raise ValueError("recovery drill manifest has no entries")
+        expected_count = len(expected)
+        restored_targets = []
+        for entry in expected:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                raise ValueError("recovery drill manifest entry is invalid")
+            relative = _state_relative_path(PurePosixPath(entry["path"]))
+            restored_targets.append(restore_dir.joinpath(*relative.parts))
+        if (
+            not (restore_dir / "manifest.json").is_file()
+            or any(not target.is_file() for target in restored_targets)
+        ):
+            raise ValueError("recovery drill did not restore every manifest entry")
     _write_verification_receipt(backup, action="drill", manifest=manifest)
     return {
         "backup": str(backup),

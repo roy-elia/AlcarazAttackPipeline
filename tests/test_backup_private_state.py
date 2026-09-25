@@ -116,6 +116,7 @@ def test_recovery_drill_restores_disposable_copy_and_records_receipt(tmp_path: P
     project = tmp_path / "project"
     project.mkdir()
     (project / ".env").write_text("MOCK_MODE=true\n", encoding="utf-8")
+    _create_sqlite(project / "runs" / "state.sqlite")
     key_path = tmp_path / "key"
     initialize_key(key_path)
     backup, _ = create_backup(
