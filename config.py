@@ -165,6 +165,13 @@ class Settings(BaseSettings):
         default=Path("runs/rights_ledger.sqlite"),
         description="Private SQLite ledger containing documented source reuse permissions.",
     )
+    rights_outreach_ledger_path: Path = Field(
+        default=Path("runs/rights_outreach.sqlite"),
+        description=(
+            "Private SQLite tracker for permission outreach; records here never "
+            "authorize publication."
+        ),
+    )
     quality_benchmark_path: Path = Field(
         default=Path("runs/quality_reviews.sqlite"),
         description="Private local database of human-reviewed quality calibration examples.",

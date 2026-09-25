@@ -355,6 +355,33 @@ def test_no_candidate_backoff_can_be_disabled(tmp_path: Path) -> None:
     ) == 900
 
 
+def test_no_candidate_backoff_resets_when_binding_reason_changes(
+    tmp_path: Path,
+) -> None:
+    config = _config(
+        tmp_path,
+        interval_seconds=900,
+        jitter_seconds=0,
+        no_candidate_backoff_enabled=True,
+        no_candidate_max_backoff_seconds=7200,
+    )
+
+    streak = supervisor._next_no_candidate_streak(
+        4,
+        scheduler.EXIT_PIPELINE_NO_SUITABLE_VIDEO,
+        previous_reason="already_used",
+        current_reason="duration_too_short",
+    )
+
+    assert streak == 1
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=4,
+        jitter=0,
+        tournament_activity_high=True,
+    ) == 900
+
+
 def test_sigterm_handler_routes_through_cleanup() -> None:
     with pytest.raises(KeyboardInterrupt):
         supervisor._raise_keyboard_interrupt(15, None)

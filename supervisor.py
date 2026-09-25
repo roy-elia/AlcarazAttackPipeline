@@ -19,12 +19,17 @@ import sys
 import time
 import traceback
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
 from services.uptime_heartbeat import SupervisorHeartbeat, route_exit_is_ready
 from services.uptime_ping import UptimePing
+from services.source_supply import (
+    latest_discovery_failure_reasons,
+    tournament_activity_is_high,
+)
 from scheduler import (
     AlreadyRunningError,
     DEFAULT_PIPELINE_ARGS,
@@ -776,6 +781,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     feedback_worker: ManagedWorker | None = None
     operations_worker: ManagedWorker | None = None
     consecutive_no_candidate_cycles = 0
+    previous_no_candidate_reason: str | None = None
     heartbeat = SupervisorHeartbeat(
         DEFAULT_SUPERVISOR_LOCK.parent,
         interval_seconds=config.interval_seconds,
@@ -829,15 +835,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 if config.once or config.dry_run:
                     return result
+                current_no_candidate_reason = None
+                if result == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
+                    reasons = latest_discovery_failure_reasons(
+                        settings,
+                        runs_dir=settings.audit_runs_dir,
+                    )
+                    current_no_candidate_reason = reasons[0] if reasons else "unknown"
                 consecutive_no_candidate_cycles = _next_no_candidate_streak(
                     consecutive_no_candidate_cycles,
                     result,
+                    previous_reason=previous_no_candidate_reason,
+                    current_reason=current_no_candidate_reason,
+                )
+                previous_no_candidate_reason = current_no_candidate_reason
+                tournament_activity = tournament_activity_is_high(
+                    settings,
+                    now=datetime.now(timezone.utc),
                 )
                 delay = _next_cycle_delay(
                     config,
                     consecutive_no_candidate_cycles=(
                         consecutive_no_candidate_cycles
                     ),
+                    tournament_activity_high=tournament_activity,
                 )
                 print(
                     json.dumps(
@@ -847,6 +868,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "consecutive_no_candidate_cycles": (
                                 consecutive_no_candidate_cycles
                             ),
+                            "no_candidate_reason": current_no_candidate_reason,
+                            "tournament_activity_high": tournament_activity,
                         },
                         sort_keys=True,
                     )
@@ -916,12 +939,20 @@ def _backoff_after_unhandled_error(
         pass
 
 
-def _next_no_candidate_streak(previous: int, result: int) -> int:
-    """Track only consecutive quality-exhaustion outcomes."""
+def _next_no_candidate_streak(
+    previous: int,
+    result: int,
+    *,
+    previous_reason: str | None = None,
+    current_reason: str | None = None,
+) -> int:
+    """Track repeated unchanged quality exhaustion, resetting on a new reason."""
 
     if previous < 0:
         raise ValueError("no-candidate streak cannot be negative")
     if result == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
+        if previous_reason and current_reason and previous_reason != current_reason:
+            return 1
         return previous + 1
     return 0
 
@@ -937,6 +968,7 @@ def _next_cycle_delay(
     *,
     consecutive_no_candidate_cycles: int,
     jitter: float | None = None,
+    tournament_activity_high: bool = False,
 ) -> float:
     """Return a bounded exponential delay for repeated unchanged exhaustion."""
 
@@ -955,6 +987,11 @@ def _next_cycle_delay(
                 config.no_candidate_max_backoff_seconds,
             ),
         )
+    # During a verified event window, new source posts arrive frequently enough
+    # that the normal cadence is worth restoring. Outside it, unchanged drought
+    # reasons keep the exponential backoff above.
+    if tournament_activity_high:
+        base_delay = min(base_delay, config.interval_seconds)
     jitter_value = (
         random.uniform(-config.jitter_seconds, config.jitter_seconds)
         if jitter is None

@@ -19,10 +19,9 @@ lists intentionally excluded media, caches, logs, and the encryption key.
 Quarterly exercise:
 
 ```bash
-.venv/bin/python backup_private_state.py verify /path/to/latest.aapbackup \
+.venv/bin/python backup_private_state.py drill /path/to/latest.aapbackup \
   --key-file /separate/path/private-backup.key
-.venv/bin/python backup_private_state.py extract /path/to/latest.aapbackup \
-  --key-file /separate/path/private-backup.key --output-dir /private/restore-test
+.venv/bin/python backup_private_state.py prune --output-dir /path/to/backups
 .venv/bin/python diagnose.py
 .venv/bin/python simulate_pipeline.py --local-llm
 .venv/bin/python supervisor.py --dry-run -- --accounts example_creator_d

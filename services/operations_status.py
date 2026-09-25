@@ -14,13 +14,17 @@ from models import Platform
 from services.audit import AuditService
 from services.candidate_queue import CandidateQueue
 from services.creative_experiments import CreativeExperimentStore
-from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.optimizer_policy import optimizer_metadata_policy_fingerprint
 from services.publish_ledger import PublishLedger
 from services.render_telemetry import RenderTelemetryStore
+from services.rights_outreach import RightsOutreachLedger
 from services.release_policy import assess_render_change_policy
 from services.source_registry import SourceRegistry
+from services.source_supply import (
+    build_source_supply_forecast,
+    latest_discovery_failure_reasons,
+)
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.uptime_heartbeat import SupervisorHeartbeat, route_exit_is_ready
 from services.watermark_canary import load_watermark_canary_result
@@ -30,7 +34,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -289,6 +293,9 @@ class OperationsStatusService:
         cycle_state = heartbeat.cycle_state()
         cycle_health = cycle_state.as_dict(now=instant)
         backup_status = self._backup_status(now=instant)
+        rights_outreach = RightsOutreachLedger(
+            self.runs_dir / self.settings.rights_outreach_ledger_path.name
+        ).summary(now=instant)
         alerts: list[str] = []
         agent_healthy = bool(agent_raw.get("healthy"))
         oauth_ready = bool(oauth and oauth.ready)
@@ -303,6 +310,13 @@ class OperationsStatusService:
                 queue_blocked_by = f"discovery_{discovery_failure_reasons[0]}"
             elif healthy_sources == 0:
                 queue_blocked_by = "no_healthy_sources"
+        source_supply = build_source_supply_forecast(
+            self.settings,
+            ready_items=queue_depth,
+            healthy_sources=healthy_sources,
+            blocker=queue_blocked_by,
+            now=instant,
+        )
         if not agent_healthy:
             alerts.append("scheduler_offline")
         if not oauth_ready:
@@ -357,6 +371,8 @@ class OperationsStatusService:
             alerts.append("private_backup_stale")
         if backup_status["key_colocated"]:
             alerts.append("private_backup_key_colocated")
+        if rights_outreach["follow_ups_due"]:
+            alerts.append("rights_follow_up_due")
         if (
             int(telegram_transport["consecutive_failures"])
             >= TELEGRAM_FAILURE_ALERT_STREAK
@@ -480,6 +496,7 @@ class OperationsStatusService:
                 "disabled": len(source_health) - len(enabled_source_health),
                 "counts": source_counts,
             },
+            "source_supply": source_supply.as_dict(),
             "source_prospects": {
                 "total": len(source_prospects),
                 "relevant": sum(
@@ -560,6 +577,7 @@ class OperationsStatusService:
                 ),
             },
             "private_backup": backup_status,
+            "rights_outreach": rights_outreach,
             "telegram_transport": telegram_transport,
             "operator_blockers": blockers,
             "recent_runs": self._recent_runs(limit=12),
@@ -638,6 +656,14 @@ class OperationsStatusService:
             "freshness_days": BACKUP_FRESHNESS_DAYS,
             "key_colocated": key_colocated,
         }
+
+    def _latest_discovery_failure_reasons(self) -> list[str]:
+        """Keep the read seam mockable while sharing classification with scheduling."""
+
+        return latest_discovery_failure_reasons(
+            self.settings,
+            runs_dir=self.runs_dir,
+        )
 
     def _metadata_outcomes(self, *, now: datetime) -> dict[str, object]:
         """Measure how often source-derived fallback metadata actually ships."""
@@ -919,44 +945,6 @@ class OperationsStatusService:
                 for reason in summary.reasons[:8]
             ],
         }
-
-    def _latest_discovery_failure_reasons(self) -> list[str]:
-        root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir
-        try:
-            candidates = sorted(
-                (
-                    path
-                    for path in root.iterdir()
-                    if path.is_dir()
-                    and not path.is_symlink()
-                    and path.name != "local"
-                ),
-                key=lambda path: path.stat().st_mtime,
-                reverse=True,
-            )
-        except FileNotFoundError:
-            return []
-        for run_dir in candidates:
-            try:
-                state = json.loads(
-                    (run_dir / "latest_state.json").read_text(encoding="utf-8")
-                )
-            except (
-                FileNotFoundError,
-                OSError,
-                UnicodeDecodeError,
-                json.JSONDecodeError,
-            ):
-                continue
-            if not isinstance(state, dict):
-                continue
-            if str(state.get("current_stage", "")) != "failed":
-                continue
-            logs = state.get("logs")
-            if not isinstance(logs, list):
-                return []
-            return list(classify_discovery_failure_logs(logs))
-        return []
 
     def _recent_runs(self, *, limit: int) -> list[dict[str, str | None]]:
         root = AuditService(self.settings, runs_dir=self.runs_dir).runs_dir

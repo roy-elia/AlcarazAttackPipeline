@@ -57,7 +57,7 @@ const overall=document.getElementById('overall');overall.textContent=s.overall_s
 document.getElementById('safety').innerHTML=metric('YouTube public',s.safety.youtube_public_enabled)+metric('Human approval',s.safety.human_approval_required)+metric('Local time',s.schedule.local_time)+metric('Publish window',s.schedule.publication_start+'-'+s.schedule.publication_end);
 document.getElementById('readiness').innerHTML=metric('Process',s.agent.process_running?'running':'offline')+metric('Route',s.agent.route_ready?'ready':'blocked')+metric('Consecutive route failures',s.agent.consecutive_route_failures)+metric('Last productive cycle',s.agent.last_productive_cycle_at)+metric('Last YouTube publish',s.publishing.last_successful_youtube_publish_at)+metric('Telegram polling',s.telegram_transport.reason_code)+metric('Telegram retention horizon',s.telegram_transport.retention_horizon_state)+metric('Telegram failures',s.telegram_transport.consecutive_failures)+metric('YouTube OAuth token',s.youtube_oauth.ready?'ready':s.youtube_oauth.reason_code)+metric('Google consent',s.safety.youtube_oauth_consent_in_production?'production':'action required')+metric('Google scopes',s.safety.youtube_oauth_scope_verification_complete?'verified':s.safety.youtube_oauth_personal_use_only?'not required (personal)':'action required')+metric('Derived-metric compliance',s.safety.youtube_derived_metrics_compliance_accepted?'accepted':'blocked')+metric('Playlist filing',s.safety.youtube_playlist_filing_enabled?'enabled':'least privilege')+metric('Short-source rescue',s.safety.source_short_edit_rescue_enabled?'enabled ('+s.safety.source_short_edit_rescue_min_seconds+'s)':'disabled')+metric('Approved queue',s.queue.youtube_ready+'/'+s.queue.target_depth)+metric('Queue blocker',s.queue.blocked_by||'none')+metric('Reviews pending',s.action_center.reviews_pending)+metric('Stale reviews',s.action_center.reviews_stale)+metric('TikTok delivery',s.safety.tiktok_delivery_mode)+metric('TikTok Inbox waiting',s.tiktok_handoffs.waiting_in_inbox)+metric('TikTok over SLA',s.tiktok_handoffs.over_sla)+metric('TikTok completed',s.tiktok_handoffs.publish_complete)+metric('TikTok expired',s.tiktok_handoffs.expired)+metric('Metadata fallback',Math.round(s.metadata.fallback_share*100)+'%')+metric('Subscribe-cue samples left',s.subscribe_cue.remaining_posts)+metric('Render SLO',s.render_slo.status+' ('+s.render_slo.attempts+'/'+s.render_slo.minimum_attempts+')')+metric('Feature release policy',s.render_change_policy.allowed?'open':'frozen')+metric('Render p95',s.render_slo.p95_seconds===null?'collecting':Math.round(s.render_slo.p95_seconds)+'s')+metric('Slowest render phase',s.render_slo.slowest_phase||'collecting')+metric('Creative experiment',s.creative_experiment.status)+metric('Backup age',s.private_backup.latest_age_seconds===null?'missing':Math.round(s.private_backup.latest_age_seconds/86400)+'d')+metric('Backup key',s.private_backup.key_colocated?'co-located':'separate/not local')+metric('Watermark quarantined',s.watermark_cleanup.quarantined)+metric('Machine repair pass',s.watermark_cleanup.successes+'/'+s.watermark_cleanup.attempts)+metric('Current render failures',s.render.active_failed+'/'+s.render.active_attempts)+metric('Latest current issue',s.render.active_latest_failure?s.render.active_latest_failure.category:'none');
 document.getElementById('blockers').innerHTML=(s.operator_blockers.length?s.operator_blockers:[{summary:'none',action:''}]).map(x=>`<li><b>${esc(x.summary)}</b>${x.action?' '+esc(x.action):''}</li>`).join('');
-const c=s.source_health.counts;document.getElementById('sources').innerHTML=metric('Healthy',c.healthy||0)+metric('Active tracked',s.source_health.enabled_total)+metric('Relevant prospects',s.source_prospects.relevant)+metric('Retired prospects',s.source_prospects.retired_irrelevant);
+const c=s.source_health.counts;document.getElementById('sources').innerHTML=metric('Healthy',c.healthy||0)+metric('Active tracked',s.source_health.enabled_total)+metric('Ready runway',s.source_supply.runway_days===null?'goal disabled':s.source_supply.runway_days+'d')+metric('Supply drought',s.source_supply.drought_active?(s.source_supply.drought_reason||'active'):'none')+metric('Tournament activity',s.source_supply.tournament_activity||'none')+metric('Recommended retry',Math.round(s.source_supply.recommended_retry_seconds/60)+'m')+metric('Rights drafts',s.rights_outreach.counts.drafted)+metric('Rights follow-ups due',s.rights_outreach.follow_ups_due)+metric('Relevant prospects',s.source_prospects.relevant)+metric('Retired prospects',s.source_prospects.retired_irrelevant);
 document.getElementById('runs').innerHTML=s.recent_runs.map(x=>`<tr><td>${esc(x.timestamp)}</td><td>${esc(x.stage)}</td><td>${esc(x.outcome)}</td></tr>`).join('');
 document.getElementById('alerts').innerHTML=(s.alerts.length?s.alerts:['none']).map(x=>`<li>${esc(x)}</li>`).join('');}
 refresh();setInterval(refresh,10000);"""
@@ -264,6 +264,14 @@ def _text_status(snapshot: dict[str, Any]) -> str:
             f"{snapshot['queue']['target_depth']}; blocker "
             f"{snapshot['queue']['blocked_by'] or 'none'}",
             f"Healthy sources: {snapshot['source_health']['counts'].get('healthy', 0)}",
+            "Source runway: "
+            + (
+                "goal disabled"
+                if snapshot["source_supply"]["runway_days"] is None
+                else f"{snapshot['source_supply']['runway_days']} day(s)"
+            )
+            + f"; drought {snapshot['source_supply']['drought_reason'] or 'none'}"
+            + f"; retry {snapshot['source_supply']['recommended_retry_seconds'] // 60}m",
             "Render failures "
             f"({snapshot['render']['window_days']}d): "
             f"{snapshot['render']['failed']}/{snapshot['render']['attempts']}",
@@ -305,6 +313,9 @@ def _text_status(snapshot: dict[str, Any]) -> str:
             "Private backup: "
             + ("stale" if snapshot["private_backup"]["stale"] else "current")
             + ("; key co-located" if snapshot["private_backup"]["key_colocated"] else ""),
+            "Rights outreach: "
+            f"{snapshot['rights_outreach']['counts']['drafted']} draft(s), "
+            f"{snapshot['rights_outreach']['follow_ups_due']} follow-up(s) due",
             "Creative experiment: "
             f"{snapshot['creative_experiment']['experiment_id']} "
             f"({snapshot['creative_experiment']['status']})",

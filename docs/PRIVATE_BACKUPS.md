@@ -72,7 +72,7 @@ mode `0600`.
 .venv/bin/python backup_private_state.py verify runs/backups/<archive>.aapbackup
 ```
 
-Successful `create`, `verify`, and `extract` commands write a private
+Successful `create`, `verify`, `extract`, and `drill` commands write a private
 `runs/backups/.last_verified.json` receipt containing the archive name,
 verification time, action and manifest creation time. `operations.py status`
 uses that receipt and the newest archive timestamp to report backup age; it
@@ -120,3 +120,22 @@ manifest and replace live files deliberately rather than copying the whole
 directory over a running pipeline. Complete the quarterly exercise in
 [`WARM_RECOVERY.md`](WARM_RECOVERY.md) before relying on a new machine or backup
 location.
+
+## Drill and retention cleanup
+
+The drill command authenticates the latest archive, restores it into a
+disposable private directory, runs full SQLite integrity checks, validates the
+restored file count, removes the disposable copy, and records a receipt:
+
+```bash
+.venv/bin/python backup_private_state.py drill
+```
+
+Retention cleanup is preview-only unless `--apply` is present. It always keeps
+the newest eight archives by default, only selects older copies after 90 days,
+and authenticates every candidate immediately before deletion:
+
+```bash
+.venv/bin/python backup_private_state.py prune
+.venv/bin/python backup_private_state.py prune --apply
+```

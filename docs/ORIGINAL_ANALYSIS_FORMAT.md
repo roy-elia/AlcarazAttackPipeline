@@ -28,14 +28,31 @@ existing rights and publishing gates stay unchanged.
    subscriber conversion against the highlight baseline only after Google has
    accepted derived-metric use.
 
-## Decisions required before implementation
+## Implemented decisions
 
-- presenter: operator on camera, licensed synthetic presenter, or voice-only;
-- voice and likeness rights, including the exact approved provider terms;
-- reusable visual kit and evidence for every non-original asset;
-- target duration and publishing cadence;
-- whether this is a new channel series or a replacement for one highlight slot.
+- operator-recorded voice only;
+- operator-owned visuals or original diagrams only;
+- 60–90 seconds, weekly;
+- a separate series, never a fallback for a dry highlight route.
 
-Until those are chosen, implementation would invent brand and rights decisions.
-The current pipeline should continue treating this as a separate future route,
-not as a fallback that silently publishes when licensed sources run dry.
+Create a JSON manifest with four ordered sections (`hook`, `context`,
+`evidence`, `conclusion`), an operator voice file, SHA-256 checksums for every
+asset, and at least one fact-check reference. Validate it before rendering:
+
+```bash
+.venv/bin/python prepare_original_analysis.py validate episode.json
+.venv/bin/python prepare_original_analysis.py render episode.json \
+  --output runs/original-analysis/episode.mp4
+```
+
+The manifest rejects remote assets, paths outside its directory, modified
+assets, synthetic or third-party voices, non-original visual kinds, hooks over
+two seconds, and durations outside 60–90 seconds. The dedicated Remotion
+composition contains none of the highlight crop, replay, watermark-repair, or
+source-audio logic. Rendering produces the review candidate plus an adjacent
+`.provenance.json` sidecar containing the validated manifest. It does not
+publish or silently enter the highlight route.
+
+Run ten outputs through private/unlisted review before considering a scheduled
+publisher. Performance comparison remains blocked until Google accepts derived
+metric use.

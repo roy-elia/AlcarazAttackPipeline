@@ -16,7 +16,7 @@ import sys
 import tarfile
 import tempfile
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Sequence
 from urllib.parse import quote
@@ -267,6 +267,96 @@ def extract_backup(path: Path, key_path: Path, output_dir: Path) -> dict[str, ob
         shutil.rmtree(destination, ignore_errors=True)
         raise
     return manifest
+
+
+def run_recovery_drill(path: Path, key_path: Path) -> dict[str, object]:
+    """Verify and restore one archive into a disposable isolated directory."""
+
+    backup = _absolute_path(path)
+    with tempfile.TemporaryDirectory(prefix="aap-recovery-drill-") as temporary:
+        restore_dir = Path(temporary) / "restored"
+        manifest = extract_backup(backup, key_path, restore_dir)
+        restored_entries = [
+            item for item in restore_dir.rglob("*") if item.is_file()
+        ]
+        expected = manifest.get("entries")
+        expected_count = len(expected) if isinstance(expected, list) else 0
+        # manifest.json is written in addition to the restored state entries.
+        if len(restored_entries) != expected_count + 1:
+            raise ValueError("recovery drill restored an unexpected file count")
+    _write_verification_receipt(backup, action="drill", manifest=manifest)
+    return {
+        "backup": str(backup),
+        "entries": expected_count,
+        "verified": True,
+        "restored": True,
+    }
+
+
+def prune_verified_backups(
+    output_dir: Path,
+    key_path: Path,
+    *,
+    keep_latest: int = 8,
+    minimum_age_days: int = 90,
+    apply: bool = False,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Select old archives and delete only copies authenticated immediately before use."""
+
+    if keep_latest < 1:
+        raise ValueError("keep_latest must be at least one")
+    if minimum_age_days < 1:
+        raise ValueError("minimum_age_days must be at least one")
+    directory = _absolute_path(output_dir)
+    if not directory.exists():
+        return {"candidates": [], "deleted": [], "apply": apply}
+    archives = sorted(
+        (
+            path
+            for path in directory.glob("*.aapbackup")
+            if path.is_file() and not path.is_symlink()
+        ),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    cutoff = (now or datetime.now(timezone.utc)).astimezone(timezone.utc) - timedelta(
+        days=minimum_age_days
+    )
+    candidates: list[Path] = []
+    for path in archives[keep_latest:]:
+        modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        if modified > cutoff:
+            continue
+        verify_backup(path, key_path)
+        candidates.append(path)
+    deleted: list[str] = []
+    if apply:
+        for path in candidates:
+            path.unlink()
+            deleted.append(path.name)
+    return {
+        "candidates": [path.name for path in candidates],
+        "deleted": deleted,
+        "apply": apply,
+        "kept": len(archives) - len(deleted),
+    }
+
+
+def _latest_backup(output_dir: Path) -> Path:
+    directory = _absolute_path(output_dir)
+    candidates = sorted(
+        (
+            path
+            for path in directory.glob("*.aapbackup")
+            if path.is_file() and not path.is_symlink()
+        ),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if not candidates:
+        raise FileNotFoundError("no backup archive was found")
+    return candidates[0]
 
 
 def _warn_when_key_travels_with_archives(
@@ -582,6 +672,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     extract.add_argument("backup", type=Path)
     extract.add_argument("--key-file", type=Path, default=DEFAULT_KEY_PATH)
     extract.add_argument("--output-dir", type=Path, required=True)
+
+    drill = subparsers.add_parser(
+        "drill",
+        help="Verify and restore the latest backup into disposable isolated storage.",
+    )
+    drill.add_argument("backup", type=Path, nargs="?")
+    drill.add_argument("--backup-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    drill.add_argument("--key-file", type=Path, default=DEFAULT_KEY_PATH)
+
+    prune = subparsers.add_parser(
+        "prune",
+        help="Verify old archives and optionally apply bounded retention cleanup.",
+    )
+    prune.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    prune.add_argument("--key-file", type=Path, default=DEFAULT_KEY_PATH)
+    prune.add_argument("--keep-latest", type=int, default=8)
+    prune.add_argument("--minimum-age-days", type=int, default=90)
+    prune.add_argument("--apply", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -624,7 +732,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "entries": len(manifest["entries"]),
                 "verified": True,
             }
-        else:
+        elif args.command == "extract":
             manifest = extract_backup(args.backup, args.key_file, args.output_dir)
             _write_verification_receipt(
                 args.backup,
@@ -636,6 +744,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "entries": len(manifest["entries"]),
                 "verified": True,
             }
+        elif args.command == "drill":
+            backup = args.backup or _latest_backup(args.backup_dir)
+            result = run_recovery_drill(backup, args.key_file)
+        else:
+            result = prune_verified_backups(
+                args.output_dir,
+                args.key_file,
+                keep_latest=args.keep_latest,
+                minimum_age_days=args.minimum_age_days,
+                apply=args.apply,
+            )
     except (FileExistsError, OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1

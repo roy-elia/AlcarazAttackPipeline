@@ -24,6 +24,14 @@ import {
   DEV_SOURCE_DURATION,
   DEV_SOURCE_FPS,
 } from "./DevTestSource";
+import {
+  calculateOriginalAnalysisMetadata,
+  DEFAULT_ORIGINAL_ANALYSIS_PROPS,
+  OriginalAnalysis,
+  ORIGINAL_ANALYSIS_FPS,
+  ORIGINAL_ANALYSIS_HEIGHT,
+  ORIGINAL_ANALYSIS_WIDTH,
+} from "./OriginalAnalysis";
 
 /** Still PNGs export with a transparent PNG image format. */
 const stillTransparentMetadata: CalculateMetadataFunction<
@@ -123,6 +131,16 @@ export const RemotionRoot: React.FC = () => {
         height={ALCARAZ_EDIT_HEIGHT}
         defaultProps={DEFAULT_ALCARAZ_EDIT_PROPS}
         calculateMetadata={calculateAlcarazEditMetadata}
+      />
+      <Composition
+        id="OriginalAnalysis"
+        component={OriginalAnalysis}
+        durationInFrames={60 * ORIGINAL_ANALYSIS_FPS}
+        fps={ORIGINAL_ANALYSIS_FPS}
+        width={ORIGINAL_ANALYSIS_WIDTH}
+        height={ORIGINAL_ANALYSIS_HEIGHT}
+        defaultProps={DEFAULT_ORIGINAL_ANALYSIS_PROPS}
+        calculateMetadata={calculateOriginalAnalysisMetadata}
       />
 
       {/* Transparent master (ProRes 4444 / WebM alpha) */}

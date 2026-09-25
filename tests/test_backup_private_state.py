@@ -15,6 +15,8 @@ from backup_private_state import (
     initialize_key,
     load_key,
     main as backup_main,
+    prune_verified_backups,
+    run_recovery_drill,
     verify_backup,
 )
 
@@ -108,6 +110,72 @@ def test_cli_leaves_a_private_verification_freshness_receipt(tmp_path: Path) -> 
     assert payload["action"] == "create"
     assert payload["archive_name"].endswith(".aapbackup")
     assert payload["manifest_created_at"]
+
+
+def test_recovery_drill_restores_disposable_copy_and_records_receipt(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text("MOCK_MODE=true\n", encoding="utf-8")
+    key_path = tmp_path / "key"
+    initialize_key(key_path)
+    backup, _ = create_backup(
+        project_root=project,
+        key_path=key_path,
+        output_dir=tmp_path / "backups",
+    )
+
+    result = run_recovery_drill(backup, key_path)
+
+    assert result["restored"] is True
+    receipt = json.loads(
+        (backup.parent / VERIFICATION_RECEIPT).read_text(encoding="utf-8")
+    )
+    assert receipt["action"] == "drill"
+
+
+def test_retention_prunes_only_old_verified_archives_beyond_keep_floor(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text("MOCK_MODE=true\n", encoding="utf-8")
+    key_path = tmp_path / "key"
+    initialize_key(key_path)
+    backup_dir = tmp_path / "backups"
+    archives = []
+    for day in (1, 2, 3):
+        archive, _ = create_backup(
+            project_root=project,
+            key_path=key_path,
+            output_dir=backup_dir,
+            now=datetime(2026, 1, day, tzinfo=timezone.utc),
+        )
+        timestamp = datetime(2026, 1, day, tzinfo=timezone.utc).timestamp()
+        os.utime(archive, (timestamp, timestamp))
+        archives.append(archive)
+
+    preview = prune_verified_backups(
+        backup_dir,
+        key_path,
+        keep_latest=2,
+        minimum_age_days=30,
+        apply=False,
+        now=datetime(2026, 6, 1, tzinfo=timezone.utc),
+    )
+    applied = prune_verified_backups(
+        backup_dir,
+        key_path,
+        keep_latest=2,
+        minimum_age_days=30,
+        apply=True,
+        now=datetime(2026, 6, 1, tzinfo=timezone.utc),
+    )
+
+    assert preview["candidates"] == [archives[0].name]
+    assert preview["deleted"] == []
+    assert applied["deleted"] == [archives[0].name]
+    assert not archives[0].exists()
+    assert archives[1].exists() and archives[2].exists()
 
 
 def test_tampered_backup_is_rejected(tmp_path: Path) -> None:
