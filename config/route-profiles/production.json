@@ -6,5 +6,5 @@
   "original_analysis_per_week": 1,
   "candidate_queue_target_depth": 2,
   "require_human_approval": true,
-  "allow_public_posts": false
+  "allow_public_posts": true
 }
