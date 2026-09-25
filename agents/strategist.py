@@ -370,6 +370,13 @@ def _creative_format_assignment(
             return "analysis", None
         return "highlight", None
     experiment_id = str(getattr(settings, "creative_experiment_id"))
+    try:
+        from services.creative_experiments import CreativeExperimentStore
+
+        if not CreativeExperimentStore(settings).is_approved(experiment_id):
+            return "highlight", None
+    except (OSError, ValueError):
+        return "highlight", None
     share = float(getattr(settings, "creative_analysis_variant_share"))
     digest = hashlib.sha256(
         f"{experiment_id}:{canonical_source_key(source)}".encode("utf-8")

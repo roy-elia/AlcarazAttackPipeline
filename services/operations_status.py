@@ -13,6 +13,7 @@ from manage_launch_agent import inspect_status
 from models import Platform
 from services.audit import AuditService
 from services.candidate_queue import CandidateQueue
+from services.content_portfolio import build_portfolio_plan
 from services.creative_experiments import CreativeExperimentStore
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.optimizer_policy import optimizer_metadata_policy_fingerprint
@@ -34,7 +35,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -310,12 +311,22 @@ class OperationsStatusService:
                 queue_blocked_by = f"discovery_{discovery_failure_reasons[0]}"
             elif healthy_sources == 0:
                 queue_blocked_by = "no_healthy_sources"
+        funnel_7d = self._funnel(days=7)
+        funnel_runs = int(funnel_7d.get("runs", 0))
+        funnel_barren = int(funnel_7d.get("barren_runs", 0))
         source_supply = build_source_supply_forecast(
             self.settings,
             ready_items=queue_depth,
             healthy_sources=healthy_sources,
             blocker=queue_blocked_by,
             now=instant,
+            discovery_total_runs=funnel_runs,
+            discovery_successful_runs=max(0, funnel_runs - funnel_barren),
+        )
+        portfolio = build_portfolio_plan(
+            source_supply,
+            today=local_now.date(),
+            original_published_this_week=False,
         )
         if not agent_healthy:
             alerts.append("scheduler_offline")
@@ -373,6 +384,10 @@ class OperationsStatusService:
             alerts.append("private_backup_key_colocated")
         if rights_outreach["follow_ups_due"]:
             alerts.append("rights_follow_up_due")
+        if rights_outreach["expiring_30d"]:
+            alerts.append("rights_permission_expiring")
+        if rights_outreach["expired"]:
+            alerts.append("rights_permission_expired")
         if (
             int(telegram_transport["consecutive_failures"])
             >= TELEGRAM_FAILURE_ALERT_STREAK
@@ -497,6 +512,7 @@ class OperationsStatusService:
                 "counts": source_counts,
             },
             "source_supply": source_supply.as_dict(),
+            "content_portfolio": portfolio.as_dict(),
             "source_prospects": {
                 "total": len(source_prospects),
                 "relevant": sum(
@@ -528,7 +544,7 @@ class OperationsStatusService:
                 # The latest codes describe one cycle out of roughly a hundred a
                 # day. The rollup is what shows which gate is actually binding.
                 "funnel_1d": self._funnel(days=1),
-                "funnel_7d": self._funnel(days=7),
+                "funnel_7d": funnel_7d,
             },
             # Discovery losses are cheap and expected; a render dying after every
             # gate has passed is the most expensive loss in the pipeline, and it

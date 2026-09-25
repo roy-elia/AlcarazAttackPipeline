@@ -43,6 +43,10 @@ class HeartbeatOutcome:
     outage_gap: timedelta | None = None
     #: Set when the daily "still running" message is due.
     daily_due: bool = False
+    #: The already-scheduled cycle may serve as the one bounded catch-up.
+    catch_up_due: bool = False
+    #: Approximate scheduled daily windows crossed during the outage.
+    missed_publication_windows: int = 0
 
     @property
     def message(self) -> str | None:
@@ -75,6 +79,8 @@ class SupervisorCycleState:
     last_route_ready_at: datetime | None
     last_exit_code: int | None
     consecutive_route_failures: int
+    last_catch_up_at: datetime | None
+    missed_publication_windows: int
 
     def as_dict(self, *, now: datetime | None = None) -> dict[str, object]:
         instant = _utc(now or datetime.now(timezone.utc))
@@ -105,6 +111,10 @@ class SupervisorCycleState:
             "last_route_ready_age_seconds": age(self.last_route_ready_at),
             "last_exit_code": self.last_exit_code,
             "consecutive_route_failures": self.consecutive_route_failures,
+            "last_catch_up_at": (
+                self.last_catch_up_at.isoformat() if self.last_catch_up_at else None
+            ),
+            "missed_publication_windows": self.missed_publication_windows,
         }
 
 
@@ -135,11 +145,15 @@ class SupervisorHeartbeat:
         last_daily = _parse(state.get("last_daily_at"))
 
         outage: timedelta | None = None
+        missed_windows = 0
         if last_cycle is not None:
             gap = instant - last_cycle
             # A clock that moved backwards is not an outage.
             if gap >= self.outage_threshold:
                 outage = gap
+                # The production schedule is daily. Count calendar boundaries,
+                # minimum one, without inventing extra work for each missed day.
+                missed_windows = max(1, (instant.date() - last_cycle.date()).days)
 
         daily_due = last_daily is None or instant - last_daily >= HEARTBEAT_INTERVAL
         state.update(
@@ -150,6 +164,10 @@ class SupervisorHeartbeat:
                     if daily_due or outage is not None
                     else (last_daily.isoformat() if last_daily else instant.isoformat())
                 ),
+                "missed_publication_windows": (
+                    _non_negative_int(state.get("missed_publication_windows"))
+                    + missed_windows
+                ),
             }
         )
         self._write(state)
@@ -157,6 +175,8 @@ class SupervisorHeartbeat:
         return HeartbeatOutcome(
             outage_gap=outage,
             daily_due=daily_due and outage is None,
+            catch_up_due=outage is not None,
+            missed_publication_windows=missed_windows,
         )
 
     def record_cycle_outcome(
@@ -164,6 +184,7 @@ class SupervisorHeartbeat:
         exit_code: int,
         *,
         now: datetime | None = None,
+        catch_up: bool = False,
     ) -> SupervisorCycleState:
         """Record whether a completed loop proved the route operational.
 
@@ -191,6 +212,11 @@ class SupervisorHeartbeat:
                     if exit_code == 0
                     else state.get("last_productive_cycle_at")
                 ),
+                "last_catch_up_at": (
+                    instant.isoformat()
+                    if catch_up
+                    else state.get("last_catch_up_at")
+                ),
             }
         )
         self._write(state)
@@ -214,6 +240,10 @@ class SupervisorHeartbeat:
             ),
             consecutive_route_failures=_non_negative_int(
                 state.get("consecutive_route_failures")
+            ),
+            last_catch_up_at=_parse(state.get("last_catch_up_at")),
+            missed_publication_windows=_non_negative_int(
+                state.get("missed_publication_windows")
             ),
         )
 

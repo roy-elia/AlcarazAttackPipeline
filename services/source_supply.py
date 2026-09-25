@@ -16,8 +16,16 @@ from services.tennis_calendar import resolve_tournament_context
 @dataclass(frozen=True, slots=True)
 class SourceSupplyForecast:
     ready_items: int
-    daily_goal: int
+    daily_goal: float
+    weekly_goal: int
     runway_days: float | None
+    historical_yield: float | None
+    yield_sample_runs: int
+    estimated_discovery_runs_per_item: float | None
+    expected_weekly_candidates: float | None
+    weekly_supply_gap: float | None
+    probability_at_least_one_candidate_next_week: float | None
+    runway_confidence: str
     target_depth: int
     shortfall: int
     drought_active: bool
@@ -74,18 +82,63 @@ def build_source_supply_forecast(
     healthy_sources: int,
     blocker: str | None,
     now: datetime,
+    discovery_total_runs: int = 0,
+    discovery_successful_runs: int = 0,
 ) -> SourceSupplyForecast:
     """Project usable inventory and a reason-aware discovery retry interval."""
 
     if now.tzinfo is None:
         raise ValueError("source supply timestamp must include a timezone")
     instant = now.astimezone(timezone.utc)
-    daily_goal = (
-        settings.weekly_digest_youtube_daily_target
-        if settings.scheduler_youtube_daily_post_goal_enabled
-        else 0
-    )
+    if discovery_total_runs < 0 or discovery_successful_runs < 0:
+        raise ValueError("discovery history counts cannot be negative")
+    if discovery_successful_runs > discovery_total_runs:
+        raise ValueError("successful discovery runs cannot exceed total runs")
+    # The digest target is the operator's actual publication schedule. The
+    # daily-goal flag controls retry behaviour inside a window; it must not make
+    # capacity planning pretend that the publication schedule is disabled.
+    scheduled_daily = settings.weekly_digest_youtube_daily_target
+    if settings.max_daily_posts_per_destination > 0:
+        scheduled_daily = min(
+            scheduled_daily,
+            settings.max_daily_posts_per_destination,
+        )
+    weekly_goal = scheduled_daily * 7
+    daily_goal = weekly_goal / 7.0
     runway = round(ready_items / daily_goal, 2) if daily_goal > 0 else None
+    historical_yield = (
+        discovery_successful_runs / discovery_total_runs
+        if discovery_total_runs
+        else None
+    )
+    estimated_runs = (
+        round(1.0 / historical_yield, 2)
+        if historical_yield is not None and historical_yield > 0
+        else None
+    )
+    weekly_discovery_runs = settings.scheduler_runs_per_day * 7
+    expected_weekly_candidates = (
+        round(historical_yield * weekly_discovery_runs, 2)
+        if historical_yield is not None
+        else None
+    )
+    weekly_supply_gap = (
+        round(expected_weekly_candidates - weekly_goal, 2)
+        if expected_weekly_candidates is not None
+        else None
+    )
+    probability_at_least_one = (
+        round(1 - (1 - historical_yield) ** weekly_discovery_runs, 4)
+        if historical_yield is not None
+        else None
+    )
+    confidence = (
+        "measured"
+        if discovery_total_runs >= 20
+        else "early"
+        if discovery_total_runs > 0
+        else "unmeasured"
+    )
     context = resolve_tournament_context(
         instant,
         enabled=settings.youtube_search_tournament_context_enabled,
@@ -105,7 +158,17 @@ def build_source_supply_forecast(
     return SourceSupplyForecast(
         ready_items=ready_items,
         daily_goal=daily_goal,
+        weekly_goal=weekly_goal,
         runway_days=runway,
+        historical_yield=(
+            round(historical_yield, 4) if historical_yield is not None else None
+        ),
+        yield_sample_runs=discovery_total_runs,
+        estimated_discovery_runs_per_item=estimated_runs,
+        expected_weekly_candidates=expected_weekly_candidates,
+        weekly_supply_gap=weekly_supply_gap,
+        probability_at_least_one_candidate_next_week=probability_at_least_one,
+        runway_confidence=confidence,
         target_depth=settings.candidate_queue_target_depth,
         shortfall=max(0, settings.candidate_queue_target_depth - ready_items),
         drought_active=drought_active,

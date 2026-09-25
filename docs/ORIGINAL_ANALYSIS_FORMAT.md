@@ -35,13 +35,19 @@ existing rights and publishing gates stay unchanged.
 - 60–90 seconds, weekly;
 - a separate series, never a fallback for a dry highlight route.
 
-Create a JSON manifest with four ordered sections (`hook`, `context`,
-`evidence`, `conclusion`), an operator voice file, SHA-256 checksums for every
-asset, and at least one fact-check reference. Validate it before rendering:
+Create the episode kit, edit its brief and diagram templates, and drop exactly
+one operator recording into its `recordings/` directory. Assembly calculates
+all asset hashes and produces the strict manifest:
 
 ```bash
-.venv/bin/python prepare_original_analysis.py validate episode.json
-.venv/bin/python prepare_original_analysis.py render episode.json \
+.venv/bin/python prepare_original_analysis.py init \
+  --root runs/original-analysis --episode-id week-one-analysis
+.venv/bin/python prepare_original_analysis.py assemble \
+  runs/original-analysis/week-one-analysis
+.venv/bin/python prepare_original_analysis.py validate \
+  runs/original-analysis/week-one-analysis/manifest.json
+.venv/bin/python prepare_original_analysis.py render \
+  runs/original-analysis/week-one-analysis/manifest.json \
   --output runs/original-analysis/episode.mp4
 ```
 
@@ -53,6 +59,18 @@ source-audio logic. Rendering produces the review candidate plus an adjacent
 `.provenance.json` sidecar containing the validated manifest. It does not
 publish or silently enter the highlight route.
 
-Run ten outputs through private/unlisted review before considering a scheduled
-publisher. Performance comparison remains blocked until Google accepts derived
-metric use.
+Record each private/unlisted canary and its human review; the commands cannot
+accept public visibility and cannot publish:
+
+```bash
+.venv/bin/python prepare_original_analysis.py record-canary \
+  runs/original-analysis/week-one-analysis --video runs/original-analysis/episode.mp4 \
+  --visibility unlisted --platform-reference youtube:VIDEO_ID
+.venv/bin/python prepare_original_analysis.py approve-canary \
+  runs/original-analysis/week-one-analysis --reviewed-by operator \
+  --notes "Voice, facts, rights, framing, and metadata reviewed."
+```
+
+Run ten outputs through this private/unlisted review before considering a
+scheduled publisher. Performance comparison remains blocked until Google
+accepts derived metric use.

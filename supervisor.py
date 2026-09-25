@@ -24,7 +24,11 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
-from services.uptime_heartbeat import SupervisorHeartbeat, route_exit_is_ready
+from services.uptime_heartbeat import (
+    HeartbeatOutcome,
+    SupervisorHeartbeat,
+    route_exit_is_ready,
+)
 from services.uptime_ping import UptimePing
 from services.source_supply import (
     latest_discovery_failure_reasons,
@@ -825,10 +829,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # Observed before the cycle runs: the gap that matters is the
                 # one since the last cycle started, and a long cycle must not
                 # be able to disguise itself as an outage.
-                _report_heartbeat(heartbeat, notify=notify)
+                heartbeat_outcome = _report_heartbeat(heartbeat, notify=notify)
                 _beat_uptime(uptime_ping)
                 result = run_supervised_cycle(config, notify=notify)
-                heartbeat.record_cycle_outcome(result)
+                heartbeat.record_cycle_outcome(
+                    result,
+                    catch_up=bool(
+                        heartbeat_outcome and heartbeat_outcome.catch_up_due
+                    ),
+                )
                 _complete_uptime(
                     uptime_ping,
                     route_ready=route_exit_is_ready(result),
@@ -1063,16 +1072,21 @@ def should_start_feedback_worker(config: SupervisorConfig) -> bool:
     return config.feedback_worker_enabled and not config.once and not config.dry_run
 
 
-def _report_heartbeat(heartbeat: SupervisorHeartbeat, *, notify: NotifyHook) -> None:
+def _report_heartbeat(
+    heartbeat: SupervisorHeartbeat,
+    *,
+    notify: NotifyHook,
+) -> HeartbeatOutcome | None:
     """Send the liveness message this cycle revealed, if there is one."""
 
     try:
         outcome = heartbeat.observe_cycle()
     except Exception:  # noqa: BLE001 - liveness reporting never stops a cycle
-        return
+        return None
     message = outcome.message
     if message:
         _notify(notify, outcome.level, message)
+    return outcome
 
 
 def _beat_uptime(ping: Any) -> None:

@@ -29,6 +29,8 @@ def test_the_first_cycle_after_a_long_sleep_reports_the_gap(tmp_path: Path) -> N
     assert outcome.outage_gap == timedelta(hours=39)
     assert outcome.level == "error"
     assert "39.0 hours" in (outcome.message or "")
+    assert outcome.catch_up_due is True
+    assert outcome.missed_publication_windows == 2
 
 
 def test_an_ordinary_cycle_says_nothing(tmp_path: Path) -> None:
@@ -163,3 +165,21 @@ def test_cycle_state_reports_safe_ages(tmp_path: Path) -> None:
 
     assert payload["last_productive_cycle_age_seconds"] == 600
     assert payload["last_cycle_age_seconds"] == 660
+
+
+def test_post_wake_cycle_is_the_only_catch_up_cycle(tmp_path: Path) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+    wake = heartbeat.observe_cycle(now=START + timedelta(hours=39))
+    heartbeat.record_cycle_outcome(
+        20,
+        now=START + timedelta(hours=39, minutes=1),
+        catch_up=wake.catch_up_due,
+    )
+
+    ordinary = heartbeat.observe_cycle(now=START + timedelta(hours=39, minutes=15))
+    state = heartbeat.cycle_state()
+
+    assert ordinary.catch_up_due is False
+    assert state.last_catch_up_at == START + timedelta(hours=39, minutes=1)
+    assert state.missed_publication_windows == 2

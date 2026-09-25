@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from config import Settings, get_settings
-from models import Platform
+from models import Platform, StrictSchema
+from pydantic import Field
 from services.checkpoint_security import (
     dedicated_storage_path,
     ensure_dedicated_storage_directory,
@@ -19,6 +20,18 @@ from services.checkpoint_security import (
 
 
 CreativeVariant = Literal["highlight", "analysis"]
+ExperimentStatus = Literal["draft", "approved", "running", "stopped", "completed"]
+
+
+class ExperimentRegistration(StrictSchema):
+    experiment_id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
+    hypothesis: str = Field(min_length=10, max_length=1_000)
+    primary_metric: str = Field(min_length=3, max_length=100)
+    minimum_posts_per_variant: int = Field(ge=2, le=100)
+    guardrail_metric: str = Field(min_length=3, max_length=100)
+    guardrail_threshold: float
+    stop_rule: str = Field(min_length=10, max_length=1_000)
+    status: ExperimentStatus = "draft"
 
 
 class CreativeExperimentStore:
@@ -50,6 +63,8 @@ class CreativeExperimentStore:
     ) -> bool:
         if variant not in {"highlight", "analysis"}:
             raise ValueError("unsupported creative experiment variant")
+        if not self.is_approved(experiment_id):
+            raise ValueError("creative experiment is not explicitly approved")
         instant = published_at or datetime.now(timezone.utc)
         if instant.tzinfo is None:
             raise ValueError("creative publication timestamp must be timezone-aware")
@@ -75,6 +90,80 @@ class CreativeExperimentStore:
                 ),
             )
         return cursor.rowcount == 1
+
+    def preregister(self, registration: ExperimentRegistration) -> ExperimentRegistration:
+        """Create the immutable hypothesis and stopping plan in draft state."""
+
+        if registration.status != "draft":
+            raise ValueError("new experiment registrations must start as draft")
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO creative_experiment_registry (
+                    experiment_id, hypothesis, primary_metric,
+                    minimum_posts_per_variant, guardrail_metric,
+                    guardrail_threshold, stop_rule, status, created_at,
+                    approved_at, approved_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, NULL, NULL)
+                """,
+                (
+                    registration.experiment_id,
+                    registration.hypothesis,
+                    registration.primary_metric,
+                    registration.minimum_posts_per_variant,
+                    registration.guardrail_metric,
+                    registration.guardrail_threshold,
+                    registration.stop_rule,
+                    now,
+                ),
+            )
+        return registration
+
+    def approve(self, experiment_id: str, *, approved_by: str) -> None:
+        if not approved_by.strip():
+            raise ValueError("experiment approver is required")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE creative_experiment_registry
+                SET status = 'approved', approved_at = ?, approved_by = ?
+                WHERE experiment_id = ? AND status = 'draft'
+                """,
+                (datetime.now(timezone.utc).isoformat(), approved_by.strip(), experiment_id),
+            )
+        if cursor.rowcount != 1:
+            raise ValueError("experiment is missing or is not awaiting approval")
+
+    def transition(self, experiment_id: str, *, status: Literal["running", "stopped", "completed"]) -> None:
+        allowed_from = {
+            "running": ("approved",),
+            "stopped": ("approved", "running"),
+            "completed": ("running",),
+        }
+        placeholders = ",".join("?" for _ in allowed_from[status])
+        with self._connection() as connection:
+            cursor = connection.execute(
+                f"UPDATE creative_experiment_registry SET status = ? "  # noqa: S608
+                f"WHERE experiment_id = ? AND status IN ({placeholders})",
+                (status, experiment_id, *allowed_from[status]),
+            )
+        if cursor.rowcount != 1:
+            raise ValueError("invalid experiment status transition")
+
+    def registration(self, experiment_id: str) -> dict[str, object] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM creative_experiment_registry WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def is_approved(self, experiment_id: str) -> bool:
+        registration = self.registration(experiment_id)
+        return bool(
+            registration and registration["status"] in {"approved", "running"}
+        )
 
     def record_outcome(
         self,
@@ -121,6 +210,7 @@ class CreativeExperimentStore:
 
     def summary(self, *, experiment_id: str | None = None) -> dict[str, Any]:
         selected_id = experiment_id or self.settings.creative_experiment_id
+        registration = self.registration(selected_id)
         with self._connection() as connection:
             rows = connection.execute(
                 """
@@ -173,7 +263,11 @@ class CreativeExperimentStore:
                 ),
                 "comments": int(row["comments"] or 0),
             }
-        minimum = self.settings.creative_experiment_minimum_posts_per_variant
+        minimum = (
+            int(registration["minimum_posts_per_variant"])
+            if registration is not None
+            else self.settings.creative_experiment_minimum_posts_per_variant
+        )
         ready = all(
             variants.get(variant, {}).get("settled", 0) >= minimum
             for variant in ("highlight", "analysis")
@@ -186,7 +280,10 @@ class CreativeExperimentStore:
             and values["subscriber_conversion"] is not None
         }
         winner = None
-        if ready and eligible and derived_allowed:
+        governance_ready = bool(
+            registration and registration["status"] in {"approved", "running", "completed"}
+        )
+        if ready and eligible and derived_allowed and governance_ready:
             winner = max(
                 eligible,
                 key=lambda variant: eligible[variant]["subscriber_conversion"],
@@ -194,7 +291,20 @@ class CreativeExperimentStore:
         return {
             "enabled": self.settings.creative_experiment_enabled,
             "experiment_id": selected_id,
-            "status": "ready" if ready else "collecting",
+            "status": (
+                "preregistration_required"
+                if registration is None
+                else "awaiting_approval"
+                if registration["status"] == "draft"
+                else "stopped"
+                if registration["status"] == "stopped"
+                else "completed"
+                if registration["status"] == "completed"
+                else "ready"
+                if ready
+                else "collecting"
+            ),
+            "governance": registration,
             "minimum_posts_per_variant": minimum,
             "conversion_target": self.settings.creative_subscriber_conversion_target,
             "retention_guardrail": self.settings.creative_retention_guardrail,
@@ -270,6 +380,25 @@ class CreativeExperimentStore:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS creative_experiment_registry (
+                    experiment_id TEXT PRIMARY KEY,
+                    hypothesis TEXT NOT NULL,
+                    primary_metric TEXT NOT NULL,
+                    minimum_posts_per_variant INTEGER NOT NULL,
+                    guardrail_metric TEXT NOT NULL,
+                    guardrail_threshold REAL NOT NULL,
+                    stop_rule TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN (
+                        'draft','approved','running','stopped','completed'
+                    )),
+                    created_at TEXT NOT NULL,
+                    approved_at TEXT,
+                    approved_by TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE INDEX IF NOT EXISTS creative_experiment_variant_idx
                 ON creative_experiment_posts (experiment_id, variant, settled_at)
                 """
@@ -295,4 +424,4 @@ class CreativeExperimentStore:
             secure_private_file(Path(f"{self.path}{suffix}"), category="ledgers")
 
 
-__all__ = ["CreativeExperimentStore", "CreativeVariant"]
+__all__ = ["CreativeExperimentStore", "CreativeVariant", "ExperimentRegistration"]

@@ -18,6 +18,7 @@ from models import (
     VideoEditRole,
 )
 from services.reviewer_feedback import FeedbackCategory
+from services.creative_experiments import CreativeExperimentStore, ExperimentRegistration
 from services.source_quality import canonical_source_key
 
 
@@ -56,7 +57,7 @@ async def test_mock_strategist_does_not_generate_filler_overlays(
     assert all(clip.overlay_text is None for clip in brief.clips)
 
 
-def test_analysis_experiment_assignment_is_stable_and_youtube_only() -> None:
+def test_analysis_experiment_assignment_is_stable_and_youtube_only(tmp_path) -> None:
     source = SourceVideoAsset(
         platform=Platform.TIKTOK,
         origin_account="example_creator_a",
@@ -73,8 +74,22 @@ def test_analysis_experiment_assignment_is_stable_and_youtube_only() -> None:
         creative_experiment_enabled=True,
         creative_analysis_variant_share=0.999,
         youtube_performance_enabled=True,
+        creative_experiment_ledger_path=tmp_path / "experiments.sqlite",
         _env_file=None,
     )
+    store = CreativeExperimentStore(settings)
+    store.preregister(
+        ExperimentRegistration(
+            experiment_id=settings.creative_experiment_id,
+            hypothesis="Grounded analysis improves subscriber conversion.",
+            primary_metric="subscriber_conversion",
+            minimum_posts_per_variant=2,
+            guardrail_metric="retention",
+            guardrail_threshold=0.75,
+            stop_rule="Stop after the sample floor or a retention breach.",
+        )
+    )
+    store.approve(settings.creative_experiment_id, approved_by="operator")
 
     first = strategist._creative_format_assignment(
         source,

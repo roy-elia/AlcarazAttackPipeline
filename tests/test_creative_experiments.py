@@ -5,9 +5,14 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from config import Settings
 from models import Platform
-from services.creative_experiments import CreativeExperimentStore
+from services.creative_experiments import (
+    CreativeExperimentStore,
+    ExperimentRegistration,
+)
 from services.youtube_performance import (
     YouTubePerformanceSnapshot,
     YouTubePerformanceStore,
@@ -30,10 +35,27 @@ def _settings(tmp_path: Path) -> Settings:
     )
 
 
+def _approved_store(settings: Settings) -> CreativeExperimentStore:
+    store = CreativeExperimentStore(settings)
+    store.preregister(
+        ExperimentRegistration(
+            experiment_id=settings.creative_experiment_id,
+            hypothesis="Grounded analysis improves subscriber conversion.",
+            primary_metric="subscriber_conversion",
+            minimum_posts_per_variant=settings.creative_experiment_minimum_posts_per_variant,
+            guardrail_metric="retention",
+            guardrail_threshold=settings.creative_retention_guardrail,
+            stop_rule="Stop at the preregistered sample or on a guardrail breach.",
+        )
+    )
+    store.approve(settings.creative_experiment_id, approved_by="operator")
+    return store
+
+
 def test_experiment_reports_winner_only_after_each_variant_is_settled(
     tmp_path: Path,
 ) -> None:
-    store = CreativeExperimentStore(_settings(tmp_path))
+    store = _approved_store(_settings(tmp_path))
     published_at = datetime(2026, 9, 1, tzinfo=timezone.utc)
     rows = [
         ("highlight", "video-h1", 1000, 1, 80.0),
@@ -81,7 +103,7 @@ def test_retention_guardrail_prevents_a_low_quality_winner(tmp_path: Path) -> No
     settings = _settings(tmp_path).model_copy(
         update={"creative_experiment_minimum_posts_per_variant": 2}
     )
-    store = CreativeExperimentStore(settings)
+    store = _approved_store(settings)
     instant = datetime(2026, 9, 1, tzinfo=timezone.utc)
     for variant in ("highlight", "analysis"):
         for number in range(2):
@@ -121,7 +143,7 @@ def test_settled_youtube_snapshot_attaches_to_its_registered_variant(
             )
         }
     )
-    experiments = CreativeExperimentStore(settings)
+    experiments = _approved_store(settings)
     published_at = datetime(2026, 9, 1, tzinfo=timezone.utc)
     experiments.record_publication(
         experiment_id=settings.creative_experiment_id,
@@ -165,7 +187,7 @@ def test_experiment_keeps_raw_counts_but_suppresses_derived_results_without_acce
     settings = _settings(tmp_path).model_copy(
         update={"youtube_derived_metrics_compliance_accepted": False}
     )
-    store = CreativeExperimentStore(settings)
+    store = _approved_store(settings)
     instant = datetime(2026, 9, 1, tzinfo=timezone.utc)
     store.record_publication(
         experiment_id=settings.creative_experiment_id,
@@ -194,3 +216,32 @@ def test_experiment_keeps_raw_counts_but_suppresses_derived_results_without_acce
     assert summary["variants"]["analysis"]["retention"] is None
     assert summary["winner"] is None
     assert summary["derived_metrics_available"] is False
+
+
+def test_experiment_requires_preregistration_and_explicit_approval(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = CreativeExperimentStore(settings)
+    assert store.summary()["status"] == "preregistration_required"
+    registration = ExperimentRegistration(
+        experiment_id=settings.creative_experiment_id,
+        hypothesis="Grounded analysis improves subscriber conversion.",
+        primary_metric="subscriber_conversion",
+        minimum_posts_per_variant=2,
+        guardrail_metric="retention",
+        guardrail_threshold=0.75,
+        stop_rule="Stop after two settled posts per variant or a guardrail breach.",
+    )
+    store.preregister(registration)
+    assert store.summary()["status"] == "awaiting_approval"
+    with pytest.raises(ValueError, match="not explicitly approved"):
+        store.record_publication(
+            experiment_id=settings.creative_experiment_id,
+            variant="analysis",
+            thread_id="blocked",
+            video_id="blocked",
+            source_key="source",
+            origin_account="account",
+            hook_text="Grounded hook",
+        )
+    store.approve(settings.creative_experiment_id, approved_by="operator")
+    assert store.summary()["status"] == "collecting"
