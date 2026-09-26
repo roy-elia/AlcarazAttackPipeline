@@ -66,6 +66,15 @@ def _source_unavailable() -> RenderedAsset:
     )
 
 
+def _dependency_missing() -> RenderedAsset:
+    return RenderedAsset(
+        provider=RenderProvider.REMOTION,
+        render_id="render-dependency-missing",
+        error_message="Module not found: Can't resolve '@remotion/media'",
+        failure_kind="render",
+    )
+
+
 def _rendered(tmp_path) -> RenderedAsset:
     return RenderedAsset(
         provider=RenderProvider.REMOTION,
@@ -272,6 +281,21 @@ async def test_a_timeout_is_still_retried_after_the_watermark_carve_out(
 
     assert len(attempts) == 2
     assert update["current_stage"] == PipelineStage.RENDERING.value
+
+
+@pytest.mark.asyncio
+async def test_a_missing_renderer_dependency_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    attempts = _install(monkeypatch, tmp_path, [_dependency_missing(), _rendered(tmp_path)])
+    events = _capture_events(monkeypatch)
+
+    update = await pipeline_graph.render_node(_state(_brief()))
+
+    assert len(attempts) == 1
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert update["render_output"]["failure_code"] == "renderer_dependency_missing"
+    assert events[0][1]["failure_code"] == "renderer_dependency_missing"
 
 
 @pytest.mark.asyncio

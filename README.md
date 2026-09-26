@@ -670,6 +670,21 @@ Run the isolated queue canary and inspect the local operations projection:
 .venv/bin/python operations.py serve --bind 127.0.0.1 --port 8787
 ```
 
+The snapshot also reports the healthy-source target and recovery action, the
+private original-analysis canary count toward its ten-review gate, stable render
+failure codes, and the active experiment's measurement mode. Original-analysis
+progress remains private and human-gated:
+
+```bash
+.venv/bin/python prepare_original_analysis.py program-status \
+  --root runs/original-analysis --target 10
+.venv/bin/python manage_creative_experiment.py status
+```
+
+An experiment can use `--measurement-mode manual_review` when platform-derived
+metrics are unavailable. Reviews are entered explicitly with `record-review`;
+this mode does not publish an artifact or infer platform metrics.
+
 The projection separates a running process from a route that can publish. It
 includes consecutive route failures, last productive cycle, last confirmed
 YouTube publish, Telegram polling health, stale reviews, queue blockers, backup
@@ -705,6 +720,18 @@ feedback logs private under `runs/`. Check or restart it with:
 .venv/bin/python manage_launch_agent.py status
 .venv/bin/python manage_launch_agent.py restart
 ```
+
+Deployment verification now refuses an incomplete or lock-divergent Remotion
+install. Synchronize it only while no render holds the shared lock, then verify:
+
+```bash
+.venv/bin/python manage_remotion_runtime.py sync
+.venv/bin/python manage_remotion_runtime.py check
+```
+
+The sync stages `npm ci` from `watermark/package-lock.json`, validates every
+declared runtime package, and atomically swaps `node_modules` with rollback on a
+failed validation.
 
 Scheduled publication is restricted to a local audience-activity window.
 Without the candidate queue it also gates discovery; with the queue enabled,

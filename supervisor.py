@@ -32,8 +32,10 @@ from services.uptime_heartbeat import (
 from services.uptime_ping import UptimePing
 from services.source_supply import (
     latest_discovery_failure_reasons,
+    latest_pipeline_failure_code,
     tournament_activity_is_high,
 )
+from services.failure_policy import scheduler_retry_delay
 from scheduler import (
     AlreadyRunningError,
     DEFAULT_PIPELINE_ARGS,
@@ -845,12 +847,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if config.once or config.dry_run:
                     return result
                 current_no_candidate_reason = None
+                current_failure_code = None
                 if result == EXIT_PIPELINE_NO_SUITABLE_VIDEO:
                     reasons = latest_discovery_failure_reasons(
                         settings,
                         runs_dir=settings.audit_runs_dir,
                     )
                     current_no_candidate_reason = reasons[0] if reasons else "unknown"
+                elif result == EXIT_PIPELINE_ERROR:
+                    current_failure_code = latest_pipeline_failure_code(
+                        settings,
+                        runs_dir=settings.audit_runs_dir,
+                    )
                 consecutive_no_candidate_cycles = _next_no_candidate_streak(
                     consecutive_no_candidate_cycles,
                     result,
@@ -868,6 +876,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         consecutive_no_candidate_cycles
                     ),
                     tournament_activity_high=tournament_activity,
+                    failure_code=current_failure_code,
                 )
                 print(
                     json.dumps(
@@ -878,6 +887,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 consecutive_no_candidate_cycles
                             ),
                             "no_candidate_reason": current_no_candidate_reason,
+                            "failure_code": current_failure_code,
                             "tournament_activity_high": tournament_activity,
                         },
                         sort_keys=True,
@@ -978,6 +988,7 @@ def _next_cycle_delay(
     consecutive_no_candidate_cycles: int,
     jitter: float | None = None,
     tournament_activity_high: bool = False,
+    failure_code: str | None = None,
 ) -> float:
     """Return a bounded exponential delay for repeated unchanged exhaustion."""
 
@@ -1001,6 +1012,15 @@ def _next_cycle_delay(
     # reasons keep the exponential backoff above.
     if tournament_activity_high:
         base_delay = min(base_delay, config.interval_seconds)
+    if failure_code is not None:
+        base_delay = scheduler_retry_delay(
+            failure_code,
+            base_seconds=config.interval_seconds,
+            maximum_seconds=max(
+                config.interval_seconds,
+                config.no_candidate_max_backoff_seconds,
+            ),
+        )
     jitter_value = (
         random.uniform(-config.jitter_seconds, config.jitter_seconds)
         if jitter is None

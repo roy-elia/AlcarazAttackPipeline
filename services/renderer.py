@@ -44,6 +44,7 @@ from models import (
 from services.downloader import SourceDownloadService
 from services.gpu_inpainting import RemoteGpuInpaintingClient
 from services.gpu_tunnel import GpuTunnelService
+from services.failure_policy import render_failure_policy
 from services.media_integrity import (
     probe_media_file,
     sha256_file,
@@ -2258,14 +2259,21 @@ class VideoRenderService:
             )
             if isinstance(exc, SourceMarkUnrepairable):
                 failure_kind = "watermark_removal"
+            error_message = f"{type(exc).__name__}: {exc}"[:1_000]
+            failure_policy = render_failure_policy(
+                failure_kind=failure_kind,
+                message=error_message,
+                source_mark_unrepairable=isinstance(exc, SourceMarkUnrepairable),
+            )
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
                 # Bounded to the model cap: a Remotion failure embeds a JS
                 # stack, and an oversized message must record a failed render,
                 # not crash the run recording it.
-                error_message=f"{type(exc).__name__}: {exc}"[:1_000],
+                error_message=error_message[:1_000],
                 failure_kind=failure_kind,
+                failure_code=failure_policy.code,
                 processing_notes=processing_notes,
                 source_mark_unrepairable=isinstance(exc, SourceMarkUnrepairable),
                 source_mark_repair_attempted=source_mark_repair_attempted,
@@ -2284,13 +2292,19 @@ class VideoRenderService:
                 watermark_qa_preview_paths,
                 beside=output_path,
             )
+            error_message = str(
+                result.get("message") or "Remotion render did not produce an output file"
+            )[:1_000]
+            failure_policy = render_failure_policy(
+                failure_kind="render",
+                message=error_message,
+            )
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
-                error_message=str(
-                    result.get("message") or "Remotion render did not produce an output file"
-                )[:1_000],
+                error_message=error_message[:1_000],
                 failure_kind="render",
+                failure_code=failure_policy.code,
                 processing_notes=processing_notes,
                 source_mark_repair_attempted=source_mark_repair_attempted,
                 phase_timings=phase_timer.snapshot(),
@@ -2337,13 +2351,18 @@ class VideoRenderService:
                     f"{exc.__class__.__name__}: {exc}"
                 )
             )
+            failure_kind = "watermark_removal" if unrepairable else "output_validation"
+            failure_policy = render_failure_policy(
+                failure_kind=failure_kind,
+                message=detail,
+                source_mark_unrepairable=unrepairable,
+            )
             return RenderedAsset(
                 provider=RenderProvider.REMOTION,
                 render_id=render_id,
                 error_message=detail[:1_000],
-                failure_kind=(
-                    "watermark_removal" if unrepairable else "output_validation"
-                ),
+                failure_kind=failure_kind,
+                failure_code=failure_policy.code,
                 processing_notes=processing_notes,
                 source_mark_unrepairable=unrepairable,
                 source_mark_repair_attempted=source_mark_repair_attempted,

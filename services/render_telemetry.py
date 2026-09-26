@@ -127,6 +127,7 @@ class RenderTelemetryStore:
         elapsed_seconds: float,
         attempts: int,
         assessment: RenderabilityAssessment,
+        failure_code: str | None = None,
         phase_timings: Mapping[str, float] | None = None,
         observed_at: datetime | None = None,
     ) -> bool:
@@ -162,9 +163,10 @@ class RenderTelemetryStore:
                 INSERT OR IGNORE INTO render_attempts (
                     render_id, thread_id, source_platform, source_key,
                     origin_account, destination_platform, success, failure_kind,
+                    failure_code,
                     elapsed_seconds, attempts, renderability_score,
                     renderability_risk, phase_timings_json, observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     render_id[:300],
@@ -175,6 +177,7 @@ class RenderTelemetryStore:
                     destination_platform.value,
                     int(success),
                     failure_kind[:64] if failure_kind else None,
+                    failure_code[:64] if failure_code else None,
                     round(float(elapsed_seconds), 3),
                     attempts,
                     assessment.score,
@@ -378,6 +381,7 @@ class RenderTelemetryStore:
                     destination_platform TEXT NOT NULL,
                     success INTEGER NOT NULL CHECK (success IN (0, 1)),
                     failure_kind TEXT,
+                    failure_code TEXT,
                     elapsed_seconds REAL NOT NULL CHECK (elapsed_seconds >= 0),
                     attempts INTEGER NOT NULL CHECK (attempts >= 1),
                     renderability_score INTEGER NOT NULL CHECK (
@@ -401,6 +405,10 @@ class RenderTelemetryStore:
                 connection.execute(
                     "ALTER TABLE render_attempts ADD COLUMN "
                     "phase_timings_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "failure_code" not in columns:
+                connection.execute(
+                    "ALTER TABLE render_attempts ADD COLUMN failure_code TEXT"
                 )
             connection.execute(
                 """

@@ -10,7 +10,7 @@ from typing import Any, Iterator, Literal
 
 from config import Settings, get_settings
 from models import Platform, StrictSchema
-from pydantic import Field
+from pydantic import Field, model_validator
 from services.checkpoint_security import (
     dedicated_storage_path,
     ensure_dedicated_storage_directory,
@@ -21,6 +21,7 @@ from services.checkpoint_security import (
 
 CreativeVariant = Literal["highlight", "analysis"]
 ExperimentStatus = Literal["draft", "approved", "running", "stopped", "completed"]
+MeasurementMode = Literal["youtube_derived", "manual_review"]
 
 
 class ExperimentRegistration(StrictSchema):
@@ -31,7 +32,21 @@ class ExperimentRegistration(StrictSchema):
     guardrail_metric: str = Field(min_length=3, max_length=100)
     guardrail_threshold: float
     stop_rule: str = Field(min_length=10, max_length=1_000)
+    measurement_mode: MeasurementMode = "youtube_derived"
     status: ExperimentStatus = "draft"
+
+    @model_validator(mode="after")
+    def validate_measurement_contract(self) -> "ExperimentRegistration":
+        if self.measurement_mode == "manual_review" and (
+            self.primary_metric != "human_quality_score"
+            or self.guardrail_metric != "approval_rate"
+            or not 0 <= self.guardrail_threshold <= 1
+        ):
+            raise ValueError(
+                "manual review requires human_quality_score, approval_rate, "
+                "and a 0..1 guardrail threshold"
+            )
+        return self
 
 
 class CreativeExperimentStore:
@@ -103,9 +118,9 @@ class CreativeExperimentStore:
                 INSERT INTO creative_experiment_registry (
                     experiment_id, hypothesis, primary_metric,
                     minimum_posts_per_variant, guardrail_metric,
-                    guardrail_threshold, stop_rule, status, created_at,
+                    guardrail_threshold, stop_rule, measurement_mode, status, created_at,
                     approved_at, approved_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, NULL, NULL)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, NULL, NULL)
                 """,
                 (
                     registration.experiment_id,
@@ -115,6 +130,7 @@ class CreativeExperimentStore:
                     registration.guardrail_metric,
                     registration.guardrail_threshold,
                     registration.stop_rule,
+                    registration.measurement_mode,
                     now,
                 ),
             )
@@ -208,9 +224,60 @@ class CreativeExperimentStore:
             )
         return cursor.rowcount == 1
 
+    def record_manual_review(
+        self,
+        *,
+        experiment_id: str,
+        variant: CreativeVariant,
+        artifact_id: str,
+        reviewer: str,
+        quality_score: float,
+        approved: bool,
+        rights_ok: bool,
+        reviewed_at: datetime | None = None,
+    ) -> bool:
+        """Attach a bounded human review without publishing or deriving metrics."""
+
+        registration = self.registration(experiment_id)
+        if registration is None or registration["measurement_mode"] != "manual_review":
+            raise ValueError("experiment is not registered for manual review")
+        if not self.is_approved(experiment_id):
+            raise ValueError("creative experiment is not explicitly approved")
+        if variant not in {"highlight", "analysis"}:
+            raise ValueError("unsupported creative experiment variant")
+        if not artifact_id.strip() or not reviewer.strip():
+            raise ValueError("artifact id and reviewer are required")
+        if not 1 <= quality_score <= 5:
+            raise ValueError("manual quality score must be between 1 and 5")
+        instant = reviewed_at or datetime.now(timezone.utc)
+        if instant.tzinfo is None:
+            raise ValueError("manual review timestamp must be timezone-aware")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO creative_experiment_reviews (
+                    experiment_id, variant, artifact_id, reviewer,
+                    quality_score, approved, rights_ok, reviewed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    experiment_id,
+                    variant,
+                    artifact_id.strip()[:300],
+                    reviewer.strip()[:100],
+                    round(float(quality_score), 3),
+                    int(approved),
+                    int(rights_ok),
+                    instant.astimezone(timezone.utc).isoformat(),
+                ),
+            )
+        return cursor.rowcount == 1
+
     def summary(self, *, experiment_id: str | None = None) -> dict[str, Any]:
         selected_id = experiment_id or self.settings.creative_experiment_id
         registration = self.registration(selected_id)
+        if registration is not None and registration["measurement_mode"] == "manual_review":
+            return self._manual_review_summary(selected_id, registration)
         with self._connection() as connection:
             rows = connection.execute(
                 """
@@ -318,6 +385,84 @@ class CreativeExperimentStore:
             ),
         }
 
+    def _manual_review_summary(
+        self,
+        experiment_id: str,
+        registration: dict[str, object],
+    ) -> dict[str, Any]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT variant, COUNT(DISTINCT artifact_id) AS reviewed,
+                       AVG(quality_score) AS quality_score,
+                       AVG(approved) AS approval_rate,
+                       SUM(CASE WHEN rights_ok = 0 THEN 1 ELSE 0 END) AS rights_failures
+                FROM creative_experiment_reviews
+                WHERE experiment_id = ?
+                GROUP BY variant
+                """,
+                (experiment_id,),
+            ).fetchall()
+        variants = {
+            str(row["variant"]): {
+                "reviewed": int(row["reviewed"]),
+                "quality_score": round(float(row["quality_score"]), 4),
+                "approval_rate": round(float(row["approval_rate"]), 4),
+                "rights_failures": int(row["rights_failures"] or 0),
+            }
+            for row in rows
+        }
+        minimum = int(registration["minimum_posts_per_variant"])
+        ready = all(
+            variants.get(variant, {}).get("reviewed", 0) >= minimum
+            for variant in ("highlight", "analysis")
+        )
+        threshold = float(registration["guardrail_threshold"])
+        eligible = {
+            variant: values
+            for variant, values in variants.items()
+            if values["approval_rate"] >= threshold and values["rights_failures"] == 0
+        }
+        governance_ready = registration["status"] in {
+            "approved",
+            "running",
+            "completed",
+        }
+        winner = (
+            max(
+                eligible,
+                key=lambda variant: (
+                    eligible[variant]["quality_score"],
+                    eligible[variant]["approval_rate"],
+                ),
+            )
+            if ready and eligible and governance_ready
+            else None
+        )
+        return {
+            "enabled": self.settings.creative_experiment_enabled,
+            "experiment_id": experiment_id,
+            "status": (
+                "awaiting_approval"
+                if registration["status"] == "draft"
+                else "stopped"
+                if registration["status"] == "stopped"
+                else "completed"
+                if registration["status"] == "completed"
+                else "ready"
+                if ready
+                else "collecting"
+            ),
+            "governance": registration,
+            "measurement_mode": "manual_review",
+            "minimum_reviews_per_variant": minimum,
+            "approval_guardrail": threshold,
+            "variants": variants,
+            "winner": winner,
+            "derived_metrics_available": False,
+            "derived_metrics_label": None,
+        }
+
     def delete_video_ids(self, video_ids: set[str]) -> int:
         """Delete experiment projections for unavailable YouTube videos."""
 
@@ -388,12 +533,42 @@ class CreativeExperimentStore:
                     guardrail_metric TEXT NOT NULL,
                     guardrail_threshold REAL NOT NULL,
                     stop_rule TEXT NOT NULL,
+                    measurement_mode TEXT NOT NULL DEFAULT 'youtube_derived' CHECK(
+                        measurement_mode IN ('youtube_derived', 'manual_review')
+                    ),
                     status TEXT NOT NULL CHECK(status IN (
                         'draft','approved','running','stopped','completed'
                     )),
                     created_at TEXT NOT NULL,
                     approved_at TEXT,
                     approved_by TEXT
+                )
+                """
+            )
+            columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(creative_experiment_registry)"
+                ).fetchall()
+            }
+            if "measurement_mode" not in columns:
+                connection.execute(
+                    "ALTER TABLE creative_experiment_registry ADD COLUMN "
+                    "measurement_mode TEXT NOT NULL DEFAULT 'youtube_derived'"
+                )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS creative_experiment_reviews (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    experiment_id TEXT NOT NULL,
+                    variant TEXT NOT NULL CHECK (variant IN ('highlight', 'analysis')),
+                    artifact_id TEXT NOT NULL,
+                    reviewer TEXT NOT NULL,
+                    quality_score REAL NOT NULL CHECK (quality_score BETWEEN 1 AND 5),
+                    approved INTEGER NOT NULL CHECK (approved IN (0, 1)),
+                    rights_ok INTEGER NOT NULL CHECK (rights_ok IN (0, 1)),
+                    reviewed_at TEXT NOT NULL,
+                    UNIQUE (experiment_id, artifact_id, reviewer)
                 )
                 """
             )
@@ -424,4 +599,9 @@ class CreativeExperimentStore:
             secure_private_file(Path(f"{self.path}{suffix}"), category="ledgers")
 
 
-__all__ = ["CreativeExperimentStore", "CreativeVariant", "ExperimentRegistration"]
+__all__ = [
+    "CreativeExperimentStore",
+    "CreativeVariant",
+    "ExperimentRegistration",
+    "MeasurementMode",
+]

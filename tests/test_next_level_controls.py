@@ -11,6 +11,7 @@ from services.original_analysis import load_and_validate_manifest
 from services.original_analysis_workflow import (
     approve_private_canary,
     assemble_episode_manifest,
+    canary_program_status,
     initialize_episode_workspace,
     private_canary_status,
     record_private_canary,
@@ -57,6 +58,10 @@ def test_original_analysis_kit_assembles_and_requires_human_canary_approval(
         notes="Voice, facts, rights, and framing reviewed.",
     )
     assert private_canary_status(workspace)["approved"] is True
+    progress = canary_program_status(tmp_path, target=10)
+    assert progress["approved"] == 1
+    assert progress["remaining"] == 9
+    assert progress["next_action"] == "prepare_next_episode"
 
 
 def test_portfolio_reserves_original_lane_and_never_requests_synthetic_voice() -> None:

@@ -245,3 +245,43 @@ def test_experiment_requires_preregistration_and_explicit_approval(tmp_path: Pat
         )
     store.approve(settings.creative_experiment_id, approved_by="operator")
     assert store.summary()["status"] == "collecting"
+
+
+def test_manual_review_experiment_measures_without_youtube_derived_metrics(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path).model_copy(
+        update={"youtube_derived_metrics_compliance_accepted": False}
+    )
+    store = CreativeExperimentStore(settings)
+    store.preregister(
+        ExperimentRegistration(
+            experiment_id="manual-quality-v1",
+            hypothesis="Grounded analysis improves blinded human quality scores.",
+            primary_metric="human_quality_score",
+            minimum_posts_per_variant=2,
+            guardrail_metric="approval_rate",
+            guardrail_threshold=0.75,
+            stop_rule="Stop after two reviewed artifacts per variant.",
+            measurement_mode="manual_review",
+        )
+    )
+    store.approve("manual-quality-v1", approved_by="operator")
+    for variant, scores in {"highlight": (3.0, 4.0), "analysis": (4.5, 5.0)}.items():
+        for index, score in enumerate(scores):
+            assert store.record_manual_review(
+                experiment_id="manual-quality-v1",
+                variant=variant,
+                artifact_id=f"{variant}-{index}",
+                reviewer="reviewer-one",
+                quality_score=score,
+                approved=True,
+                rights_ok=True,
+            )
+
+    summary = store.summary(experiment_id="manual-quality-v1")
+
+    assert summary["status"] == "ready"
+    assert summary["measurement_mode"] == "manual_review"
+    assert summary["winner"] == "analysis"
+    assert summary["derived_metrics_available"] is False

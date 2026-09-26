@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from config import Settings
+from services.oauth_tokens import OAuthTokenStore, YouTubeTokenRecord
 from services.youtube_oauth_health import YouTubeOAuthHealthStore
 
 
@@ -42,6 +43,35 @@ def test_ready_health_is_private_cached_and_revision_bound(tmp_path: Path) -> No
     ) is None
     assert store.path.stat().st_mode & 0o777 == 0o600
     assert store.path.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_token_revision_survives_routine_access_token_rotation(tmp_path: Path) -> None:
+    settings = Settings(
+        mock_mode=True,
+        oauth_token_store_path=tmp_path / "oauth" / "tokens.json",
+        youtube_oauth_health_path=tmp_path / "youtube_oauth_health.sqlite",
+        _env_file=None,
+    )
+    token_store = OAuthTokenStore(settings.oauth_token_store_path)
+    original = YouTubeTokenRecord(
+        access_token="first-access-token",
+        refresh_token="refresh-token",
+        expires_at=NOW + timedelta(hours=1),
+        authorization_revision="a" * 32,
+    )
+    token_store.save(original)
+    first_revision = YouTubeOAuthHealthStore.token_revision(settings)
+
+    token_store.save(
+        YouTubeTokenRecord(
+            access_token="second-access-token",
+            refresh_token="rotated-refresh-token",
+            expires_at=NOW + timedelta(hours=2),
+            authorization_revision=original.authorization_revision,
+        )
+    )
+
+    assert YouTubeOAuthHealthStore.token_revision(settings) == first_revision
 
 
 def test_failure_alert_is_consumed_once_per_reason_transition(tmp_path: Path) -> None:

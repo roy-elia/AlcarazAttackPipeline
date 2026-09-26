@@ -17,7 +17,7 @@ from services.checkpoint_security import (
     migrate_legacy_sqlite,
     secure_private_file,
 )
-from services.oauth_tokens import OAuthTokenStore
+from services.oauth_tokens import OAuthTokenError, OAuthTokenStore, YouTubeTokenRecord
 
 #: How often an unresolved OAuth failure re-alerts. A revoked credential only
 #: clears when the operator re-authorises, so a single alert is not enough:
@@ -192,9 +192,17 @@ class YouTubeOAuthHealthStore:
 
     @staticmethod
     def token_revision(settings: Settings) -> str:
-        """Fingerprint token-store metadata without reading token material."""
+        """Bind health to an authorization grant, not routine token refreshes."""
 
         store = OAuthTokenStore(settings.oauth_token_store_path)
+        try:
+            record = store.load("youtube")
+        except OAuthTokenError:
+            record = None
+        if isinstance(record, YouTubeTokenRecord) and record.authorization_revision:
+            payload = f"youtube-authorization:{record.authorization_revision}"
+            return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        # Legacy records receive a durable revision on their next refresh.
         try:
             stat_result = store.path.stat()
         except FileNotFoundError:

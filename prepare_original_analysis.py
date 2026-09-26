@@ -13,6 +13,7 @@ from services.original_analysis import (
 from services.original_analysis_workflow import (
     approve_private_canary,
     assemble_episode_manifest,
+    canary_program_status,
     initialize_episode_workspace,
     private_canary_status,
     record_private_canary,
@@ -43,6 +44,9 @@ def main(argv: list[str] | None = None) -> int:
     approve.add_argument("--notes", required=True)
     status = commands.add_parser("status")
     status.add_argument("workspace", type=Path)
+    program_status = commands.add_parser("program-status")
+    program_status.add_argument("--root", type=Path, required=True)
+    program_status.add_argument("--target", type=int, default=10)
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -75,8 +79,10 @@ def main(argv: list[str] | None = None) -> int:
                 reviewed_by=args.reviewed_by,
                 notes=args.notes,
             )
-        else:
+        elif args.command == "status":
             result = private_canary_status(args.workspace)
+        else:
+            result = canary_program_status(args.root, target=args.target)
     except (FileExistsError, OSError, RuntimeError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1

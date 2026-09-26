@@ -299,7 +299,13 @@ async def test_fresh_token_is_returned_without_http_request(tmp_path: Path) -> N
 @pytest.mark.asyncio
 async def test_expiry_skew_refreshes_youtube_and_rotates_tokens(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    store.save(_expired_youtube(expires_at=NOW + timedelta(minutes=4)))
+    authorization_revision = "a" * 32
+    store.save(
+        _expired_youtube(
+            expires_at=NOW + timedelta(minutes=4),
+            authorization_revision=authorization_revision,
+        )
+    )
     seen_form: dict[str, list[str]] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -329,6 +335,7 @@ async def test_expiry_skew_refreshes_youtube_and_rotates_tokens(tmp_path: Path) 
     assert token.refresh_token == "rotated-youtube-refresh"
     assert token.expires_at == NOW + timedelta(hours=1)
     assert token.scopes == ("youtube.upload", "youtube.readonly")
+    assert token.authorization_revision == authorization_revision
     assert store.load("youtube") == token
 
 

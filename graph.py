@@ -66,6 +66,7 @@ from services.publisher import (
 from services.audit import AuditService
 from services.downloader import SourceDownloadService
 from services.highlight_miner import HighlightWindow
+from services.failure_policy import render_failure_policy
 from services.llm import create_structured_llm, structured_output_instructions
 from services.media_analysis import (
     FOREIGN_WATERMARK_REJECTION_REASON,
@@ -1247,7 +1248,18 @@ async def render_node(state: PipelineState) -> dict:
                 aggregate_phase_timings[phase] = (
                     aggregate_phase_timings.get(phase, 0.0) + seconds
                 )
-            if not _render_produced_nothing(rendered_asset) or attempts >= max_attempts:
+            if not _render_produced_nothing(rendered_asset):
+                break
+            failure_policy = render_failure_policy(
+                failure_kind=rendered_asset.failure_kind,
+                message=rendered_asset.error_message,
+                source_mark_unrepairable=rendered_asset.source_mark_unrepairable,
+            )
+            if rendered_asset.failure_code != failure_policy.code:
+                rendered_asset = rendered_asset.model_copy(
+                    update={"failure_code": failure_policy.code}
+                )
+            if attempts >= max_attempts:
                 break
             if rendered_asset.failure_kind == "source_access":
                 retry_logs.append(
@@ -1267,6 +1279,17 @@ async def render_node(state: PipelineState) -> dict:
                     f"Render attempt {attempts} of {max_attempts} could not remove "
                     f"the source watermark ({_render_failure_summary(rendered_asset)}); "
                     "not retrying, because the same footage gives the same answer."
+                )
+                break
+            if not failure_policy.retry_same_work:
+                action = (
+                    f"; operator action: {failure_policy.operator_action}"
+                    if failure_policy.operator_action
+                    else ""
+                )
+                retry_logs.append(
+                    f"Render attempt {attempts} of {max_attempts} failed with "
+                    f"{failure_policy.code}; not retrying the same work{action}."
                 )
                 break
             retry_logs.append(
@@ -1425,6 +1448,7 @@ async def render_node(state: PipelineState) -> dict:
             "error_message": rendered_asset.error_message,
             "attempts": attempts,
             "failure_kind": rendered_asset.failure_kind,
+            "failure_code": rendered_asset.failure_code,
             "source_failover": source_failover,
             "source_mark_unrepairable": rendered_asset.source_mark_unrepairable,
             "source_mark_repair_attempted": (
@@ -1455,6 +1479,7 @@ async def render_node(state: PipelineState) -> dict:
                 destination_platform=state.destination_platform,
                 success=not failed,
                 failure_kind=rendered_asset.failure_kind,
+                failure_code=rendered_asset.failure_code,
                 elapsed_seconds=elapsed_seconds,
                 attempts=attempts,
                 assessment=renderability,

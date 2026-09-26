@@ -34,6 +34,8 @@ def test_source_supply_reports_runway_and_event_aware_retry() -> None:
     assert quiet.drought_active is True
     assert quiet.runway_days == 0
     assert quiet.recommended_retry_seconds == 7200
+    assert quiet.healthy_source_shortfall == 2
+    assert quiet.recovery_action == "wait_for_fresh_source"
     assert active.runway_days == 2
     assert active.tournament_activity == "Shanghai Masters:active"
     assert active.recommended_retry_seconds == 900
@@ -66,3 +68,4 @@ def test_source_supply_uses_schedule_and_measured_funnel_when_retry_goal_is_off(
     assert forecast.weekly_supply_gap == -5.25
     assert forecast.probability_at_least_one_candidate_next_week == 0.8665
     assert forecast.runway_confidence == "measured"
+    assert forecast.estimated_discovery_runs_to_target == 0

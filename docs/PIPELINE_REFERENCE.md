@@ -655,7 +655,9 @@ Apify (optional, budget-disabled) · tesseract (OCR, via Homebrew).
 | `diagnose.py` | 272 | one-pass read-only health report |
 | `simulate_pipeline.py` | 119 | zero-side-effect end-to-end simulation |
 
-Management CLIs: `manage_launch_agent.py`, `manage_rights.py`, `manage_sources.py`,
+Management CLIs: `manage_launch_agent.py`, `manage_remotion_runtime.py`,
+`manage_creative_experiment.py`, `prepare_original_analysis.py`,
+`manage_rights.py`, `manage_sources.py`,
 `manage_watermark_templates.py`, `authorize_youtube.py`, `authorize_tiktok.py`,
 `backup_private_state.py`, `retry_publish.py`, `deploy_gpu_worker.py`,
 `initialize_canary_environment.py`, `diagnose_watermark.py`, `watermark_canary.py`.
@@ -737,7 +739,10 @@ route, discovery mode, primary accounts, and backups:
 
 This refuses unknown settings-shaped `.env` keys, runs route preflight, the
 watermark inventory and isolated queue canary, and prints a non-secret effective
-configuration manifest. It does not stop or restart either supervisor.
+configuration manifest. It also verifies that installed Remotion packages match
+the exact npm lock. It does not stop or restart either supervisor. Use
+`manage_remotion_runtime.py sync` before verification when that check reports
+dependency drift; the command refuses to run while the render lock is held.
 
 `operations.py status` distinguishes a loaded process from a route-ready cycle.
 It reports the latest cycle, last gate-passing cycle, last productive cycle,

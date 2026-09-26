@@ -382,6 +382,28 @@ def test_no_candidate_backoff_resets_when_binding_reason_changes(
     ) == 900
 
 
+def test_pipeline_failure_delay_depends_on_stable_failure_code(tmp_path: Path) -> None:
+    config = _config(
+        tmp_path,
+        interval_seconds=900,
+        jitter_seconds=0,
+        no_candidate_max_backoff_seconds=7200,
+    )
+
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=0,
+        failure_code="renderer_dependency_missing",
+        jitter=0,
+    ) == 7200
+    assert supervisor._next_cycle_delay(
+        config,
+        consecutive_no_candidate_cycles=0,
+        failure_code="renderer_timeout",
+        jitter=0,
+    ) == 1800
+
+
 def test_sigterm_handler_routes_through_cleanup() -> None:
     with pytest.raises(KeyboardInterrupt):
         supervisor._raise_keyboard_interrupt(15, None)

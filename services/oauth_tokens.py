@@ -7,6 +7,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import stat
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -69,6 +70,14 @@ def _require_secret(value: str, label: str) -> str:
     return value
 
 
+def _validated_authorization_revision(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{32}", value) is None:
+        raise ValueError("authorization revision must be a UUID hex value")
+    return value
+
+
 def _settings_secret(settings: Any, name: str) -> str | None:
     """Read one credential off settings, unwrapping SecretStr at the point of use.
 
@@ -94,6 +103,7 @@ class YouTubeTokenRecord:
     expires_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     token_type: str = "Bearer"
     scopes: tuple[str, ...] = ()
+    authorization_revision: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "access_token", _require_secret(self.access_token, "access token"))
@@ -106,6 +116,11 @@ class YouTubeTokenRecord:
         object.__setattr__(self, "expires_at", _utc(self.expires_at))
         object.__setattr__(self, "token_type", _require_secret(self.token_type, "token type"))
         object.__setattr__(self, "scopes", _validated_scopes(self.scopes))
+        object.__setattr__(
+            self,
+            "authorization_revision",
+            _validated_authorization_revision(self.authorization_revision),
+        )
 
     def is_expiring(self, now: datetime, skew: timedelta = DEFAULT_EXPIRY_SKEW) -> bool:
         """Return whether this token should be refreshed before its next use."""
@@ -125,6 +140,7 @@ class TikTokTokenRecord:
     token_type: str = "Bearer"
     scopes: tuple[str, ...] = ()
     open_id: str | None = None
+    authorization_revision: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "access_token", _require_secret(self.access_token, "access token"))
@@ -143,6 +159,11 @@ class TikTokTokenRecord:
             )
         object.__setattr__(self, "token_type", _require_secret(self.token_type, "token type"))
         object.__setattr__(self, "scopes", _validated_scopes(self.scopes))
+        object.__setattr__(
+            self,
+            "authorization_revision",
+            _validated_authorization_revision(self.authorization_revision),
+        )
         if self.open_id is not None and not isinstance(self.open_id, str):
             raise ValueError("TikTok open id must be a string")
 
@@ -635,6 +656,7 @@ class OAuthTokenManager:
             token_type=_optional_string(payload, "token_type") or "Bearer",
             scopes=_response_scopes(payload, ()),
             open_id=_optional_string(payload, "open_id"),
+            authorization_revision=uuid4().hex,
         )
         if "video.publish" not in {scope.casefold() for scope in record.scopes}:
             raise OAuthTokenError(
@@ -701,6 +723,7 @@ class OAuthTokenManager:
             expires_at=now + _response_lifetime(payload, "expires_in", "youtube"),
             token_type=_optional_string(payload, "token_type") or "Bearer",
             scopes=granted_scopes,
+            authorization_revision=uuid4().hex,
         )
         self.store.save(record)
         return record
@@ -806,6 +829,7 @@ class OAuthTokenManager:
             expires_at=now + _response_lifetime(payload, "expires_in", "youtube"),
             token_type=_optional_string(payload, "token_type") or record.token_type,
             scopes=_response_scopes(payload, record.scopes),
+            authorization_revision=record.authorization_revision or uuid4().hex,
         )
 
     async def _refresh_tiktok(
@@ -844,6 +868,7 @@ class OAuthTokenManager:
             token_type=_optional_string(payload, "token_type") or record.token_type,
             scopes=_response_scopes(payload, record.scopes),
             open_id=_optional_string(payload, "open_id") or record.open_id,
+            authorization_revision=record.authorization_revision or uuid4().hex,
         )
 
     def _now(self) -> datetime:
@@ -880,6 +905,7 @@ def bootstrap_tokens_from_environment(
                 "expires_at": expires_at,
                 "token_type": values.get(f"{prefix}_TOKEN_TYPE", "Bearer"),
                 "scopes": scopes,
+                "authorization_revision": uuid4().hex,
             }
             if typed_provider == "youtube":
                 record: TokenRecord = YouTubeTokenRecord(**common)
@@ -1003,6 +1029,7 @@ def _record_to_json(record: TokenRecord) -> dict[str, Any]:
         "expires_at": record.expires_at.timestamp(),
         "token_type": record.token_type,
         "scopes": list(record.scopes),
+        "authorization_revision": record.authorization_revision,
     }
     if isinstance(record, TikTokTokenRecord):
         payload["refresh_expires_at"] = (
@@ -1015,7 +1042,14 @@ def _record_to_json(record: TokenRecord) -> dict[str, Any]:
 
 
 def _record_from_json(provider: Provider, payload: dict[str, Any]) -> TokenRecord:
-    allowed = {"access_token", "refresh_token", "expires_at", "token_type", "scopes"}
+    allowed = {
+        "access_token",
+        "refresh_token",
+        "expires_at",
+        "token_type",
+        "scopes",
+        "authorization_revision",
+    }
     if provider == "tiktok":
         allowed |= {"refresh_expires_at", "open_id"}
     if not set(payload).issubset(allowed):
@@ -1029,6 +1063,7 @@ def _record_from_json(provider: Provider, payload: dict[str, Any]) -> TokenRecor
         "expires_at": datetime.fromtimestamp(float(payload["expires_at"]), timezone.utc),
         "token_type": payload.get("token_type", "Bearer"),
         "scopes": tuple(scopes),
+        "authorization_revision": payload.get("authorization_revision"),
     }
     if provider == "youtube":
         return YouTubeTokenRecord(**common)

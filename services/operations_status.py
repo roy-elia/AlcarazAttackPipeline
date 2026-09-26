@@ -17,6 +17,7 @@ from services.content_portfolio import build_portfolio_plan
 from services.creative_experiments import CreativeExperimentStore
 from services.discovery_funnel import DiscoveryFunnelLedger
 from services.optimizer_policy import optimizer_metadata_policy_fingerprint
+from services.original_analysis_workflow import canary_program_status
 from services.publish_ledger import PublishLedger
 from services.render_telemetry import RenderTelemetryStore
 from services.rights_outreach import RightsOutreachLedger
@@ -35,7 +36,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -323,10 +324,22 @@ class OperationsStatusService:
             discovery_total_runs=funnel_runs,
             discovery_successful_runs=max(0, funnel_runs - funnel_barren),
         )
+        original_root = self.settings.original_analysis_workspace_root.expanduser()
+        if (
+            not original_root.is_absolute()
+            and original_root.parts
+            and original_root.parts[0] == "runs"
+        ):
+            original_root = self.runs_dir.joinpath(*original_root.parts[1:])
+        original_canary = canary_program_status(
+            original_root,
+            target=self.settings.original_analysis_canary_target,
+            now=instant,
+        )
         portfolio = build_portfolio_plan(
             source_supply,
             today=local_now.date(),
-            original_published_this_week=False,
+            original_published_this_week=bool(original_canary["approved_this_week"]),
         )
         if not agent_healthy:
             alerts.append("scheduler_offline")
@@ -334,6 +347,8 @@ class OperationsStatusService:
             alerts.append("youtube_oauth_not_ready")
         if healthy_sources == 0:
             alerts.append("no_healthy_sources")
+        elif healthy_sources < self.settings.source_supply_healthy_source_target:
+            alerts.append("source_pool_below_target")
         if queue_depth < self.settings.candidate_queue_target_depth:
             alerts.append("candidate_queue_below_target")
             alerts.extend(
@@ -512,6 +527,7 @@ class OperationsStatusService:
                 "counts": source_counts,
             },
             "source_supply": source_supply.as_dict(),
+            "original_analysis_canary": original_canary,
             "content_portfolio": portfolio.as_dict(),
             "source_prospects": {
                 "total": len(source_prospects),
@@ -889,6 +905,7 @@ class OperationsStatusService:
                         or "watermark" in reason.casefold()
                     )
                     reported_category = str(payload.get("failure_kind") or "")
+                    failure_code = str(payload.get("failure_code") or "")
                     category = (
                         reported_category
                         if reported_category in failure_categories
@@ -905,6 +922,7 @@ class OperationsStatusService:
                         latest_failure = {
                             "timestamp": observed_at.isoformat(),
                             "category": category,
+                            "code": failure_code or "legacy_unclassified",
                             "reason": reason[:500] or "No reason was recorded.",
                         }
                     if is_active_policy and (
@@ -915,6 +933,7 @@ class OperationsStatusService:
                         active_latest_failure = {
                             "timestamp": observed_at.isoformat(),
                             "category": category,
+                            "code": failure_code or "legacy_unclassified",
                             "reason": reason[:500] or "No reason was recorded.",
                         }
         attempts = done + failed

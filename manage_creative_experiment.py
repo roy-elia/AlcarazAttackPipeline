@@ -19,6 +19,11 @@ def main(argv: list[str] | None = None) -> int:
     register.add_argument("--guardrail-metric", required=True)
     register.add_argument("--guardrail-threshold", type=float, required=True)
     register.add_argument("--stop-rule", required=True)
+    register.add_argument(
+        "--measurement-mode",
+        choices=("youtube_derived", "manual_review"),
+        default="youtube_derived",
+    )
     approve = commands.add_parser("approve")
     approve.add_argument("experiment_id")
     approve.add_argument("--approved-by", required=True)
@@ -27,6 +32,14 @@ def main(argv: list[str] | None = None) -> int:
     transition.add_argument("--status", choices=("running", "stopped", "completed"), required=True)
     status = commands.add_parser("status")
     status.add_argument("experiment_id", nargs="?")
+    review = commands.add_parser("record-review")
+    review.add_argument("experiment_id")
+    review.add_argument("--variant", choices=("highlight", "analysis"), required=True)
+    review.add_argument("--artifact-id", required=True)
+    review.add_argument("--reviewer", required=True)
+    review.add_argument("--quality-score", type=float, required=True)
+    review.add_argument("--approved", choices=("yes", "no"), required=True)
+    review.add_argument("--rights-ok", choices=("yes", "no"), required=True)
     args = parser.parse_args(argv)
     store = CreativeExperimentStore()
     try:
@@ -40,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
                     guardrail_metric=args.guardrail_metric,
                     guardrail_threshold=args.guardrail_threshold,
                     stop_rule=args.stop_rule,
+                    measurement_mode=args.measurement_mode,
                 )
             ).model_dump(mode="json")
         elif args.command == "approve":
@@ -47,6 +61,17 @@ def main(argv: list[str] | None = None) -> int:
             result = store.summary(experiment_id=args.experiment_id)
         elif args.command == "transition":
             store.transition(args.experiment_id, status=args.status)
+            result = store.summary(experiment_id=args.experiment_id)
+        elif args.command == "record-review":
+            store.record_manual_review(
+                experiment_id=args.experiment_id,
+                variant=args.variant,
+                artifact_id=args.artifact_id,
+                reviewer=args.reviewer,
+                quality_score=args.quality_score,
+                approved=args.approved == "yes",
+                rights_ok=args.rights_ok == "yes",
+            )
             result = store.summary(experiment_id=args.experiment_id)
         else:
             result = store.summary(experiment_id=args.experiment_id)

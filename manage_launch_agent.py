@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from config import get_settings, unknown_env_file_keys
+from services.remotion_runtime import RemotionRuntimeError, inspect_remotion_runtime
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -374,6 +375,7 @@ def deployment_manifest(spec: LaunchAgentSpec) -> dict[str, Any]:
     """Return the effective non-secret settings that govern a deployment."""
 
     settings = get_settings()
+    remotion_runtime = inspect_remotion_runtime(PROJECT_DIR / "watermark")
     return {
         "environment": settings.environment,
         "route": spec.route,
@@ -401,6 +403,12 @@ def deployment_manifest(spec: LaunchAgentSpec) -> dict[str, Any]:
             "telemetry_enabled": settings.render_telemetry_enabled,
             "success_rate": settings.render_success_target,
             "p95_seconds": settings.render_p95_target_seconds,
+        },
+        "remotion_runtime": {
+            "ready": remotion_runtime.ready,
+            "package_lock_sha256": remotion_runtime.package_lock_sha256,
+            "declared_dependencies": remotion_runtime.declared_dependencies,
+            "installed_dependencies": remotion_runtime.installed_dependencies,
         },
         "creative_experiment": {
             "enabled": settings.creative_experiment_enabled,
@@ -522,6 +530,10 @@ def _validate_local_runtime() -> None:
         raise LaunchAgentError(".env must be owned by the current user")
     if not os.access(PYTHON_BIN, os.X_OK):
         raise LaunchAgentError("virtual-environment Python is not executable")
+    try:
+        inspect_remotion_runtime(PROJECT_DIR / "watermark").require_ready()
+    except RemotionRuntimeError as exc:
+        raise LaunchAgentError(f"Remotion runtime is not ready: {exc}") from None
     _validate_env_contract(env_path)
 
 

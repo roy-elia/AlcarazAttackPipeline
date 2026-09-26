@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -170,6 +170,18 @@ def record_private_canary(
     }
     if not event["platform_reference"]:
         raise ValueError("canary platform reference is required")
+    existing = next(
+        (
+            item
+            for item in reversed(_read_events(workspace))
+            if item.get("event") == "canary_recorded"
+            and item.get("video_sha256") == event["video_sha256"]
+            and item.get("platform_reference") == event["platform_reference"]
+        ),
+        None,
+    )
+    if existing is not None:
+        return existing
     _append_event(workspace, event)
     return event
 
@@ -213,6 +225,76 @@ def private_canary_status(workspace: Path) -> dict[str, object]:
         None,
     )
     return {"latest_canary": latest, "approved": approved is not None, "approval": approved}
+
+
+def canary_program_status(
+    root: Path,
+    *,
+    target: int = 10,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Aggregate private canary progress without treating approval as publication."""
+
+    if target < 1:
+        raise ValueError("canary target must be positive")
+    instant = _aware(now)
+    week_start = (instant - timedelta(days=instant.weekday())).date()
+    workspaces: list[Path] = []
+    expanded = root.expanduser()
+    try:
+        workspaces = [
+            path
+            for path in expanded.iterdir()
+            if path.is_dir() and not path.is_symlink()
+        ]
+    except FileNotFoundError:
+        pass
+    recorded_hashes: set[str] = set()
+    approved_hashes: set[str] = set()
+    approved_this_week: set[str] = set()
+    awaiting_review = 0
+    for workspace in workspaces:
+        events = _read_events(workspace)
+        recorded = {
+            str(item["video_sha256"])
+            for item in events
+            if item.get("event") == "canary_recorded"
+            and isinstance(item.get("video_sha256"), str)
+        }
+        approvals = {
+            str(item["video_sha256"]): item
+            for item in events
+            if item.get("event") == "canary_approved"
+            and isinstance(item.get("video_sha256"), str)
+        }
+        recorded_hashes.update(recorded)
+        approved_hashes.update(recorded & approvals.keys())
+        awaiting_review += len(recorded - approvals.keys())
+        for digest, event in approvals.items():
+            approved_at = event.get("approved_at")
+            try:
+                approved_date = datetime.fromisoformat(str(approved_at)).date()
+            except ValueError:
+                continue
+            if digest in recorded and week_start <= approved_date <= instant.date():
+                approved_this_week.add(digest)
+    approved_count = len(approved_hashes)
+    return {
+        "target": target,
+        "recorded": len(recorded_hashes),
+        "approved": approved_count,
+        "remaining": max(0, target - approved_count),
+        "approved_this_week": len(approved_this_week),
+        "awaiting_review": awaiting_review,
+        "complete": approved_count >= target,
+        "next_action": (
+            "rollout_review"
+            if approved_count >= target
+            else "review_private_canary"
+            if awaiting_review
+            else "prepare_next_episode"
+        ),
+    }
 
 
 def _append_event(workspace: Path, event: dict[str, object]) -> None:
@@ -265,6 +347,7 @@ __all__ = [
     "EpisodeBrief",
     "approve_private_canary",
     "assemble_episode_manifest",
+    "canary_program_status",
     "initialize_episode_workspace",
     "private_canary_status",
     "record_private_canary",

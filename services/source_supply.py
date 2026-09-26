@@ -28,8 +28,12 @@ class SourceSupplyForecast:
     runway_confidence: str
     target_depth: int
     shortfall: int
+    healthy_source_target: int
+    healthy_source_shortfall: int
+    estimated_discovery_runs_to_target: float | None
     drought_active: bool
     drought_reason: str | None
+    recovery_action: str
     tournament_activity: str | None
     recommended_retry_seconds: int
 
@@ -73,6 +77,40 @@ def latest_discovery_failure_reasons(
             else []
         )
     return []
+
+
+def latest_pipeline_failure_code(settings: Settings, *, runs_dir: Path) -> str | None:
+    """Return the newest real run's stable failure code, when one was recorded."""
+
+    root = AuditService(settings, runs_dir=runs_dir).runs_dir
+    try:
+        candidates = sorted(
+            (
+                path
+                for path in root.iterdir()
+                if path.is_dir() and not path.is_symlink() and path.name != "local"
+            ),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except (FileNotFoundError, OSError):
+        return None
+    for run_dir in candidates:
+        try:
+            state = json.loads(
+                (run_dir / "latest_state.json").read_text(encoding="utf-8")
+            )
+        except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(state, dict) or state.get("current_stage") != "failed":
+            continue
+        output = state.get("render_output")
+        if isinstance(output, dict):
+            code = output.get("failure_code")
+            if isinstance(code, str) and code:
+                return code[:64]
+        return None
+    return None
 
 
 def build_source_supply_forecast(
@@ -155,6 +193,11 @@ def build_source_supply_forecast(
     )
     if healthy_sources == 0:
         recommended_retry = max(recommended_retry, 2 * 60 * 60)
+    source_shortfall = max(
+        0,
+        settings.source_supply_healthy_source_target - healthy_sources,
+    )
+    recovery_action = _recovery_action(blocker, healthy_sources=healthy_sources)
     return SourceSupplyForecast(
         ready_items=ready_items,
         daily_goal=daily_goal,
@@ -171,13 +214,43 @@ def build_source_supply_forecast(
         runway_confidence=confidence,
         target_depth=settings.candidate_queue_target_depth,
         shortfall=max(0, settings.candidate_queue_target_depth - ready_items),
+        healthy_source_target=settings.source_supply_healthy_source_target,
+        healthy_source_shortfall=source_shortfall,
+        estimated_discovery_runs_to_target=(
+            round(
+                max(0, settings.candidate_queue_target_depth - ready_items)
+                * estimated_runs,
+                2,
+            )
+            if estimated_runs is not None
+            else None
+        ),
         drought_active=drought_active,
         drought_reason=blocker if drought_active else None,
+        recovery_action=recovery_action,
         tournament_activity=(
             f"{context.name}:{context.phase}" if context is not None else None
         ),
         recommended_retry_seconds=int(recommended_retry),
     )
+
+
+def _recovery_action(blocker: str | None, *, healthy_sources: int) -> str:
+    if blocker and "oauth" in blocker:
+        return "restore_oauth"
+    if blocker == "discovery_already_used":
+        return "wait_for_fresh_source"
+    if blocker and "technical_quality" in blocker:
+        return "onboard_higher_quality_rights_cleared_source"
+    if blocker and "previously_rejected" in blocker:
+        return "expand_rights_cleared_source_pool"
+    if blocker and ("dependency" in blocker or "renderer" in blocker):
+        return "repair_renderer_runtime"
+    if healthy_sources == 0:
+        return "onboard_rights_cleared_source"
+    if blocker:
+        return "review_discovery_diagnostics"
+    return "maintain_source_buffer"
 
 
 def tournament_activity_is_high(settings: Settings, *, now: datetime) -> bool:

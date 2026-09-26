@@ -319,6 +319,22 @@ class Settings(BaseSettings):
         le=5,
         description="Approved candidates retained per destination, including one backup.",
     )
+    source_supply_healthy_source_target: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description="Minimum healthy rights-cleared sources maintained for discovery resilience.",
+    )
+    original_analysis_workspace_root: Path = Field(
+        default=Path("runs/original-analysis"),
+        description="Private operator-owned workspaces for original-analysis canaries.",
+    )
+    original_analysis_canary_target: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+        description="Human-approved private canaries required before wider rollout review.",
+    )
     candidate_queue_retention_days: int = Field(
         default=7,
         ge=1,

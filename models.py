@@ -919,6 +919,13 @@ class RenderedAsset(StrictSchema):
             "the same work and selecting another source."
         ),
     )
+    failure_code: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=64,
+        pattern=r"^[a-z][a-z0-9_]+$",
+        description="Stable machine-readable failure code used by retry policy.",
+    )
     processing_notes: list[str] = Field(
         default_factory=list,
         max_length=20,
