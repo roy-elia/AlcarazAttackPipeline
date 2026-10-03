@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Bound noisy command output; preserves exit status. Prefers the Codex copy, falls back to Claude's.
+for d in "${CODEX_HOME:-$HOME/.codex}/skills/rtk-output-filtering/scripts/q.sh" "${CLAUDE_HOME:-$HOME/.claude}/skills/bounded-output/scripts/q.sh"; do
+  [[ -x $d ]] && exec "$d" "$@"
+done
+echo "q.sh not found" >&2; exit 127
