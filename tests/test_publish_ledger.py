@@ -362,6 +362,58 @@ def test_draft_route_does_not_reclaim_an_unexplained_reconciliation(tmp_path) ->
     assert _reclaim_same_source(ledger)["claimed"] is False
 
 
+def _unavailable(ledger: PublishLedger) -> set[str]:
+    return ledger.unavailable_source_keys(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+    )
+
+
+def test_an_unreconciled_upload_keeps_its_source_out_of_discovery(tmp_path) -> None:
+    """claim() refuses this source, so discovery must not render it again.
+
+    successful_source_keys stays narrow: retry_publish.py reads it to prove the
+    source is unspent before retrying exactly this needs_reconciliation row.
+    """
+
+    ledger = PublishLedger(settings=_tiktok_settings(tmp_path))
+    _refused_direct_post(ledger, error="ConnectTimeout")
+
+    assert _unavailable(ledger) == {"youtube_shorts:zverev"}
+    assert (
+        ledger.successful_source_keys(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+        )
+        == set()
+    )
+    assert _reclaim_same_source(ledger)["claimed"] is False
+
+
+def test_a_supersedable_audit_refusal_stays_available_to_discovery(tmp_path) -> None:
+    """Discovery and claim() agree on which audit refusals release the source."""
+
+    refusal = (
+        "HTTPStatusError HTTP 403 Forbidden "
+        "(unaudited_client_can_only_post_to_private_accounts)"
+    )
+    open_route = PublishLedger(
+        settings=_tiktok_settings(
+            tmp_path / "open", tiktok_draft_route_enabled=True
+        )
+    )
+    _refused_direct_post(open_route, error=refusal)
+    closed_route = PublishLedger(
+        settings=_tiktok_settings(
+            tmp_path / "closed", tiktok_draft_route_enabled=False
+        )
+    )
+    _refused_direct_post(closed_route, error=refusal)
+
+    assert _unavailable(open_route) == set()
+    assert _unavailable(closed_route) == {"youtube_shorts:zverev"}
+
+
 def test_operator_release_frees_a_source_no_provider_ever_spent(tmp_path) -> None:
     """The operator can retire a reservation after confirming nothing was created.
 

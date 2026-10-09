@@ -123,6 +123,50 @@ class PublishLedger:
             ).fetchall()
         return {str(row["source_key"]) for row in rows}
 
+    def unavailable_source_keys(
+        self,
+        *,
+        source_platform: Platform,
+        destination_platform: Platform,
+    ) -> set[str]:
+        """Return source keys discovery must not pick for the selected destination.
+
+        This is successful_source_keys plus every unresolved upload. A
+        needs_reconciliation row holds its source key against claim() until an
+        operator settles it, so a source picked while one exists is rendered and
+        approved only to be refused at the publish node - on 2026-10-06 one
+        timed-out YouTube upload sent the same clip round that loop three times.
+
+        The one exception is the TikTok audit refusal claim() itself supersedes:
+        that row proves nothing was created, so its source stays pickable.
+
+        Kept apart from successful_source_keys because retry_publish.py reads
+        that set to prove a source is unspent, and the row it is retrying is
+        itself needs_reconciliation.
+        """
+
+        keys = self.successful_source_keys(
+            source_platform=source_platform,
+            destination_platform=destination_platform,
+        )
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT source_key, status, error_message FROM publish_attempts
+                WHERE source_platform = ? AND destination_platform = ?
+                  AND status = 'needs_reconciliation'
+                """,
+                (source_platform.value, destination_platform.value),
+            ).fetchall()
+        keys.update(
+            str(row["source_key"])
+            for row in rows
+            if not self._supersedes_audit_refusal(
+                row, destination_platform=destination_platform
+            )
+        )
+        return keys
+
     def successful_publish_count(
         self,
         *,

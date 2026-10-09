@@ -999,7 +999,7 @@ async def _qualify_scout_candidates(
                 )
             logs.append(rights_log)
 
-    published_source_keys = ledgers.publish.successful_source_keys(
+    published_source_keys = ledgers.publish.unavailable_source_keys(
         source_platform=state.source_platform,
         destination_platform=state.destination_platform,
     )

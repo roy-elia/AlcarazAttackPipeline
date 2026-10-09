@@ -2512,6 +2512,81 @@ async def test_published_source_is_never_reselected_for_that_destination(
     assert second_claim["status"] == "success"
 
 
+@pytest.mark.asyncio
+async def test_unreconciled_upload_is_not_reselected_for_that_destination(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A timed-out upload holds its source until an operator settles it.
+
+    claim() refuses the source while its needs_reconciliation row exists, so
+    Scout picking it again only buys a render and an approval that the publish
+    node then blocks. On 2026-10-06 one ConnectTimeout did that three times.
+    """
+
+    stuck = _youtube_candidate("timed-out")
+    fresh = _youtube_candidate("never-posted")
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [stuck, fresh]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={
+            "source_analysis_enabled": False,
+            "publish_ledger_path": tmp_path / "reconciliation.sqlite",
+        }
+    )
+    previous_cycle_ledger = PublishLedger(settings=settings)
+    previous_cycle_ledger.claim(
+        thread_id="previous-thread",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key=canonical_source_key(stuck),
+        destination_platform=Platform.TIKTOK,
+        render_id="render-previous",
+        content_sha256="a" * 64,
+    )
+    previous_cycle_ledger.mark_needs_reconciliation(
+        "previous-thread",
+        Platform.TIKTOK,
+        "render-previous",
+        "ConnectTimeout",
+    )
+
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["tennistv"],
+        )
+    )
+
+    assert update["current_stage"] == PipelineStage.SCOUTED.value
+    assert [item["source_id"] for item in update["scouted_videos"]] == ["never-posted"]
+
+
 def test_canonical_source_key_is_stable_across_the_analysis_paths() -> None:
     """The key a publish is recorded under must be the key discovery computes.
 
