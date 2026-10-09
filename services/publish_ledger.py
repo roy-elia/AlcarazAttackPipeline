@@ -131,11 +131,12 @@ class PublishLedger:
     ) -> set[str]:
         """Return source keys discovery must not pick for the selected destination.
 
-        This is successful_source_keys plus every unresolved upload. A
-        needs_reconciliation row holds its source key against claim() until an
-        operator settles it, so a source picked while one exists is rendered and
-        approved only to be refused at the publish node - on 2026-10-06 one
-        timed-out YouTube upload sent the same clip round that loop three times.
+        This is successful_source_keys plus every unresolved upload. An
+        in_progress or needs_reconciliation row holds its source key against
+        claim() until the publish finishes or an operator settles it, so a source
+        picked while one exists is rendered and approved only to be refused at
+        the publish node - on 2026-10-06 one timed-out YouTube upload sent the
+        same clip round that loop three times.
 
         The one exception is the TikTok audit refusal claim() itself supersedes:
         that row proves nothing was created, so its source stays pickable.
@@ -154,7 +155,7 @@ class PublishLedger:
                 """
                 SELECT source_key, status, error_message FROM publish_attempts
                 WHERE source_platform = ? AND destination_platform = ?
-                  AND status = 'needs_reconciliation'
+                  AND status IN ('in_progress', 'needs_reconciliation')
                 """,
                 (source_platform.value, destination_platform.value),
             ).fetchall()

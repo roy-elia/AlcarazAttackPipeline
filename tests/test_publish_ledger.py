@@ -390,6 +390,24 @@ def test_an_unreconciled_upload_keeps_its_source_out_of_discovery(tmp_path) -> N
     assert _reclaim_same_source(ledger)["claimed"] is False
 
 
+def test_a_publish_in_flight_keeps_its_source_out_of_discovery(tmp_path) -> None:
+    """A live claim refuses a second claim, so a concurrent cycle must skip it."""
+
+    ledger = PublishLedger(settings=_tiktok_settings(tmp_path))
+    claimed = ledger.claim(
+        thread_id="old",
+        source_platform=Platform.YOUTUBE_SHORTS,
+        source_key="youtube_shorts:zverev",
+        destination_platform=Platform.TIKTOK,
+        render_id="render-old",
+        content_sha256="a" * 64,
+    )
+    assert claimed["status"] == "in_progress"
+
+    assert _unavailable(ledger) == {"youtube_shorts:zverev"}
+    assert _reclaim_same_source(ledger)["claimed"] is False
+
+
 def test_a_supersedable_audit_refusal_stays_available_to_discovery(tmp_path) -> None:
     """Discovery and claim() agree on which audit refusals release the source."""
 
