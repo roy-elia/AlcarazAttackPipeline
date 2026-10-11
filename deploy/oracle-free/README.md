@@ -49,9 +49,17 @@ without a URL it never contacts TikTok.
 
 Before moving any state, confirm TikTok and YouTube metadata extraction works
 from the Oracle datacenter IP; provider anti-bot behaviour is the main unproven
-risk. The CI smoke workflow runs the pipeline's exact TikTok discovery command
-from a GitHub-hosted runner, which is also a datacenter IP, with and without
-impersonation; check its latest summary first.
+risk. Run the probe on the VM itself (metadata only, nothing downloaded):
+
+```bash
+.venv/bin/python probe_source_extraction.py --platform tiktok \
+  --accounts example_creator_d example_creator_b_0 example_creator_c
+```
+
+The CI smoke workflow runs the same probe from a GitHub-hosted runner, also a
+datacenter IP. On 2026-10-11 plain TikTok requests failed for all three
+profiles there and impersonated requests returned 25 entries each (see
+`docs/FIELD_NOTES.md`), so expect to need impersonation on the VM.
 
 If TikTok refuses plain requests, install the optional impersonation backend and
 opt in on the VM only:

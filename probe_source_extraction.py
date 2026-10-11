@@ -2,7 +2,8 @@
 
 Runs the pipeline's exact yt-dlp discovery command once per account, metadata
 only, and reports how many entries came back. Nothing is downloaded, cached,
-or recorded, and no titles, ids or URLs are printed. Use it on a new host
+or recorded. Results carry counts, not titles; error text is bounded and
+URL-redacted but may still name a post id. Use it on a new host
 (for example a datacenter VM) before relying on it, with and without
 ``--impersonate``.
 """

@@ -1499,6 +1499,27 @@ Two footnotes:
    19:00 EST. The post cap counts from *local* midnight so visible posting stays
    1/day; worst case is extra discovery spend in the 19:00–20:00 EST hour.
 
+### Datacenter IPs need TikTok impersonation; YouTube yt-dlp is bot-walled — measured 2026-10-11
+
+Measured with `probe_source_extraction.py` (the pipeline's own discovery
+command, metadata only) from a GitHub-hosted Ubuntu 24.04 ARM64 runner, i.e. a
+datacenter IP like the Oracle VM's, in the `oracle-deploy-smoke` workflow:
+
+- TikTok profiles `example_creator_d`, `example_creator_b_0`, `example_creator_c` **without**
+  impersonation: all three fail, `Failed to parse JSON` on an empty body.
+- The same three **with** `--impersonate chrome` (curl_cffi 0.16.0): 25 entries
+  each, about 2.5 s per profile.
+- YouTube channel discovery via yt-dlp (`atptour`, `wimbledon`): "Sign in to
+  confirm you're not a bot". Publishing to YouTube uses the Data API, not
+  yt-dlp, so this only matters for features that read YouTube through yt-dlp
+  (YouTube-sourced routes, clean-source substitution, fallback search).
+- From the Mac's home IP, TikTok works either way (3/3 with and without).
+
+yt-dlp's TikTok extractor already requests impersonation on some calls whenever
+curl_cffi is importable, so installing it is itself a behaviour change; that is
+why it lives in `requirements-impersonation.txt` and is paired with
+`TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED`. Oracle's IP ranges were not measured.
+
 ### Do not conclude the codebase has nothing left to give
 
 That inference was wrong on 2026-08-13, and it is still wrong. Half of all render
