@@ -1360,6 +1360,9 @@ async def test_scout_mines_distinct_official_alternative_after_camera_mismatch(
             "youtube_clean_source_substitution_enabled": True,
             "youtube_same_moment_match_enabled": True,
             "youtube_official_alternative_enabled": True,
+            # The official upload is pinned to 2026-07-13; without this the
+            # default 90-day age gate rejected it from 2026-10-11 onwards.
+            "max_source_age_days": 3650,
         }
     )
     monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)

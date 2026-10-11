@@ -692,3 +692,20 @@ def test_command_environment_preserves_bounded_linux_runtime_overrides(
     assert environment["SOURCE_CREATOR_TEXT_OCR_ENGINE"] == "tesseract"
     assert environment["CLEAN_PLATE_WORKERS"] == "1"
     assert "UNRELATED_SECRET" not in environment
+
+
+def test_status_reports_not_loaded_on_a_host_without_launchd(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The Linux VM has no launchctl; status must say so instead of crashing."""
+
+    monkeypatch.setattr(launch_agent, "LAUNCHCTL_BIN", tmp_path / "no-launchctl")
+
+    status = launch_agent.inspect_status(
+        "com.alcarazattack.pipeline.tiktok-to-youtube"
+    )
+
+    assert status["loaded"] is False
+    assert status["healthy"] is False
+    assert status["pid"] is None

@@ -473,20 +473,26 @@ def inspect_status(label: str) -> dict[str, Any]:
     if _LABEL_PATTERN.fullmatch(label) is None:
         raise LaunchAgentError("launch agent label is invalid")
     target = _service_target(label)
-    result = subprocess.run(
-        [str(LAUNCHCTL_BIN), "print", target],
-        cwd=PROJECT_DIR,
-        env=_command_environment(),
-        capture_output=True,
-        text=True,
-        shell=False,
-        check=False,
-        timeout=15,
-    )
-    parsed = _parse_launchctl_output(result.stdout if result.returncode == 0 else "")
+    try:
+        result = subprocess.run(
+            [str(LAUNCHCTL_BIN), "print", target],
+            cwd=PROJECT_DIR,
+            env=_command_environment(),
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+            timeout=15,
+        )
+    except FileNotFoundError:
+        # No launchd on this host (the Linux VM runs the supervisor under
+        # systemd), so no LaunchAgent can be loaded. The operations dashboard
+        # calls this on every snapshot and must not crash there.
+        result = None
+    loaded = result is not None and result.returncode == 0
+    parsed = _parse_launchctl_output(result.stdout if loaded else "")
     installed_path = launch_agent_path(label)
     installed = installed_path.is_file() and not installed_path.is_symlink()
-    loaded = result.returncode == 0
     state = parsed.get("state")
     pid = parsed.get("pid")
     return {
