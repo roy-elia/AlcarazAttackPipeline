@@ -33,6 +33,8 @@ def test_service_is_linux_bounded_and_matches_live_route() -> None:
     assert "--accounts example_creator_d example_creator_b_0" in service
     assert "--backup-accounts example_creator_c" in service
     assert "--pipeline-timeout 5400" in service
+    # A deliberate stop (SIGTERM -> exit 130) must not leave the unit failed.
+    assert "SuccessExitStatus=130" in service
     assert "TOKEN=" not in service
     assert "SECRET=" not in service
 
