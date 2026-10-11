@@ -17,6 +17,7 @@ Anything the guard cannot read or determine fails closed.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -202,46 +203,98 @@ def record_host_at_start(path: Path) -> str | None:
     )
 
 
-def claim(path: Path, *, force: bool = False) -> PublisherHostRecord:
+def claim(
+    path: Path,
+    *,
+    force: bool = False,
+    confirm_host: str | None = None,
+) -> PublisherHostRecord:
     """Make this machine the publisher.
 
-    A released, missing or own record is claimed directly. A record actively
-    owned by another machine needs ``force``: that machine must already be
-    stopped, which only the operator can know.
+    A released record, or this machine's own, is claimed directly; that is the
+    normal cutover after the old host ran ``release``. Anything else means the
+    old host was never released, so it needs ``force``:
+
+    - a missing record (a backup taken without it, or never restored);
+    - an unreadable record;
+    - a record another machine still owns, where ``confirm_host`` must also
+      repeat that machine's recorded hostname, so the operator states which
+      machine they have confirmed is stopped.
     """
 
     host_id = current_host_id()
     try:
         record = read_record(path)
-    except PublisherHostError:
-        if os.path.lexists(path) and not force:
-            raise
+    except PublisherHostError as exc:
+        if not force:
+            raise PublisherHostError(
+                f"{exc}; the old host was not released through the backup. "
+                "Claim with --force only after confirming it is stopped"
+            ) from None
         record = None
-    if (
-        record is not None
-        and record.status == "active"
-        and record.host_id != host_id
-        and not force
-    ):
-        raise PublisherHostError(
-            f"the record is actively owned by {record.hostname}; stop that machine, "
-            "release it there, or claim with --force"
-        )
+    if record is not None and record.status == "active" and record.host_id != host_id:
+        if not force:
+            raise PublisherHostError(
+                f"the record is actively owned by {record.hostname}; release it "
+                "there, or claim with --force --confirm-host "
+                f"{record.hostname} after confirming it is stopped"
+            )
+        if confirm_host != record.hostname:
+            raise PublisherHostError(
+                f"--confirm-host must name the recorded owner ({record.hostname})"
+            )
     claimed = _new_record("active", host_id)
     write_record(path, claimed)
     return claimed
 
 
 def release(path: Path) -> PublisherHostRecord:
-    """Give up publishing on this machine before handing state to another."""
+    """Give up publishing on this machine before handing state to another.
+
+    Releasing an already released record is a no-op, so a handoff can be
+    re-run after a failed backup.
+    """
 
     host_id = current_host_id()
     record = read_record(path)
-    if record.status != "active" or record.host_id != host_id:
+    if record.status == "released":
+        return record
+    if record.host_id != host_id:
         raise PublisherHostError("this machine does not own the publisher-host record")
     released = _new_record("released", None)
     write_record(path, released)
     return released
+
+
+def held_pipeline_locks(runs_dir: Path) -> list[str]:
+    """Return the supervisor and scheduler lock files a live process holds.
+
+    Each lock is probed with a non-blocking flock and released at once. A
+    lock that cannot be opened is reported as held, so a probe failure never
+    reads as "nothing is running".
+    """
+
+    held: list[str] = []
+    if not runs_dir.is_dir():
+        return held
+    candidates = sorted(
+        {*runs_dir.glob("*supervisor.lock"), *runs_dir.glob("*scheduler.lock")}
+    )
+    for lock_path in candidates:
+        try:
+            fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            held.append(lock_path.name)
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            held.append(lock_path.name)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return held
 
 
 def verify_publisher_host(settings: Settings) -> bool:

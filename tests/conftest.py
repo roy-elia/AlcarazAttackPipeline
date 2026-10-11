@@ -51,4 +51,4 @@ def isolate_publisher_host_record(
     record_path = tmp_path_factory.mktemp("publisher-host") / "publisher-host.json"
     monkeypatch.setattr(publisher_host, "_machine_identifier", lambda: TEST_MACHINE_ID)
     monkeypatch.setenv("PUBLISHER_HOST_RECORD_PATH", str(record_path))
-    publisher_host.claim(record_path)
+    publisher_host.claim(record_path, force=True)

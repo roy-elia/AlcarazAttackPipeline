@@ -82,8 +82,17 @@ check ".env is a regular file with mode 0600" \
 if impersonation_enabled; then
   check "yt-dlp lists a chrome impersonation target" impersonation_targets_listed
 fi
-check "this machine is the recorded publisher" host_is_publisher
-check "production route preflight" preflight_passes
+# Live preflight claims a missing publisher-host record, so it runs only once
+# this machine already is the recorded publisher; otherwise it would not be
+# read-only and would bypass the explicit claim step.
+if host_is_publisher >/dev/null 2>&1; then
+  printf 'PASS  %s\n' "this machine is the recorded publisher"
+  check "production route preflight" preflight_passes
+else
+  printf 'FAIL  %s\n' "this machine is the recorded publisher"
+  printf 'FAIL  %s\n' "production route preflight (skipped until claimed)"
+  FAILURES=$((FAILURES + 2))
+fi
 if [[ -n "$PROBE_URL" ]]; then
   check "TikTok probe (yt_dlp --simulate)" tiktok_probe
 fi

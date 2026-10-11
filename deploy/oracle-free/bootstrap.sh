@@ -9,17 +9,36 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SERVICE_USER="${SUDO_USER:-}"
 SERVICE_GROUP=""
 SERVICE_HOME=""
-WITH_IMPERSONATION=0
-PYTHON_BIN="python3.11"
+# The pipeline is developed, tested in CI, and deployed on Python 3.11.
+# Ubuntu 24.04 ships 3.12, so 3.11 comes from the deadsnakes archive.
+PYTHON_VERSION="3.11"
+PULL_MODELS=true
+WITH_IMPERSONATION=false
 
-for argument in "$@"; do
-  case "$argument" in
-    --with-impersonation) WITH_IMPERSONATION=1 ;;
+usage() {
+  printf 'Usage: sudo %s [--with-impersonation] [--skip-models] [--swap-gb N]\n' "$0" >&2
+  printf '  --with-impersonation  install requirements-impersonation.txt (curl_cffi)\n' >&2
+  printf '  --skip-models         do not pull the Ollama models (smoke tests only)\n' >&2
+  printf '  --swap-gb N           swap file size in GB (default %s)\n' "$SWAP_SIZE_GB" >&2
+}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --with-impersonation) WITH_IMPERSONATION=true ;;
+    --skip-models) PULL_MODELS=false ;;
+    --swap-gb)
+      if [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]?$ ]]; then
+        usage
+        exit 2
+      fi
+      SWAP_SIZE_GB="$2"
+      shift
+      ;;
     *)
-      printf 'Usage: sudo %s [--with-impersonation]\n' "$0" >&2
+      usage
       exit 2
       ;;
   esac
+  shift
 done
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -43,21 +62,18 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
+apt-get install -y --no-install-recommends ca-certificates software-properties-common
+if ! apt-cache policy "python${PYTHON_VERSION}" | grep -q 'Candidate: [0-9]'; then
+  add-apt-repository -y ppa:deadsnakes/ppa
+  apt-get update
+fi
 apt-get install -y --no-install-recommends \
-  ca-certificates curl ffmpeg fonts-liberation git rsync software-properties-common \
-  tesseract-ocr xz-utils \
+  ca-certificates curl ffmpeg fonts-liberation git \
+  "python${PYTHON_VERSION}" "python${PYTHON_VERSION}-venv" "python${PYTHON_VERSION}-dev" \
+  rsync tesseract-ocr xz-utils \
   libasound2t64 libatk-bridge2.0-0 libatk1.0-0 libcups2 libdbus-1-3 \
   libdrm2 libgbm1 libgtk-3-0 libnspr4 libnss3 libx11-xcb1 \
   libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 libxrandr2 xdg-utils
-
-# Ubuntu 24.04 ships Python 3.12; the project is developed and tested on 3.11
-# (asyncio.timeout, langgraph interrupt() and the bundled SQLite behaviour), so
-# install 3.11 from the deadsnakes PPA instead of using the system python3.
-if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-  add-apt-repository -y ppa:deadsnakes/ppa
-  apt-get update
-  apt-get install -y --no-install-recommends python3.11 python3.11-venv
-fi
 
 NODE_ARCHIVE="node-v${NODE_VERSION}-linux-arm64.tar.xz"
 NODE_URL="https://nodejs.org/dist/v${NODE_VERSION}"
@@ -107,19 +123,23 @@ fi
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0700 \
   /var/tmp/alcaraz-attack-pipeline
 
-runuser -u "$SERVICE_USER" -- "$PYTHON_BIN" -m venv "$PROJECT_ROOT/.venv"
-if ! runuser -u "$SERVICE_USER" -- "$PROJECT_ROOT/.venv/bin/python" -c \
-  'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)'; then
-  printf 'The virtual environment is not Python 3.11; delete .venv and rerun.\n' >&2
-  exit 2
+VENV_PYTHON="$PROJECT_ROOT/.venv/bin/python"
+if [[ -e "$VENV_PYTHON" ]]; then
+  existing_version="$("$VENV_PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  if [[ "$existing_version" != "$PYTHON_VERSION" ]]; then
+    printf '.venv uses Python %s, not %s. Remove .venv and re-run.\n' \
+      "$existing_version" "$PYTHON_VERSION" >&2
+    exit 2
+  fi
+else
+  runuser -u "$SERVICE_USER" -- "python${PYTHON_VERSION}" -m venv "$PROJECT_ROOT/.venv"
 fi
 runuser -u "$SERVICE_USER" -- \
   "$PROJECT_ROOT/.venv/bin/python" -m pip install --upgrade pip
 runuser -u "$SERVICE_USER" -- \
   "$PROJECT_ROOT/.venv/bin/python" -m pip install -r "$PROJECT_ROOT/requirements.txt"
-if [[ "$WITH_IMPERSONATION" -eq 1 ]]; then
-  runuser -u "$SERVICE_USER" -- \
-    "$PROJECT_ROOT/.venv/bin/python" -m pip install \
+if [[ "$WITH_IMPERSONATION" == true ]]; then
+  runuser -u "$SERVICE_USER" -- "$PROJECT_ROOT/.venv/bin/python" -m pip install \
     -r "$PROJECT_ROOT/requirements-impersonation.txt"
 fi
 runuser -u "$SERVICE_USER" -- \
@@ -128,7 +148,11 @@ runuser -u "$SERVICE_USER" -- \
   env HOME="$SERVICE_HOME" npm --prefix "$PROJECT_ROOT/watermark" \
   exec -- remotion browser ensure
 
-runuser -u "$SERVICE_USER" -- ollama pull qwen2.5:7b
-runuser -u "$SERVICE_USER" -- ollama pull qwen2.5vl:3b
+if [[ "$PULL_MODELS" == true ]]; then
+  runuser -u "$SERVICE_USER" -- ollama pull qwen2.5:7b
+  runuser -u "$SERVICE_USER" -- ollama pull qwen2.5vl:3b
+else
+  printf 'Skipped the Ollama models; live preflight will fail until they are pulled.\n'
+fi
 
 printf '\nDependencies are ready. Copy and restore private state before installing the service.\n'

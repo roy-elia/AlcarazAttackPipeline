@@ -1,0 +1,169 @@
+name: Oracle deploy smoke
+
+# Runs deploy/oracle-free/ on a disposable Ubuntu 24.04 ARM64 VM, the same OS
+# and architecture as the Oracle Ampere instance, in mock mode with no secrets:
+# bootstrap, the publisher-host claim, the installer's refusals and its
+# verification, the systemd unit's lifecycle, and source extraction from a
+# datacenter IP with and without TikTok impersonation.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/oracle-deploy-smoke.yml"
+      - "deploy/oracle-free/**"
+      - "requirements.txt"
+      - "requirements-impersonation.txt"
+      - "manage_publisher_host.py"
+      - "probe_source_extraction.py"
+      - "services/publisher_host.py"
+      - "services/ytdlp_impersonation.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-deploy-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Ubuntu 24.04 ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      UNIT: alcaraz-attack-pipeline.service
+      ACCOUNTS: example_creator_d example_creator_b_0 example_creator_c
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Bootstrap exactly as on the VM, without model pulls
+        run: sudo ./deploy/oracle-free/bootstrap.sh --skip-models --swap-gb 2
+
+      - name: Check interpreter, runtime and services
+        run: |
+          set -euo pipefail
+          test "$(.venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "3.11"
+          node --version
+          tesseract --version | head -1
+          systemctl is-active ollama.service
+          # curl_cffi must stay out of a default install (see requirements-impersonation.txt).
+          if .venv/bin/python -c 'import curl_cffi' 2>/dev/null; then exit 1; fi
+
+      - name: Write a mock-mode .env with the Linux overrides
+        run: |
+          set -euo pipefail
+          umask 077
+          { echo "MOCK_MODE=true"; grep -E '^[A-Z_]+=' deploy/oracle-free/oracle.env.example; } > .env
+          chmod 600 .env
+
+      - name: Installer refuses without a publisher-host record
+        run: |
+          set -uo pipefail
+          sudo ./deploy/oracle-free/install-service.sh > refusal.log 2>&1
+          code=$?
+          cat refusal.log
+          test "$code" -eq 2
+          grep -q "No readable publisher-host record" refusal.log
+          test ! -e "/etc/systemd/system/$UNIT"
+
+      - name: Restored laptop record blocks the VM until it is claimed
+        run: |
+          set -euo pipefail
+          # Stand-in for the laptop's handoff: an active record owned by another
+          # machine, then that machine's release.
+          .venv/bin/python - <<'EOF'
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from services.publisher_host import PublisherHostRecord, write_record
+          write_record(Path("runs/publisher-host.json"), PublisherHostRecord(
+              status="active", host_id="f" * 32, hostname="old-laptop",
+              recorded_at=datetime.now(timezone.utc)))
+          EOF
+          if .venv/bin/python manage_publisher_host.py claim; then exit 1; fi
+          if .venv/bin/python manage_publisher_host.py claim --force --confirm-host wrong-name; then exit 1; fi
+          set +e
+          sudo ./deploy/oracle-free/install-service.sh > foreign.log 2>&1
+          code=$?
+          set -e
+          cat foreign.log
+          test "$code" -eq 2
+          grep -q "not the recorded publisher" foreign.log
+          .venv/bin/python - <<'EOF'
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from services.publisher_host import PublisherHostRecord, write_record
+          write_record(Path("runs/publisher-host.json"), PublisherHostRecord(
+              status="released", hostname="old-laptop",
+              recorded_at=datetime.now(timezone.utc)))
+          EOF
+          .venv/bin/python manage_publisher_host.py status
+          .venv/bin/python manage_publisher_host.py claim | tee claim.json
+          grep -q '"this_machine_publishes": true' claim.json
+          test "$(stat -c '%a' runs/publisher-host.json)" = "600"
+
+      - name: Installer verifies, installs, and neither enables nor starts
+        run: |
+          set -euo pipefail
+          sudo ./deploy/oracle-free/install-service.sh
+          sudo systemd-analyze verify "/etc/systemd/system/$UNIT"
+          test "$(systemctl is-enabled "$UNIT" || true)" = "disabled"
+          test "$(systemctl is-active "$UNIT" || true)" = "inactive"
+
+      - name: verify.sh passes everything except the skipped model pulls
+        run: |
+          set -uo pipefail
+          deploy/oracle-free/verify.sh > verify.log 2>&1
+          cat verify.log
+          test "$(grep -c '^FAIL' verify.log)" = "1"
+          grep -q '^FAIL  ollama has both models' verify.log
+          grep -q '^PASS  production route preflight' verify.log
+
+      - name: Unit starts, runs hardened, restarts and stops cleanly
+        run: |
+          set -euo pipefail
+          sudo systemctl enable --now "$UNIT"
+          sleep 45
+          systemctl is-active "$UNIT"
+          pid="$(systemctl show -p MainPID --value "$UNIT")"
+          test "$pid" != "0"
+          test "$(ps -o user= -p "$pid")" = "$(id -un)"
+          grep -E '^(Umask|NoNewPrivs):' "/proc/$pid/status"
+          grep -q '^Umask:[[:space:]]*0077' "/proc/$pid/status"
+          grep -q '^NoNewPrivs:[[:space:]]*1' "/proc/$pid/status"
+          sudo systemctl restart "$UNIT"
+          sleep 20
+          systemctl is-active "$UNIT"
+          sudo systemctl stop "$UNIT"
+          test "$(systemctl is-active "$UNIT" || true)" = "inactive"
+          sudo systemctl disable "$UNIT"
+
+      - name: Supervisor journal
+        if: always()
+        run: sudo journalctl -u "$UNIT" -n 80 --no-pager || true
+
+      - name: Extraction from this datacenter IP
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          {
+            echo "### Source extraction from a GitHub-hosted runner"
+            echo
+            for mode in plain impersonate; do
+              if [ "$mode" = impersonate ]; then
+                .venv/bin/python -m pip install --quiet -r requirements-impersonation.txt
+                flag=--impersonate
+              else
+                flag=
+              fi
+              echo "TikTok ($mode):"
+              echo '```'
+              .venv/bin/python probe_source_extraction.py --platform tiktok --accounts $ACCOUNTS $flag
+              echo '```'
+            done
+            echo "YouTube:"
+            echo '```'
+            .venv/bin/python probe_source_extraction.py --platform youtube --accounts atptour wimbledon
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

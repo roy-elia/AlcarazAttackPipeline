@@ -454,8 +454,8 @@ For an unattended Linux ARM64 host, follow the guarded Oracle Always Free
 runbook in [`deploy/oracle-free/README.md`](deploy/oracle-free/README.md). It
 installs a systemd service without enabling or starting it. Publishing is bound
 to one machine through `runs/publisher-host.json`: stop the laptop and run
-`manage_publisher_host.py release` there before the final backup, then
-`manage_publisher_host.py claim` on the new host.
+`manage_publisher_host.py handoff` there (it releases publishing and writes the
+backup), then `manage_publisher_host.py claim` on the new host.
 
 For scheduled, zero-cost TikTok profile discovery to public YouTube Shorts, use
 the rights-cleared profile mode. With `TIKTOK_DISCOVERY_PROVIDER=yt_dlp`, this

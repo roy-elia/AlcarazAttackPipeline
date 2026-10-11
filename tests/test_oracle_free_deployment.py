@@ -84,8 +84,7 @@ def test_runbook_orders_the_cutover() -> None:
 
     steps = [
         "manage_launch_agent.py \\\n  --label com.alcarazattack.pipeline.tiktok-to-youtube uninstall",
-        "manage_publisher_host.py release",
-        "backup_private_state.py create",
+        "manage_publisher_host.py handoff",
         "backup_private_state.py extract",
         "manage_publisher_host.py claim",
         "sudo ./deploy/oracle-free/install-service.sh",
@@ -94,7 +93,8 @@ def test_runbook_orders_the_cutover() -> None:
     positions = [runbook.index(step) for step in steps]
     assert positions == sorted(positions)
     assert "PUBLISHER_HOST_GUARD_OVERRIDE" in runbook
-    assert "requirements-impersonation.txt" in runbook
+    assert "pip install -r requirements-impersonation.txt" in runbook
+    assert "--confirm-host" in runbook
     assert "deploy/oracle-free/verify.sh" in runbook
 
 
@@ -112,28 +112,42 @@ def test_bootstrap_targets_free_arm_shape_constraints() -> None:
     assert 'SWAP_SIZE_GB="8"' in bootstrap
 
 
-def test_bootstrap_uses_python_311_not_the_system_python() -> None:
+def test_bootstrap_builds_the_venv_on_python_311() -> None:
     bootstrap = (DEPLOY_DIR / "bootstrap.sh").read_text()
 
+    assert 'PYTHON_VERSION="3.11"' in bootstrap
     assert "ppa:deadsnakes/ppa" in bootstrap
-    assert "python3.11-venv" in bootstrap
-    assert '"$PYTHON_BIN" -m venv' in bootstrap
-    assert "-m venv" in bootstrap and "python3 -m venv" not in bootstrap
-    assert "sys.version_info[:2] == (3, 11)" in bootstrap
+    assert '"python${PYTHON_VERSION}" -m venv' in bootstrap
+    assert "python3 -m venv" not in bootstrap
+    # An existing venv on another interpreter is refused, not reused.
+    assert 'if [[ "$existing_version" != "$PYTHON_VERSION" ]]' in bootstrap
 
 
-def test_impersonation_dependency_is_optional_and_pinned() -> None:
-    requirements = (PROJECT_ROOT / "requirements.txt").read_text()
-    optional = (PROJECT_ROOT / "requirements-impersonation.txt").read_text()
+def test_bootstrap_installs_impersonation_only_when_asked() -> None:
     bootstrap = (DEPLOY_DIR / "bootstrap.sh").read_text()
 
-    assert "curl" not in requirements.lower()
-    assert "yt-dlp[curl-cffi]==2026.8.19" in optional
-    assert "yt-dlp==2026.8.19" in requirements
-    # Only installed behind the explicit flag.
-    flagged = bootstrap.index('if [[ "$WITH_IMPERSONATION" -eq 1 ]]')
-    assert bootstrap.index("requirements-impersonation.txt") > flagged
-    assert bootstrap.count("requirements-impersonation.txt") == 1
+    assert "WITH_IMPERSONATION=false" in bootstrap
+    install = bootstrap.index("requirements-impersonation.txt\"")
+    guard = bootstrap.rindex('if [[ "$WITH_IMPERSONATION" == true ]]', 0, install)
+    assert guard < install
+    assert "PULL_MODELS=true" in bootstrap
+
+
+def test_impersonation_requirements_are_pinned_and_kept_separate() -> None:
+    optional = (PROJECT_ROOT / "requirements-impersonation.txt").read_text()
+    runtime = (PROJECT_ROOT / "requirements.txt").read_text()
+    pins = [
+        line.strip()
+        for line in optional.splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+
+    assert pins and all("==" in pin for pin in pins)
+    assert any(pin.startswith("curl-cffi==") for pin in pins)
+    assert "curl" not in runtime.casefold()
+    # The pins are yt-dlp's own extra for the yt-dlp version in requirements.txt.
+    ytdlp_pin = next(line for line in runtime.splitlines() if line.startswith("yt-dlp=="))
+    assert ytdlp_pin.split("==", 1)[1] in optional
 
 
 def test_verify_script_is_read_only_and_contacts_tiktok_only_with_a_url() -> None:
@@ -145,3 +159,10 @@ def test_verify_script_is_read_only_and_contacts_tiktok_only_with_a_url() -> Non
     assert "--simulate" in verify
     assert "--preflight-only" in verify
     assert "manage_publisher_host.py status" in verify
+
+
+def test_verify_script_never_lets_preflight_claim_the_record() -> None:
+    verify = (DEPLOY_DIR / "verify.sh").read_text()
+
+    guard = verify.index("if host_is_publisher")
+    assert guard < verify.index('check "production route preflight" preflight_passes')

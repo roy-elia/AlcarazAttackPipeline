@@ -56,14 +56,14 @@ install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0700 \
 if ! host_status="$(runuser -u "$SERVICE_USER" -- env \
   HOME="$SERVICE_HOME" \
   "$PROJECT_ROOT/.venv/bin/python" "$PROJECT_ROOT/manage_publisher_host.py" status)"; then
-  printf 'No readable publisher-host record. Restore it from the backup, then run\n' >&2
-  printf '  .venv/bin/python manage_publisher_host.py claim\n' >&2
-  printf 'only after confirming the laptop supervisor is stopped.\n' >&2
+  printf 'No readable publisher-host record. Restore the backup written by\n' >&2
+  printf '  manage_publisher_host.py handoff\n' >&2
+  printf 'on the laptop, then run manage_publisher_host.py claim here.\n' >&2
   exit 2
 fi
 if ! printf '%s' "$host_status" | "$PROJECT_ROOT/.venv/bin/python" -c \
   'import json, sys; sys.exit(0 if json.load(sys.stdin).get("this_machine_publishes") is True else 1)'; then
-  printf 'This VM is not the recorded publisher. After releasing the laptop, run\n' >&2
+  printf 'This VM is not the recorded publisher. After the laptop handoff, run\n' >&2
   printf '  .venv/bin/python manage_publisher_host.py claim\n' >&2
   exit 2
 fi

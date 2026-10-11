@@ -9,8 +9,8 @@ restored copy from publishing beside the original.
 
 In Oracle Cloud, create an Always Free Ampere A1 compute instance with Ubuntu
 24.04, at least 2 OCPUs and 12 GB RAM (the existing VM has 3 and 18 GB), and a
-150 GB boot volume. Add only an SSH ingress
-rule, restricted to your current public IP. Do not expose Ollama or any pipeline
+150 GB boot volume. Add only an SSH ingress rule, restricted to your current
+public IP. Do not expose Ollama or any pipeline
 port to the internet.
 
 Keep the tenancy on pay-as-you-go only if you intentionally upgrade it. Oracle
@@ -27,55 +27,72 @@ cd ~/AlcarazAttackPipeline
 sudo ./deploy/oracle-free/bootstrap.sh
 ```
 
-The bootstrap installs Python 3.11 (from the deadsnakes PPA, because Ubuntu
-24.04's own Python is 3.12 and the project is tested on 3.11; it refuses a
-virtual environment that is not 3.11), Linux ARM64 Node 22, Python dependencies, FFmpeg,
-Tesseract, Remotion's browser, Ollama, both required local models, and 8 GB of
-swap. It does not copy secrets or start the pipeline.
+The bootstrap installs Python 3.11 (from the deadsnakes archive, because
+Ubuntu 24.04 ships 3.12 and the project is tested on 3.11), Linux ARM64 Node 22,
+Python dependencies, FFmpeg, Tesseract, Remotion's browser, Ollama, both
+required local models, and 8 GB of swap. It refuses an existing `.venv` built on
+another Python version. It does not copy secrets or start the pipeline.
+
+Add `--with-impersonation` to also install `requirements-impersonation.txt`
+(see step 3). `--skip-models` and `--swap-gb N` exist for the CI smoke test in
+`.github/workflows/oracle-deploy-smoke.yml`; do not use them on the real VM.
+
+Run `deploy/oracle-free/verify.sh` after the bootstrap and again after the state
+is restored. It is read-only, prints one pass or fail line per check and exits
+non-zero on any failure. It runs the production route preflight only once this
+VM is the recorded publisher, because live preflight claims a missing record.
+Pass a TikTok video URL as its only argument to also run one
+`yt_dlp --simulate` probe, with `--impersonate chrome` when the setting is on;
+without a URL it never contacts TikTok.
 
 ## 3. Check extraction from the VM
 
 Before moving any state, confirm TikTok and YouTube metadata extraction works
 from the Oracle datacenter IP; provider anti-bot behaviour is the main unproven
-risk. If TikTok refuses plain requests, install the optional impersonation
-backend and opt in on the VM only:
+risk. The CI smoke workflow runs the pipeline's exact TikTok discovery command
+from a GitHub-hosted runner, which is also a datacenter IP, with and without
+impersonation; check its latest summary first.
+
+If TikTok refuses plain requests, install the optional impersonation backend and
+opt in on the VM only:
 
 ```bash
 .venv/bin/python -m pip install -r requirements-impersonation.txt
 ```
 
 then set `TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED=true` in the VM's `.env` (step
-4). yt-dlp then sends `--impersonate chrome` for TikTok URLs only. With the
+4). yt-dlp then sends `--impersonate chrome` on every TikTok request. With the
 setting on and `curl_cffi` missing, preflight fails every TikTok cycle instead
-of fetching without impersonation. `curl_cffi` is deliberately not in
-`requirements.txt` (it is in `requirements-impersonation.txt`, or pass
-`--with-impersonation` to `bootstrap.sh`); the laptop does not need it.
+of fetching without impersonation.
 
-Run `deploy/oracle-free/verify.sh` after the bootstrap and again after the state
-is restored. It is read-only, prints one pass or fail line per check and exits
-non-zero on any failure. Pass a TikTok video URL as its only argument to also run
-one `yt_dlp --simulate` probe, with `--impersonate chrome` when the setting is on;
-without a URL it never contacts TikTok.
+The file pins yt-dlp's own tested `curl_cffi` set and is kept out of
+`requirements.txt` on purpose: yt-dlp's TikTok extractor already asks for
+impersonation on some requests whenever `curl_cffi` is importable, so installing
+it changes TikTok behaviour even with the setting off. Install it only together
+with the setting.
 
 ## 4. Move private state safely
 
-Order matters: stop the laptop, release it, back up, restore, claim, then start
-the VM. Never run the laptop and cloud publishers together.
+Order matters: stop the laptop, hand off, restore, claim, then start the VM.
+Never run the laptop and cloud publishers together.
 
-On the laptop, stop the live service, release publishing, and create a fresh
-encrypted backup. The uninstall command removes the LaunchAgent definition
-after stopping it, so save the deployed command or plist first for rollback:
+On the laptop, stop the live service, then hand off. The uninstall command
+removes the LaunchAgent definition after stopping it, so save the deployed
+command or plist first for rollback:
 
 ```bash
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.tiktok-to-youtube uninstall
-.venv/bin/python manage_publisher_host.py release
-.venv/bin/python backup_private_state.py create --project-root "$PWD"
+.venv/bin/python manage_publisher_host.py handoff
 ```
 
-`release` rewrites `runs/publisher-host.json` as released. From then on the
-laptop refuses to publish, even if its supervisor is restarted by mistake. The
-backup carries that released record to the VM.
+`handoff` refuses while any supervisor or pipeline still holds its lock under
+`runs/`. Otherwise it rewrites `runs/publisher-host.json` as released, then
+writes and verifies a fresh encrypted backup (same key and output options as
+`backup_private_state.py create`) and prints its path. From then on the laptop
+refuses to publish, even if its supervisor is restarted by mistake, and the
+backup carries the released record to the VM. If the backup step fails, the
+laptop stays released; re-run `handoff`.
 
 Copy the new `.aapbackup` archive and its separate backup key to the VM using
 `scp`. Never place the backup key in Git. On the VM, verify and extract into a
@@ -107,10 +124,19 @@ cd ~/AlcarazAttackPipeline
 ```
 
 `status` should show `"status": "released"` from the laptop. `claim` succeeds
-directly on a released record. If it reports that another machine actively owns
-the record, the laptop was not released: go back and release it. Use
-`claim --force` only when the laptop is unreachable and you are certain its
-supervisor is stopped.
+directly only on a released record. Anything else means the laptop was not
+handed off, and `claim` refuses:
+
+- a missing or unreadable record needs `claim --force`;
+- a record the laptop still owns needs
+  `claim --force --confirm-host <laptop hostname>`, repeating the hostname
+  `status` printed, so the command states which machine you confirmed is
+  stopped.
+
+The right fix in both cases is to go back to the laptop and run `handoff`. Force
+only when the laptop is unreachable and you are certain its supervisor is
+stopped: a laptop that was never released keeps its own active record and will
+still publish if it is started again.
 
 ## 5. Verify, then cut over
 
@@ -153,11 +179,16 @@ installer refuses a VM that has not explicitly claimed.
 names another machine. It is audited as `publisher_host_guard_overridden` and
 should stay off. It does not cover a missing or unreadable record.
 
-The guard only sees state that travels with the backup. It cannot detect an
-unreleased laptop that keeps its own `runs/`, so the release step is required.
+The two machines share no live state, so the VM cannot see a laptop that was
+never released. The tooling closes the ordinary paths to that state: `handoff`
+is the documented way to take the cutover backup and always releases first,
+the VM cannot claim an unreleased record without `--force` (and
+`--confirm-host` naming the laptop), and the installer refuses a VM that has
+not claimed. What remains is an operator deliberately forcing the claim while
+the laptop can still start.
 
 ## Rollback
 
-Stop and disable the cloud unit, run `manage_publisher_host.py release` on the
-VM, take a backup there, restore it on the laptop, run
-`manage_publisher_host.py claim` on the laptop, then reinstall the LaunchAgent.
+Stop and disable the cloud unit, run `manage_publisher_host.py handoff` on the
+VM, restore that backup on the laptop, run `manage_publisher_host.py claim` on
+the laptop, then reinstall the LaunchAgent.
