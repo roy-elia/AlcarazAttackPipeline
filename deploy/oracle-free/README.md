@@ -8,7 +8,8 @@ restored copy from publishing beside the original.
 ## 1. Create the VM
 
 In Oracle Cloud, create an Always Free Ampere A1 compute instance with Ubuntu
-24.04, 2 OCPUs, 12 GB RAM, and a 150 GB boot volume. Add only an SSH ingress
+24.04, at least 2 OCPUs and 12 GB RAM (the existing VM has 3 and 18 GB), and a
+150 GB boot volume. Add only an SSH ingress
 rule, restricted to your current public IP. Do not expose Ollama or any pipeline
 port to the internet.
 
@@ -26,7 +27,9 @@ cd ~/AlcarazAttackPipeline
 sudo ./deploy/oracle-free/bootstrap.sh
 ```
 
-The bootstrap installs Linux ARM64 Node 22, Python dependencies, FFmpeg,
+The bootstrap installs Python 3.11 (from the deadsnakes PPA, because Ubuntu
+24.04's own Python is 3.12 and the project is tested on 3.11; it refuses a
+virtual environment that is not 3.11), Linux ARM64 Node 22, Python dependencies, FFmpeg,
 Tesseract, Remotion's browser, Ollama, both required local models, and 8 GB of
 swap. It does not copy secrets or start the pipeline.
 
@@ -38,14 +41,21 @@ risk. If TikTok refuses plain requests, install the optional impersonation
 backend and opt in on the VM only:
 
 ```bash
-.venv/bin/python -m pip install "yt-dlp[curl-cffi]==2026.8.19"
+.venv/bin/python -m pip install -r requirements-impersonation.txt
 ```
 
 then set `TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED=true` in the VM's `.env` (step
 4). yt-dlp then sends `--impersonate chrome` for TikTok URLs only. With the
 setting on and `curl_cffi` missing, preflight fails every TikTok cycle instead
 of fetching without impersonation. `curl_cffi` is deliberately not in
-`requirements.txt`; the laptop does not need it.
+`requirements.txt` (it is in `requirements-impersonation.txt`, or pass
+`--with-impersonation` to `bootstrap.sh`); the laptop does not need it.
+
+Run `deploy/oracle-free/verify.sh` after the bootstrap and again after the state
+is restored. It is read-only, prints one pass or fail line per check and exits
+non-zero on any failure. Pass a TikTok video URL as its only argument to also run
+one `yt_dlp --simulate` probe, with `--impersonate chrome` when the setting is on;
+without a URL it never contacts TikTok.
 
 ## 4. Move private state safely
 

@@ -1,0 +1,4 @@
+# Optional: browser impersonation for TikTok (TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED=true).
+# Not part of requirements.txt; the laptop does not need it. Install with:
+#   .venv/bin/python -m pip install -r requirements-impersonation.txt
+yt-dlp[curl-cffi]==2026.8.19

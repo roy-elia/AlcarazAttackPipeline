@@ -9,6 +9,18 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SERVICE_USER="${SUDO_USER:-}"
 SERVICE_GROUP=""
 SERVICE_HOME=""
+WITH_IMPERSONATION=0
+PYTHON_BIN="python3.11"
+
+for argument in "$@"; do
+  case "$argument" in
+    --with-impersonation) WITH_IMPERSONATION=1 ;;
+    *)
+      printf 'Usage: sudo %s [--with-impersonation]\n' "$0" >&2
+      exit 2
+      ;;
+  esac
+done
 
 if [[ "$(id -u)" -ne 0 ]]; then
   printf 'Run with sudo: sudo %s\n' "$0" >&2
@@ -32,11 +44,20 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
-  ca-certificates curl ffmpeg fonts-liberation git python3 python3-pip \
-  python3-venv rsync tesseract-ocr xz-utils \
+  ca-certificates curl ffmpeg fonts-liberation git rsync software-properties-common \
+  tesseract-ocr xz-utils \
   libasound2t64 libatk-bridge2.0-0 libatk1.0-0 libcups2 libdbus-1-3 \
   libdrm2 libgbm1 libgtk-3-0 libnspr4 libnss3 libx11-xcb1 \
   libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 libxrandr2 xdg-utils
+
+# Ubuntu 24.04 ships Python 3.12; the project is developed and tested on 3.11
+# (asyncio.timeout, langgraph interrupt() and the bundled SQLite behaviour), so
+# install 3.11 from the deadsnakes PPA instead of using the system python3.
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  add-apt-repository -y ppa:deadsnakes/ppa
+  apt-get update
+  apt-get install -y --no-install-recommends python3.11 python3.11-venv
+fi
 
 NODE_ARCHIVE="node-v${NODE_VERSION}-linux-arm64.tar.xz"
 NODE_URL="https://nodejs.org/dist/v${NODE_VERSION}"
@@ -86,11 +107,21 @@ fi
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0700 \
   /var/tmp/alcaraz-attack-pipeline
 
-runuser -u "$SERVICE_USER" -- python3 -m venv "$PROJECT_ROOT/.venv"
+runuser -u "$SERVICE_USER" -- "$PYTHON_BIN" -m venv "$PROJECT_ROOT/.venv"
+if ! runuser -u "$SERVICE_USER" -- "$PROJECT_ROOT/.venv/bin/python" -c \
+  'import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)'; then
+  printf 'The virtual environment is not Python 3.11; delete .venv and rerun.\n' >&2
+  exit 2
+fi
 runuser -u "$SERVICE_USER" -- \
   "$PROJECT_ROOT/.venv/bin/python" -m pip install --upgrade pip
 runuser -u "$SERVICE_USER" -- \
   "$PROJECT_ROOT/.venv/bin/python" -m pip install -r "$PROJECT_ROOT/requirements.txt"
+if [[ "$WITH_IMPERSONATION" -eq 1 ]]; then
+  runuser -u "$SERVICE_USER" -- \
+    "$PROJECT_ROOT/.venv/bin/python" -m pip install \
+    -r "$PROJECT_ROOT/requirements-impersonation.txt"
+fi
 runuser -u "$SERVICE_USER" -- \
   env HOME="$SERVICE_HOME" npm --prefix "$PROJECT_ROOT/watermark" ci
 runuser -u "$SERVICE_USER" -- \

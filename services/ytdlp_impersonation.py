@@ -38,7 +38,8 @@ def require_impersonation_support() -> None:
 
     if importlib.util.find_spec("curl_cffi") is None:
         raise YtDlpImpersonationUnavailableError(
-            "TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED requires the curl_cffi package"
+            "TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED requires the curl_cffi package "
+            "(pip install -r requirements-impersonation.txt)"
         )
 
 

@@ -11,7 +11,7 @@ DEPLOY_DIR = PROJECT_ROOT / "deploy" / "oracle-free"
 
 
 def test_shell_scripts_parse() -> None:
-    for name in ("bootstrap.sh", "install-service.sh"):
+    for name in ("bootstrap.sh", "install-service.sh", "verify.sh"):
         result = subprocess.run(
             ["bash", "-n", str(DEPLOY_DIR / name)],
             capture_output=True,
@@ -94,7 +94,8 @@ def test_runbook_orders_the_cutover() -> None:
     positions = [runbook.index(step) for step in steps]
     assert positions == sorted(positions)
     assert "PUBLISHER_HOST_GUARD_OVERRIDE" in runbook
-    assert "yt-dlp[curl-cffi]==" in runbook
+    assert "requirements-impersonation.txt" in runbook
+    assert "deploy/oracle-free/verify.sh" in runbook
 
 
 def test_bootstrap_targets_free_arm_shape_constraints() -> None:
@@ -109,3 +110,38 @@ def test_bootstrap_targets_free_arm_shape_constraints() -> None:
     assert "ollama pull qwen2.5:7b" in bootstrap
     assert "ollama pull qwen2.5vl:3b" in bootstrap
     assert 'SWAP_SIZE_GB="8"' in bootstrap
+
+
+def test_bootstrap_uses_python_311_not_the_system_python() -> None:
+    bootstrap = (DEPLOY_DIR / "bootstrap.sh").read_text()
+
+    assert "ppa:deadsnakes/ppa" in bootstrap
+    assert "python3.11-venv" in bootstrap
+    assert '"$PYTHON_BIN" -m venv' in bootstrap
+    assert "-m venv" in bootstrap and "python3 -m venv" not in bootstrap
+    assert "sys.version_info[:2] == (3, 11)" in bootstrap
+
+
+def test_impersonation_dependency_is_optional_and_pinned() -> None:
+    requirements = (PROJECT_ROOT / "requirements.txt").read_text()
+    optional = (PROJECT_ROOT / "requirements-impersonation.txt").read_text()
+    bootstrap = (DEPLOY_DIR / "bootstrap.sh").read_text()
+
+    assert "curl" not in requirements.lower()
+    assert "yt-dlp[curl-cffi]==2026.8.19" in optional
+    assert "yt-dlp==2026.8.19" in requirements
+    # Only installed behind the explicit flag.
+    flagged = bootstrap.index('if [[ "$WITH_IMPERSONATION" -eq 1 ]]')
+    assert bootstrap.index("requirements-impersonation.txt") > flagged
+    assert bootstrap.count("requirements-impersonation.txt") == 1
+
+
+def test_verify_script_is_read_only_and_contacts_tiktok_only_with_a_url() -> None:
+    verify = (DEPLOY_DIR / "verify.sh").read_text()
+
+    for forbidden in ("pip install", "apt-get", "systemctl", "ollama pull", "rm -"):
+        assert forbidden not in verify
+    assert 'if [[ -n "$PROBE_URL" ]]; then' in verify
+    assert "--simulate" in verify
+    assert "--preflight-only" in verify
+    assert "manage_publisher_host.py status" in verify
