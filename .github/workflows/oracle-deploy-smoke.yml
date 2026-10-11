@@ -60,13 +60,14 @@ jobs:
 
       - name: Installer refuses without a publisher-host record
         run: |
-          set -uo pipefail
+          # Expected non-zero exits are checked explicitly below.
+          set +e -uo pipefail
           sudo ./deploy/oracle-free/install-service.sh > refusal.log 2>&1
           code=$?
           cat refusal.log
-          test "$code" -eq 2
-          grep -q "No readable publisher-host record" refusal.log
-          test ! -e "/etc/systemd/system/$UNIT"
+          test "$code" -eq 2 || exit 1
+          grep -q "No readable publisher-host record" refusal.log || exit 1
+          test ! -e "/etc/systemd/system/$UNIT" || exit 1
 
       - name: Restored laptop record blocks the VM until it is claimed
         run: |
@@ -113,12 +114,13 @@ jobs:
 
       - name: verify.sh passes everything except the skipped model pulls
         run: |
-          set -uo pipefail
+          # Expected non-zero exits are checked explicitly below.
+          set +e -uo pipefail
           deploy/oracle-free/verify.sh > verify.log 2>&1
           cat verify.log
-          test "$(grep -c '^FAIL' verify.log)" = "1"
-          grep -q '^FAIL  ollama has both models' verify.log
-          grep -q '^PASS  production route preflight' verify.log
+          test "$(grep -c '^FAIL' verify.log)" = "1" || exit 1
+          grep -q '^FAIL  ollama has both models' verify.log || exit 1
+          grep -q '^PASS  production route preflight' verify.log || exit 1
 
       - name: Unit starts, runs hardened, restarts and stops cleanly
         run: |
@@ -146,7 +148,8 @@ jobs:
       - name: Extraction from this datacenter IP
         continue-on-error: true
         run: |
-          set -uo pipefail
+          # Expected non-zero exits are checked explicitly below.
+          set +e -uo pipefail
           {
             echo "### Source extraction from a GitHub-hosted runner"
             echo
