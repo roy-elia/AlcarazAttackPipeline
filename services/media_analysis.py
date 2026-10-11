@@ -134,6 +134,29 @@ class VisionCandidateLimitReached(RuntimeError):
     """Raised when a cycle has consumed its uncached local-vision allowance."""
 
 
+class OcrEngineUnavailableError(RuntimeError):
+    """The configured creator-text OCR engine cannot run on this host.
+
+    Not a ValueError on purpose: several OCR callers treat ValueError as "this
+    frame produced no text", which would turn a missing engine into a clean
+    watermark and caption verdict on every candidate.
+    """
+
+
+def ocr_engine_unavailable_reason(settings: Settings) -> str | None:
+    """Return why the configured OCR engine cannot run here, or None."""
+
+    engine = settings.source_creator_text_ocr_engine
+    if engine == "macos_vision" and sys.platform != "darwin":
+        return (
+            "SOURCE_CREATOR_TEXT_OCR_ENGINE=macos_vision only runs on macOS; "
+            "set it to tesseract on this host"
+        )
+    if engine == "tesseract" and shutil.which("tesseract") is None:
+        return "SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract but tesseract is not installed"
+    return None
+
+
 class HardMediaRequirementError(ValueError):
     """A deliberate hard quality gate rejected the source.
 
@@ -483,6 +506,10 @@ class SourceMediaAnalysisService:
                         f"Stopped local analysis after the {exc}."
                     )
                     break
+                except OcrEngineUnavailableError:
+                    if full_cache_acquired and not full_was_approved:
+                        await self._downloader.discard_cached_source(video)
+                    raise
                 except Exception as exc:  # noqa: BLE001 - candidate fallback is intentional
                     if full_cache_acquired and not full_was_approved:
                         await self._downloader.discard_cached_source(video)
@@ -924,6 +951,8 @@ class SourceMediaAnalysisService:
                         end_time=selected_window.end_time,
                         payoff_time=selected_window.payoff_time,
                     )
+            except OcrEngineUnavailableError:
+                raise
             except Exception:
                 if self.settings.source_vision_required:
                     raise
@@ -2159,9 +2188,10 @@ class SourceMediaAnalysisService:
     async def _native_ocr_text(self, frame_paths: Sequence[Path]) -> str:
         """Return bounded local OCR text from the explicitly configured engine."""
 
+        unavailable = ocr_engine_unavailable_reason(self.settings)
+        if unavailable is not None:
+            raise OcrEngineUnavailableError(unavailable)
         if self.settings.source_creator_text_ocr_engine == "macos_vision":
-            if sys.platform != "darwin":
-                return ""
             swift = Path("/usr/bin/swift")
             script = Path(__file__).with_name("macos_vision_ocr.swift").resolve()
             if not swift.is_file() or not script.is_file():

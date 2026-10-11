@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from langchain_core.exceptions import OutputParserException
@@ -2172,6 +2173,8 @@ async def test_preflight_node_drops_an_unusable_backup_and_keeps_the_route_runni
         update={
             "approved_source_accounts": frozenset({"licensed", "lapsed_backup"}),
             "rights_ledger_path": tmp_path / "preflight-drop.sqlite",
+            # Keeps the host's OCR engine out of a test about backup rights.
+            "source_analysis_enabled": False,
         }
     )
     now = datetime.now(timezone.utc)
@@ -4509,6 +4512,115 @@ async def test_publish_revalidation_blocks_a_newly_attributed_grant(
 
     with pytest.raises(PermissionError, match="requires source attribution"):
         await pipeline_graph.publish_node(_approved_tiktok_state(creative_brief))
+
+
+
+def _record_other_publisher(path: Path) -> None:
+    from services.publisher_host import PublisherHostRecord, write_record
+
+    write_record(
+        path,
+        PublisherHostRecord(
+            status="active",
+            host_id="f" * 32,
+            hostname="old-laptop",
+            recorded_at=datetime.now(timezone.utc),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_refuses_when_another_machine_is_the_recorded_publisher(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    settings = _attribution_settings(tmp_path)
+    RightsLedger(settings.rights_ledger_path).add(_attribution_grant())
+    _record_other_publisher(settings.publisher_host_record_path)
+
+    class UnreachablePublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("publisher must not run on a second host")
+
+    monkeypatch.setattr(pipeline_graph, "PublishingService", UnreachablePublisher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.publish_node(_approved_tiktok_state(creative_brief))
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert update["logs"][-1].startswith("Publish refused:")
+    assert "old-laptop" in update["logs"][-1]
+
+
+@pytest.mark.asyncio
+async def test_publish_refuses_when_the_publisher_host_record_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    settings = _attribution_settings(tmp_path).model_copy(
+        update={"publisher_host_record_path": tmp_path / "absent" / "host.json"}
+    )
+    RightsLedger(settings.rights_ledger_path).add(_attribution_grant())
+
+    class UnreachablePublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("publisher must not run without a host record")
+
+    monkeypatch.setattr(pipeline_graph, "PublishingService", UnreachablePublisher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.publish_node(_approved_tiktok_state(creative_brief))
+
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert "record is missing" in update["logs"][-1]
+    assert not settings.publisher_host_record_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_publish_host_override_is_explicit_and_audited(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    creative_brief: CreativeBrief,
+) -> None:
+    settings = _attribution_settings(tmp_path).model_copy(
+        update={"publisher_host_guard_override": True}
+    )
+    RightsLedger(settings.rights_ledger_path).add(_attribution_grant())
+    _record_other_publisher(settings.publisher_host_record_path)
+    events: list[str] = []
+    real_audit = pipeline_graph._audit_transition
+
+    def recording_audit(event_type: str, *args: object, **kwargs: object) -> None:
+        events.append(event_type)
+        real_audit(event_type, *args, **kwargs)
+
+    class StoppingPublisher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "StoppingPublisher":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def dispatch_to_platforms(self, *args: object, **kwargs: object) -> object:
+            raise ValueError("stopped after the host guard")
+
+    monkeypatch.setattr(pipeline_graph, "PublishingService", StoppingPublisher)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+    monkeypatch.setattr(pipeline_graph, "_audit_transition", recording_audit)
+
+    state = _approved_tiktok_state(creative_brief, attribution="Clip via @example_creator_e")
+
+    with pytest.raises(ValueError, match="stopped after the host guard"):
+        await pipeline_graph.publish_node(state)
+
+    assert events.index("publisher_host_guard_overridden") < events.index(
+        "publish_rights_verified"
+    )
 
 
 def test_analysis_budget_is_shared_across_source_accounts() -> None:

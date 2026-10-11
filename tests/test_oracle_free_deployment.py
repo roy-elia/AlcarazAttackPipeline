@@ -37,13 +37,64 @@ def test_service_is_linux_bounded_and_matches_live_route() -> None:
     assert "SECRET=" not in service
 
 
-def test_installer_verifies_before_start_and_requires_explicit_cutover() -> None:
+def test_installer_never_enables_or_starts_the_unit() -> None:
+    installer = (DEPLOY_DIR / "install-service.sh").read_text()
+    commands = [
+        line.strip()
+        for line in installer.splitlines()
+        if line.strip().startswith("systemctl ")
+    ]
+
+    # Enabling alone would start the unit on the next reboot.
+    assert "systemctl daemon-reload" in commands
+    assert not any(
+        command.startswith(("systemctl enable", "systemctl start", "systemctl restart"))
+        for command in commands
+    )
+    assert "--start" not in installer
+    assert "SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract" in installer
+
+
+def test_installer_requires_a_claimed_publisher_host_before_verifying() -> None:
     installer = (DEPLOY_DIR / "install-service.sh").read_text()
 
-    assert installer.index(" verify ") < installer.index("systemctl start")
-    assert 'START_SERVICE=false' in installer
-    assert 'if [[ "$START_SERVICE" == true ]]' in installer
-    assert "SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract" in installer
+    status = installer.index("manage_publisher_host.py\" status")
+    assert status < installer.index(" verify ")
+    assert '"this_machine_publishes") is True' in installer
+
+
+def test_env_template_is_linux_and_opt_in() -> None:
+    template = (DEPLOY_DIR / "oracle.env.example").read_text()
+    settings = {
+        line.split("=", 1)[0]: line.split("=", 1)[1]
+        for line in template.splitlines()
+        if line and not line.startswith("#")
+    }
+
+    assert settings == {
+        "SOURCE_CREATOR_TEXT_OCR_ENGINE": "tesseract",
+        "TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED": "false",
+        "PUBLISHER_HOST_GUARD_OVERRIDE": "false",
+    }
+    assert "TOKEN" not in template.upper().replace("TIKTOK", "")
+
+
+def test_runbook_orders_the_cutover() -> None:
+    runbook = (DEPLOY_DIR / "README.md").read_text()
+
+    steps = [
+        "manage_launch_agent.py \\\n  --label com.alcarazattack.pipeline.tiktok-to-youtube uninstall",
+        "manage_publisher_host.py release",
+        "backup_private_state.py create",
+        "backup_private_state.py extract",
+        "manage_publisher_host.py claim",
+        "sudo ./deploy/oracle-free/install-service.sh",
+        "sudo systemctl enable --now alcaraz-attack-pipeline.service",
+    ]
+    positions = [runbook.index(step) for step in steps]
+    assert positions == sorted(positions)
+    assert "PUBLISHER_HOST_GUARD_OVERRIDE" in runbook
+    assert "yt-dlp[curl-cffi]==" in runbook
 
 
 def test_bootstrap_targets_free_arm_shape_constraints() -> None:

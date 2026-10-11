@@ -7,18 +7,19 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SERVICE_USER="${SUDO_USER:-}"
 SERVICE_GROUP=""
 SERVICE_HOME=""
-START_SERVICE=false
 
-if [[ "${1:-}" == "--start" ]]; then
-  START_SERVICE=true
-elif [[ $# -ne 0 ]]; then
-  printf 'Usage: sudo %s [--start]\n' "$0" >&2
+# This installer never enables or starts the unit. Enabling alone would start
+# it on the next reboot, and the cloud copy must not run until the operator has
+# confirmed the laptop is stopped and this VM is the recorded publisher.
+if [[ $# -ne 0 ]]; then
+  printf 'Usage: sudo %s\n' "$0" >&2
   exit 2
 fi
 if [[ "$(id -u)" -ne 0 ]]; then
-  printf 'Run with sudo: sudo %s [--start]\n' "$0" >&2
+  printf 'Run with sudo: sudo %s\n' "$0" >&2
   exit 2
 fi
+cd "$PROJECT_ROOT"
 if [[ -z "$SERVICE_USER" || "$SERVICE_USER" == "root" ]]; then
   printf 'Run with sudo from the non-root account that will own the service.\n' >&2
   exit 2
@@ -49,6 +50,24 @@ fi
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0700 \
   /var/tmp/alcaraz-attack-pipeline
 
+# The restored publisher-host record names the laptop (released) until the
+# operator claims this VM. Refuse before verification, because live preflight
+# would otherwise claim a record that is missing because it was not restored.
+if ! host_status="$(runuser -u "$SERVICE_USER" -- env \
+  HOME="$SERVICE_HOME" \
+  "$PROJECT_ROOT/.venv/bin/python" "$PROJECT_ROOT/manage_publisher_host.py" status)"; then
+  printf 'No readable publisher-host record. Restore it from the backup, then run\n' >&2
+  printf '  .venv/bin/python manage_publisher_host.py claim\n' >&2
+  printf 'only after confirming the laptop supervisor is stopped.\n' >&2
+  exit 2
+fi
+if ! printf '%s' "$host_status" | "$PROJECT_ROOT/.venv/bin/python" -c \
+  'import json, sys; sys.exit(0 if json.load(sys.stdin).get("this_machine_publishes") is True else 1)'; then
+  printf 'This VM is not the recorded publisher. After releasing the laptop, run\n' >&2
+  printf '  .venv/bin/python manage_publisher_host.py claim\n' >&2
+  exit 2
+fi
+
 runuser -u "$SERVICE_USER" -- env \
   HOME="$SERVICE_HOME" \
   PATH="$PROJECT_ROOT/.venv/bin:/usr/local/bin:/usr/bin:/bin" \
@@ -78,12 +97,7 @@ sed \
   > "/etc/systemd/system/$SERVICE_NAME"
 chmod 0644 "/etc/systemd/system/$SERVICE_NAME"
 systemctl daemon-reload
-systemctl enable "$SERVICE_NAME"
 
-if [[ "$START_SERVICE" == true ]]; then
-  systemctl start "$SERVICE_NAME"
-  systemctl --no-pager --full status "$SERVICE_NAME"
-else
-  printf '\nService installed but not started. Stop the laptop supervisor before starting it.\n'
-  printf 'Then run: sudo systemctl start %s\n' "$SERVICE_NAME"
-fi
+printf '\nService installed, not enabled and not started.\n'
+printf 'Confirm the laptop supervisor is stopped, then run:\n'
+printf '  sudo systemctl enable --now %s\n' "$SERVICE_NAME"

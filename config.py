@@ -165,6 +165,22 @@ class Settings(BaseSettings):
         default=Path("runs/rights_ledger.sqlite"),
         description="Private SQLite ledger containing documented source reuse permissions.",
     )
+    publisher_host_record_path: Path = Field(
+        default=Path("runs/publisher-host.json"),
+        description=(
+            "Private record naming the one machine allowed to publish from this "
+            "state. Live publishing fails closed when it is missing, unreadable, "
+            "released, or names another machine."
+        ),
+    )
+    publisher_host_guard_override: bool = Field(
+        default=False,
+        description=(
+            "Let this machine publish even though the publisher-host record names "
+            "another machine. Leave off; transfer ownership with "
+            "manage_publisher_host.py claim instead."
+        ),
+    )
     rights_outreach_ledger_path: Path = Field(
         default=Path("runs/rights_outreach.sqlite"),
         description=(
@@ -607,6 +623,14 @@ class Settings(BaseSettings):
         ge=10.0,
         le=300.0,
         description="Maximum wall-clock time for one local TikTok metadata request.",
+    )
+    tiktok_download_impersonation_enabled: bool = Field(
+        default=False,
+        description=(
+            "Ask yt-dlp to impersonate Chrome's TLS fingerprint for TikTok URLs. "
+            "Requires the optional curl_cffi package; when it is missing the cycle "
+            "fails instead of silently fetching without impersonation."
+        ),
     )
     tiktok_local_discovery_concurrency: int = Field(
         default=2,

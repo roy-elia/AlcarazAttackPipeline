@@ -57,8 +57,11 @@ def _live_scraper_settings(tmp_path, *, account: str, **overrides: object) -> Se
 
     A live scrape downloads real third-party media whatever the publisher route
     is, so preflight now clears named-profile rights before any discovery call.
+    Source analysis is off unless a test asks for it, so the OCR-engine gate
+    (tested on its own) does not depend on which engine the CI host has.
     """
 
+    overrides.setdefault("source_analysis_enabled", False)
     settings = Settings(
         mock_mode=True,
         mock_scraper=False,
@@ -469,6 +472,66 @@ async def test_local_youtube_discovery_needs_no_scraper_key(tmp_path) -> None:
 
     assert "local YouTube discovery available" in checks
     assert not any("SCRAPER_API_KEY" in check for check in checks)
+
+
+
+@pytest.mark.asyncio
+async def test_macos_vision_ocr_blocks_a_live_cycle_off_macos(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import services.media_analysis as media_analysis
+
+    settings = _live_scraper_settings(
+        tmp_path,
+        account="example_creator_e",
+        source_analysis_enabled=True,
+        source_creator_text_ocr_engine="macos_vision",
+    )
+    monkeypatch.setattr(media_analysis.sys, "platform", "linux")
+
+    async with PreflightService(settings=settings) as preflight:
+        with pytest.raises(ValueError, match="macos_vision only runs on macOS"):
+            await preflight.validate(_state())
+
+
+@pytest.mark.asyncio
+async def test_macos_vision_ocr_passes_preflight_on_macos(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import services.media_analysis as media_analysis
+
+    settings = _live_scraper_settings(
+        tmp_path,
+        account="example_creator_e",
+        source_analysis_enabled=True,
+        source_creator_text_ocr_engine="macos_vision",
+    )
+    monkeypatch.setattr(media_analysis.sys, "platform", "darwin")
+
+    async with PreflightService(settings=settings) as preflight:
+        checks = await preflight.validate(_state())
+
+    assert "creator-text OCR engine available (macos_vision)" in checks
+
+
+@pytest.mark.asyncio
+async def test_missing_tesseract_blocks_a_live_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    settings = _live_scraper_settings(
+        tmp_path,
+        account="example_creator_e",
+        source_analysis_enabled=True,
+        source_creator_text_ocr_engine="tesseract",
+    )
+    monkeypatch.setattr("services.media_analysis.shutil.which", lambda _name: None)
+
+    async with PreflightService(settings=settings) as preflight:
+        with pytest.raises(ValueError, match="tesseract is not installed"):
+            await preflight.validate(_state())
 
 
 @pytest.mark.asyncio

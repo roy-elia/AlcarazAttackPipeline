@@ -40,6 +40,9 @@ DEFAULT_KEY_PATH = (
 DEFAULT_OUTPUT_DIR = Path("runs/backups")
 VERIFICATION_RECEIPT = ".last_verified.json"
 _SQLITE_SUFFIXES = frozenset({".sqlite", ".sqlite3", ".db"})
+# Small private JSON files that must travel with the state. The publisher-host
+# record is what stops a restored copy from publishing beside the original.
+_PRIVATE_JSON_STATE_NAMES = frozenset({"oauth_tokens.json", "publisher-host.json"})
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
@@ -113,7 +116,10 @@ def discover_state_files(project_root: Path) -> list[Path]:
     runs_dir = root / "runs"
     if runs_dir.exists():
         for path in runs_dir.rglob("*"):
-            if path.name == "oauth_tokens.json" or path.suffix.lower() in _SQLITE_SUFFIXES:
+            if (
+                path.name in _PRIVATE_JSON_STATE_NAMES
+                or path.suffix.lower() in _SQLITE_SUFFIXES
+            ):
                 candidates.add(path)
     for private_dir in root.glob(".alcaraz-attack-pipeline-*"):
         if private_dir.is_symlink():

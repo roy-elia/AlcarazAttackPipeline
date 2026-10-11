@@ -427,6 +427,10 @@ def test_watermark_feedback_overrides_cleanup_account_for_known_mark() -> None:
     assert service._rejection_reason(updated) == FOREIGN_WATERMARK_REJECTION_REASON
 
 
+async def _no_ocr_text(_frame_paths: object) -> str:
+    return ""
+
+
 @pytest.mark.asyncio
 async def test_native_ocr_uses_tesseract_only_when_configured(
     monkeypatch: pytest.MonkeyPatch,
@@ -455,6 +459,89 @@ async def test_native_ocr_uses_tesseract_only_when_configured(
     assert "KYRGIOS DJOKOVIC BRISBANE" in output
     assert len(commands) == 2
     assert all(command[0] == "/opt/homebrew/bin/tesseract" for command in commands)
+
+
+
+def _ocr_service(engine: str) -> SourceMediaAnalysisService:
+    service = object.__new__(SourceMediaAnalysisService)
+    service.settings = Settings(
+        mock_mode=True,
+        source_creator_text_ocr_engine=engine,
+        _env_file=None,
+    )
+    return service
+
+
+@pytest.mark.asyncio
+async def test_macos_vision_ocr_off_macos_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Returning no text here would read as "no watermark, no caption"."""
+
+    service = _ocr_service("macos_vision")
+
+    async def unreachable(_command: list[str]) -> tuple[bytes, bytes]:
+        raise AssertionError("no OCR process may run on an unsupported host")
+
+    monkeypatch.setattr(service, "_run_process", unreachable)
+    monkeypatch.setattr(media_analysis_module.sys, "platform", "linux")
+
+    with pytest.raises(media_analysis_module.OcrEngineUnavailableError, match="macOS"):
+        await service._native_ocr_text([tmp_path / "frame.jpg"])
+    with pytest.raises(media_analysis_module.OcrEngineUnavailableError):
+        await service._burned_in_caption_visible([tmp_path / "frame.jpg"])
+
+
+@pytest.mark.asyncio
+async def test_macos_vision_ocr_on_macos_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service = _ocr_service("macos_vision")
+    commands: list[list[str]] = []
+
+    async def fake_run(command: list[str]) -> tuple[bytes, bytes]:
+        commands.append(command)
+        return b"@creator", b""
+
+    monkeypatch.setattr(service, "_run_process", fake_run)
+    monkeypatch.setattr(media_analysis_module.sys, "platform", "darwin")
+    monkeypatch.setattr(media_analysis_module.Path, "is_file", lambda _self: True)
+
+    output = await service._native_ocr_text([tmp_path / "frame.jpg"])
+
+    assert output == "@creator"
+    assert commands[0][0] == "/usr/bin/swift"
+    assert commands[0][1].endswith("macos_vision_ocr.swift")
+
+
+@pytest.mark.asyncio
+async def test_missing_tesseract_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service = _ocr_service("tesseract")
+    monkeypatch.setattr("services.media_analysis.shutil.which", lambda _name: None)
+
+    with pytest.raises(media_analysis_module.OcrEngineUnavailableError, match="tesseract"):
+        await service._native_ocr_text([tmp_path / "frame.jpg"])
+
+
+def test_ocr_engine_reason_names_the_fix(monkeypatch: pytest.MonkeyPatch) -> None:
+    vision = Settings(source_creator_text_ocr_engine="macos_vision", _env_file=None)
+    monkeypatch.setattr(media_analysis_module.sys, "platform", "linux")
+    assert "set it to tesseract" in (
+        media_analysis_module.ocr_engine_unavailable_reason(vision) or ""
+    )
+    monkeypatch.setattr(media_analysis_module.sys, "platform", "darwin")
+    assert media_analysis_module.ocr_engine_unavailable_reason(vision) is None
+
+
+def test_ocr_engine_error_is_not_swallowed_as_a_frame_failure() -> None:
+    """Callers treat ValueError as "this frame had no text"."""
+
+    assert not issubclass(media_analysis_module.OcrEngineUnavailableError, ValueError)
 
 
 def test_visual_rejection_evidence_is_bounded_and_actionable() -> None:
@@ -1162,6 +1249,33 @@ async def test_genuine_analysis_failure_stays_out_of_the_skip_list(
     assert SourceRejectionCache(settings).is_rejected(_long_source()) is False
 
 
+
+@pytest.mark.asyncio
+async def test_unavailable_ocr_engine_stops_the_cycle_instead_of_rejecting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """One missing engine must not become a stream of per-candidate rejections."""
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+
+    async def fake_analyze(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        raise media_analysis_module.OcrEngineUnavailableError("no OCR engine")
+
+    monkeypatch.setattr(service, "analyze_file", fake_analyze)
+
+    with pytest.raises(media_analysis_module.OcrEngineUnavailableError):
+        await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert downloader.full_discards == 1
+    assert SourceRejectionCache(settings).is_rejected(_long_source()) is False
+
+
 def _vision_budget_settings(tmp_path) -> Settings:
     """Reproduce the shipped budget: four analysed candidates, two vision slots."""
 
@@ -1662,6 +1776,8 @@ async def test_multi_window_assessment_uses_two_contact_sheet_images(
         source_cache_dir=tmp_path,
         _env_file=None,
     )
+    # OCR is not this test's subject; a CI host may have no OCR engine.
+    monkeypatch.setattr(service, "_native_ocr_text", _no_ocr_text)
     windows = [
         HighlightWindow(0, 36, 90, 10, 20, -20, -10, 0),
         HighlightWindow(90, 126, 80, 8, 18, -22, -11, 0),
@@ -1762,6 +1878,8 @@ async def test_multi_window_action_denial_gets_one_focused_sheet_reassessment(
         source_cache_dir=tmp_path,
         _env_file=None,
     )
+    # OCR is not this test's subject; a CI host may have no OCR engine.
+    monkeypatch.setattr(service, "_native_ocr_text", _no_ocr_text)
     windows = [
         HighlightWindow(99, 135, 90, 10, 20, -20, -10, 1),
         HighlightWindow(200, 236, 80, 8, 18, -22, -11, 1),

@@ -81,6 +81,7 @@ from services.optimizer_policy import optimizer_metadata_policy_fingerprint
 from services.preflight import PreflightService
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
+from services.publisher_host import PublisherHostError, verify_publisher_host
 from services.render_telemetry import RenderTelemetryStore, assess_renderability
 from services.candidate_queue import CandidateQueue
 from services.creative_experiments import CreativeExperimentStore
@@ -3124,6 +3125,29 @@ async def _publish_node(
     is_first_post = True
     revalidate_rights: Callable[[], None] | None = None
     if not settings.use_mock_publisher:
+        # Checked before rights or any provider call: state restored onto a
+        # second machine must not publish while the first may still be live.
+        try:
+            host_guard_overridden = verify_publisher_host(settings)
+        except PublisherHostError as exc:
+            update = {
+                "current_stage": PipelineStage.FAILED.value,
+                "logs": [*state.logs, f"Publish refused: {exc}."],
+            }
+            _audit_transition(
+                "pipeline_failed",
+                state,
+                update,
+                {"reason": "publisher_host_guard"},
+            )
+            return update
+        if host_guard_overridden:
+            _audit_transition(
+                "publisher_host_guard_overridden",
+                state,
+                {},
+                {"reason": "PUBLISHER_HOST_GUARD_OVERRIDE"},
+            )
         # One sqlite open for this node; require_active_grant re-reads the
         # database on every call, so reuse keeps the revalidation just as fresh.
         rights_ledger = RightsLedger(settings.rights_ledger_path)

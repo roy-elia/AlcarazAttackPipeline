@@ -668,6 +668,23 @@ def _minimum_approval_timeout(settings: Any, *, revision_max_rounds: int) -> flo
     )
 
 
+def _record_publisher_host(path: Path) -> None:
+    """Claim a missing publisher-host record, or report why this host may not publish.
+
+    Never stops the supervisor: preflight and the publish node enforce the
+    guard on every cycle, so this only makes the reason visible at startup.
+    """
+
+    from services.publisher_host import PublisherHostError, record_host_at_start
+
+    try:
+        warning = record_host_at_start(path)
+    except (OSError, PublisherHostError) as exc:
+        warning = f"publisher-host guard: could not record this host ({exc.__class__.__name__})"
+    if warning is not None:
+        print(warning, file=sys.stderr)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
@@ -806,6 +823,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     sleep_assertion = hold_sleep_assertion()
     try:
         with single_instance_lock(config.lock_path):
+            if not config.dry_run and not settings.use_mock_publisher:
+                _record_publisher_host(settings.publisher_host_record_path)
             if should_start_feedback_worker(config):
                 feedback_worker = start_feedback_worker(DEFAULT_FEEDBACK_LOG)
             if should_start_operations_dashboard(config):

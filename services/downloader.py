@@ -22,6 +22,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from config import Settings, get_settings
 from models import Platform, SourceVideoAsset
 from services.url_security import validate_public_source_url
+from services.ytdlp_impersonation import tiktok_impersonation_args
 from services.subprocess_security import (
     communicate_with_cleanup,
     resolve_executable,
@@ -347,6 +348,7 @@ class SourceDownloadService:
         ffmpeg_dir = self._ffmpeg_directory()
         if ffmpeg_dir is not None:
             command.extend(["--ffmpeg-location", ffmpeg_dir])
+        command.extend(tiktok_impersonation_args(self.settings, url))
         command.append(url)
         process = await spawn_process(command, runtime="python")
         try:
@@ -485,6 +487,7 @@ class SourceDownloadService:
         ffmpeg_dir = self._ffmpeg_directory()
         if ffmpeg_dir is not None:
             command.extend(["--ffmpeg-location", ffmpeg_dir])
+        command.extend(tiktok_impersonation_args(self.settings, url))
         command.append(url)
         return command
 

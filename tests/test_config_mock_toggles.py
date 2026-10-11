@@ -10,7 +10,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from config import Settings, secret_value, unknown_env_file_keys
-from conftest import _AMBIENT_ENV_KEYS
+from conftest import _AMBIENT_ENV_KEYS, _DELIBERATE_TEST_ENV_KEYS
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,8 +39,13 @@ def test_ambient_environment_cannot_leak_into_settings(
     # Nothing a field could be exported under is missing from the fixture's list.
     assert {name.upper() for name in Settings.model_fields} <= set(_AMBIENT_ENV_KEYS)
 
-    # The fixture has already run for this test, so the ambient environment is clean.
-    assert [key for key in _AMBIENT_ENV_KEYS if key in os.environ] == []
+    # The fixture has already run for this test, so the ambient environment is
+    # clean apart from the keys conftest sets on purpose, which point at a
+    # pytest temp directory rather than anything the operator exported.
+    leaked = [key for key in _AMBIENT_ENV_KEYS if key in os.environ]
+    assert sorted(set(leaked) - _DELIBERATE_TEST_ENV_KEYS) == []
+    for key in _DELIBERATE_TEST_ENV_KEYS:
+        assert "pytest-" in os.environ[key]
     assert Settings(_env_file=None).source_rights_confirmed is False
 
     # The hazard the fixture exists for is real: setting the variable after the

@@ -471,6 +471,8 @@ async def test_local_tiktok_preflight_needs_no_scraper_api_key(tmp_path) -> None
         scraper_api_key=None,
         approved_source_accounts={"example_creator_c"},
         rights_ledger_path=tmp_path / "private" / "rights.sqlite",
+        # Keeps the host's OCR engine out of a test about scraper credentials.
+        source_analysis_enabled=False,
     )
     # A live scraper reaches real third-party media, so the named-profile reuse
     # gate applies even when the route needs no paid credentials.

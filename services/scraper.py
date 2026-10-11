@@ -26,6 +26,7 @@ from services.subprocess_security import (
     spawn_process,
 )
 from services.tennis_calendar import TournamentContext, resolve_tournament_context
+from services.ytdlp_impersonation import tiktok_impersonation_args
 
 
 RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
@@ -954,6 +955,7 @@ class ScraperService:
         """Build a shell-free command for bounded TikTok profile metadata."""
 
         handle = self._normalize_tiktok_handle(account)
+        profile_url = f"https://www.tiktok.com/@{handle}"
         socket_timeout = min(
             30,
             max(5, int(self.settings.tiktok_local_discovery_timeout_seconds / 4)),
@@ -979,8 +981,9 @@ class ScraperService:
             "1",
             "--print",
             TIKTOK_DISCOVERY_OUTPUT_TEMPLATE,
+            *tiktok_impersonation_args(self.settings, profile_url),
             "--",
-            f"https://www.tiktok.com/@{handle}",
+            profile_url,
         ]
 
     def _ytdlp_youtube_search_command(self, query: str) -> list[str]:

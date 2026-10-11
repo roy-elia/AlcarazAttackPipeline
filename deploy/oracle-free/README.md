@@ -1,8 +1,9 @@
 # Oracle Always Free deployment
 
 This deployment keeps the TikTok-to-YouTube route running on an Oracle Ampere
-VM when the laptop is off. It deliberately installs the cloud service without
-starting it, so two publishers cannot run at once.
+VM when the laptop is off. The installer never enables or starts the cloud
+service, and a publisher-host record that travels with the state stops a
+restored copy from publishing beside the original.
 
 ## 1. Create the VM
 
@@ -29,21 +30,42 @@ The bootstrap installs Linux ARM64 Node 22, Python dependencies, FFmpeg,
 Tesseract, Remotion's browser, Ollama, both required local models, and 8 GB of
 swap. It does not copy secrets or start the pipeline.
 
-## 3. Move private state safely
+## 3. Check extraction from the VM
 
-The final backup must be made while the laptop supervisor is stopped. This
-prevents a token or ledger from changing during transfer and prevents both
-machines from publishing.
+Before moving any state, confirm TikTok and YouTube metadata extraction works
+from the Oracle datacenter IP; provider anti-bot behaviour is the main unproven
+risk. If TikTok refuses plain requests, install the optional impersonation
+backend and opt in on the VM only:
 
-On the laptop, stop the live service and create a fresh encrypted backup. The
-uninstall command removes the LaunchAgent definition after stopping it, so save
-the deployed command or plist first for rollback:
+```bash
+.venv/bin/python -m pip install "yt-dlp[curl-cffi]==2026.8.19"
+```
+
+then set `TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED=true` in the VM's `.env` (step
+4). yt-dlp then sends `--impersonate chrome` for TikTok URLs only. With the
+setting on and `curl_cffi` missing, preflight fails every TikTok cycle instead
+of fetching without impersonation. `curl_cffi` is deliberately not in
+`requirements.txt`; the laptop does not need it.
+
+## 4. Move private state safely
+
+Order matters: stop the laptop, release it, back up, restore, claim, then start
+the VM. Never run the laptop and cloud publishers together.
+
+On the laptop, stop the live service, release publishing, and create a fresh
+encrypted backup. The uninstall command removes the LaunchAgent definition
+after stopping it, so save the deployed command or plist first for rollback:
 
 ```bash
 .venv/bin/python manage_launch_agent.py \
   --label com.alcarazattack.pipeline.tiktok-to-youtube uninstall
+.venv/bin/python manage_publisher_host.py release
 .venv/bin/python backup_private_state.py create --project-root "$PWD"
 ```
+
+`release` rewrites `runs/publisher-host.json` as released. From then on the
+laptop refuses to publish, even if its supervisor is restarted by mistake. The
+backup carries that released record to the VM.
 
 Copy the new `.aapbackup` archive and its separate backup key to the VM using
 `scp`. Never place the backup key in Git. On the VM, verify and extract into a
@@ -61,25 +83,71 @@ chmod 600 ~/AlcarazAttackPipeline/.env
 Delete the transferred key and archive from the VM after restore. Keep the
 original encrypted backup and key in separate trusted locations.
 
-## 4. Verify, then cut over
+Edit the restored `.env` with the keys in `oracle.env.example`. At minimum set
+`SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract`: the laptop's `macos_vision` cannot
+run on Linux, and the pipeline refuses to analyse sources rather than read
+"no OCR text" as "no watermark".
 
-Install the unit. This runs route preflight plus the watermark and queue
-canaries, enables startup after reboot, and leaves the service stopped:
+Then claim publishing for the VM:
+
+```bash
+cd ~/AlcarazAttackPipeline
+.venv/bin/python manage_publisher_host.py status
+.venv/bin/python manage_publisher_host.py claim
+```
+
+`status` should show `"status": "released"` from the laptop. `claim` succeeds
+directly on a released record. If it reports that another machine actively owns
+the record, the laptop was not released: go back and release it. Use
+`claim --force` only when the laptop is unreachable and you are certain its
+supervisor is stopped.
+
+## 5. Verify, then cut over
+
+Install the unit. The installer refuses unless this VM is the recorded
+publisher, then runs route preflight plus the watermark and queue canaries. It
+writes and reloads the unit but neither enables nor starts it:
 
 ```bash
 cd ~/AlcarazAttackPipeline
 sudo ./deploy/oracle-free/install-service.sh
 ```
 
-If verification succeeds and the laptop service is still stopped, start the
-cloud service:
+If verification succeeds and the laptop service is still stopped, enable and
+start the cloud service:
 
 ```bash
-sudo systemctl start alcaraz-attack-pipeline.service
+sudo systemctl enable --now alcaraz-attack-pipeline.service
 sudo systemctl --no-pager --full status alcaraz-attack-pipeline.service
 sudo journalctl -u alcaraz-attack-pipeline.service -n 100 --no-pager
 ```
 
 Reboot once and confirm the unit returns to `active (running)`. Keep the laptop
-copy stopped. To roll back, stop and disable the cloud unit before reinstalling
-the laptop LaunchAgent from the same restored state.
+copy stopped.
+
+## Publisher-host guard
+
+Each live cycle checks `runs/publisher-host.json` in preflight, and the publish
+node checks it again before any rights or provider call. Publishing is refused
+when the record is missing, unreadable, released, or names another machine, or
+when this machine's identity cannot be read. The identity is a digest of
+`/etc/machine-id` on Linux or the IOPlatformUUID on macOS, never something
+stored under `runs/`, so a restored backup cannot carry the laptop's identity.
+
+A missing record is claimed for the current machine at supervisor start and in
+live preflight. That is how an existing single-host install adopts the guard;
+it is also why the record must travel in the backup (it does) and why the
+installer refuses a VM that has not explicitly claimed.
+
+`PUBLISHER_HOST_GUARD_OVERRIDE=true` lets a machine publish while the record
+names another machine. It is audited as `publisher_host_guard_overridden` and
+should stay off. It does not cover a missing or unreadable record.
+
+The guard only sees state that travels with the backup. It cannot detect an
+unreleased laptop that keeps its own `runs/`, so the release step is required.
+
+## Rollback
+
+Stop and disable the cloud unit, run `manage_publisher_host.py release` on the
+VM, take a backup there, restore it on the laptop, run
+`manage_publisher_host.py claim` on the laptop, then reinstall the LaunchAgent.

@@ -26,6 +26,16 @@ from services.publisher import (
 from services.youtube_performance import REQUIRED_YOUTUBE_PERFORMANCE_SCOPES
 from services.rights_ledger import RightsLedger
 from services.gpu_tunnel import GpuTunnelError, GpuTunnelService
+from services.media_analysis import ocr_engine_unavailable_reason
+from services.publisher_host import (
+    PublisherHostError,
+    record_host_at_start,
+    verify_publisher_host,
+)
+from services.ytdlp_impersonation import (
+    YtDlpImpersonationUnavailableError,
+    require_impersonation_support,
+)
 
 
 YOUTUBE_UPLOAD_SCOPES = frozenset(
@@ -88,10 +98,29 @@ class PreflightService:
             if self.settings.uses_local_tiktok_discovery(state.source_platform):
                 self._validate_local_youtube_discovery()
                 checks.append("local TikTok profile discovery available")
+            if self.settings.source_analysis_enabled:
+                unavailable = ocr_engine_unavailable_reason(self.settings)
+                if unavailable is not None:
+                    raise ValueError(unavailable)
+                checks.append(
+                    "creator-text OCR engine available "
+                    f"({self.settings.source_creator_text_ocr_engine})"
+                )
             if self.settings.discovery_may_use_paid_provider(state.source_platform):
                 if secret_value(self.settings.scraper_api_key) is None:
                     raise ValueError("paid discovery requires SCRAPER_API_KEY")
                 checks.append("paid scraper credentials present")
+
+        if (
+            self.settings.tiktok_download_impersonation_enabled
+            and state.source_platform == Platform.TIKTOK
+            and (not self.settings.use_mock_scraper or not self.settings.use_mock_renderer)
+        ):
+            try:
+                require_impersonation_support()
+            except YtDlpImpersonationUnavailableError as exc:
+                raise ValueError(str(exc)) from None
+            checks.append("TikTok browser impersonation available")
 
         if not self.settings.use_mock_strategist or not self.settings.use_mock_optimizer:
             await self._validate_llm()
@@ -124,6 +153,7 @@ class PreflightService:
             checks.append("Telegram approval configuration present")
 
         if not self.settings.use_mock_publisher:
+            checks.append(self._validate_publisher_host())
             warning = self._validate_publisher(state)
             if state.destination_platform == Platform.YOUTUBE_SHORTS:
                 await self._validate_youtube_destination_identity()
@@ -236,6 +266,27 @@ class PreflightService:
             missing_allowlist=tuple(sorted(missing_allowlist)),
             missing_route=tuple(sorted(missing_route)),
         )
+
+    def _validate_publisher_host(self) -> str:
+        """Refuse a live cycle on a machine that is not the recorded publisher.
+
+        A missing record is claimed for this machine, which is how an existing
+        single-host install starts using the guard. Restored state names the
+        machine it came from, so a second host stops here until an operator
+        claims it deliberately.
+        """
+
+        record_host_at_start(self.settings.publisher_host_record_path)
+        try:
+            overridden = verify_publisher_host(self.settings)
+        except PublisherHostError as exc:
+            raise ValueError(f"publisher-host guard: {exc}") from None
+        if overridden:
+            return (
+                "WARNING: PUBLISHER_HOST_GUARD_OVERRIDE lets this machine publish "
+                "although the publisher-host record names another machine"
+            )
+        return "this machine is the recorded publisher"
 
     @staticmethod
     def _validate_local_youtube_discovery() -> None:
