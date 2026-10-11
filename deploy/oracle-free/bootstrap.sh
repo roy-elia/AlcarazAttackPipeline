@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# First, before anything else: this is for the Oracle VM only. Run on the
+# laptop it once followed an `rm -rf .venv` and took production's Python with it.
+if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "aarch64" ]]; then
+  printf 'This bootstrap is for the Oracle VM (64-bit ARM Linux) only; this is %s %s.\n' \
+    "$(uname -s)" "$(uname -m)" >&2
+  printf 'Connect to the VM with ssh first. Do not delete .venv on the laptop.\n' >&2
+  exit 2
+fi
+
 NODE_VERSION="22.18.0"
 SWAP_PATH="/swapfile"
 SWAP_SIZE_GB="8"
@@ -51,10 +60,6 @@ if [[ -z "$SERVICE_USER" || "$SERVICE_USER" == "root" ]]; then
 fi
 SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
 SERVICE_HOME="$(getent passwd "$SERVICE_USER" | cut -d: -f6)"
-if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "aarch64" ]]; then
-  printf 'This bootstrap supports only 64-bit ARM Linux (aarch64).\n' >&2
-  exit 2
-fi
 if [[ -z "$SERVICE_HOME" || ! -d "$SERVICE_HOME" ]]; then
   printf 'Could not resolve a home directory for %s.\n' "$SERVICE_USER" >&2
   exit 2

@@ -168,3 +168,28 @@ def test_verify_script_never_lets_preflight_claim_the_record() -> None:
 
     guard = verify.index("if host_is_publisher")
     assert guard < verify.index('check "production route preflight" preflight_passes')
+
+
+def test_bootstrap_checks_the_platform_before_anything_else() -> None:
+    """Run on the laptop, nothing may happen before the refusal."""
+
+    bootstrap = (DEPLOY_DIR / "bootstrap.sh").read_text()
+    check = bootstrap.index('if [[ "$(uname -s)" != "Linux"')
+
+    for later in ("SERVICE_USER=", "id -u", "getent", "apt-get", "-m venv"):
+        assert check < bootstrap.index(later), later
+
+
+def test_bootstrap_refuses_on_a_non_linux_host() -> None:
+    import platform
+
+    if platform.system() == "Linux" and platform.machine() == "aarch64":
+        return
+    result = subprocess.run(
+        ["bash", str(DEPLOY_DIR / "bootstrap.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "Oracle VM" in result.stderr
