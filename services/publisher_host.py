@@ -252,10 +252,16 @@ def release(path: Path) -> PublisherHostRecord:
     """Give up publishing on this machine before handing state to another.
 
     Releasing an already released record is a no-op, so a handoff can be
-    re-run after a failed backup.
+    re-run after a failed backup. A missing record (an install that has not
+    run a live cycle since the guard shipped) is written as released: that
+    can only reduce who may publish. An unreadable record still refuses.
     """
 
     host_id = current_host_id()
+    if not os.path.lexists(path):
+        released = _new_record("released", None)
+        write_record(path, released)
+        return released
     record = read_record(path)
     if record.status == "released":
         return record

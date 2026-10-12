@@ -252,6 +252,28 @@ def test_claim_of_a_missing_or_unreadable_record_requires_force(
         assert verify_publisher_host(_settings(path)) is False
 
 
+def test_release_of_a_missing_record_writes_it_released(monkeypatch, tmp_path) -> None:
+    """A Mac that has not run a live cycle since the guard shipped can hand off."""
+
+    _be(monkeypatch, LAPTOP_ID)
+    path = tmp_path / "runs" / "publisher-host.json"
+
+    assert release(path).status == "released"
+    assert read_record(path).status == "released"
+    with pytest.raises(PublisherHostError, match="released"):
+        verify_publisher_host(_settings(path))
+
+
+def test_release_refuses_an_unreadable_record(monkeypatch, tmp_path) -> None:
+    _be(monkeypatch, LAPTOP_ID)
+    path = tmp_path / "publisher-host.json"
+    path.write_text("{not json")
+
+    with pytest.raises(PublisherHostError, match="unreadable"):
+        release(path)
+    assert path.read_text() == "{not json"
+
+
 def test_release_is_idempotent(monkeypatch, tmp_path) -> None:
     path = tmp_path / "publisher-host.json"
     _be(monkeypatch, LAPTOP_ID)
