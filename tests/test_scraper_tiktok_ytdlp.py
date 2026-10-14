@@ -488,3 +488,117 @@ async def test_local_tiktok_preflight_needs_no_scraper_api_key(tmp_path) -> None
 
     assert "local TikTok profile discovery available" in checks
     assert "paid scraper credentials present" not in checks
+
+
+ALCARAZ_SEC_UID = (
+    "MS4wLjABAAAALdMsJgFTs5hH2BMpjiCbQ14bb98X-wLit4LeNEDWBB-g3V7rPZf8GFtnnbEwBePD"
+)
+
+
+def test_sec_uid_setting_parses_handle_pairs(tmp_path) -> None:
+    settings = _settings(
+        tmp_path,
+        tiktok_account_sec_uids=f" @example_creator_d={ALCARAZ_SEC_UID} ,",
+    )
+
+    assert settings.tiktok_account_sec_uids == {"example_creator_d": ALCARAZ_SEC_UID}
+    assert _settings(tmp_path).tiktok_account_sec_uids == {}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "example_creator_d=not-a-sec-uid",
+        f"example_creator_d/video={ALCARAZ_SEC_UID}",
+        "example_creator_d",
+    ],
+)
+def test_sec_uid_setting_rejects_malformed_pairs(tmp_path, value: str) -> None:
+    with pytest.raises(ValueError, match="TIKTOK_ACCOUNT_SEC_UIDS"):
+        _settings(tmp_path, tiktok_account_sec_uids=value)
+
+
+def test_mapped_account_is_listed_by_sec_uid_with_impersonation(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Measured 2026-10-14 from the Oracle VM: the profile URL failed 6/6 with
+    # "Unable to extract secondary user ID"; tiktokuser:<secUid> with
+    # impersonation listed 25 posts 15/15.
+    monkeypatch.setattr(
+        "services.ytdlp_impersonation.require_impersonation_support",
+        lambda: None,
+    )
+    service = ScraperService(
+        settings=_settings(
+            tmp_path,
+            tiktok_download_impersonation_enabled=True,
+            tiktok_account_sec_uids=f"example_creator_d={ALCARAZ_SEC_UID}",
+        )
+    )
+
+    mapped = service._ytdlp_tiktok_discovery_command("@example_creator_d")
+    unmapped = service._ytdlp_tiktok_discovery_command("example_creator_c")
+
+    assert mapped[-2:] == ["--", f"tiktokuser:{ALCARAZ_SEC_UID}"]
+    assert mapped[mapped.index("--impersonate") + 1] == "chrome"
+    assert unmapped[-2:] == ["--", "https://www.tiktok.com/@example_creator_c"]
+
+
+class _FinishedProcess:
+    returncode = 0
+
+
+def _fake_ytdlp_listing(monkeypatch: pytest.MonkeyPatch, uploader: str) -> None:
+    line = json.dumps(
+        {"id": "7483530574951435528", "title": "Rally", "uploader": uploader}
+    ).encode()
+
+    async def spawn(_command: list[str], **_kwargs: object) -> _FinishedProcess:
+        return _FinishedProcess()
+
+    async def communicate(_process: object, **_kwargs: object) -> tuple[bytes, bytes]:
+        return line + b"\n", b""
+
+    monkeypatch.setattr("services.scraper.spawn_process", spawn)
+    monkeypatch.setattr("services.scraper.communicate_with_cleanup", communicate)
+
+
+@pytest.mark.asyncio
+async def test_sec_uid_listing_another_uploader_is_reported_not_empty(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_ytdlp_listing(monkeypatch, uploader="renamed.account")
+    service = ScraperService(
+        settings=_settings(
+            tmp_path,
+            tiktok_account_sec_uids=f"example_creator_d={ALCARAZ_SEC_UID}",
+        )
+    )
+
+    with pytest.raises(TikTokProfileDiscoveryError, match="another uploader") as exc:
+        await service._request_ytdlp_tiktok_videos("example_creator_d")
+    assert not isinstance(
+        exc.value, (TikTokProfileEmptyError, TikTokProfileRestrictedError)
+    )
+
+
+@pytest.mark.asyncio
+async def test_sec_uid_listing_keeps_the_mapped_accounts_posts(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_ytdlp_listing(monkeypatch, uploader="example_creator_d")
+    service = ScraperService(
+        settings=_settings(
+            tmp_path,
+            tiktok_account_sec_uids=f"example_creator_d={ALCARAZ_SEC_UID}",
+        )
+    )
+
+    result = await service._request_ytdlp_tiktok_videos("example_creator_d")
+
+    assert [item["url"] for item in result["items"]] == [
+        "https://www.tiktok.com/@example_creator_d/video/7483530574951435528"
+    ]

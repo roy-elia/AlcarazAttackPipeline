@@ -1520,6 +1520,47 @@ curl_cffi is importable, so installing it is itself a behaviour change; that is
 why it lives in `requirements-impersonation.txt` and is paired with
 `TIKTOK_DOWNLOAD_IMPERSONATION_ENABLED`. Oracle's IP ranges were not measured.
 
+### From Oracle, list TikTok by secUid; the profile page is what fails — measured 2026-10-14
+
+From the Oracle VM (<region>), impersonation on, curl_cffi 0.16.0,
+yt-dlp 2026.08.19:
+
+- Profile URL (`https://www.tiktok.com/@<handle>`): 0 of 6 listings, every one
+  "Unable to extract secondary user ID". The scraper maps that to
+  `profile_restricted`, which is why both accounts were parked.
+- `tiktokuser:<secUid>` with `--impersonate chrome`: 15 of 15 raw listings, then
+  9 of 9 through `probe_source_extraction.py` with `TIKTOK_ACCOUNT_SEC_UIDS`
+  set, 25 posts each. Same fields, `uploader` included. Without impersonation
+  the same URL fails with an empty JSON body.
+- A real video download from the VM with impersonation: 4.9 MB, no error.
+- The Mac's home IP is not immune: the profile URL listed 1 of 3 accounts in the
+  same hour. The secUid route avoids the page that fails in both places.
+
+yt-dlp's handle path scrapes the secUid from the profile page and then calls the
+same post-list API, so the output is identical. A secUid survives a rename;
+the scraper now reports a mapped secUid whose posts carry another uploader
+instead of returning an empty profile.
+
+Also measured the same day:
+
+- YouTube through yt-dlp from the Oracle IP: "Sign in to confirm you're not a
+  bot" on channel listing and on search. On the TikTok-to-YouTube route this only
+  reaches the clean-copy replacement, which has never fired in production
+  (0 matches for its log lines across the main checkout's `runs/`).
+- The VM's `.venv-vsr` has cv2 5.0.0 and numpy 2.4.6 and passes the
+  clean-plate installation check, so watermark repair is available there.
+  `VSR_REPO_DIR` in the VM `.env` still names a Mac path; clean-plate does not
+  use it.
+- A real Remotion render (the opt-in `tests/test_renderer_integration.py`,
+  32 s of 1080x1920 output) took 176 s on the VM pinned to 2 cores and 76 s on
+  the Mac: 2.3x. Memory in use peaked at 4.7 GB. A synthetic x264 encode
+  suggested 4x, so do not size timeouts from encode benchmarks. That test
+  currently fails on both machines with top-band luma 16.0 against an expected
+  < 1; it is out of date, not host-specific.
+- Oracle halved the Always Free A1 allowance on 2026-06-15 to 1,500 OCPU-hours
+  and 9,000 GB-hours a month (2 OCPUs, 12 GB). The VM, created 2026-10-10, is
+  3 OCPUs and 18 GB.
+
 ### Do not conclude the codebase has nothing left to give
 
 That inference was wrong on 2026-08-13, and it is still wrong. Half of all render

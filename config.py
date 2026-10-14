@@ -37,6 +37,10 @@ from services.tennis_calendar import normalize_tournament_name
 logger = logging.getLogger(__name__)
 
 _SETTINGS_SHAPED_ENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*")
+# Same handle rule as the scraper. A secUid is TikTok's base64url user key and
+# always begins with this fixed prefix.
+TIKTOK_SEC_UID_HANDLE_PATTERN = re.compile(r"[a-z0-9._-]{1,100}")
+TIKTOK_SEC_UID_PATTERN = re.compile(r"MS4wLjABAAAA[A-Za-z0-9_-]{20,160}")
 SCHEDULER_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _DOCUMENTED_PASSTHROUGH_ENV_KEYS = frozenset(
     {
@@ -630,6 +634,14 @@ class Settings(BaseSettings):
             "Ask yt-dlp to impersonate Chrome's TLS fingerprint for TikTok URLs. "
             "Requires the optional curl_cffi package; when it is missing the cycle "
             "fails instead of silently fetching without impersonation."
+        ),
+    )
+    tiktok_account_sec_uids: Annotated[dict[str, str], NoDecode] = Field(
+        default_factory=dict,
+        description=(
+            "Comma-separated handle=secUid pairs. A mapped account is listed "
+            "through tiktokuser:<secUid>, which skips the profile page TikTok "
+            "strips for datacenter IPs; unmapped accounts use the profile URL."
         ),
     )
     tiktok_local_discovery_concurrency: int = Field(
@@ -2917,6 +2929,29 @@ class Settings(BaseSettings):
                 if part.strip()
             )
         return value
+
+    @field_validator("tiktok_account_sec_uids", mode="before")
+    @classmethod
+    def parse_tiktok_account_sec_uids(cls, value: object) -> object:
+        """Accept handle=secUid pairs and reject anything that is not one."""
+
+        if value is None or value == "":
+            return {}
+        if isinstance(value, str):
+            pairs = [part.strip() for part in value.split(",") if part.strip()]
+            value = dict(pair.partition("=")[::2] for pair in pairs)
+        if not isinstance(value, dict):
+            return value
+        parsed: dict[str, str] = {}
+        for raw_handle, raw_sec_uid in value.items():
+            handle = str(raw_handle).strip().lstrip("@").casefold()
+            sec_uid = str(raw_sec_uid).strip()
+            if TIKTOK_SEC_UID_HANDLE_PATTERN.fullmatch(handle) is None:
+                raise ValueError(f"TIKTOK_ACCOUNT_SEC_UIDS has an invalid handle: {handle!r}")
+            if TIKTOK_SEC_UID_PATTERN.fullmatch(sec_uid) is None:
+                raise ValueError(f"TIKTOK_ACCOUNT_SEC_UIDS has an invalid secUid for @{handle}")
+            parsed[handle] = sec_uid
+        return parsed
 
     @field_validator("youtube_search_queries", mode="before")
     @classmethod

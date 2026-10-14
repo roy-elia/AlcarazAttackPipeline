@@ -880,13 +880,25 @@ class ScraperService:
             raise self._tiktok_profile_discovery_error(stderr or stdout)
         if len(stdout) > MAX_TIKTOK_DISCOVERY_OUTPUT_BYTES:
             raise ValueError("local TikTok discovery output exceeded its safety limit")
-        return {
-            "items": self._parse_ytdlp_tiktok_output(
-                stdout,
-                account=account,
-                limit=self.settings.tiktok_local_max_items,
+        items = self._parse_ytdlp_tiktok_output(
+            stdout,
+            account=account,
+            limit=self.settings.tiktok_local_max_items,
+        )
+        handle = self._normalize_tiktok_handle(account)
+        if (
+            not items
+            and handle in self.settings.tiktok_account_sec_uids
+            and stdout.strip()
+        ):
+            # The secUid outlives a rename, so its posts now carry another
+            # handle and the parser drops every one. Say so rather than report
+            # an empty profile.
+            raise TikTokProfileDiscoveryError(
+                f"TikTok secUid mapped to @{handle} lists another uploader; "
+                "refresh TIKTOK_ACCOUNT_SEC_UIDS"
             )
-        }
+        return {"items": items}
 
     async def _request_ytdlp_youtube_search(
         self,
@@ -956,6 +968,11 @@ class ScraperService:
 
         handle = self._normalize_tiktok_handle(account)
         profile_url = f"https://www.tiktok.com/@{handle}"
+        # TikTok serves datacenter IPs a profile page without the secUid, so
+        # yt-dlp cannot get from the handle to the post list. The list endpoint
+        # itself still answers there, given the secUid directly.
+        sec_uid = self.settings.tiktok_account_sec_uids.get(handle)
+        target = f"tiktokuser:{sec_uid}" if sec_uid else profile_url
         socket_timeout = min(
             30,
             max(5, int(self.settings.tiktok_local_discovery_timeout_seconds / 4)),
@@ -983,7 +1000,7 @@ class ScraperService:
             TIKTOK_DISCOVERY_OUTPUT_TEMPLATE,
             *tiktok_impersonation_args(self.settings, profile_url),
             "--",
-            profile_url,
+            target,
         ]
 
     def _ytdlp_youtube_search_command(self, query: str) -> list[str]:
