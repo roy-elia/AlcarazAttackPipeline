@@ -135,6 +135,40 @@ def test_failure_backoff_grows_but_never_disables_source_permanently(
     assert health.retry_after == NOW + timedelta(hours=3)
 
 
+def test_host_block_backoff_stays_flat_and_is_not_reported_as_private(
+    tmp_path: Path,
+) -> None:
+    """A bot-checked host must not bench a healthy profile for days."""
+
+    registry = _registry(tmp_path)
+    registry.register_many(
+        ["blocked"],
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=NOW,
+    )
+    for hour in range(5):
+        registry.record_failure(
+            "blocked",
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            error_type="provider_blocked",
+            now=NOW + timedelta(hours=hour),
+        )
+
+    health = registry.get(
+        "blocked",
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+    assert health is not None
+    assert health.consecutive_failures == 5
+    assert health.reason_code == "provider_blocked"
+    assert health.retry_after == NOW + timedelta(hours=4) + timedelta(
+        seconds=registry.settings.source_registry_blocked_retry_seconds
+    )
+
+
 def test_starvation_probe_is_bounded_and_ignores_longer_normal_backoff(
     tmp_path: Path,
 ) -> None:

@@ -25,11 +25,16 @@ EXIT_NO_ACTIVE_SOURCES = 23
 # blip, and matches the threshold prospect refresh already uses.
 HANDLE_DRIFT_FAILURE_THRESHOLD = 3
 HANDLE_DRIFT_REASON_CODES = frozenset({"profile_empty", "profile_restricted"})
+#: "No profile data" is what a wrong handle returns, but also what TikTok's bot
+#: check returns to a blocked host. It only points at the handle when another
+#: profile listed fine in the same run, proving the host was not blocked.
+HOST_DEPENDENT_DRIFT_REASON_CODES = frozenset({"provider_blocked"})
 
 
 def _handle_drift_accounts(
     health: Sequence[object],
     probed: Sequence[str],
+    reachable: Sequence[str] = (),
 ) -> list[tuple[str, str]]:
     """Return accounts whose probe just crossed the handle-drift threshold.
 
@@ -39,10 +44,14 @@ def _handle_drift_accounts(
     """
 
     probed_accounts = {account.casefold() for account in probed}
+    reachable_accounts = {account.casefold() for account in reachable}
     drifted: list[tuple[str, str]] = []
     for item in health:
         reason = getattr(item, "reason_code", None)
-        if reason not in HANDLE_DRIFT_REASON_CODES:
+        if reason in HOST_DEPENDENT_DRIFT_REASON_CODES:
+            if not reachable_accounts - {item.account.casefold()}:
+                continue
+        elif reason not in HANDLE_DRIFT_REASON_CODES:
             continue
         if not getattr(item, "enabled", False):
             continue
@@ -148,6 +157,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
         due = list(dict.fromkeys([*due, *starvation_accounts]))
     semaphore = asyncio.Semaphore(settings.tiktok_local_discovery_concurrency)
 
+    reachable: list[str] = []
     async with ScraperService(settings=settings) as scraper:
         async def probe(account: str) -> None:
             async with semaphore:
@@ -161,6 +171,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                         error_type=_failure_reason_code(exc),
                     )
                     return
+                reachable.append(account)
                 tennis_count = sum(
                     1 for video in videos if source_content_score(video) > 0
                 )
@@ -188,7 +199,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
         destination_platform=destination,
     )
     enabled_health = [item for item in health if item.enabled]
-    drifted = _handle_drift_accounts(health, due)
+    drifted = _handle_drift_accounts(health, due, reachable)
     if drifted:
         # A renamed or emptied handle is silent otherwise: the account stays
         # configured and quarantined, and the route just runs on fewer sources

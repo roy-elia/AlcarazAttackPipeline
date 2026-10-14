@@ -604,11 +604,13 @@ Enable the source-health registry for named TikTok profiles:
 SOURCE_REGISTRY_ENABLED=true
 SOURCE_REGISTRY_PROBE_INTERVAL_SECONDS=21600
 SOURCE_REGISTRY_UNAVAILABLE_RETRY_SECONDS=21600
+SOURCE_REGISTRY_BLOCKED_RETRY_SECONDS=3600
 SOURCE_REGISTRY_IRRELEVANT_RETRY_SECONDS=86400
 ```
 
 The supervisor probes profiles through the free local TikTok discovery adapter,
-quarantines unavailable or non-tennis profiles with bounded retry backoff, and
+quarantines unavailable or non-tennis profiles with bounded retry backoff (a
+flat hour when TikTok bot-checks the host rather than the profile), and
 lets the scheduler resolve healthy sources on every cycle. This registry never
 grants rights. New accounts still require `APPROVED_SOURCE_ACCOUNTS` membership
 and an active rights-ledger grant:
