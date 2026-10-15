@@ -271,3 +271,192 @@ def test_handle_drift_ignores_accounts_not_probed_this_cycle() -> None:
         enabled = True
 
     assert _handle_drift_accounts([_Health()], []) == []
+
+
+def test_handle_drift_counts_a_host_block_only_when_another_profile_listed() -> None:
+    """A bot-checked host must not page the operator about renamed handles.
+
+    "No profile data" is also what a renamed handle returns, so once another
+    profile listed fine in the same run the alert still fires as before.
+    """
+
+    from source_health_worker import (
+        HANDLE_DRIFT_FAILURE_THRESHOLD,
+        _handle_drift_accounts,
+    )
+
+    class _Health:
+        def __init__(self, account: str) -> None:
+            self.account = account
+            self.reason_code = "provider_blocked"
+            self.consecutive_failures = HANDLE_DRIFT_FAILURE_THRESHOLD
+            self.enabled = True
+
+    health = [_Health("renamed")]
+
+    assert _handle_drift_accounts(health, ["renamed"]) == []
+    assert _handle_drift_accounts(health, ["renamed"], ["renamed"]) == []
+    assert _handle_drift_accounts(health, ["renamed", "healthy"], ["healthy"]) == [
+        ("renamed", "provider_blocked")
+    ]
+
+
+def _block_settings(runs_dir: Path, tmp_path: Path, accounts: str) -> Settings:
+    return Settings(
+        mock_mode=True,
+        mock_scraper=False,
+        source_registry_enabled=True,
+        source_registry_path=runs_dir / "source_registry.sqlite",
+        tiktok_discovery_provider="yt_dlp",
+        tiktok_local_profile_attempts=2,
+        scraper_cache_dir=tmp_path / "scraper-cache",
+        approved_source_accounts=accounts,
+        _env_file=None,
+    )
+
+
+def _patch_block_worker(
+    monkeypatch,
+    settings: Settings,
+    fetch,
+) -> list[tuple[str, str]]:
+    from services.scraper import ScraperService
+
+    class FakeRights:
+        def __init__(self, path: Path) -> None:
+            pass
+
+        def active_grant_for(self, **kwargs: object) -> object:
+            return object()
+
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(source_health_worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(source_health_worker, "RightsLedger", FakeRights)
+    monkeypatch.setattr(ScraperService, "_fetch_local_tiktok_cached", fetch)
+    monkeypatch.setattr(
+        source_health_worker,
+        "default_scheduler_notifier",
+        lambda _settings: lambda kind, message: alerts.append((kind, message)),
+    )
+    return alerts
+
+
+_BLOCK_OUTPUT = (
+    b"ERROR: [TikTok:user] blocked: Unable to extract secondary user ID. If you "
+    b"are able to get the channel_id from a video posted by this user"
+)
+
+
+@pytest.mark.asyncio
+async def test_worker_retries_a_tiktok_block_within_the_same_probe(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Regression: one bot-checked request quarantined a healthy profile."""
+
+    from services.scraper import ScraperService
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = _block_settings(runs_dir, tmp_path, "flaky")
+    calls: list[str] = []
+
+    async def fetch(self, account: str) -> list[SourceVideoAsset]:
+        calls.append(account)
+        if len(calls) == 1:
+            raise ScraperService._tiktok_profile_discovery_error(_BLOCK_OUTPUT)
+        return [_asset(account, f"{account}-1", "Alcaraz wins a full rally")]
+
+    alerts = _patch_block_worker(monkeypatch, settings, fetch)
+
+    result = await source_health_worker.main(
+        (
+            "--source",
+            "tiktok",
+            "--destination",
+            "youtube_shorts",
+            "--runs-dir",
+            str(runs_dir),
+            "--accounts",
+            "flaky",
+        )
+    )
+
+    assert result == 0
+    assert calls == ["flaky", "flaky"]
+    health = SourceRegistry(settings, runs_dir=runs_dir).get(
+        "flaky",
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+    assert health is not None
+    assert health.health_state == "healthy"
+    assert health.consecutive_failures == 0
+    assert alerts == []
+
+
+@pytest.mark.asyncio
+async def test_persistent_tiktok_block_is_not_recorded_as_private_or_renamed(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Regression: a blocked VM recorded profile_restricted and would page
+    the operator to check for a renamed handle on the third probe."""
+
+    from services.scraper import ScraperService
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = _block_settings(runs_dir, tmp_path, "blocked")
+    registry = SourceRegistry(settings, runs_dir=runs_dir)
+    now = datetime.now(timezone.utc)
+    registry.register_many(
+        ["blocked"],
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=now - timedelta(hours=4),
+    )
+    for hours_ago in (3, 2):
+        registry.record_failure(
+            "blocked",
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            error_type="provider_blocked",
+            now=now - timedelta(hours=hours_ago),
+        )
+    calls: list[str] = []
+
+    async def fetch(self, account: str) -> list[SourceVideoAsset]:
+        calls.append(account)
+        raise ScraperService._tiktok_profile_discovery_error(_BLOCK_OUTPUT)
+
+    alerts = _patch_block_worker(monkeypatch, settings, fetch)
+
+    result = await source_health_worker.main(
+        (
+            "--source",
+            "tiktok",
+            "--destination",
+            "youtube_shorts",
+            "--runs-dir",
+            str(runs_dir),
+            "--accounts",
+            "blocked",
+        )
+    )
+
+    assert result == source_health_worker.EXIT_NO_ACTIVE_SOURCES
+    assert calls == ["blocked", "blocked"]
+    health = SourceRegistry(settings, runs_dir=runs_dir).get(
+        "blocked",
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+    assert health is not None
+    assert health.health_state == "unavailable"
+    assert health.reason_code == "provider_blocked"
+    assert (
+        health.consecutive_failures
+        == source_health_worker.HANDLE_DRIFT_FAILURE_THRESHOLD
+    )
+    assert alerts == []

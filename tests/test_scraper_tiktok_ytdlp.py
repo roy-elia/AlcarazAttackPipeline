@@ -15,6 +15,7 @@ from services.preflight import PreflightService
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.scraper import (
     ScraperService,
+    TikTokProfileBlockedError,
     TikTokProfileDiscoveryError,
     TikTokProfileEmptyError,
     TikTokProfileRestrictedError,
@@ -148,9 +149,11 @@ def test_tiktok_ytdlp_output_keeps_only_valid_profile_metadata() -> None:
             "profile_restricted",
         ),
         (
+            # TikTok's bot check serves a page without user data, so this is a
+            # host-level block, not a private profile.
             b"ERROR: Unable to extract secondary user ID",
-            TikTokProfileRestrictedError,
-            "profile_restricted",
+            TikTokProfileBlockedError,
+            "provider_blocked",
         ),
         (
             b"ERROR: temporary extractor breakage at https://example.test/private",
@@ -317,6 +320,36 @@ async def test_local_profile_batch_recovers_one_transient_provider_failure(
 
     assert calls == 2
     assert [video.origin_account for video in videos] == ["example_creator_c"]
+
+
+@pytest.mark.asyncio
+async def test_tiktok_block_is_retried_by_scout_and_the_health_probe(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A block that clears on the next request must not cost the profile."""
+
+    service = ScraperService(settings=_settings(tmp_path))
+    calls: list[str] = []
+
+    async def fetch(account: str) -> list[SourceVideoAsset]:
+        calls.append(account)
+        if len(calls) % 2 == 1:
+            raise ScraperService._tiktok_profile_discovery_error(
+                b"ERROR: [TikTok:user] example_creator_c: Unable to extract secondary "
+                b"user ID. If you are able to get the channel_id"
+            )
+        return [_asset(account, "7663519571013340429")]
+
+    monkeypatch.setattr(service, "_fetch_local_tiktok_cached", fetch)
+
+    scout_videos = await service._fetch_local_tiktok_profiles(["example_creator_c"])
+    probe_videos = await service.fetch_recent_videos("example_creator_c", Platform.TIKTOK)
+    await service.aclose()
+
+    assert calls == ["example_creator_c"] * 4
+    assert [video.origin_account for video in scout_videos] == ["example_creator_c"]
+    assert [video.origin_account for video in probe_videos] == ["example_creator_c"]
 
 
 @pytest.mark.asyncio

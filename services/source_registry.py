@@ -28,6 +28,7 @@ _FAILURE_REASON_CODES = frozenset(
         "probe_timeout",
         "profile_empty",
         "profile_restricted",
+        "provider_blocked",
         "provider_unavailable",
     }
 )
@@ -324,11 +325,16 @@ class SourceRegistry:
             destination_platform=destination_platform,
         )
         failures = (health.consecutive_failures if health is not None else 0) + 1
-        backoff = min(
-            self.settings.source_registry_unavailable_retry_seconds
-            * (2 ** min(failures - 1, 4)),
-            7 * 24 * 60 * 60,
-        )
+        if normalized_error == "provider_blocked":
+            # A host-level block says nothing about the profile; doubling it
+            # would bench a healthy source for days after the block lifts.
+            backoff = self.settings.source_registry_blocked_retry_seconds
+        else:
+            backoff = min(
+                self.settings.source_registry_unavailable_retry_seconds
+                * (2 ** min(failures - 1, 4)),
+                7 * 24 * 60 * 60,
+            )
         self._update_probe(
             account,
             source_platform=source_platform,

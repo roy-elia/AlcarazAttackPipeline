@@ -183,6 +183,22 @@ class TikTokProfileRestrictedError(TikTokProfileDiscoveryError):
     reason_code = "profile_restricted"
 
 
+class TikTokProfileBlockedError(TikTokProfileDiscoveryError):
+    """TikTok served no profile data, as it does when it bot-checks the host.
+
+    A datacenter IP gets this intermittently for profiles that list fine from a
+    home connection, so it says nothing about the profile itself and is retried.
+    """
+
+    reason_code = "provider_blocked"
+
+
+#: Failures that describe the provider or the host rather than the profile.
+RETRYABLE_TIKTOK_PROFILE_REASON_CODES = frozenset(
+    {"provider_unavailable", "provider_blocked"}
+)
+
+
 def _is_retryable_exception(exc: BaseException) -> bool:
     """Return True when an outbound request should be retried."""
 
@@ -241,7 +257,7 @@ class ScraperService:
         if self.settings.uses_local_youtube_discovery(platform):
             return await self._fetch_local_youtube_with_optional_fallback(account)
         if self.settings.uses_local_tiktok_discovery(platform):
-            return await self._fetch_local_tiktok_cached(account)
+            return await self._fetch_local_tiktok_with_retry(account)
 
         if self.settings.scraper_provider == "apify":
             actor_id = (
@@ -463,14 +479,7 @@ class ScraperService:
 
         async def fetch_one(account: str) -> list[SourceVideoAsset]:
             async with semaphore:
-                attempts = self.settings.tiktok_local_profile_attempts
-                for attempt in range(1, attempts + 1):
-                    try:
-                        return await self._fetch_local_tiktok_cached(account)
-                    except TikTokProfileDiscoveryError as exc:
-                        if exc.reason_code != "provider_unavailable" or attempt >= attempts:
-                            raise
-                raise AssertionError("TikTok profile retry loop exhausted")
+                return await self._fetch_local_tiktok_with_retry(account)
 
         results = await asyncio.gather(
             *(fetch_one(account) for account in accounts),
@@ -486,6 +495,28 @@ class ScraperService:
         if not videos and failures:
             raise failures[0]
         return videos
+
+    async def _fetch_local_tiktok_with_retry(
+        self,
+        account: str,
+    ) -> list[SourceVideoAsset]:
+        """Retry provider-side TikTok failures; profile states fail at once.
+
+        Scout and the source-health probe both come through here, so a block
+        that clears on the second request does not quarantine the profile.
+        """
+
+        attempts = self.settings.tiktok_local_profile_attempts
+        for attempt in range(1, attempts + 1):
+            try:
+                return await self._fetch_local_tiktok_cached(account)
+            except TikTokProfileDiscoveryError as exc:
+                if (
+                    exc.reason_code not in RETRYABLE_TIKTOK_PROFILE_REASON_CODES
+                    or attempt >= attempts
+                ):
+                    raise
+        raise AssertionError("TikTok profile retry loop exhausted")
 
     async def _fetch_local_tiktok_cached(
         self,
@@ -1059,12 +1090,16 @@ class ScraperService:
             return TikTokProfileEmptyError(
                 "TikTok profile has no publicly discoverable videos"
             )
-        if (
-            "private or has embedding disabled" in message
-            or "unable to extract secondary user id" in message
-        ):
+        if "private or has embedding disabled" in message:
             return TikTokProfileRestrictedError(
                 "TikTok profile is not anonymously discoverable"
+            )
+        if "unable to extract secondary user id" in message:
+            # The profile page came back without its user data. From a home IP
+            # that means a wrong handle; from a datacenter IP it is usually a
+            # bot check, so it must not be recorded as a private profile.
+            return TikTokProfileBlockedError(
+                "TikTok returned no profile data for this host"
             )
         return TikTokProfileDiscoveryError("TikTok profile discovery failed")
 

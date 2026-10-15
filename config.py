@@ -388,6 +388,16 @@ class Settings(BaseSettings):
         le=7 * 24 * 60 * 60,
         description="Initial backoff after a source profile cannot be retrieved.",
     )
+    source_registry_blocked_retry_seconds: int = Field(
+        default=60 * 60,
+        ge=15 * 60,
+        le=24 * 60 * 60,
+        description=(
+            "Flat backoff after TikTok returns no profile data to this host, as it "
+            "does when it bot-checks a datacenter IP. It does not double, because "
+            "the block is about the host and clears on its own."
+        ),
+    )
     source_registry_irrelevant_retry_seconds: int = Field(
         default=24 * 60 * 60,
         ge=60 * 60,
