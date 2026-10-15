@@ -335,6 +335,75 @@ async def test_analytics_averages_are_weighted_by_each_day_views(
 
 
 @pytest.mark.asyncio
+async def test_a_day_with_more_unlikes_than_likes_is_still_collected(
+    tmp_path: Path,
+) -> None:
+    """YouTube reports daily likes net of unlikes, so a day can read negative.
+
+    Measured on the production channel 2026-10-15: one such day failed every
+    collection pass with "likes must not be negative".
+    """
+
+    settings = _live_settings(tmp_path)
+    ledger = PublishLedger(settings=settings)
+    record = _published_record(ledger)
+    published_at = datetime.fromisoformat(str(record["updated_at"]))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/videos"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": str(record["publication_id"]),
+                            "statistics": {
+                                "viewCount": "300",
+                                "likeCount": "4",
+                                "commentCount": "0",
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "columnHeaders": [
+                    {"name": "day"},
+                    {"name": "views"},
+                    {"name": "estimatedMinutesWatched"},
+                    {"name": "averageViewDuration"},
+                    {"name": "averageViewPercentage"},
+                    {"name": "likes"},
+                    {"name": "comments"},
+                    {"name": "subscribersGained"},
+                ],
+                "rows": [
+                    ["2026-07-02", 250, 80.0, 20.0, 50.0, 6, 1, 0],
+                    ["2026-07-03", 50, 10.0, 12.0, 40.0, -2, -1, 0],
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with YouTubePerformanceService(
+            settings=settings,
+            client=client,
+            publish_ledger=ledger,
+        ) as service:
+            summary = await service.collect_due(now=published_at + timedelta(days=30))
+
+    assert summary.collected > 0
+    snapshot = {
+        item.window_hours: item
+        for item in YouTubePerformanceStore(settings=settings).snapshots()
+    }[24]
+    assert snapshot.likes == 4
+    assert snapshot.comments == 0
+
+
+@pytest.mark.asyncio
 async def test_a_disabled_analytics_api_is_raised_not_degraded(
     tmp_path: Path,
 ) -> None:

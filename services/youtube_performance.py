@@ -1193,10 +1193,8 @@ def _aggregate_days(daily: list[dict[str, Any]]) -> WindowMetrics:
 
     return WindowMetrics(
         views=views,
-        likes=sum(_nonnegative_int(day.get("likes", 0), "likes") for day in daily),
-        comments=sum(
-            _nonnegative_int(day.get("comments", 0), "comments") for day in daily
-        ),
+        likes=_net_total(daily, "likes"),
+        comments=_net_total(daily, "comments"),
         estimated_minutes_watched=sum(
             float(day.get("estimatedMinutesWatched") or 0.0) for day in daily
         ),
@@ -1292,6 +1290,24 @@ def _nonnegative_int(value: Any, label: str) -> int:
     if parsed < 0:
         raise ValueError(f"YouTube {label} must not be negative")
     return parsed
+
+
+def _net_total(daily: list[dict[str, Any]], metric: str) -> int:
+    """Sum a daily metric that YouTube reports net of removals.
+
+    Likes and comments are net counts per day: a day on which more viewers
+    unliked than liked reads negative. Rejecting that day failed the whole
+    collection pass, so the signed days are summed and only the window total
+    is floored at zero.
+    """
+
+    total = 0
+    for day in daily:
+        try:
+            total += int(day.get(metric, 0))
+        except (TypeError, ValueError):
+            raise ValueError(f"YouTube {metric} was not an integer") from None
+    return max(total, 0)
 
 
 def _optional_nonnegative_int(value: Any) -> int | None:
