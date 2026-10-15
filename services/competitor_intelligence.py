@@ -317,11 +317,44 @@ class CompetitorIntelligenceStore:
 
         if max_age_hours is None:
             return True
-        captured = self.last_captured_at()
-        if captured is None:
+        # A pass that captured nothing leaves no newer observation, so measuring
+        # from observations alone re-runs a failing capture every cycle.
+        stamps = [
+            stamp
+            for stamp in (self.last_captured_at(), self.last_attempted_at())
+            if stamp is not None
+        ]
+        if not stamps:
             return True
+        captured = max(stamps)
         instant = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         return instant - captured >= timedelta(hours=max_age_hours)
+
+    def record_attempt(self, *, attempted_at: datetime) -> None:
+        """Remember when a capture pass last ran, whatever it captured."""
+
+        stamp = attempted_at.astimezone(timezone.utc).isoformat()
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO competitor_capture_state (singleton, last_attempted_at)
+                VALUES (1, ?)
+                ON CONFLICT(singleton) DO UPDATE SET last_attempted_at = excluded.last_attempted_at
+                """,
+                (stamp,),
+            )
+            connection.commit()
+
+    def last_attempted_at(self) -> datetime | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT last_attempted_at FROM competitor_capture_state WHERE singleton = 1"
+            ).fetchone()
+        if row is None:
+            return None
+        return datetime.fromisoformat(str(row["last_attempted_at"])).astimezone(
+            timezone.utc
+        )
 
     def channel_counts(self) -> dict[str, int]:
         with self._connection() as connection:
@@ -390,6 +423,14 @@ class CompetitorIntelligenceStore:
                 ON competitor_videos (channel_id, view_count DESC)
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS competitor_capture_state (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    last_attempted_at TEXT NOT NULL
+                )
+                """
+            )
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -444,6 +485,7 @@ class CompetitorIntelligenceService:
                 seen += 1
                 if self.store.record(video, observed_at=observed_at):
                     new += 1
+        self.store.record_attempt(attempted_at=observed_at)
         return CaptureSummary(
             channels_requested=len(handles),
             channels_captured=captured,

@@ -130,3 +130,47 @@ async def test_a_scheduled_run_skips_a_fresh_ledger_without_fetching(
 
     assert exit_code == 0
     assert "skip" in capsys.readouterr().out.casefold()
+
+
+def test_a_failed_capture_still_waits_out_the_interval(store) -> None:
+    """Regression: on the Oracle VM every channel failed, the ledger never got
+    a newer observation, and capture re-ran all 17 TikTok fetches every
+    15-minute cycle from the same blocked IP."""
+
+    store.record(_video("a"), observed_at=NOW - timedelta(days=3))
+    store.record_attempt(attempted_at=NOW - timedelta(hours=1))
+
+    assert store.is_capture_due(max_age_hours=24, now=NOW) is False
+    assert store.is_capture_due(max_age_hours=24, now=NOW + timedelta(hours=24)) is True
+
+
+def test_only_the_latest_attempt_is_kept(store) -> None:
+    store.record_attempt(attempted_at=NOW - timedelta(hours=5))
+    store.record_attempt(attempted_at=NOW - timedelta(hours=1))
+
+    assert store.last_attempted_at() == NOW - timedelta(hours=1)
+
+
+@pytest.mark.asyncio
+async def test_capture_records_an_attempt_even_when_every_channel_fails(
+    tmp_path,
+) -> None:
+    from services.competitor_intelligence import CompetitorIntelligenceService
+
+    settings = Settings(
+        competitor_intelligence_ledger_path=tmp_path / "competitor.sqlite",
+        mock_mode=True,
+        _env_file=None,
+    )
+    service = CompetitorIntelligenceService(settings=settings)
+
+    async def blocked(handle: str):
+        raise RuntimeError("competitor metadata capture failed")
+
+    service._fetch_channel = blocked  # type: ignore[method-assign]
+    summary = await service.capture(channels=["peer_a", "peer_b"], now=NOW)
+
+    assert summary.channels_captured == 0
+    store = CompetitorIntelligenceStore(settings=settings)
+    assert store.last_attempted_at() == NOW
+    assert store.is_capture_due(max_age_hours=24, now=NOW + timedelta(hours=1)) is False
