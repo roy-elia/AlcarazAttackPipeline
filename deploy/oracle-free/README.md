@@ -231,3 +231,30 @@ the laptop can still start.
 Stop and disable the cloud unit, run `manage_publisher_host.py handoff` on the
 VM, restore that backup on the laptop, run `manage_publisher_host.py claim` on
 the laptop, then reinstall the LaunchAgent.
+
+### Encrypted state backup
+
+The VM is the only copy of live state once it publishes. A daily timer writes
+an authenticated, encrypted archive to `runs/backups/` at 13:30 Toronto. That
+is after the posting window and well before the quiet hour, and it never
+catches up inside a window. It then prunes verified archives (the newest 8
+are kept, plus anything under 90 days old).
+
+The key lives outside the project tree, at
+`~/.config/alcaraz-attack-pipeline/private-backup.key`. Use the laptop's key,
+so either machine can verify the other's archives. Laptop window:
+
+```bash
+[ "$(uname -s)" = Darwin ] || { echo "Run on the laptop"; exit 1; }
+ssh ubuntu@<vm> 'install -d -m 0700 ~/.config/alcaraz-attack-pipeline' && scp ~/Library/"Application Support"/AlcarazAttackPipeline/private-backup.key ubuntu@<vm>:.config/alcaraz-attack-pipeline/private-backup.key && ssh ubuntu@<vm> 'chmod 0600 ~/.config/alcaraz-attack-pipeline/private-backup.key'
+```
+
+VM window, outside 23:00-12:00 Toronto:
+
+```bash
+[ "$(uname -s)" = Linux ] && [ "$(hostname)" = alcaraz-pipeline ] || { echo "Run on the VM"; exit 1; }
+cd ~/AlcarazAttackPipeline && sudo ./deploy/oracle-free/install-backup-timer.sh && sudo systemctl start alcaraz-state-backup.service && journalctl -u alcaraz-state-backup.service -n 20 --no-pager && sudo systemctl enable --now alcaraz-state-backup.timer
+```
+
+Off-host copy: `deploy/oracle-free/pull-backups.sh ubuntu@<vm>` on the laptop
+copies new archives to `~/AlcarazBackups/vm` and verifies the newest one.

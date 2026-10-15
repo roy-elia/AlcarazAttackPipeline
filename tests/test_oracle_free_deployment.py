@@ -15,6 +15,8 @@ def test_shell_scripts_parse() -> None:
         "bootstrap.sh",
         "install-service.sh",
         "install-digest-timer.sh",
+        "install-backup-timer.sh",
+        "pull-backups.sh",
         "verify.sh",
     ):
         result = subprocess.run(
@@ -226,3 +228,45 @@ def test_digest_installer_never_enables_and_requires_the_publisher() -> None:
     assert not any("systemctl start" in line for line in commands)
     assert "manage_publisher_host.py\" status" in installer
     assert "this_machine_publishes" in installer
+
+
+def test_backup_timer_runs_outside_the_posting_window_and_never_catches_up() -> None:
+    timer = (DEPLOY_DIR / "alcaraz-state-backup.timer").read_text()
+
+    # The window is 00:00-12:00 Toronto and the hour before it is quiet too.
+    assert "OnCalendar=*-*-* 13:30:00 America/Toronto" in timer
+    # A catch-up run after a reboot could land inside the window.
+    assert "Persistent=false" in timer
+    assert "Persistent=true" not in timer
+
+
+def test_backup_service_creates_then_prunes_with_a_key_outside_the_project() -> None:
+    service = (DEPLOY_DIR / "alcaraz-state-backup.service.in").read_text()
+    starts = [line for line in service.splitlines() if line.startswith("ExecStart=")]
+
+    assert len(starts) == 2
+    assert "backup_private_state.py create" in starts[0]
+    assert "backup_private_state.py prune" in starts[1]
+    assert "--apply" in starts[1]
+    assert all("--key-file @@KEY_FILE@@" in line for line in starts)
+    # A missing key must fail the unit, not skip it silently.
+    assert "ConditionPathExists" not in service
+    assert "Nice=19" in service
+
+
+def test_backup_installer_never_enables_and_guards_the_key() -> None:
+    installer = (DEPLOY_DIR / "install-backup-timer.sh").read_text()
+
+    assert "systemctl enable" not in installer.replace(
+        "printf '  sudo systemctl enable", ""
+    )
+    assert "this_machine_publishes" in installer
+    assert "must not live inside the project tree" in installer
+    assert '"$key_mode" != "600"' in installer
+
+
+def test_backup_pull_runs_only_on_the_laptop_and_verifies() -> None:
+    script = (DEPLOY_DIR / "pull-backups.sh").read_text()
+
+    assert '"$(uname -s)" != "Darwin"' in script
+    assert "backup_private_state.py" in script and "verify" in script
