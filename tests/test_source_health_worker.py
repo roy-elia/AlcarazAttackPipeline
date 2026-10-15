@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -460,3 +462,46 @@ async def test_persistent_tiktok_block_is_not_recorded_as_private_or_renamed(
         == source_health_worker.HANDLE_DRIFT_FAILURE_THRESHOLD
     )
     assert alerts == []
+
+
+@pytest.mark.asyncio
+async def test_worker_reports_this_cycles_probe_outcomes(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    """reason_counts is standing state; the cycle's own results must be
+    visible separately so a fresh block is distinguishable from an old one."""
+
+    from services.scraper import ScraperService
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = _block_settings(runs_dir, tmp_path, "good,blocked")
+
+    async def fetch(self, account: str) -> list[SourceVideoAsset]:
+        if account == "blocked":
+            raise ScraperService._tiktok_profile_discovery_error(_BLOCK_OUTPUT)
+        return [_asset(account, f"{account}-1", "Alcaraz wins a full rally")]
+
+    _patch_block_worker(monkeypatch, settings, fetch)
+    capsys.readouterr()
+
+    result = await source_health_worker.main(
+        (
+            "--source",
+            "tiktok",
+            "--destination",
+            "youtube_shorts",
+            "--runs-dir",
+            str(runs_dir),
+            "--accounts",
+            "good",
+            "blocked",
+        )
+    )
+
+    assert result == 0
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["probe_outcomes"] == {"listed": 1, "provider_blocked": 1}
+    assert report["blocked_accounts"] == ["blocked"]

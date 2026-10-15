@@ -394,8 +394,9 @@ class Settings(BaseSettings):
         le=24 * 60 * 60,
         description=(
             "Flat backoff after TikTok returns no profile data to this host, as it "
-            "does when it bot-checks a datacenter IP. It does not double, because "
-            "the block is about the host and clears on its own."
+            "does when it bot-checks a datacenter IP, and after a provider fault "
+            "or probe timeout. It does not double, because these are about the "
+            "host or provider and clear on their own."
         ),
     )
     source_registry_irrelevant_retry_seconds: int = Field(

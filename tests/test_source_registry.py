@@ -316,3 +316,86 @@ def test_registry_refuses_an_unknown_schema_version(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="unsupported source registry schema"):
         _registry(tmp_path)
+
+
+def _fail(registry: SourceRegistry, account: str, error: str, at: datetime) -> None:
+    registry.record_failure(
+        account,
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        error_type=error,
+        now=at,
+    )
+
+
+def _health(registry: SourceRegistry, account: str):
+    health = registry.get(
+        account,
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+    assert health is not None
+    return health
+
+
+@pytest.mark.parametrize("error", ["provider_unavailable", "probe_timeout"])
+def test_provider_faults_get_the_flat_host_backoff(tmp_path: Path, error: str) -> None:
+    """Regression: an unrecognised TikTok refusal doubled up to 96 hours."""
+
+    registry = _registry(tmp_path)
+    registry.register_many(
+        ["flaky"],
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=NOW,
+    )
+    for hour in range(4):
+        _fail(registry, "flaky", error, NOW + timedelta(hours=hour))
+
+    health = _health(registry, "flaky")
+    assert health.consecutive_failures == 4
+    assert health.retry_after == NOW + timedelta(hours=3) + timedelta(
+        seconds=registry.settings.source_registry_blocked_retry_seconds
+    )
+
+
+def test_private_failure_after_blocks_starts_its_own_count(tmp_path: Path) -> None:
+    """A run of blocks must not push a real private profile past the
+    handle-drift threshold, where the crossing alert would never fire."""
+
+    registry = _registry(tmp_path)
+    registry.register_many(
+        ["gone"],
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=NOW,
+    )
+    for hour in range(5):
+        _fail(registry, "gone", "provider_blocked", NOW + timedelta(hours=hour))
+    _fail(registry, "gone", "profile_restricted", NOW + timedelta(hours=6))
+
+    health = _health(registry, "gone")
+    assert health.consecutive_failures == 1
+    assert health.reason_code == "profile_restricted"
+    assert health.retry_after == NOW + timedelta(hours=6) + timedelta(
+        seconds=registry.settings.source_registry_unavailable_retry_seconds
+    )
+
+
+def test_block_after_profile_failures_is_not_a_third_profile_failure(
+    tmp_path: Path,
+) -> None:
+    registry = _registry(tmp_path)
+    registry.register_many(
+        ["mixed"],
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=NOW,
+    )
+    _fail(registry, "mixed", "profile_empty", NOW)
+    _fail(registry, "mixed", "profile_empty", NOW + timedelta(hours=1))
+    _fail(registry, "mixed", "provider_blocked", NOW + timedelta(hours=2))
+
+    health = _health(registry, "mixed")
+    assert health.consecutive_failures == 1
+    assert health.reason_code == "provider_blocked"

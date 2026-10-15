@@ -15,7 +15,7 @@ from services.candidate_queue import CandidateQueue
 from services.rights_ledger import RightsLedger
 from services.scraper import ScraperService, TikTokProfileDiscoveryError
 from services.source_quality import source_content_score
-from services.source_registry import SourceRegistry
+from services.source_registry import HOST_FAILURE_REASON_CODES, SourceRegistry
 from services.telegram import default_scheduler_notifier
 
 
@@ -61,6 +61,15 @@ def _handle_drift_accounts(
             continue
         drifted.append((item.account, str(reason)))
     return sorted(drifted)
+
+
+def _count_outcomes(outcomes: dict[str, str]) -> dict[str, int]:
+    """Count this cycle's probe results by outcome code."""
+
+    counts: dict[str, int] = {}
+    for outcome in outcomes.values():
+        counts[outcome] = counts.get(outcome, 0) + 1
+    return dict(sorted(counts.items()))
 
 
 def _failure_reason_code(exc: Exception) -> str:
@@ -158,6 +167,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
     semaphore = asyncio.Semaphore(settings.tiktok_local_discovery_concurrency)
 
     reachable: list[str] = []
+    # What this cycle's probes returned, per account. reason_counts below is
+    # the standing state of every enabled source, which hides whether a block
+    # happened now or days ago.
+    outcomes: dict[str, str] = {}
     async with ScraperService(settings=settings) as scraper:
         async def probe(account: str) -> None:
             async with semaphore:
@@ -170,8 +183,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
                         destination_platform=destination,
                         error_type=_failure_reason_code(exc),
                     )
+                    outcomes[account] = _failure_reason_code(exc)
                     return
                 reachable.append(account)
+                outcomes[account] = "listed"
                 tennis_count = sum(
                     1 for video in videos if source_content_score(video) > 0
                 )
@@ -225,6 +240,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
             {
                 "source_health": "completed",
                 "probed": len(due),
+                "probe_outcomes": _count_outcomes(outcomes),
+                "blocked_accounts": sorted(
+                    account
+                    for account, outcome in outcomes.items()
+                    if outcome in HOST_FAILURE_REASON_CODES
+                ),
                 "queue_starved": queue_starved,
                 "starvation_recovery_probes": len(starvation_accounts),
                 "active_accounts": active,

@@ -156,6 +156,54 @@ def test_tiktok_ytdlp_output_keeps_only_valid_profile_metadata() -> None:
             "provider_blocked",
         ),
         (
+            # TikTok's own private status (10222) on a page that had user data.
+            b"ERROR: [TikTok:user] x: This user's account is private. Log into "
+            b"an account that has access",
+            TikTokProfileRestrictedError,
+            "profile_restricted",
+        ),
+        (
+            # Both lines appear together when warnings are not suppressed; the
+            # block decides, because the warning is printed on every block.
+            b"WARNING: This user's account is either private or has embedding "
+            b"disabled\nERROR: Unable to extract secondary user ID",
+            TikTokProfileBlockedError,
+            "provider_blocked",
+        ),
+        (
+            b"ERROR: Your IP address is blocked from accessing this post",
+            TikTokProfileBlockedError,
+            "provider_blocked",
+        ),
+        (
+            b"ERROR: Unable to solve JS challenge",
+            TikTokProfileBlockedError,
+            "provider_blocked",
+        ),
+        (
+            b"ERROR: TikTok is requiring login for access to this content",
+            TikTokProfileBlockedError,
+            "provider_blocked",
+        ),
+        (
+            b"ERROR: Unable to download JSON metadata: HTTP Error 403: Forbidden",
+            TikTokProfileBlockedError,
+            "provider_blocked",
+        ),
+        (
+            b"ERROR: HTTP Error 429: Too Many Requests",
+            TikTokProfileBlockedError,
+            "provider_blocked",
+        ),
+        (
+            # A secUid listing that returns no posts. A blocked host gets this
+            # for public accounts, so it must not bench the source for days.
+            b"ERROR: This user's account is likely either private or all of "
+            b"their videos are private. Log into an account that has access",
+            TikTokProfileBlockedError,
+            "provider_blocked",
+        ),
+        (
             b"ERROR: temporary extractor breakage at https://example.test/private",
             TikTokProfileDiscoveryError,
             "provider_unavailable",

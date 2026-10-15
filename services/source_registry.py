@@ -32,6 +32,11 @@ _FAILURE_REASON_CODES = frozenset(
         "provider_unavailable",
     }
 )
+#: Failures that describe TikTok or this host rather than the profile. They get
+#: the short flat backoff and never count toward the handle-drift alert alone.
+HOST_FAILURE_REASON_CODES = frozenset(
+    {"probe_timeout", "provider_blocked", "provider_unavailable"}
+)
 _PROSPECT_REASON_CODES = _FAILURE_REASON_CODES | {"no_tennis_candidates"}
 SCHEMA_VERSION = 1
 
@@ -324,10 +329,20 @@ class SourceRegistry:
             source_platform=source_platform,
             destination_platform=destination_platform,
         )
-        failures = (health.consecutive_failures if health is not None else 0) + 1
-        if normalized_error == "provider_blocked":
-            # A host-level block says nothing about the profile; doubling it
-            # would bench a healthy source for days after the block lifts.
+        host_side = normalized_error in HOST_FAILURE_REASON_CODES
+        previous = health.last_error_type if health is not None else None
+        if previous is not None and (previous in HOST_FAILURE_REASON_CODES) != host_side:
+            # Count consecutive failures of one kind only. Otherwise a run of
+            # host blocks pushes a later private-profile failure past the
+            # handle-drift threshold without ever alerting, and a block that
+            # follows two profile failures looks like a third.
+            failures = 1
+        else:
+            failures = (health.consecutive_failures if health is not None else 0) + 1
+        if host_side:
+            # A host-level block or provider fault says nothing about the
+            # profile; doubling it would bench a healthy source for days after
+            # the block lifts.
             backoff = self.settings.source_registry_blocked_retry_seconds
         else:
             backoff = min(

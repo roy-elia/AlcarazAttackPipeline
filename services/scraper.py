@@ -193,6 +193,22 @@ class TikTokProfileBlockedError(TikTokProfileDiscoveryError):
     reason_code = "provider_blocked"
 
 
+#: yt-dlp messages that mean TikTok refused or challenged this host rather than
+#: describing the profile. The last one is what a secUid listing prints when the
+#: post list comes back empty, which a blocked host gets for a public account.
+TIKTOK_BLOCK_MARKERS = (
+    "unable to extract secondary user id",
+    "your ip address is blocked",
+    "unable to solve js challenge",
+    "unable to extract challenge data",
+    "unexpected response from webpage request",
+    "requiring login for access",
+    "http error 403",
+    "http error 429",
+    "likely either private or all of their videos are private",
+)
+
+
 #: Failures that describe the provider or the host rather than the profile.
 RETRYABLE_TIKTOK_PROFILE_REASON_CODES = frozenset(
     {"provider_unavailable", "provider_blocked"}
@@ -1090,16 +1106,23 @@ class ScraperService:
             return TikTokProfileEmptyError(
                 "TikTok profile has no publicly discoverable videos"
             )
-        if "private or has embedding disabled" in message:
+        if "this user's account is private" in message:
+            # TikTok's own private-account status (10222) on a profile page that
+            # did carry user data. This is the only reliable private signal.
             return TikTokProfileRestrictedError(
                 "TikTok profile is not anonymously discoverable"
             )
-        if "unable to extract secondary user id" in message:
-            # The profile page came back without its user data. From a home IP
-            # that means a wrong handle; from a datacenter IP it is usually a
-            # bot check, so it must not be recorded as a private profile.
+        if any(marker in message for marker in TIKTOK_BLOCK_MARKERS):
+            # The profile page came back without its user data, or the request
+            # was challenged. From a home IP the first can mean a wrong handle;
+            # from a datacenter IP it is usually a bot check, so it must not be
+            # recorded as a private profile.
             return TikTokProfileBlockedError(
                 "TikTok returned no profile data for this host"
+            )
+        if "private or has embedding disabled" in message:
+            return TikTokProfileRestrictedError(
+                "TikTok profile is not anonymously discoverable"
             )
         return TikTokProfileDiscoveryError("TikTok profile discovery failed")
 
