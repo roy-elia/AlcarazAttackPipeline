@@ -11,7 +11,12 @@ DEPLOY_DIR = PROJECT_ROOT / "deploy" / "oracle-free"
 
 
 def test_shell_scripts_parse() -> None:
-    for name in ("bootstrap.sh", "install-service.sh", "verify.sh"):
+    for name in (
+        "bootstrap.sh",
+        "install-service.sh",
+        "install-digest-timer.sh",
+        "verify.sh",
+    ):
         result = subprocess.run(
             ["bash", "-n", str(DEPLOY_DIR / name)],
             capture_output=True,
@@ -193,3 +198,31 @@ def test_bootstrap_refuses_on_a_non_linux_host() -> None:
     )
     assert result.returncode == 2
     assert "Oracle VM" in result.stderr
+
+
+def test_digest_timer_matches_the_laptop_slot_and_sends() -> None:
+    service = (DEPLOY_DIR / "alcaraz-weekly-digest.service.in").read_text()
+    timer = (DEPLOY_DIR / "alcaraz-weekly-digest.timer").read_text()
+
+    assert "Type=oneshot" in service
+    assert "digest_worker.py --send" in service
+    assert "User=@@SERVICE_USER@@" in service
+    assert "UMask=0077" in service
+    assert "TOKEN=" not in service
+    # com.alcarazattack.digest.weekly ran Monday 09:00 on the laptop's Eastern clock.
+    assert "OnCalendar=Mon *-*-* 09:00:00 America/Toronto" in timer
+    assert "Persistent=true" in timer
+
+
+def test_digest_installer_never_enables_and_requires_the_publisher() -> None:
+    installer = (DEPLOY_DIR / "install-digest-timer.sh").read_text()
+    commands = [
+        line.strip()
+        for line in installer.splitlines()
+        if line.strip() and not line.strip().startswith(("#", "printf"))
+    ]
+
+    assert not any("systemctl enable" in line for line in commands)
+    assert not any("systemctl start" in line for line in commands)
+    assert "manage_publisher_host.py\" status" in installer
+    assert "this_machine_publishes" in installer

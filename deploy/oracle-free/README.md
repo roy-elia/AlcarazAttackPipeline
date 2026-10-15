@@ -177,6 +177,29 @@ sudo journalctl -u alcaraz-attack-pipeline.service -n 100 --no-pager
 Reboot once and confirm the unit returns to `active (running)`. Keep the laptop
 copy stopped.
 
+### Weekly digest
+
+The digest reads the publishing machine's ledgers, so once this VM publishes,
+the laptop's copy reports stale numbers. Move it here: unload it on the laptop
+first, or both machines send one each Monday.
+
+```bash
+[ "$(uname -s)" = "Darwin" ] || { echo "Wrong machine: laptop only"; exit 1; }
+launchctl bootout "gui/$(id -u)/com.alcarazattack.digest.weekly"
+```
+
+Then on the VM:
+
+```bash
+[ "$(uname -s)" = "Linux" ] || { echo "Wrong machine: VM only"; exit 1; }
+cd ~/AlcarazAttackPipeline
+sudo ./deploy/oracle-free/install-digest-timer.sh
+sudo systemctl enable --now alcaraz-weekly-digest.timer
+systemctl list-timers alcaraz-weekly-digest.timer --no-pager
+```
+
+It fires Monday 09:00 Toronto time, the laptop's old slot.
+
 ## Publisher-host guard
 
 Each live cycle checks `runs/publisher-host.json` in preflight, and the publish
