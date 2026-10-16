@@ -58,6 +58,10 @@ EXIT_PIPELINE_ERROR = 21
 # (kind, human_message) -> None. Best-effort; must never raise into the scheduler.
 NotifyHook = Callable[[str, str], None]
 _BASE_ENV_KEYS = {
+    # A path, not a secret: where systemd put the unit's decrypted credentials.
+    # The strategist and optimizer run in a child process and need it to find
+    # the Anthropic key; the key itself never travels in the environment.
+    "CREDENTIALS_DIRECTORY",
     "HOME",
     "LANG",
     "LANGGRAPH_STRICT_MSGPACK",

@@ -81,8 +81,10 @@ def test_keychain_failure_is_not_absent(monkeypatch, tmp_path) -> None:
         backend.read()
 
 
-def test_linux_backend_refuses(monkeypatch) -> None:
+def test_linux_uses_systemd_credentials_and_other_systems_refuse(monkeypatch) -> None:
     monkeypatch.setattr(anthropic_key.platform, "system", lambda: "Linux")
+    assert isinstance(anthropic_key.default_backend(), anthropic_key.SystemdCredentialBackend)
+    monkeypatch.setattr(anthropic_key.platform, "system", lambda: "FreeBSD")
     backend = anthropic_key.default_backend()
     assert isinstance(backend, UnsupportedKeyBackend)
     with pytest.raises(KeyStoreUnavailable):
