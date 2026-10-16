@@ -6,10 +6,10 @@ Status: plan only, not implemented (2026-10-16).
 
 `alcaraz-attack-pipeline.service` runs as `ubuntu`, the account the operator
 and AI sessions SSH in as. systemd makes a unit's decrypted credentials readable
-by the unit's user, so if `/run/credentials/alcaraz-attack-pipeline.service/`
-is reachable from the host namespace, any `ubuntu` process can read the
-Anthropic key while the service runs (docs/FIELD_NOTES.md records the measured
-answer). The same account also owns `.env`, OAuth tokens and the publisher
+by the unit's user through an ACL on a tmpfs in the host mount namespace, so
+any `ubuntu` process can read the Anthropic key from
+`/run/credentials/alcaraz-attack-pipeline.service/` while the service runs
+(measured with a dummy credential on 2026-10-16, docs/FIELD_NOTES.md). The same account also owns `.env`, OAuth tokens and the publisher
 record.
 
 A dedicated system user `alcaraz` with no login shell would own the state and

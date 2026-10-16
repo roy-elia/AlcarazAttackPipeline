@@ -321,10 +321,12 @@ Limits, stated plainly:
   `/var/lib/systemd/credential.secret` is outside both.
 - The service runs as `ubuntu`, the account people and AI sessions SSH in as.
   systemd makes the decrypted credential readable by the unit's user (and
-  root). Whether another `ubuntu` process can open
+  root). It does this with an ACL for the unit's uid, so any other `ubuntu`
+  process can open
   `/run/credentials/alcaraz-attack-pipeline.service/anthropic_api_key` while
-  the unit runs is recorded in docs/FIELD_NOTES.md; if it can, anyone who can
-  SSH in as `ubuntu`, including an AI session over SSH, can read the key.
+  the unit runs (measured 2026-10-16, docs/FIELD_NOTES.md). Anyone who can SSH
+  in as `ubuntu`, including an AI session over SSH, can read the key, with or
+  without sudo.
   `docs/VM_SERVICE_USER_PLAN.md` describes the fix: a dedicated no-login
   service user.
 - The backstops stay the same: a key used only by this pipeline, a Console

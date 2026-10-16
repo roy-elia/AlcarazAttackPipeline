@@ -197,11 +197,24 @@ binding. Consequences:
   group bits" would refuse every real credential.
 - The service runs as `ubuntu`, the SSH login user, which also has
   `NOPASSWD: ALL` sudo. Any `ubuntu` session, human or AI, can therefore get
-  the key through sudo regardless of where systemd puts the plaintext. Whether
-  a plain `ubuntu` process can also open
-  `/run/credentials/alcaraz-attack-pipeline.service/anthropic_api_key` while
-  the unit runs is still to be measured with a dummy credential (CI smoke step
-  and the VM test). Record the answer here.
+  the key through sudo regardless of where systemd puts the plaintext.
+- A plain `ubuntu` process can also open the running credential, without sudo.
+  Measured on the VM on 2026-10-16 with a dummy credential in a transient unit
+  running as `ubuntu`: `/run/credentials/<unit>/` is a per-unit tmpfs
+  (`ro,nosuid,nodev,noexec`) in the host mount namespace, the directory is
+  `root:root 0550` with an ACL, the file `root:root 0440` with ACL
+  `user:1001:r--`, mask `r--`, other `---`. A separate SSH shell as `ubuntu`
+  opened it. So the plaintext is readable by every `ubuntu` session while the
+  service runs; it is protected from other users and from backups, not from
+  the login user.
+- The same test confirmed the rest of the path: `systemd-creds encrypt
+  --name=anthropic_api_key -` reads stdin and writes a `root:root 0600` blob;
+  the first encrypt creates the host key `root:root 0400` and warns that it is
+  "not located on encrypted media" (the boot volume is not encrypted; Oracle
+  encrypts block volumes at rest on its side); the real backend read the dummy
+  inside a `systemd-run` unit with the matching last four characters and
+  refused outside one. All test state, including the host key it created, was
+  removed afterwards.
 - `docs/VM_SERVICE_USER_PLAN.md` is the fix: a dedicated no-login service user,
   which only helps once `ubuntu`'s sudo needs a password.
 
