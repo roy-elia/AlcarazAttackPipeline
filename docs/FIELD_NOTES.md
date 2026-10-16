@@ -147,6 +147,59 @@ are TCC-protected. `cp`, ffprobe/ffmpeg (even unsandboxed) and Finder AppleScrip
 all fail with "Operation not permitted". No CLI route works. Ask for the
 recording to be saved to `~/Desktop` or the project folder first.
 
+### The Anthropic key in the Keychain: what it protects and what it does not (2026-10-15)
+
+With `LLM_PROVIDER=anthropic` or `SOURCE_VISION_PROVIDER=anthropic`, the key is
+a generic password in the login Keychain (service
+`com.alcarazattack.anthropic-api-key`, account `pipeline`), read at call time by
+`/usr/bin/security find-generic-password ... -w` with no shell and stdout
+captured. It is never in `.env`, the environment, argv, a log or a checkpoint.
+Preflight refuses `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` in the process
+environment or `.env`, because `.env` is symlinked into every worktree and any
+tool working there can read it.
+
+The limits are real:
+
+- **Any process running as this macOS user can run `/usr/bin/security` and read
+  the item.** The first read by a new binary may raise a Keychain prompt; once
+  "Always Allow" is clicked for `security`, nothing asks again. The Claude Code
+  deny rules and the PreToolUse hook stop Claude Code from running those
+  commands. They do not stop malware, another agent, or a script.
+- The spend guard (`services/api_spend.py`) bounds what *this pipeline* spends.
+  It cannot bound anything else holding the key.
+
+The backstops that actually limit damage are outside this machine: a key used
+only by this pipeline, in a workspace with a monthly spend limit at or below
+$100 set in the Anthropic Console, and rotation (revoke and re-store) whenever
+the key may have been seen. `manage_anthropic_key.py status` shows only the
+last four characters for checking which key is stored.
+
+The Linux backend refuses on purpose. The Oracle VM has no designed secret store
+yet; do not copy the key into its environment as a shortcut.
+
+### Claude API spend: how the cap is enforced (2026-10-15)
+
+Each request reserves a worst case before it is sent: one token per UTF-8 byte
+of every text (system, schema, user), 4,784 tokens per image (Haiku 5.5
+downscales above that), all priced at the highest cache-write rate the request
+can trigger, plus `max_tokens` at the output rate. The reservation is refused if
+it would cross the UTC-month (`ANTHROPIC_MONTHLY_BUDGET_USD`, default 90), UTC-day
+(default 5) or per-run (default 1.50) limit. After the response it settles to the
+cost in `usage`. A timeout, connection error, 5xx, cancellation or crash settles
+at the full reservation; a reservation nobody settled counts at its full amount
+forever and is reported as spent once stale. 400/401/403/404/413/422/429 settle at
+zero, because the request was rejected before inference.
+
+The SDK's own retries are off (`max_retries=0`) so one request is one
+reservation. The scheduler will not start a run unless the run ceiling still
+fits in all three limits, which means the last $1.50 of a month is never spent.
+
+Pinned prices disagree with one reference: the migration brief gives Sonnet 5.5
+cache reads at $0.10/M, while Anthropic's bundled API reference (cached
+2026-10-06) says $0.20/M. The table pins $0.10 as briefed. Cache reads are the
+smallest line item, so the error is small, but check the Console pricing page
+and correct both the table and its test if $0.20 is right.
+
 ---
 
 ## Reading the instruments
