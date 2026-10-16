@@ -44,6 +44,8 @@ TIKTOK_SEC_UID_PATTERN = re.compile(r"MS4wLjABAAAA[A-Za-z0-9_-]{20,160}")
 SCHEDULER_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _DOCUMENTED_PASSTHROUGH_ENV_KEYS = frozenset(
     {
+        # Read by the metadata engine directly, never through Settings.
+        "YOUTUBE_API_KEY",
         "TIKTOK_OPEN_ID",
         "TIKTOK_REFRESH_EXPIRES_AT",
         "TIKTOK_REFRESH_EXPIRES_IN",
