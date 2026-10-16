@@ -244,6 +244,11 @@ cache reads at $0.10/M, while Anthropic's bundled API reference (cached
 smallest line item, so the error is small, but check the Console pricing page
 and correct both the table and its test if $0.20 is right.
 
+2026-10-15: the pricing page itself lists Sonnet 5.5 cache hits at $0.10/M
+(0.05x input), so the pinned value is right and the bundled reference was
+stale. Claude Opus 5.5 was added to the table from the same page ($4 in, $20
+out, $5/$8 cache writes, $0.20 cache reads) for the metadata engine's analyst.
+
 ---
 
 ## Reading the instruments

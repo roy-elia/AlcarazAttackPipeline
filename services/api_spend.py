@@ -83,6 +83,12 @@ def _prices(*values: str) -> TokenPrices:
 
 
 PRICING: Mapping[str, ModelPricing] = {
+    # Claude Opus 5.5 added 2026-10-15 from the same page, for the metadata
+    # engine's weekly analyst: $4 in, $20 out, cache writes $5 (5m) / $8 (1h),
+    # cache reads 0.05x input.
+    "claude-opus-5-5": ModelPricing(
+        standard=_prices("4.00", "20.00", "5.00", "8.00", "0.20"),
+    ),
     "claude-sonnet-5-5": ModelPricing(
         standard=_prices("2.00", "10.00", "2.50", "4.00", "0.10"),
     ),

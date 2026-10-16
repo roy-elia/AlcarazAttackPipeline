@@ -62,7 +62,12 @@ def test_pinned_prices_match_the_2026_10_10_table() -> None:
     )
     assert haiku.long_context_threshold == 100_000
     assert haiku.max_prompt_tokens == 100_000
-    assert set(api_spend.PRICING) == {"claude-sonnet-5-5", "claude-haiku-5-5"}
+    opus = api_spend.PRICING["claude-opus-5-5"]
+    assert opus.standard == api_spend.TokenPrices(
+        Decimal("4.00"), Decimal("20.00"), Decimal("5.00"), Decimal("8.00"), Decimal("0.20")
+    )
+    assert opus.long_context is None
+    assert set(api_spend.PRICING) == {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
 
 
 def test_estimate_counts_utf8_bytes_and_image_ceiling() -> None:
