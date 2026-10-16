@@ -541,6 +541,24 @@ class Settings(BaseSettings):
         default="openai",
         description="LLM backend used for live strategist and optimizer agents.",
     )
+    # YouTube Shorts formatting rules (services/youtube_metadata_rules.py).
+    # Each defaults to on, which is the pipeline's behaviour before the flags.
+    youtube_rule_title_pattern: bool = Field(
+        default=True,
+        description="Force YouTube titles to 4-5 words ending in a fire emoji.",
+    )
+    youtube_rule_two_line_description: bool = Field(
+        default=True,
+        description="Force the YouTube description to exactly two lines.",
+    )
+    youtube_rule_no_questions: bool = Field(
+        default=True,
+        description="Strip question marks from YouTube titles and question lines from descriptions.",
+    )
+    youtube_rule_reach_expansion: bool = Field(
+        default=True,
+        description="Rebuild YouTube hashtags and tags around grounded names for reach.",
+    )
     openai_model: str = Field(
         default="gpt-4o-mini",
         description="OpenAI model used for live strategist and optimizer canaries.",

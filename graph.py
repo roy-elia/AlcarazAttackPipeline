@@ -89,6 +89,8 @@ from services.candidate_queue import CandidateQueue
 from services.creative_experiments import CreativeExperimentStore
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.watermark_policy import watermark_repair_policy_fingerprint
+from services import youtube_metadata_rules as youtube_rules_module
+from services.youtube_metadata_rules import YouTubeRuleSet, youtube_rules
 from services.watermark_quality import avoided_source_mark_auto_approval_enabled
 from services.watermark_quarantine import WatermarkQuarantineStore
 from services.youtube_performance import learned_youtube_performance_instructions
@@ -1808,12 +1810,14 @@ async def optimize_node(state: PipelineState) -> dict:
                 hashtags=hashtags,
             ),
             state,
+            rules=youtube_rules(settings),
         )
         metadata = _with_required_attribution(
             _shape_caption_for_platform(
                 mock_metadata,
                 state.destination_platform == Platform.YOUTUBE_SHORTS,
                 state=state,
+                rules=youtube_rules(settings),
             ),
             state,
             settings,
@@ -2070,27 +2074,34 @@ async def optimize_node(state: PipelineState) -> dict:
     # Applies to BOTH paths: the model's own output and the fallback. Whichever
     # shipped, it spends the platform's real metadata budget rather than a
     # fraction of it.
-    metadata = _expand_metadata_for_reach(metadata, state)
+    rules = youtube_rules(settings)
+    metadata = _expand_metadata_for_reach(metadata, state, rules=rules)
     metadata = _shape_caption_for_platform(
         metadata,
         state.destination_platform == Platform.YOUTUBE_SHORTS,
         state=state,
+        rules=rules,
     )
     metadata = _with_required_attribution(metadata, state, settings)
-    platform_rule_failures = _metadata_platform_rule_failures(metadata, state)
+    platform_rule_failures = _metadata_platform_rule_failures(
+        metadata, state, rules=rules
+    )
     if platform_rule_failures and not fallback_used:
         metadata = _fallback_optimized_metadata(state)
-        metadata = _expand_metadata_for_reach(metadata, state)
+        metadata = _expand_metadata_for_reach(metadata, state, rules=rules)
         metadata = _shape_caption_for_platform(
             metadata,
             state.destination_platform == Platform.YOUTUBE_SHORTS,
             state=state,
+            rules=rules,
         )
         metadata = _with_required_attribution(metadata, state, settings)
         metadata_repaired = True
         fallback_used = True
         fallback_reason = "platform_rule_failed"
-        platform_rule_failures = _metadata_platform_rule_failures(metadata, state)
+        platform_rule_failures = _metadata_platform_rule_failures(
+            metadata, state, rules=rules
+        )
     if platform_rule_failures:
         raise ValueError(
             "optimizer metadata could not satisfy deterministic platform rules"
@@ -2172,7 +2183,7 @@ YOUTUBE_TAG_FIELD_LIMIT = 500
 #: metadata feature correlates with views at all. Spending 480 characters here
 #: bought nothing; a player's name and the ways it gets misspelled is the whole
 #: defensible case for the field.
-YOUTUBE_TAG_COUNT = 10
+YOUTUBE_TAG_COUNT = youtube_rules_module.TAG_COUNT
 
 #: Name variants and common misspellings, keyed by the roster name. These are
 #: what people actually type. Every entry is a spelling of a player the source
@@ -2209,9 +2220,11 @@ GOAT_PLAYERS = frozenset({"federer", "nadal", "djokovic"})
 #: behind a "more" tap, which costs the hook.
 TIKTOK_CAPTION_LINE_MAX_LENGTH = 150
 TIKTOK_HASHTAG_COUNT = 5
-YOUTUBE_HASHTAG_COUNT = 5
+YOUTUBE_HASHTAG_COUNT = youtube_rules_module.HASHTAG_COUNT
 #: A YouTube description opens with a one-line payoff and one line of context.
-YOUTUBE_CAPTION_MAX_LINES = 2
+YOUTUBE_CAPTION_MAX_LINES = youtube_rules_module.CAPTION_LINES
+#: Every switchable YouTube rule on: the behaviour before the flags existed.
+DEFAULT_YOUTUBE_RULES = youtube_rules(None)
 
 #: Tournaments as people actually search them. The roster stores compacted names
 #: because that is what survives OCR of a courtside board, but "madridopen" is a
@@ -2251,6 +2264,8 @@ TENNIS_NICHE_TAGS = (
 def _expand_metadata_for_reach(
     metadata: OptimizedMetadata,
     state: PipelineState,
+    *,
+    rules: YouTubeRuleSet = DEFAULT_YOUTUBE_RULES,
 ) -> OptimizedMetadata:
     """Spend the platform's real metadata budget instead of a fraction of it.
 
@@ -2289,6 +2304,10 @@ def _expand_metadata_for_reach(
         key=lambda name: (-len(name), name),
     )
     youtube = state.destination_platform == Platform.YOUTUBE_SHORTS
+    if youtube and not rules.enabled(youtube_rules_module.REACH_EXPANSION):
+        # Rule off: the writer's hashtags and tags ship as written. Playlist
+        # filing is not part of the rule and still happens.
+        return metadata.model_copy(update={"playlist": _playlist_for_players(players)})
 
     def _dedupe(values: list[str]) -> list[str]:
         seen: set[str] = set()
@@ -2428,6 +2447,7 @@ def _shape_caption_for_platform(
     youtube: bool,
     *,
     state: PipelineState | None = None,
+    rules: YouTubeRuleSet = DEFAULT_YOUTUBE_RULES,
 ) -> OptimizedMetadata:
     """Cut metadata to the shape each platform actually renders.
 
@@ -2439,19 +2459,31 @@ def _shape_caption_for_platform(
     """
 
     if youtube:
+        two_lines = rules.enabled(youtube_rules_module.TWO_LINE_DESCRIPTION)
+        no_questions = rules.enabled(youtube_rules_module.NO_QUESTIONS)
         lines = [line.strip() for line in metadata.caption.splitlines() if line.strip()]
-        if len(lines) == 1:
+        if two_lines and len(lines) == 1:
             lines = _split_sentences(lines[0], YOUTUBE_CAPTION_MAX_LINES)
-        lines = [line for line in lines if "?" not in line]
+        if no_questions:
+            lines = [line for line in lines if "?" not in line]
         if not lines:
             lines = [_statement_from_metadata(metadata.title)]
-        if len(lines) == 1:
+        if two_lines and len(lines) == 1:
             context = _statement_from_metadata(metadata.title)
             if context.casefold() == lines[0].casefold():
                 context = "Full tennis point from start to finish."
             lines.append(context)
-        caption = "\n".join(lines[:YOUTUBE_CAPTION_MAX_LINES])
-        title = _shape_youtube_title(metadata.title, state=state)
+        caption = "\n".join(lines[:YOUTUBE_CAPTION_MAX_LINES] if two_lines else lines)
+        if rules.enabled(youtube_rules_module.TITLE_PATTERN):
+            title = _shape_youtube_title(
+                metadata.title, state=state, keep_questions=not no_questions
+            )
+        elif no_questions:
+            title = " ".join(metadata.title.replace("?", " ").split()) or (
+                "Tennis point worth watching"
+            )
+        else:
+            title = metadata.title
     else:
         flattened = " ".join(metadata.caption.split())
         statements = [
@@ -2491,14 +2523,16 @@ def _shape_youtube_title(
     value: str,
     *,
     state: PipelineState | None,
+    keep_questions: bool = False,
 ) -> str:
     """Enforce the measured 4-5 word, one-emoji YouTube title pattern."""
 
+    dropped = {"\ufe0f", "\u200d"} if keep_questions else {"\ufe0f", "\u200d", "?"}
     clean = "".join(
         character
         for character in value
         if unicodedata.category(character) not in {"So", "Sk"}
-        and character not in {"\ufe0f", "\u200d", "?"}
+        and character not in dropped
     )
     words = " ".join(clean.split()).strip(" .!,:;-").split()
     grounded_players = _grounded_player_names(state)
@@ -2507,9 +2541,9 @@ def _shape_youtube_title(
         for player in grounded_players
     ):
         words = [*grounded_players[0].title().split(), *words]
-    words = words[:5]
+    words = words[: youtube_rules_module.TITLE_MAX_WORDS]
     for filler in ("tennis", "point", "moment", "replay"):
-        if len(words) >= 4:
+        if len(words) >= youtube_rules_module.TITLE_MIN_WORDS:
             break
         if filler.casefold() not in {word.casefold() for word in words}:
             words.append(filler)
@@ -2523,12 +2557,14 @@ def _shape_youtube_title(
         )
         words = [word[:per_word_limit] for word in words]
         title = " ".join(words)
-    return f"{title} 🔥"
+    return f"{title}{youtube_rules_module.TITLE_SUFFIX}"
 
 
 def _metadata_platform_rule_failures(
     metadata: OptimizedMetadata,
     state: PipelineState,
+    *,
+    rules: YouTubeRuleSet = DEFAULT_YOUTUBE_RULES,
 ) -> list[str]:
     """Return bounded rule codes after every shaping and fallback step."""
 
@@ -2536,17 +2572,27 @@ def _metadata_platform_rule_failures(
     if metadata.platform != state.destination_platform:
         failures.append("platform_mismatch")
     if state.destination_platform == Platform.YOUTUBE_SHORTS:
-        title_words = metadata.title.removesuffix(" 🔥").split()
-        if not 4 <= len(title_words) <= 5:
-            failures.append("youtube_title_word_count")
-        if not metadata.title.endswith(" 🔥"):
-            failures.append("youtube_title_emoji")
+        suffix = youtube_rules_module.TITLE_SUFFIX
+        if rules.enabled(youtube_rules_module.TITLE_PATTERN):
+            title_words = metadata.title.removesuffix(suffix).split()
+            if not (
+                youtube_rules_module.TITLE_MIN_WORDS
+                <= len(title_words)
+                <= youtube_rules_module.TITLE_MAX_WORDS
+            ):
+                failures.append("youtube_title_word_count")
+            if not metadata.title.endswith(suffix):
+                failures.append("youtube_title_emoji")
         caption_lines = [
             line for line in metadata.caption.splitlines() if line.strip()
         ]
-        if len(caption_lines) != YOUTUBE_CAPTION_MAX_LINES:
+        if rules.enabled(youtube_rules_module.TWO_LINE_DESCRIPTION) and (
+            len(caption_lines) != YOUTUBE_CAPTION_MAX_LINES
+        ):
             failures.append("youtube_caption_lines")
-        if "?" in metadata.title or "?" in metadata.caption:
+        if rules.enabled(youtube_rules_module.NO_QUESTIONS) and (
+            "?" in metadata.title or "?" in metadata.caption
+        ):
             failures.append("youtube_question")
         if len(metadata.tags) > YOUTUBE_TAG_COUNT:
             failures.append("youtube_tag_count")
