@@ -93,7 +93,7 @@ def test_linux_uses_systemd_credentials_and_other_systems_refuse(monkeypatch) ->
 
 def test_status_shows_only_the_last_four(monkeypatch, tmp_path, capsys) -> None:
     backend = _backend(monkeypatch, FakeRun(), tmp_path)
-    code, payload = manage_anthropic_key.run("status", backend)
+    code, payload = manage_anthropic_key.run("status", backend, system="Darwin")
     assert code == 0
     assert payload["present"] is True
     assert payload["last4"] == FAKE_KEY[-4:]
@@ -102,7 +102,7 @@ def test_status_shows_only_the_last_four(monkeypatch, tmp_path, capsys) -> None:
 
 
 def test_set_prints_the_operator_command_and_takes_no_key() -> None:
-    code, payload = manage_anthropic_key.run("set")
+    code, payload = manage_anthropic_key.run("set", system="Darwin")
     assert code == 0
     assert payload["run_this_yourself"] == (
         "/usr/bin/security add-generic-password -U -s "
@@ -112,7 +112,9 @@ def test_set_prints_the_operator_command_and_takes_no_key() -> None:
 
 def test_delete_uses_the_same_item(monkeypatch, tmp_path) -> None:
     fake = FakeRun(stdout="")
-    code, payload = manage_anthropic_key.run("delete", _backend(monkeypatch, fake, tmp_path))
+    code, payload = manage_anthropic_key.run(
+        "delete", _backend(monkeypatch, fake, tmp_path), system="Darwin"
+    )
     assert (code, payload) == (0, {"deleted": True})
     assert fake.calls[0][0][1:] == [
         "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT,

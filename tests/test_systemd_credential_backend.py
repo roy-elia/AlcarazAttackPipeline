@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import struct
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
+import manage_anthropic_key
 import scheduler
 from services import anthropic_key
 from services.anthropic_key import (
@@ -219,3 +221,62 @@ def test_set_command_keeps_the_key_off_argv_and_out_of_the_shell() -> None:
     )
     assert command.endswith("sudo chmod 0600 /etc/credstore.encrypted/anthropic_api_key")
     assert "$" not in command and "echo" not in command
+
+
+
+def test_linux_set_and_delete_print_root_commands_without_taking_a_key() -> None:
+    code, payload = manage_anthropic_key.run("set", system="Linux")
+    assert code == 0
+    assert payload["run_this_yourself_over_ssh"] == anthropic_key.SYSTEMD_SET_COMMAND
+    code, payload = manage_anthropic_key.run("delete", system="Linux")
+    assert payload == {
+        "run_this_yourself_over_ssh": "sudo rm /etc/credstore.encrypted/anthropic_api_key"
+    }
+
+
+def test_linux_status_inside_the_unit_reports_last_four_only(tmp_path) -> None:
+    directory = _credentials(tmp_path)
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"ciphertext")
+    unit_text = "[Service]\n" + manage_anthropic_key.CREDENTIAL_DIRECTIVE + "\n"
+    payload = manage_anthropic_key.linux_status(
+        _backend(directory),
+        credstore=blob,
+        unit_reader=lambda _unit: unit_text,
+        active_reader=lambda _unit: "active",
+        running_reader=lambda _unit: True,
+        environ={"CREDENTIALS_DIRECTORY": str(directory)},
+    )
+    assert payload["blob"]["exists"] is True
+    # A temporary file is not root-owned, so the blob check reports it.
+    assert payload["blob"]["root_owned_0600"] is False
+    assert payload["service"] == {
+        "unit": "alcaraz-attack-pipeline.service",
+        "active": "active",
+        "loads_credential": True,
+        "credential_present_in_running_unit": True,
+    }
+    assert payload["readable_here"] is True
+    assert payload["last4"] == FAKE_KEY[-4:]
+    assert FAKE_KEY[:-4] not in json.dumps(payload)
+
+
+def test_linux_status_outside_the_unit_never_reads_the_key(tmp_path) -> None:
+    class Forbidden:
+        def read(self):
+            raise AssertionError("status outside the unit must not try to read the key")
+
+        def delete(self):
+            return False
+
+    payload = manage_anthropic_key.linux_status(
+        Forbidden(),
+        credstore=tmp_path / "missing",
+        unit_reader=lambda _unit: "[Service]\n",
+        active_reader=lambda _unit: "active",
+        running_reader=lambda _unit: False,
+        environ={},
+    )
+    assert payload["blob"] == {"exists": False}
+    assert payload["service"]["loads_credential"] is False
+    assert "run-with-anthropic-key.sh" in payload["readable_here"]
