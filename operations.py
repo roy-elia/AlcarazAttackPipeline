@@ -16,6 +16,7 @@ from models import Platform
 from services.candidate_queue import CandidateQueue
 from services.operations_status import (
     DEFAULT_LAUNCH_AGENT_LABEL,
+    DEFAULT_SYSTEMD_UNIT,
     OperationsStatusService,
 )
 
@@ -74,11 +75,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     # Each route runs under its own LaunchAgent label, so the dashboard has to be
     # told which supervisor it is watching.
     status.add_argument("--launch-agent-label", default=DEFAULT_LAUNCH_AGENT_LABEL)
+    status.add_argument("--systemd-unit", default=DEFAULT_SYSTEMD_UNIT)
     serve = subparsers.add_parser("serve")
     serve.add_argument("--bind", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=None)
     serve.add_argument("--runs-dir", type=Path, default=Path("runs"))
     serve.add_argument("--launch-agent-label", default=DEFAULT_LAUNCH_AGENT_LABEL)
+    serve.add_argument("--systemd-unit", default=DEFAULT_SYSTEMD_UNIT)
     canary = subparsers.add_parser("canary")
     canary.add_argument("target", choices=("queue",))
     return parser.parse_args(argv)
@@ -95,6 +98,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings,
         runs_dir=args.runs_dir.expanduser().resolve(),
         launch_agent_label=args.launch_agent_label,
+        systemd_unit=args.systemd_unit,
     )
     if args.command == "status":
         snapshot = service.snapshot()

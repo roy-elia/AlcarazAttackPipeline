@@ -4093,6 +4093,49 @@ async def test_analysis_failure_reason_names_class_and_sanitized_message(
 
 
 @pytest.mark.asyncio
+async def test_feedback_watermark_rejection_still_logs_the_analysis_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A vision timeout on a feedback-flagged source must not read as a verdict.
+
+    On 2026-10-15 vision ReadTimeouts on the VM were all logged as "local
+    vision found a foreign social watermark". The rejection and its exact
+    reason stay, because clean-source substitution keys on it; the real
+    failure is logged beside it.
+    """
+
+    downloader = _PreviewDownloader(tmp_path)
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+    service._feedback_watermarked_accounts = frozenset({"wimbledon"})
+
+    async def vision_timeout(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(service, "analyze_file", vision_timeout)
+
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+
+    assert result.accepted == ()
+    assert len(result.rejected) == 1
+    assert result.rejected[0].reason == FOREIGN_WATERMARK_REJECTION_REASON
+    assert any(
+        "Local analysis of longpreview did not complete" in log
+        and "local analysis failed (ReadTimeout: timed out)" in log
+        for log in result.logs
+    )
+    assert any(
+        f"Rejected source longpreview: {FOREIGN_WATERMARK_REJECTION_REASON}."
+        in log
+        for log in result.logs
+    )
+
+
+@pytest.mark.asyncio
 async def test_analysis_failure_without_a_message_keeps_the_class_only_form(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,

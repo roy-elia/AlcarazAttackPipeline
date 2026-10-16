@@ -258,6 +258,40 @@ def test_status_requires_a_recent_cycle_for_route_readiness(
     assert "route_cycle_stale" in stale["alerts"]
 
 
+def test_route_cycle_stale_measures_lateness_past_the_scheduled_cycle(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    start = datetime(2026, 9, 10, tzinfo=timezone.utc)
+    heartbeat = SupervisorHeartbeat(runs_dir, interval_seconds=900)
+    heartbeat.observe_cycle(now=start)
+    heartbeat.record_cycle_outcome(20, now=start + timedelta(minutes=30))
+    # A no-candidate backoff: the next cycle is not due for two hours.
+    heartbeat.expect_next_cycle(7200, now=start + timedelta(minutes=30))
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+    service = OperationsStatusService(settings, runs_dir=runs_dir)
+
+    # Two hours after the last start, but still before the next one was due.
+    waiting = service.snapshot(now=start + timedelta(hours=2))
+    # An hour past the due time.
+    late = service.snapshot(now=start + timedelta(hours=3, minutes=30))
+
+    assert "route_cycle_stale" not in waiting["alerts"]
+    assert "route_cycle_stale" in late["alerts"]
+
+
 def test_status_reports_backup_freshness_and_key_colocation(
     tmp_path: Path,
     monkeypatch,
@@ -1307,3 +1341,81 @@ def test_status_reports_claude_api_spend(tmp_path: Path) -> None:
     assert "projected_month_end_usd" in spend
     line = _api_spend_line(spend)
     assert "$0.4000 spent" in line and "$89.5000 remaining" in line
+
+
+def _not_loaded(label: str) -> dict[str, object]:
+    return {"installed": False, "loaded": False, "healthy": False, "state": None}
+
+
+def test_supervisor_under_systemd_is_not_reported_offline(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Regression: on the Linux VM the LaunchAgent check always read "not
+    loaded", so the dashboard showed scheduler_offline for a running service."""
+
+    import subprocess
+
+    settings = _settings(tmp_path)
+    (tmp_path / "runs").mkdir()
+    monkeypatch.setattr(operations_status, "inspect_status", _not_loaded)
+    monkeypatch.setattr(operations_status, "LAUNCHCTL_BIN", tmp_path / "no-launchctl")
+    calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):  # noqa: ANN001
+        calls.append(command)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=4242\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(operations_status.subprocess, "run", fake_run)
+
+    snapshot = OperationsStatusService(settings, runs_dir=tmp_path / "runs").snapshot()
+
+    assert calls[0][1:3] == ["show", "alcaraz-attack-pipeline.service"]
+    assert snapshot["agent"]["healthy"] is True
+    assert snapshot["agent"]["state"] == "running"
+    assert "scheduler_offline" not in snapshot["alerts"]
+
+
+def test_a_stopped_systemd_unit_is_still_offline(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    monkeypatch.setattr(
+        operations_status.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n",
+            stderr="",
+        ),
+    )
+
+    status = operations_status.inspect_systemd_unit("alcaraz-attack-pipeline.service")
+
+    assert status["installed"] is True
+    assert status["loaded"] is False
+    assert status["healthy"] is False
+
+
+def test_systemd_is_not_consulted_where_launchd_exists(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    launchctl = tmp_path / "launchctl"
+    launchctl.write_text("")
+    monkeypatch.setattr(operations_status, "inspect_status", _not_loaded)
+    monkeypatch.setattr(operations_status, "LAUNCHCTL_BIN", launchctl)
+
+    def refuse(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise AssertionError("systemctl must not run on a launchd host")
+
+    monkeypatch.setattr(operations_status.subprocess, "run", refuse)
+
+    service = OperationsStatusService(_settings(tmp_path), runs_dir=tmp_path)
+
+    assert service._supervisor_status()["healthy"] is False
