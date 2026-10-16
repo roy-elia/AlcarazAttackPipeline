@@ -9,6 +9,7 @@ import json
 import math
 import os
 import stat
+import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -1609,11 +1610,42 @@ def default_scheduler_notifier(
     resolved = settings or get_settings()
 
     def notify(kind: str, message: str) -> None:
-        asyncio.run(
-            send_grouped_event_alert(
+        _run_to_completion(
+            lambda: send_grouped_event_alert(
                 event_from_kind(kind, message),
                 settings=resolved,
             )
         )
 
     return notify
+
+
+def _run_to_completion(make_coroutine: Callable[[], Any]) -> None:
+    """Run a coroutine to the end from sync code, inside an event loop or not.
+
+    The source health and performance workers call this notifier from their
+    async ``main``. ``asyncio.run`` refuses a running loop, so the send raised
+    instead of alerting, and the source health worker exited non-zero: the
+    operator lost the alert and discovery was skipped for that cycle. Inside a
+    running loop the send gets its own loop on a short-lived thread, and this
+    call still blocks until it is done and re-raises what it raised.
+    """
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(make_coroutine())
+        return
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            asyncio.run(make_coroutine())
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller
+            failures.append(exc)
+
+    worker = threading.Thread(target=run, name="telegram-notify", daemon=True)
+    worker.start()
+    worker.join()
+    if failures:
+        raise failures[0]

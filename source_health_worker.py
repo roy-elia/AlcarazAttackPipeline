@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
@@ -220,13 +221,22 @@ async def main(argv: Sequence[str] | None = None) -> int:
         # configured and quarantined, and the route just runs on fewer sources
         # until somebody investigates by hand.
         notifier = default_scheduler_notifier(settings)
-        notifier(
-            "error",
-            "Source handle(s) unreachable for "
-            f"{HANDLE_DRIFT_FAILURE_THRESHOLD} consecutive probes: "
-            + ", ".join(f"{account} ({reason})" for account, reason in drifted)
-            + ". Check whether the account was renamed, emptied or made private.",
-        )
+        try:
+            notifier(
+                "error",
+                "Source handle(s) unreachable for "
+                f"{HANDLE_DRIFT_FAILURE_THRESHOLD} consecutive probes: "
+                + ", ".join(f"{account} ({reason})" for account, reason in drifted)
+                + ". Check whether the account was renamed, emptied or made "
+                "private.",
+            )
+        except Exception as exc:  # noqa: BLE001 - the probes already ran
+            # The health state is recorded either way. A Telegram fault must not
+            # turn a finished refresh into "refresh failed, discovery skipped".
+            print(
+                f"Source handle drift alert was not sent: {exc.__class__.__name__}",
+                file=sys.stderr,
+            )
     counts: dict[str, int] = {}
     reason_counts: dict[str, int] = {}
     for item in enabled_health:

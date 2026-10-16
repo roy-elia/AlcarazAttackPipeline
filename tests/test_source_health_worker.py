@@ -505,3 +505,108 @@ async def test_worker_reports_this_cycles_probe_outcomes(
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert report["probe_outcomes"] == {"listed": 1, "provider_blocked": 1}
     assert report["blocked_accounts"] == ["blocked"]
+
+
+def _seed_two_restricted_failures(settings: Settings, runs_dir: Path) -> None:
+    registry = SourceRegistry(settings, runs_dir=runs_dir)
+    now = datetime.now(timezone.utc)
+    registry.register_many(
+        ["gone"],
+        source_platform=Platform.TIKTOK,
+        destination_platform=Platform.YOUTUBE_SHORTS,
+        now=now - timedelta(hours=4),
+    )
+    for hours_ago in (3, 2):
+        registry.record_failure(
+            "gone",
+            source_platform=Platform.TIKTOK,
+            destination_platform=Platform.YOUTUBE_SHORTS,
+            error_type="profile_restricted",
+            now=now - timedelta(hours=hours_ago),
+        )
+
+
+async def _restricted_fetch(self, account: str) -> list[SourceVideoAsset]:
+    from services.scraper import TikTokProfileRestrictedError
+
+    raise TikTokProfileRestrictedError("private")
+
+
+_GONE_ARGS = (
+    "--source",
+    "tiktok",
+    "--destination",
+    "youtube_shorts",
+    "--runs-dir",
+    "{runs}",
+    "--accounts",
+    "gone",
+)
+
+
+@pytest.mark.asyncio
+async def test_handle_drift_alert_is_sent_from_inside_the_workers_event_loop(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Regression: the real notifier called asyncio.run inside the worker's
+    running loop, raised RuntimeError, and the worker exited 1. The supervisor
+    then reported "Source health refresh failed" and skipped discovery, and the
+    drift alert itself was never sent."""
+
+    import services.telegram as telegram
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = _block_settings(runs_dir, tmp_path, "gone")
+    _seed_two_restricted_failures(settings, runs_dir)
+    _patch_block_worker(monkeypatch, settings, _restricted_fetch)
+    sent: list[str] = []
+
+    async def fake_send(event, *, settings):  # noqa: ANN001
+        sent.append(event.message if hasattr(event, "message") else str(event))
+
+    monkeypatch.setattr(telegram, "send_grouped_event_alert", fake_send)
+    monkeypatch.setattr(
+        source_health_worker,
+        "default_scheduler_notifier",
+        telegram.default_scheduler_notifier,
+    )
+
+    result = await source_health_worker.main(
+        tuple(arg.format(runs=runs_dir) for arg in _GONE_ARGS)
+    )
+
+    assert result == source_health_worker.EXIT_NO_ACTIVE_SOURCES
+    assert len(sent) == 1
+    assert "gone" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_drift_alert_does_not_fail_the_refresh(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    settings = _block_settings(runs_dir, tmp_path, "gone")
+    _seed_two_restricted_failures(settings, runs_dir)
+    _patch_block_worker(monkeypatch, settings, _restricted_fetch)
+
+    def broken_notifier(_settings):  # noqa: ANN001
+        def notify(kind: str, message: str) -> None:
+            raise RuntimeError("telegram is down")
+
+        return notify
+
+    monkeypatch.setattr(
+        source_health_worker, "default_scheduler_notifier", broken_notifier
+    )
+
+    result = await source_health_worker.main(
+        tuple(arg.format(runs=runs_dir) for arg in _GONE_ARGS)
+    )
+
+    assert result == source_health_worker.EXIT_NO_ACTIVE_SOURCES
+    assert "drift alert was not sent: RuntimeError" in capsys.readouterr().err
