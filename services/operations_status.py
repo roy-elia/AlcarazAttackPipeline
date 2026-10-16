@@ -386,10 +386,12 @@ class OperationsStatusService:
             alerts.append("metadata_platform_rules_failed")
         if cycle_state.consecutive_route_failures >= ROUTE_FAILURE_ALERT_STREAK:
             alerts.append("route_repeatedly_failing")
-        last_cycle_age = cycle_health["last_cycle_age_seconds"]
+        # Measured from when the next cycle was due, not from when the last
+        # one started: backoff waits and long cycles are not staleness.
+        cycle_overdue = cycle_health["cycle_overdue_seconds"]
         cycle_recent = bool(
-            isinstance(last_cycle_age, (int, float))
-            and last_cycle_age <= heartbeat.outage_threshold.total_seconds()
+            isinstance(cycle_overdue, (int, float))
+            and cycle_overdue <= heartbeat.outage_threshold.total_seconds()
         )
         if agent_healthy and not cycle_recent:
             alerts.append("route_cycle_stale")

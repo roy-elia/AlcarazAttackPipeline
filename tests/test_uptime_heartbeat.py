@@ -167,6 +167,34 @@ def test_cycle_state_reports_safe_ages(tmp_path: Path) -> None:
     assert payload["last_cycle_age_seconds"] == 660
 
 
+def test_cycle_state_measures_overdue_from_the_scheduled_cycle(
+    tmp_path: Path,
+) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+    heartbeat.expect_next_cycle(3600, now=START + timedelta(minutes=10))
+
+    payload = heartbeat.cycle_state().as_dict(now=START + timedelta(minutes=80))
+    not_due = heartbeat.cycle_state().as_dict(now=START + timedelta(minutes=30))
+
+    assert payload["next_cycle_due_at"] == (
+        START + timedelta(minutes=70)
+    ).isoformat()
+    assert payload["last_cycle_age_seconds"] == 4800
+    assert payload["cycle_overdue_seconds"] == 600
+    assert not_due["cycle_overdue_seconds"] == 0
+
+
+def test_cycle_state_overdue_falls_back_to_cycle_age(tmp_path: Path) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+
+    payload = heartbeat.cycle_state().as_dict(now=START + timedelta(minutes=50))
+
+    assert payload["next_cycle_due_at"] is None
+    assert payload["cycle_overdue_seconds"] == 3000
+
+
 def test_post_wake_cycle_is_the_only_catch_up_cycle(tmp_path: Path) -> None:
     heartbeat = _heartbeat(tmp_path)
     heartbeat.observe_cycle(now=START)

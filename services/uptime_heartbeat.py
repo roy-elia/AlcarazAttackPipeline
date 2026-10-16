@@ -82,6 +82,7 @@ class SupervisorCycleState:
     consecutive_route_failures: int
     last_catch_up_at: datetime | None
     missed_publication_windows: int
+    next_cycle_due_at: datetime | None = None
 
     def as_dict(self, *, now: datetime | None = None) -> dict[str, object]:
         instant = _utc(now or datetime.now(timezone.utc))
@@ -96,6 +97,17 @@ class SupervisorCycleState:
                 self.last_cycle_at.isoformat() if self.last_cycle_at else None
             ),
             "last_cycle_age_seconds": age(self.last_cycle_at),
+            "next_cycle_due_at": (
+                self.next_cycle_due_at.isoformat()
+                if self.next_cycle_due_at
+                else None
+            ),
+            # Lateness past the time the supervisor said the next cycle would
+            # start, the same reference the outage alert uses. Falls back to
+            # the start-to-start age when no due time was recorded.
+            "cycle_overdue_seconds": age(
+                _cycle_reference(self.last_cycle_at, self.next_cycle_due_at)
+            ),
             "last_productive_cycle_at": (
                 self.last_productive_cycle_at.isoformat()
                 if self.last_productive_cycle_at
@@ -117,6 +129,21 @@ class SupervisorCycleState:
             ),
             "missed_publication_windows": self.missed_publication_windows,
         }
+
+
+def _cycle_reference(
+    last_cycle: datetime | None,
+    next_due: datetime | None,
+) -> datetime | None:
+    """Return the instant from which a missing cycle counts as late.
+
+    A due time older than the last cycle start is left over from an earlier
+    cycle and is ignored.
+    """
+
+    if next_due is not None and (last_cycle is None or next_due >= last_cycle):
+        return next_due
+    return last_cycle
 
 
 class SupervisorHeartbeat:
@@ -153,11 +180,7 @@ class SupervisorHeartbeat:
         # the next one was due, only lateness past that time is an outage. A
         # cycle that never finished leaves no due time, so the start-to-start
         # gap still catches a supervisor that died or slept mid-cycle.
-        reference = (
-            next_due
-            if next_due is not None and (last_cycle is None or next_due >= last_cycle)
-            else last_cycle
-        )
+        reference = _cycle_reference(last_cycle, next_due)
         outage: timedelta | None = None
         missed_windows = 0
         if reference is not None:
@@ -275,6 +298,7 @@ class SupervisorHeartbeat:
             missed_publication_windows=_non_negative_int(
                 state.get("missed_publication_windows")
             ),
+            next_cycle_due_at=_parse(state.get("next_cycle_due_at")),
         )
 
     def _read(self) -> dict[str, object]:

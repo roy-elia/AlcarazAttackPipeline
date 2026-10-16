@@ -257,6 +257,40 @@ def test_status_requires_a_recent_cycle_for_route_readiness(
     assert "route_cycle_stale" in stale["alerts"]
 
 
+def test_route_cycle_stale_measures_lateness_past_the_scheduled_cycle(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    start = datetime(2026, 9, 10, tzinfo=timezone.utc)
+    heartbeat = SupervisorHeartbeat(runs_dir, interval_seconds=900)
+    heartbeat.observe_cycle(now=start)
+    heartbeat.record_cycle_outcome(20, now=start + timedelta(minutes=30))
+    # A no-candidate backoff: the next cycle is not due for two hours.
+    heartbeat.expect_next_cycle(7200, now=start + timedelta(minutes=30))
+    monkeypatch.setattr(
+        operations_status,
+        "inspect_status",
+        lambda _label: {
+            "installed": True,
+            "loaded": True,
+            "healthy": True,
+            "state": "running",
+        },
+    )
+    service = OperationsStatusService(settings, runs_dir=runs_dir)
+
+    # Two hours after the last start, but still before the next one was due.
+    waiting = service.snapshot(now=start + timedelta(hours=2))
+    # An hour past the due time.
+    late = service.snapshot(now=start + timedelta(hours=3, minutes=30))
+
+    assert "route_cycle_stale" not in waiting["alerts"]
+    assert "route_cycle_stale" in late["alerts"]
+
+
 def test_status_reports_backup_freshness_and_key_colocation(
     tmp_path: Path,
     monkeypatch,
