@@ -65,7 +65,7 @@ async def _validate(settings: Settings, tmp_path, key: str | None = FAKE_KEY, ha
 @pytest.mark.asyncio
 async def test_anthropic_key_and_headroom_are_checked_without_ollama(tmp_path) -> None:
     checks = await _validate(_anthropic_settings(tmp_path), tmp_path)
-    assert "Anthropic API key present in the Keychain" in checks
+    assert "Anthropic API key present in the key store" in checks
     assert any(check.startswith("Claude API budget headroom $1.5") for check in checks)
     assert "anthropic text model available" in checks
 
@@ -146,7 +146,7 @@ async def test_vision_provider_selects_which_model_check_runs(
     # Only the Ollama text model was looked up; the vision model was not.
     assert requested == ["/api/tags"]
     assert "local tennis vision model available" not in claude_vision
-    assert "Anthropic API key present in the Keychain" in claude_vision
+    assert "Anthropic API key present in the key store" in claude_vision
 
     requested.clear()
     with pytest.raises(ValueError, match="qwen2.5vl:3b"):
@@ -154,3 +154,35 @@ async def test_vision_provider_selects_which_model_check_runs(
             Settings(source_vision_provider="ollama", **common), tmp_path, handler=tags
         )
     assert requested == ["/api/tags", "/api/tags"]
+
+
+@pytest.mark.asyncio
+async def test_linux_preflight_reads_the_systemd_credential_only(tmp_path) -> None:
+    from services.anthropic_key import CREDENTIAL_NAME, SystemdCredentialBackend
+
+    directory = tmp_path / "credentials"
+    directory.mkdir()
+    (directory / CREDENTIAL_NAME).write_text(FAKE_KEY)
+    (directory / CREDENTIAL_NAME).chmod(0o400)
+    settings = _anthropic_settings(tmp_path)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_no_http))
+    async with PreflightService(
+        settings=settings,
+        client=client,
+        anthropic_key_backend=SystemdCredentialBackend(
+            {"CREDENTIALS_DIRECTORY": str(directory)}
+        ),
+        env_file=tmp_path / "absent.env",
+    ) as preflight:
+        checks = await preflight.validate(_state())
+    assert "Anthropic API key present in the key store" in checks
+
+    outside = PreflightService(
+        settings=settings,
+        client=client,
+        anthropic_key_backend=SystemdCredentialBackend({}),
+        env_file=tmp_path / "absent.env",
+    )
+    with pytest.raises(ValueError, match="run-with-anthropic-key.sh"):
+        await outside.validate(_state())
+    await client.aclose()

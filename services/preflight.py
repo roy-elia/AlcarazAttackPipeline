@@ -378,7 +378,7 @@ class PreflightService:
                 f"${headroom} is below one run's ${needed} ceiling"
             )
         return [
-            "Anthropic API key present in the Keychain",
+            "Anthropic API key present in the key store",
             f"Claude API budget headroom ${headroom} covers one run",
         ]
 
