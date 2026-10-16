@@ -221,6 +221,32 @@ binding. Consequences:
 The backstops are unchanged: a key used only by this pipeline, a Console spend
 limit at or below $100, and rotation.
 
+### Claude Haiku vision rejects most clips the Ollama gate passed — measured 2026-10-16
+
+`replay_vision.py --execute` on the Mac's production audit store (run id
+`vision-replay-20261016T031412Z`, 64 requests, $0.0336 charged against a $0.14
+worst case): 19 candidates the Ollama gate had accepted, 15 of them approved by
+a human or published. Claude assessed 17 (2 failed with a pydantic
+`ValidationError` before a verdict) and, judged by the current gate thresholds,
+rejected 13, including 11 of the 15 good clips. Ollama had rejected 1, and none
+of the good ones. Agreement 5/17.
+
+Claude's rejection reasons: "combined media quality score is too low" (6),
+"did not confirm a point conclusion or reaction" (4), "unsafe zoomed or
+distorted vertical framing" (3). The thresholds were tuned on qwen2.5vl's
+scores, so this is at least partly calibration, not a worse model; the replay
+output does not keep the raw scores, so which it is has not been measured.
+
+Do not set `SOURCE_VISION_PROVIDER=anthropic` until the gate is recalibrated
+against Claude's scores. The text provider switch is independent of this.
+
+The sample only holds clips Ollama accepted, so it cannot show what Claude
+would accept that Ollama rejected.
+
+The Mac's production venv (main checkout `.venv`) did not have `anthropic`
+installed on 2026-10-16; the replay ran with the worktree's venv and the same
+commit. Install `requirements.txt` there before the Mac uses a Claude provider.
+
 ### Claude API spend: how the cap is enforced (2026-10-15)
 
 Each request reserves a worst case before it is sent: one token per UTF-8 byte
