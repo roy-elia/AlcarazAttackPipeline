@@ -218,3 +218,30 @@ async def test_optimizer_system_prompt_is_byte_stable_on_claude(monkeypatch, tmp
         assert "Return a single JSON object" not in str(prompt)
         systems.append(prompt[0][1])
     assert systems[0] == systems[1]
+
+
+@pytest.mark.asyncio
+async def test_strategist_refusal_stops_the_run_with_its_category(monkeypatch, tmp_path) -> None:
+    capture = Capture([AnthropicCallFailed("refusal", category="general_harms")])
+    monkeypatch.setattr(strategist, "create_structured_llm", capture.factory)
+    monkeypatch.setattr(strategist, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: _settings(tmp_path))
+    recorded: list[Any] = []
+    monkeypatch.setattr(
+        pipeline_graph,
+        "_audit_transition",
+        lambda event, _state, _update, payload=None: recorded.append((event, payload)),
+    )
+    source = _source("example_creator_a", "Alcaraz drop shot rally")
+    state = PipelineState(
+        source_platform=Platform.YOUTUBE_SHORTS,
+        destination_platform=Platform.TIKTOK,
+        target_accounts=["example_creator_a"],
+        scouted_videos=[source],
+    )
+    update = await pipeline_graph.strategy_node(state)
+    assert update["current_stage"] == PipelineStage.FAILED.value
+    assert "claude_refusal" in update["logs"][-1]
+    assert recorded == [
+        ("strategy_blocked", {"reason": "claude_refusal", "refusal_category": "general_harms"})
+    ]

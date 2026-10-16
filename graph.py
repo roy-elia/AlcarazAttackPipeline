@@ -1195,6 +1195,20 @@ async def strategy_node(state: PipelineState) -> dict:
             {"reason": exc.reason, "scope": getattr(exc, "scope", None)},
         )
         return update
+    except AnthropicCallFailed as exc:
+        # The strategist has no retry; a refusal, a truncated answer or a
+        # transport failure stops the run with its reason instead of crashing.
+        update = {
+            "current_stage": PipelineStage.FAILED.value,
+            "logs": [*state.logs, f"Strategist stopped: claude_{exc.reason}: {exc}"],
+        }
+        _audit_transition(
+            "strategy_blocked",
+            state,
+            update,
+            {"reason": f"claude_{exc.reason}", "refusal_category": exc.category},
+        )
+        return update
     active_brief = update.get("active_brief") or {}
     _audit_transition(
         "strategy_completed",

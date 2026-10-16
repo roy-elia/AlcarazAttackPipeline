@@ -319,6 +319,37 @@ and the private destination settings until a separate public-post review is
 complete. These files contain no credentials; copy one to `.env` only after
 filling its required secrets locally.
 
+## Claude API instead of Ollama
+
+The strategist, the metadata optimizer and the vision gate can call the Claude
+API instead of local Ollama. Ollama stays the default and its code path is kept,
+so switching either way is one `.env` line:
+
+```bash
+LLM_PROVIDER=anthropic            # strategist + optimizer: claude-sonnet-5-5
+SOURCE_VISION_PROVIDER=anthropic  # vision gate: claude-haiku-5-5
+ANTHROPIC_MONTHLY_BUDGET_USD=90
+ANTHROPIC_DAILY_BUDGET_USD=5
+ANTHROPIC_RUN_BUDGET_USD=1.50
+```
+
+The key is never put in `.env` or the environment; preflight refuses it there.
+It lives in the macOS login Keychain:
+
+```bash
+.venv/bin/python manage_anthropic_key.py set      # prints the command to run yourself
+.venv/bin/python manage_anthropic_key.py status   # present/absent and last 4 only
+```
+
+Every request reserves its worst-case cost in `runs/api_spend.sqlite` before it
+is sent and settles from the response's usage. The monthly, daily and per-run
+limits are hard gates in UTC; the scheduler will not start a run that cannot
+fit, and alerts go out at 50%, 80% and 95% of the month. Check spend with
+`.venv/bin/python manage_api_spend.py status`; `operations.py status`, the
+dashboard and the weekly digest show the same figures. The limits of Keychain
+storage and how the cap is computed are in
+[docs/FIELD_NOTES.md](docs/FIELD_NOTES.md).
+
 ## Unattended approval flow
 
 `supervisor.py` closes the manual gap between scheduled discovery and Telegram.
