@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from config import Settings, get_settings
-from manage_launch_agent import inspect_status
+from manage_launch_agent import LAUNCHCTL_BIN, inspect_status
 from models import Platform
 from services.audit import AuditService
 from services.candidate_queue import CandidateQueue
@@ -38,6 +40,10 @@ from services.youtube_performance import YouTubePerformanceStore
 
 SCHEMA_VERSION = 18
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
+#: The unit deploy/oracle-free/install-service.sh installs on the Linux VM.
+DEFAULT_SYSTEMD_UNIT = "alcaraz-attack-pipeline.service"
+SYSTEMCTL_BIN = Path("/usr/bin/systemctl")
+_SYSTEMD_UNIT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,200}\.service$")
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
 #: failure mode - a sustained 30% - rather than a bad afternoon.
@@ -182,10 +188,12 @@ class OperationsStatusService:
         *,
         runs_dir: Path | None = None,
         launch_agent_label: str = DEFAULT_LAUNCH_AGENT_LABEL,
+        systemd_unit: str = DEFAULT_SYSTEMD_UNIT,
     ) -> None:
         self.settings = settings or get_settings()
         self.runs_dir = (runs_dir or self.settings.audit_runs_dir).expanduser().resolve()
         self.launch_agent_label = launch_agent_label
+        self.systemd_unit = systemd_unit
 
     def snapshot(self, *, now: datetime | None = None) -> dict[str, Any]:
         instant = self._utc(now)
@@ -194,7 +202,7 @@ class OperationsStatusService:
         posting_start, posting_end = self.settings.scheduler_posting_window_at(
             instant
         )
-        agent_raw = inspect_status(self.launch_agent_label)
+        agent_raw = self._supervisor_status()
         queue = CandidateQueue(self.settings, runs_dir=self.runs_dir)
         source_registry = SourceRegistry(self.settings, runs_dir=self.runs_dir)
         source_health = source_registry.list_health(
@@ -630,6 +638,19 @@ class OperationsStatusService:
             return None
         return instant.astimezone(timezone.utc)
 
+    def _supervisor_status(self) -> dict[str, Any]:
+        """Report the supervisor under whichever service manager runs it.
+
+        On the Linux VM there is no launchd, so the LaunchAgent check always
+        read "not loaded" and the dashboard showed scheduler_offline for a
+        supervisor systemd was running fine. Without launchctl, ask systemd.
+        """
+
+        status = inspect_status(self.launch_agent_label)
+        if status.get("loaded") or LAUNCHCTL_BIN.is_file():
+            return status
+        return inspect_systemd_unit(self.systemd_unit)
+
     def _backup_status(self, *, now: datetime) -> dict[str, object]:
         """Project backup freshness without exposing archive or key paths."""
 
@@ -1063,3 +1084,47 @@ class OperationsStatusService:
         if parsed.tzinfo is None:
             return None
         return parsed.astimezone(timezone.utc)
+
+
+def inspect_systemd_unit(unit: str) -> dict[str, Any]:
+    """Return the same health shape as inspect_status, for a systemd unit."""
+
+    if _SYSTEMD_UNIT_PATTERN.fullmatch(unit) is None:
+        raise ValueError("systemd unit name is invalid")
+    properties: dict[str, str] = {}
+    try:
+        result = subprocess.run(
+            [
+                str(SYSTEMCTL_BIN),
+                "show",
+                unit,
+                "--property=LoadState,ActiveState,SubState,MainPID",
+            ],
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is not None and result.returncode == 0:
+        for line in result.stdout.splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                properties[key.strip()] = value.strip()
+    try:
+        pid = int(properties.get("MainPID", "0"))
+    except ValueError:
+        pid = 0
+    installed = properties.get("LoadState") == "loaded"
+    active = properties.get("ActiveState") == "active"
+    state = properties.get("SubState") or None
+    return {
+        "label": unit,
+        "installed": installed,
+        "loaded": installed and active,
+        "healthy": bool(installed and active and state == "running" and pid > 0),
+        "state": state,
+        "pid": pid or None,
+    }
