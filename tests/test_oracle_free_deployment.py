@@ -36,6 +36,9 @@ def test_service_is_linux_bounded_and_matches_live_route() -> None:
     assert "NoNewPrivileges=true" in service
     assert "SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract" in service
     assert "CLEAN_PLATE_WORKERS=1" in service
+    # CPU-only vision needs minutes per call; 120 s timed out every request.
+    assert "SOURCE_VISION_TIMEOUT_SECONDS=900" in service
+    assert "SOURCE_VISION_CANDIDATE_LIMIT=2" in service
     assert "--route tiktok_to_youtube" in service
     assert "--accounts example_creator_d example_creator_b_0" in service
     assert "--backup-accounts example_creator_c" in service

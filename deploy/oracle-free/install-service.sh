@@ -78,6 +78,8 @@ runuser -u "$SERVICE_USER" -- env \
   REMOTION_RENDER_TIMEOUT_SECONDS=3600 \
   CLEAN_PLATE_TIMEOUT_SECONDS=2400 \
   CLEAN_PLATE_WORKERS=1 \
+  SOURCE_VISION_TIMEOUT_SECONDS=900 \
+  SOURCE_VISION_CANDIDATE_LIMIT=2 \
   TMPDIR=/var/tmp/alcaraz-attack-pipeline \
   "$PROJECT_ROOT/.venv/bin/python" "$PROJECT_ROOT/manage_launch_agent.py" \
   --label com.alcarazattack.pipeline.tiktok-to-youtube verify \
