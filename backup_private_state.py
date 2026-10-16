@@ -141,6 +141,10 @@ def discover_state_files(project_root: Path) -> list[Path]:
             continue
         try:
             path.relative_to(root)
+            # A symlinked directory inside runs/ (to /run/credentials, say)
+            # passes the textual check above; the resolved path does not.
+            # Credentials are bound to this host's key and never travel.
+            Path(os.path.realpath(path)).relative_to(os.path.realpath(root))
         except ValueError as exc:
             raise ValueError("private state file escaped the project root") from exc
         discovered.append(path)
