@@ -18,6 +18,10 @@ on:
       - "probe_source_extraction.py"
       - "services/publisher_host.py"
       - "services/ytdlp_impersonation.py"
+      - "services/anthropic_key.py"
+      - "services/systemd_unit.py"
+      - "manage_anthropic_key.py"
+      - "backup_private_state.py"
 
 permissions:
   contents: read
@@ -140,6 +144,85 @@ jobs:
           sudo systemctl stop "$UNIT"
           test "$(systemctl is-active "$UNIT" || true)" = "inactive"
           sudo systemctl disable "$UNIT"
+
+      - name: The hardening drop-in installs and the unit runs under it
+        run: |
+          set -euo pipefail
+          sudo ./deploy/oracle-free/install-service.sh --with-hardening
+          sudo systemd-analyze verify "/etc/systemd/system/$UNIT"
+          test "$(systemctl show -p ProtectSystem --value "$UNIT")" = "full"
+          test "$(systemctl show -p LockPersonality --value "$UNIT")" = "yes"
+          sudo systemctl start "$UNIT"
+          sleep 45
+          systemctl is-active "$UNIT"
+          sudo systemctl stop "$UNIT"
+          sudo rm -f "/etc/systemd/system/$UNIT.d/hardening.conf"
+          sudo systemctl daemon-reload
+
+      - name: A dummy Anthropic credential reaches only the unit that loads it
+        env:
+          CREDSTORE: /etc/credstore.encrypted/anthropic_api_key
+        run: |
+          set -euo pipefail
+          systemctl --version | head -1
+          systemd-creds has-tpm2 || true
+          # Assembled at run time so no key-shaped literal sits in the repository.
+          prefix="sk-ant"
+          dummy="${prefix}-api03-ci$(openssl rand -hex 32)"
+          last4="${dummy: -4}"
+          # The operator's command, with printf standing in for the prompt.
+          printf '%s' "$dummy" | sudo systemd-creds encrypt --name=anthropic_api_key - "$CREDSTORE"
+          sudo chmod 0600 "$CREDSTORE"
+          unset dummy
+          test "$(sudo stat -c '%U:%G %a' "$CREDSTORE")" = "root:root 600"
+          # The wrapper decrypts in a transient unit and the backend accepts
+          # whatever owner, mode and ACL systemd gives the file.
+          sudo ./deploy/oracle-free/run-with-anthropic-key.sh .venv/bin/python \
+            manage_anthropic_key.py status | tee key-status.json
+          test "$(.venv/bin/python -c 'import json; print(json.load(open("key-status.json"))["last4"])')" = "$last4"
+          # Outside any unit the key is unavailable, not read from anywhere else.
+          if CREDENTIALS_DIRECTORY= .venv/bin/python -c \
+            'from services.anthropic_key import read_api_key; read_api_key()'; then exit 1; fi
+
+          # Switch the mock .env to Claude vision so the unit loads the credential.
+          cp .env env.ollama
+          { echo "SOURCE_ANALYSIS_ENABLED=true"; echo "SOURCE_VISION_ENABLED=true";
+            echo "SOURCE_VISION_PROVIDER=anthropic"; echo "LLM_PROVIDER=anthropic"; } >> .env
+          sudo ./deploy/oracle-free/install-service.sh
+          systemctl cat "$UNIT" | grep -qxF "LoadCredentialEncrypted=anthropic_api_key:$CREDSTORE"
+          if systemctl cat "$UNIT" | grep -q 'Requires=ollama.service'; then exit 1; fi
+          sudo systemctl start "$UNIT"
+          sleep 20
+          systemctl is-active "$UNIT"
+          # Reaching "active" means systemd decrypted and installed the credential;
+          # LoadCredentialEncrypted= fails the start otherwise.
+          cred="/run/credentials/$UNIT/anthropic_api_key"
+          {
+            echo "### Credential as the running unit sees it"
+            echo '```'
+            if sudo test -e "$cred"; then
+              sudo stat -c '%U:%G %a %n' "$cred" "$(dirname "$cred")"
+              sudo getfacl -p "$cred" 2>/dev/null || echo "getfacl unavailable"
+            else
+              echo "$cred is not visible from the host mount namespace"
+            fi
+            echo '```'
+            # The question that decides how strong this is: can the same login
+            # user read it from outside the unit while it runs? Opens, reads 0 bytes.
+            if head -c 0 "$cred" 2>/dev/null; then
+              echo "Login user $(id -un) CAN read the running unit's credential."
+            else
+              echo "Login user $(id -un) cannot read the running unit's credential."
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo systemctl stop "$UNIT"
+
+          # Rollback: back to Ollama, credential removed, unit re-rendered.
+          cp env.ollama .env
+          sudo rm "$CREDSTORE"
+          sudo ./deploy/oracle-free/install-service.sh
+          systemctl cat "$UNIT" | grep -qx 'Requires=ollama.service'
+          if systemctl cat "$UNIT" | grep -q LoadCredentialEncrypted; then exit 1; fi
 
       - name: Supervisor journal
         if: always()
