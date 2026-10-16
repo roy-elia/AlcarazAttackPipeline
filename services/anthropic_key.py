@@ -31,7 +31,7 @@ _TIMEOUT_SECONDS = 15
 # not refused: the adapter pins the API host explicitly, so it has no effect.
 FORBIDDEN_ENVIRONMENT_NAMES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
-# Anthropic keys (sk-ant-api03-..., sk-ant-admin01-...). No leading word
+# Anthropic keys: "sk-ant-" then the key type and body. No leading word
 # boundary, so a key glued to other text is still caught.
 ANTHROPIC_KEY_PATTERN = re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}")
 

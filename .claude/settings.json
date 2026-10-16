@@ -11,6 +11,17 @@
             "statusMessage": "Checking worktree isolation"
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/AlcarazAttackPipeline/.claude/hooks/block-main-checkout-edits.sh",
+            "timeout": 10,
+            "statusMessage": "Checking Keychain access"
+          }
+        ]
       }
     ]
   },
@@ -21,5 +32,16 @@
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "60",
     "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1",
     "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "3"
+  },
+  "permissions": {
+    "deny": [
+      "Bash(security find-generic-password:*)",
+      "Bash(/usr/bin/security find-generic-password:*)",
+      "Bash(security dump-keychain:*)",
+      "Bash(/usr/bin/security dump-keychain:*)",
+      "Bash(*find-generic-password*)",
+      "Bash(*dump-keychain*)",
+      "Bash(*com.alcarazattack.anthropic-api-key*)"
+    ]
   }
 }
