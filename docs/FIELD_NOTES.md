@@ -161,8 +161,9 @@ tool working there can read it.
 The limits are real:
 
 - **Any process running as this macOS user can run `/usr/bin/security` and read
-  the item.** The first read by a new binary may raise a Keychain prompt; once
-  "Always Allow" is clicked for `security`, nothing asks again. The Claude Code
+  the item.** An item created by `security add-generic-password` without `-T`
+  trusts `/usr/bin/security` itself, so reads through it do not prompt, and the
+  login Keychain is unlocked whenever the user is logged in. The Claude Code
   deny rules and the PreToolUse hook stop Claude Code from running those
   commands. They do not stop malware, another agent, or a script.
 - The spend guard (`services/api_spend.py`) bounds what *this pipeline* spends.
