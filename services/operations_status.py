@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from config import Settings, get_settings
 from manage_launch_agent import inspect_status
 from models import Platform
+from services.api_spend import ApiSpendBlocked, read_status as read_api_spend_status
 from services.audit import AuditService
 from services.candidate_queue import CandidateQueue
 from services.content_portfolio import build_portfolio_plan
@@ -36,7 +37,7 @@ from services.youtube_oauth_health import YouTubeOAuthHealthStore
 from services.youtube_performance import YouTubePerformanceStore
 
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 DEFAULT_LAUNCH_AGENT_LABEL = "com.alcarazattack.pipeline.tiktok-to-youtube"
 #: Renders are contended on a single machine, so an occasional loss is normal
 #: and an alert that fires on one is noise. These are set to catch the observed
@@ -613,8 +614,26 @@ class OperationsStatusService:
             "telegram_transport": telegram_transport,
             "operator_blockers": blockers,
             "recent_runs": self._recent_runs(limit=12),
+            "api_spend": self._api_spend(instant),
             "alerts": alerts,
         }
+
+    def _api_spend(self, instant: datetime) -> dict[str, object]:
+        """Claude API month-to-date spend from the ledger, read-only."""
+
+        payload: dict[str, object] = {
+            "llm_provider": self.settings.llm_provider,
+            "source_vision_provider": self.settings.source_vision_provider,
+            "in_use": self.settings.uses_anthropic_api(),
+            "monthly_budget_usd": format(self.settings.anthropic_monthly_budget_usd, "f"),
+        }
+        try:
+            status = read_api_spend_status(self.settings, clock=lambda: instant)
+        except ApiSpendBlocked as exc:
+            return {**payload, "state": "unreadable", "error": str(exc)[:200]}
+        if status is None:
+            return {**payload, "state": "no_ledger", "spent_usd": "0"}
+        return {**payload, "state": "ok", **status.as_dict()}
 
     @staticmethod
     def _parse_utc(value: object) -> datetime | None:

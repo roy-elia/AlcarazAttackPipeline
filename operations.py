@@ -30,6 +30,7 @@ HTML = b"""<!doctype html>
 <section><h2>Publishing readiness</h2><div id="readiness" class="metrics"></div></section>
 <section><h2>Operator blockers</h2><ul id="blockers"></ul></section>
 <section><h2>Source supply</h2><div id="sources" class="metrics"></div></section>
+<section><h2>Claude API spend (UTC month)</h2><div id="api_spend" class="metrics"></div></section>
 <section><h2>Recent runs</h2><table><thead><tr><th>Time</th><th>Stage</th><th>Outcome</th></tr></thead>
 <tbody id="runs"></tbody></table></section>
 <section><h2>Alerts</h2><ul id="alerts"></ul></section>
@@ -57,6 +58,7 @@ const overall=document.getElementById('overall');overall.textContent=s.overall_s
 document.getElementById('safety').innerHTML=metric('YouTube public',s.safety.youtube_public_enabled)+metric('Human approval',s.safety.human_approval_required)+metric('Local time',s.schedule.local_time)+metric('Publish window',s.schedule.publication_start+'-'+s.schedule.publication_end);
 document.getElementById('readiness').innerHTML=metric('Process',s.agent.process_running?'running':'offline')+metric('Route',s.agent.route_ready?'ready':'blocked')+metric('Consecutive route failures',s.agent.consecutive_route_failures)+metric('Last productive cycle',s.agent.last_productive_cycle_at)+metric('Last YouTube publish',s.publishing.last_successful_youtube_publish_at)+metric('Telegram polling',s.telegram_transport.reason_code)+metric('Telegram retention horizon',s.telegram_transport.retention_horizon_state)+metric('Telegram failures',s.telegram_transport.consecutive_failures)+metric('YouTube OAuth token',s.youtube_oauth.ready?'ready':s.youtube_oauth.reason_code)+metric('Google consent',s.safety.youtube_oauth_consent_in_production?'production':'action required')+metric('Google scopes',s.safety.youtube_oauth_scope_verification_complete?'verified':s.safety.youtube_oauth_personal_use_only?'not required (personal)':'action required')+metric('Derived-metric compliance',s.safety.youtube_derived_metrics_compliance_accepted?'accepted':'blocked')+metric('Playlist filing',s.safety.youtube_playlist_filing_enabled?'enabled':'least privilege')+metric('Short-source rescue',s.safety.source_short_edit_rescue_enabled?'enabled ('+s.safety.source_short_edit_rescue_min_seconds+'s)':'disabled')+metric('Approved queue',s.queue.youtube_ready+'/'+s.queue.target_depth)+metric('Queue blocker',s.queue.blocked_by||'none')+metric('Reviews pending',s.action_center.reviews_pending)+metric('Stale reviews',s.action_center.reviews_stale)+metric('TikTok delivery',s.safety.tiktok_delivery_mode)+metric('TikTok Inbox waiting',s.tiktok_handoffs.waiting_in_inbox)+metric('TikTok over SLA',s.tiktok_handoffs.over_sla)+metric('TikTok completed',s.tiktok_handoffs.publish_complete)+metric('TikTok expired',s.tiktok_handoffs.expired)+metric('Metadata fallback',Math.round(s.metadata.fallback_share*100)+'%')+metric('Subscribe-cue samples left',s.subscribe_cue.remaining_posts)+metric('Render SLO',s.render_slo.status+' ('+s.render_slo.attempts+'/'+s.render_slo.minimum_attempts+')')+metric('Feature release policy',s.render_change_policy.allowed?'open':'frozen')+metric('Render p95',s.render_slo.p95_seconds===null?'collecting':Math.round(s.render_slo.p95_seconds)+'s')+metric('Slowest render phase',s.render_slo.slowest_phase||'collecting')+metric('Creative experiment',s.creative_experiment.status)+metric('Backup age',s.private_backup.latest_age_seconds===null?'missing':Math.round(s.private_backup.latest_age_seconds/86400)+'d')+metric('Backup key',s.private_backup.key_colocated?'co-located':'separate/not local')+metric('Watermark quarantined',s.watermark_cleanup.quarantined)+metric('Machine repair pass',s.watermark_cleanup.successes+'/'+s.watermark_cleanup.attempts)+metric('Current render failures',s.render.active_failed+'/'+s.render.active_attempts)+metric('Latest current issue',s.render.active_latest_failure?s.render.active_latest_failure.category:'none');
 document.getElementById('blockers').innerHTML=(s.operator_blockers.length?s.operator_blockers:[{summary:'none',action:''}]).map(x=>`<li><b>${esc(x.summary)}</b>${x.action?' '+esc(x.action):''}</li>`).join('');
+const a=s.api_spend||{};document.getElementById('api_spend').innerHTML=metric('Provider',a.llm_provider+' / vision '+a.source_vision_provider)+metric('State',a.state)+metric('Spent',a.spent_usd===undefined?'--':'$'+a.spent_usd)+metric('Reserved',a.reserved_usd===undefined?'--':'$'+a.reserved_usd)+metric('Remaining',a.remaining_usd===undefined?'--':'$'+a.remaining_usd)+metric('Projected month end',a.projected_month_end_usd===undefined?'--':'$'+a.projected_month_end_usd)+metric('Monthly budget','$'+a.monthly_budget_usd);
 const c=s.source_health.counts;document.getElementById('sources').innerHTML=metric('Healthy',c.healthy||0)+metric('Active tracked',s.source_health.enabled_total)+metric('Ready runway',s.source_supply.runway_days===null?'no scheduled posts':s.source_supply.runway_days+'d')+metric('Discovery yield',s.source_supply.historical_yield===null?'unmeasured':Math.round(s.source_supply.historical_yield*100)+'% ('+s.source_supply.runway_confidence+')')+metric('Next content lane',s.content_portfolio.next_lane)+metric('Lane reason',s.content_portfolio.reason)+metric('Supply drought',s.source_supply.drought_active?(s.source_supply.drought_reason||'active'):'none')+metric('Tournament activity',s.source_supply.tournament_activity||'none')+metric('Recommended retry',Math.round(s.source_supply.recommended_retry_seconds/60)+'m')+metric('Rights drafts',s.rights_outreach.counts.drafted)+metric('Rights follow-ups due',s.rights_outreach.follow_ups_due)+metric('Relevant prospects',s.source_prospects.relevant)+metric('Retired prospects',s.source_prospects.retired_irrelevant);
 document.getElementById('runs').innerHTML=s.recent_runs.map(x=>`<tr><td>${esc(x.timestamp)}</td><td>${esc(x.stage)}</td><td>${esc(x.outcome)}</td></tr>`).join('');
 document.getElementById('alerts').innerHTML=(s.alerts.length?s.alerts:['none']).map(x=>`<li>${esc(x)}</li>`).join('');}
@@ -239,6 +241,19 @@ def _handler(
     return Handler
 
 
+def _api_spend_line(spend: dict[str, Any]) -> str:
+    if spend.get("state") != "ok":
+        return (
+            f"Claude API spend: {spend.get('state', 'unknown')} "
+            f"(budget ${spend.get('monthly_budget_usd', '?')})"
+        )
+    return (
+        f"Claude API spend {spend['month']}: ${spend['spent_usd']} spent, "
+        f"${spend['reserved_usd']} reserved, ${spend['remaining_usd']} remaining "
+        f"of ${spend['monthly_budget_usd']}; projected ${spend['projected_month_end_usd']}"
+    )
+
+
 def _text_status(snapshot: dict[str, Any]) -> str:
     return "\n".join(
         (
@@ -289,6 +304,7 @@ def _text_status(snapshot: dict[str, Any]) -> str:
                 if snapshot["render_change_policy"]["allowed"]
                 else "frozen"
             ),
+            _api_spend_line(snapshot.get("api_spend") or {}),
             "Metadata fallback "
             f"({snapshot['metadata']['window_days']}d): "
             f"{snapshot['metadata']['fallback']}/{snapshot['metadata']['generated']}",

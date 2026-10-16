@@ -397,3 +397,21 @@ async def test_vision_style_call_counts_images(settings: Settings) -> None:
     assert result.parsed == {"hook_text": "Alcaraz drop shot"}
     assert "system" not in factory.client.calls[0]
     assert factory.client.calls[0]["output_config"]["effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_default_threshold_alert_uses_the_grouped_telegram_path(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services import telegram
+
+    events: list[Any] = []
+
+    async def fake_grouped(event, *, settings):  # noqa: ANN001
+        events.append(event)
+
+    monkeypatch.setattr(telegram, "send_grouped_event_alert", fake_grouped)
+    await anthropic_llm.default_threshold_sender(80, settings)
+    assert len(events) == 1
+    assert "80%" in events[0].title
+    assert events[0].next_step == "manage_api_spend.py status"

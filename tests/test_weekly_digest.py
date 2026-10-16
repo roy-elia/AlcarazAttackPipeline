@@ -44,6 +44,7 @@ def _settings(tmp_path: Path) -> Settings:
         youtube_performance_ledger_path=tmp_path / "performance.sqlite",
         render_telemetry_path=tmp_path / "render-telemetry.sqlite",
         competitor_intelligence_ledger_path=tmp_path / "competitors.sqlite",
+        anthropic_spend_ledger_path=tmp_path / "api_spend.sqlite",
         _env_file=None,
     )
 
@@ -502,3 +503,24 @@ def test_do_this_week_survives_a_message_that_will_not_fit() -> None:
 
     assert len(message) <= TELEGRAM_MESSAGE_LIMIT
     assert "Do this week" in message
+
+
+def test_digest_reports_claude_api_spend(tmp_path: Path) -> None:
+    from decimal import Decimal
+
+    from services.api_spend import RequestEstimate, ledger_from_settings
+
+    settings = _settings(tmp_path)
+    report = build_digest(settings, now=NOW)
+    section = next(item for item in report.sections if item.title == "Claude API spend")
+    assert section.lines == ("no Claude API calls recorded (budget $90)",)
+
+    ledger = ledger_from_settings(settings, clock=lambda: NOW)
+    ledger.settle_unknown(
+        ledger.reserve(RequestEstimate("claude-sonnet-5-5", 1, 1, Decimal("0.25")), run_id="r"),
+        "timeout",
+    )
+    report = build_digest(settings, now=NOW)
+    section = next(item for item in report.sections if item.title == "Claude API spend")
+    assert "$0.2500 spent" in section.lines[0]
+    assert "projected month end $" in section.lines[1]

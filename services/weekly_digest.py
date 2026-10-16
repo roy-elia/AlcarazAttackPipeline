@@ -24,6 +24,7 @@ from typing import Sequence
 
 from config import Settings, get_settings
 from models import Platform
+from services.api_spend import ApiSpendBlocked, read_status as read_api_spend_status
 from services.competitor_intelligence import (
     CompetitorIntelligenceStore,
     PatternScore,
@@ -186,12 +187,36 @@ def build_digest(
         ),
         _source_section(source_scores, settings),
         _competitor_section(patterns, competitors.channel_counts()),
+        _api_spend_section(settings, instant),
     ]
     return DigestReport(
         generated_at=instant,
         sections=tuple(sections),
         proposals=_proposals(patterns),
     )
+
+
+def _api_spend_section(settings: Settings, now: datetime) -> DigestSection:
+    """Claude API month-to-date spend against the hard monthly budget."""
+
+    budget = format(settings.anthropic_monthly_budget_usd, "f")
+    try:
+        status = read_api_spend_status(settings, clock=lambda: now)
+    except ApiSpendBlocked as exc:
+        lines: tuple[str, ...] = (f"spend ledger unreadable: {str(exc)[:120]}",)
+    else:
+        if status is None:
+            lines = (f"no Claude API calls recorded (budget ${budget})",)
+        else:
+            spend = status.as_dict()
+            lines = (
+                f"{spend['month']}: ${spend['spent_usd']} spent, "
+                f"${spend['reserved_usd']} reserved, "
+                f"${spend['remaining_usd']} of ${spend['monthly_budget_usd']} left",
+                f"projected month end ${spend['projected_month_end_usd']}; "
+                f"{spend['request_count']} request(s)",
+            )
+    return DigestSection(title="Claude API spend", lines=lines, priority=40)
 
 
 def _throughput_section(

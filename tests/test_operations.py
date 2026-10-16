@@ -33,6 +33,7 @@ def _settings(tmp_path: Path) -> Settings:
         source_registry_path=tmp_path / "runs" / "source_registry.sqlite",
         youtube_oauth_health_path=tmp_path / "runs" / "oauth_health.sqlite",
         oauth_token_store_path=tmp_path / "runs" / ".secrets" / "tokens.json",
+        anthropic_spend_ledger_path=tmp_path / "runs" / "api_spend.sqlite",
         _env_file=None,
     )
 
@@ -628,7 +629,7 @@ def test_status_exposes_external_oauth_and_tiktok_operator_actions(
     snapshot = OperationsStatusService(blocked, runs_dir=runs_dir).snapshot()
     blockers = {item["code"]: item for item in snapshot["operator_blockers"]}
 
-    assert snapshot["schema_version"] == 18
+    assert snapshot["schema_version"] == 19
     assert snapshot["subscribe_cue"]["status"] == "compliance_blocked"
     assert snapshot["safety"]["youtube_oauth_consent_in_production"] is False
     assert snapshot["safety"]["youtube_oauth_scope_verification_complete"] is False
@@ -1278,3 +1279,31 @@ def test_status_surfaces_account_watermark_cleanup_quarantine(
 
     assert snapshot["watermark_cleanup"]["quarantined"] == 1
     assert "watermark_cleanup_quarantined" in snapshot["alerts"]
+
+
+def test_status_reports_claude_api_spend(tmp_path: Path) -> None:
+    from decimal import Decimal
+
+    from operations import _api_spend_line
+    from services.api_spend import RequestEstimate, ledger_from_settings
+
+    settings = _settings(tmp_path)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    empty = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()["api_spend"]
+    assert empty["state"] == "no_ledger"
+    assert not settings.anthropic_spend_ledger_path.exists()
+
+    ledger = ledger_from_settings(settings)
+    held = ledger.reserve(RequestEstimate("claude-sonnet-5-5", 1, 1, Decimal("0.40")), run_id="a")
+    ledger.settle_unknown(held, "timeout")
+    ledger.reserve(RequestEstimate("claude-haiku-5-5", 1, 1, Decimal("0.10")), run_id="b")
+
+    spend = OperationsStatusService(settings, runs_dir=runs_dir).snapshot()["api_spend"]
+    assert spend["state"] == "ok"
+    assert spend["spent_usd"] == "0.4000"
+    assert spend["reserved_usd"] == "0.1000"
+    assert spend["remaining_usd"] == "89.5000"
+    assert "projected_month_end_usd" in spend
+    line = _api_spend_line(spend)
+    assert "$0.4000 spent" in line and "$89.5000 remaining" in line
