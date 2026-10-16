@@ -474,6 +474,44 @@ class ApiSpendLedger:
             notified_thresholds=notified,
         )
 
+    def run_summary(self, run_id: str) -> dict[str, Any]:
+        """Cost and token usage recorded for one run id."""
+
+        try:
+            with self._connection() as connection:
+                rows = connection.execute(
+                    "SELECT state, reserved_micros, settled_micros, usage_json, outcome "
+                    "FROM requests WHERE run_id = ?",
+                    (run_id,),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise ApiSpendUnavailable(f"API spend ledger is unreadable: {exc}") from exc
+        totals = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        }
+        charged = 0
+        unknown_outcomes = 0
+        for row in rows:
+            if row["state"] == "settled":
+                charged += int(row["settled_micros"])
+            else:
+                charged += int(row["reserved_micros"])
+            if row["usage_json"]:
+                for name, value in json.loads(row["usage_json"]).items():
+                    if name in totals:
+                        totals[name] += int(value)
+            elif row["state"] == "settled":
+                unknown_outcomes += 1
+        return {
+            "requests": len(rows),
+            "charged_usd": _fmt(_from_micros(charged)),
+            "unknown_outcomes_charged_in_full": unknown_outcomes,
+            **totals,
+        }
+
     def run_headroom(self) -> Decimal:
         """Largest amount a newly started run could still spend today."""
 
