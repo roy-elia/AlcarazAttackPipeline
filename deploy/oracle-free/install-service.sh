@@ -7,12 +7,16 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SERVICE_USER="${SUDO_USER:-}"
 SERVICE_GROUP=""
 SERVICE_HOME=""
+CREDSTORE="/etc/credstore.encrypted/anthropic_api_key"
+WITH_HARDENING=0
 
 # This installer never enables or starts the unit. Enabling alone would start
 # it on the next reboot, and the cloud copy must not run until the operator has
 # confirmed the laptop is stopped and this VM is the recorded publisher.
-if [[ $# -ne 0 ]]; then
-  printf 'Usage: sudo %s\n' "$0" >&2
+if [[ $# -eq 1 && "$1" == "--with-hardening" ]]; then
+  WITH_HARDENING=1
+elif [[ $# -ne 0 ]]; then
+  printf 'Usage: sudo %s [--with-hardening]\n' "$0" >&2
   exit 2
 fi
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -68,36 +72,58 @@ if ! printf '%s' "$host_status" | "$PROJECT_ROOT/.venv/bin/python" -c \
   exit 2
 fi
 
-runuser -u "$SERVICE_USER" -- env \
-  HOME="$SERVICE_HOME" \
-  PATH="$PROJECT_ROOT/.venv/bin:/usr/local/bin:/usr/bin:/bin" \
-  SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract \
-  FFMPEG_BIN=/usr/bin/ffmpeg \
-  FFPROBE_BIN=/usr/bin/ffprobe \
-  REMOTION_NODE_BIN=/usr/local/bin/node \
-  REMOTION_RENDER_TIMEOUT_SECONDS=3600 \
-  CLEAN_PLATE_TIMEOUT_SECONDS=2400 \
-  CLEAN_PLATE_WORKERS=1 \
-  SOURCE_VISION_TIMEOUT_SECONDS=900 \
-  SOURCE_VISION_CANDIDATE_LIMIT=2 \
-  TMPDIR=/var/tmp/alcaraz-attack-pipeline \
-  "$PROJECT_ROOT/.venv/bin/python" "$PROJECT_ROOT/manage_launch_agent.py" \
-  --label com.alcarazattack.pipeline.tiktok-to-youtube verify \
-  --route tiktok_to_youtube --discovery-mode profiles \
-  --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c
-
-escape_sed_replacement() {
-  printf '%s' "$1" | sed 's/[&|\\]/\\&/g'
+as_service_user() {
+  runuser -u "$SERVICE_USER" -- env HOME="$SERVICE_HOME" "$@"
 }
 
-sed \
-  -e "s|@@PROJECT_ROOT@@|$(escape_sed_replacement "$PROJECT_ROOT")|g" \
-  -e "s|@@SERVICE_USER@@|$(escape_sed_replacement "$SERVICE_USER")|g" \
-  -e "s|@@SERVICE_GROUP@@|$(escape_sed_replacement "$SERVICE_GROUP")|g" \
-  -e "s|@@SERVICE_HOME@@|$(escape_sed_replacement "$SERVICE_HOME")|g" \
-  "$SCRIPT_DIR/alcaraz-attack-pipeline.service.in" \
-  > "/etc/systemd/system/$SERVICE_NAME"
-chmod 0644 "/etc/systemd/system/$SERVICE_NAME"
+# Which providers .env selects decides the unit's shape (Ollama dependency,
+# local-vision pins, the encrypted credential). Only provider names are read.
+needs="$(as_service_user "$PROJECT_ROOT/.venv/bin/python" "$SCRIPT_DIR/render_unit.py" needs)"
+uses_anthropic="$(printf '%s' "$needs" | "$PROJECT_ROOT/.venv/bin/python" -c \
+  'import json, sys; print("yes" if json.load(sys.stdin)["anthropic"] else "no")')"
+if [[ "$uses_anthropic" == "yes" ]]; then
+  # LoadCredentialEncrypted= fails the unit at start when the blob is missing,
+  # so refuse here instead of installing a unit that cannot start.
+  if [[ ! -f "$CREDSTORE" || -L "$CREDSTORE" ]]; then
+    printf '.env selects a Claude provider but %s does not exist.\n' "$CREDSTORE" >&2
+    printf 'Store the key first: .venv/bin/python manage_anthropic_key.py set\n' >&2
+    exit 2
+  fi
+  if [[ "$(stat -c '%U:%G %a' "$CREDSTORE")" != "root:root 600" ]]; then
+    printf '%s must be root:root with mode 0600.\n' "$CREDSTORE" >&2
+    exit 2
+  fi
+fi
+
+mapfile -t environment < <(as_service_user "$PROJECT_ROOT/.venv/bin/python" \
+  "$SCRIPT_DIR/render_unit.py" environment --home "$SERVICE_HOME")
+# Process substitution hides the renderer's exit status; an empty list means it failed.
+if [[ ${#environment[@]} -eq 0 ]]; then
+  printf 'Could not render the service environment.\n' >&2
+  exit 2
+fi
+verify_command=("$PROJECT_ROOT/.venv/bin/python" "$PROJECT_ROOT/manage_launch_agent.py" \
+  --label com.alcarazattack.pipeline.tiktok-to-youtube verify \
+  --route tiktok_to_youtube --discovery-mode profiles \
+  --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c)
+if [[ "$uses_anthropic" == "yes" ]]; then
+  # Live preflight reads the key, which exists only inside a unit that loads it.
+  "$SCRIPT_DIR/run-with-anthropic-key.sh" "${verify_command[@]}"
+else
+  runuser -u "$SERVICE_USER" -- env "${environment[@]}" "${verify_command[@]}"
+fi
+
+rendered="$(mktemp)"
+trap 'rm -f "$rendered"' EXIT
+as_service_user "$PROJECT_ROOT/.venv/bin/python" "$SCRIPT_DIR/render_unit.py" unit \
+  --template "$SCRIPT_DIR/alcaraz-attack-pipeline.service.in" \
+  --user "$SERVICE_USER" --group "$SERVICE_GROUP" --home "$SERVICE_HOME" > "$rendered"
+install -m 0644 "$rendered" "/etc/systemd/system/$SERVICE_NAME"
+if [[ "$WITH_HARDENING" -eq 1 ]]; then
+  install -d -m 0755 "/etc/systemd/system/$SERVICE_NAME.d"
+  install -m 0644 "$SCRIPT_DIR/alcaraz-attack-pipeline.hardening.conf" \
+    "/etc/systemd/system/$SERVICE_NAME.d/hardening.conf"
+fi
 systemctl daemon-reload
 
 printf '\nService installed, not enabled and not started.\n'

@@ -1,30 +1,20 @@
 [Unit]
 Description=Alcaraz Attack Pipeline
 Wants=network-online.target
-After=network-online.target ollama.service
-Requires=ollama.service
+After=network-online.target@@OLLAMA_AFTER@@
+@@OLLAMA_REQUIRES@@
 
 [Service]
 Type=simple
 User=@@SERVICE_USER@@
 Group=@@SERVICE_GROUP@@
 WorkingDirectory=@@PROJECT_ROOT@@
-Environment="HOME=@@SERVICE_HOME@@"
-Environment="PATH=@@PROJECT_ROOT@@/.venv/bin:/usr/local/bin:/usr/bin:/bin"
-Environment="PYTHONUNBUFFERED=1"
-Environment="SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract"
-Environment="FFMPEG_BIN=/usr/bin/ffmpeg"
-Environment="FFPROBE_BIN=/usr/bin/ffprobe"
-Environment="REMOTION_NODE_BIN=/usr/local/bin/node"
-Environment="REMOTION_RENDER_TIMEOUT_SECONDS=3600"
-Environment="CLEAN_PLATE_TIMEOUT_SECONDS=2400"
-Environment="CLEAN_PLATE_WORKERS=1"
-# Local vision runs on CPU here. One comparison request measured 8 m 55 s on
-# 2 OCPU (2026-10-15), so the 120 s default timed out every call. Two
-# candidates per run keeps discovery plus a render inside --pipeline-timeout.
-Environment="SOURCE_VISION_TIMEOUT_SECONDS=900"
-Environment="SOURCE_VISION_CANDIDATE_LIMIT=2"
-Environment="TMPDIR=/var/tmp/alcaraz-attack-pipeline"
+# Rendered by services/systemd_unit.py. The local-vision pins (900 s timeout,
+# 2 candidates) are added only while vision runs on Ollama.
+@@ENVIRONMENT@@
+# Present only when a Claude provider is configured. The blob is encrypted with
+# this host's key; systemd decrypts it into $CREDENTIALS_DIRECTORY for this unit.
+@@ANTHROPIC_CREDENTIAL@@
 ExecStart=@@PROJECT_ROOT@@/.venv/bin/python -u @@PROJECT_ROOT@@/supervisor.py --interval 900 --jitter 60 --pipeline-timeout 5400 --lock-path runs/com.alcarazattack.pipeline.tiktok-to-youtube.supervisor.lock --scheduler-lock-path runs/com.alcarazattack.pipeline.tiktok-to-youtube.scheduler.lock --ping-slug tiktok-to-youtube -- --route tiktok_to_youtube --discovery-mode profiles --accounts example_creator_d example_creator_b_0 --backup-accounts example_creator_c
 Restart=on-failure
 # supervisor.py turns SIGTERM into KeyboardInterrupt and exits 130 on purpose;
