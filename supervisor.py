@@ -912,6 +912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         sort_keys=True,
                     )
                 )
+                _expect_next_cycle(heartbeat, delay)
                 time.sleep(delay)
     except AlreadyRunningError as exc:
         print(str(exc), file=sys.stderr)
@@ -1126,6 +1127,16 @@ def _report_heartbeat(
     if message:
         _notify(notify, outcome.level, message)
     return outcome
+
+
+def _expect_next_cycle(heartbeat: SupervisorHeartbeat, delay: float) -> None:
+    """Tell the heartbeat when the next cycle is due, so a planned wait is not
+    later reported as an outage."""
+
+    try:
+        heartbeat.expect_next_cycle(delay)
+    except Exception:  # noqa: BLE001 - liveness reporting never stops a cycle
+        return
 
 
 def _beat_uptime(ping: Any) -> None:

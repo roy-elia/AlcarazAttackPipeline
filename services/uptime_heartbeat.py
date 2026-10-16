@@ -55,9 +55,10 @@ class HeartbeatOutcome:
         if self.outage_gap is not None:
             hours = self.outage_gap.total_seconds() / 3600.0
             return (
-                f"No pipeline cycle ran for {hours:.1f} hours. The machine was "
-                "asleep, off, or the LaunchAgent was not loaded; nothing was "
-                "discovered or published in that window. Cycling has resumed."
+                f"No pipeline cycle ran for {hours:.1f} hours past its scheduled "
+                "start. The machine was asleep, off, or the supervisor service "
+                "was not running; nothing was discovered or published in that "
+                "window. Cycling has resumed."
             )
         if self.daily_due:
             return "Pipeline supervisor is running; cycles are landing normally."
@@ -143,19 +144,33 @@ class SupervisorHeartbeat:
         state = self._read()
         last_cycle = _parse(state.get("last_cycle_at"))
         last_daily = _parse(state.get("last_daily_at"))
+        next_due = _parse(state.get("next_cycle_due_at"))
 
+        # The supervisor deliberately waits up to two hours between cycles
+        # (no-candidate backoff, retry cadence) and a cycle can itself run for
+        # most of an hour (render plus approval wait). Measured start to start,
+        # both read as an outage. When the previous cycle finished and said when
+        # the next one was due, only lateness past that time is an outage. A
+        # cycle that never finished leaves no due time, so the start-to-start
+        # gap still catches a supervisor that died or slept mid-cycle.
+        reference = (
+            next_due
+            if next_due is not None and (last_cycle is None or next_due >= last_cycle)
+            else last_cycle
+        )
         outage: timedelta | None = None
         missed_windows = 0
-        if last_cycle is not None:
-            gap = instant - last_cycle
+        if reference is not None:
+            gap = instant - reference
             # A clock that moved backwards is not an outage.
             if gap >= self.outage_threshold:
                 outage = gap
                 # The production schedule is daily. Count calendar boundaries,
                 # minimum one, without inventing extra work for each missed day.
-                missed_windows = max(1, (instant.date() - last_cycle.date()).days)
+                missed_windows = max(1, (instant.date() - reference.date()).days)
 
         daily_due = last_daily is None or instant - last_daily >= HEARTBEAT_INTERVAL
+        state.pop("next_cycle_due_at", None)
         state.update(
             {
                 "last_cycle_at": instant.isoformat(),
@@ -178,6 +193,21 @@ class SupervisorHeartbeat:
             catch_up_due=outage is not None,
             missed_publication_windows=missed_windows,
         )
+
+    def expect_next_cycle(
+        self,
+        delay_seconds: float,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Record when the supervisor has scheduled its next cycle to start."""
+
+        instant = _utc(now or datetime.now(timezone.utc))
+        state = self._read()
+        state["next_cycle_due_at"] = (
+            instant + timedelta(seconds=max(0.0, float(delay_seconds)))
+        ).isoformat()
+        self._write(state)
 
     def record_cycle_outcome(
         self,

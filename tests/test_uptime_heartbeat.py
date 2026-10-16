@@ -183,3 +183,62 @@ def test_post_wake_cycle_is_the_only_catch_up_cycle(tmp_path: Path) -> None:
     assert ordinary.catch_up_due is False
     assert state.last_catch_up_at == START + timedelta(hours=39, minutes=1)
     assert state.missed_publication_windows == 2
+
+
+def test_a_planned_backoff_is_not_an_outage(tmp_path: Path) -> None:
+    """The supervisor's own no-candidate backoff reaches two hours.
+
+    Measured start to start, a 10-minute cycle followed by a planned 60-minute
+    wait read as "no cycle ran for 1.2 hours, the machine was asleep".
+    """
+
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+    heartbeat.expect_next_cycle(7200, now=START + timedelta(minutes=10))
+
+    outcome = heartbeat.observe_cycle(now=START + timedelta(minutes=131))
+
+    assert outcome.outage_gap is None
+    assert outcome.catch_up_due is False
+
+
+def test_a_long_cycle_that_finished_is_not_an_outage(tmp_path: Path) -> None:
+    """A render plus a reviewer's approval wait can hold one cycle for an hour."""
+
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+    heartbeat.expect_next_cycle(900, now=START + timedelta(minutes=70))
+
+    assert heartbeat.observe_cycle(
+        now=START + timedelta(minutes=86)
+    ).outage_gap is None
+
+
+def test_lateness_past_the_planned_start_is_reported(tmp_path: Path) -> None:
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+    heartbeat.expect_next_cycle(3600, now=START + timedelta(minutes=10))
+
+    outcome = heartbeat.observe_cycle(now=START + timedelta(hours=5, minutes=10))
+
+    assert outcome.outage_gap == timedelta(hours=4)
+    assert "4.0 hours past its scheduled start" in (outcome.message or "")
+    assert outcome.catch_up_due is True
+
+
+def test_a_cycle_that_never_finished_falls_back_to_the_start_gap(
+    tmp_path: Path,
+) -> None:
+    """A supervisor killed or asleep mid-cycle never records a due time.
+
+    The due time from the cycle before must not hide that.
+    """
+
+    heartbeat = _heartbeat(tmp_path)
+    heartbeat.observe_cycle(now=START)
+    heartbeat.expect_next_cycle(7200, now=START + timedelta(minutes=10))
+    heartbeat.observe_cycle(now=START + timedelta(minutes=130))
+
+    outcome = heartbeat.observe_cycle(now=START + timedelta(hours=6))
+
+    assert outcome.outage_gap == timedelta(hours=6) - timedelta(minutes=130)

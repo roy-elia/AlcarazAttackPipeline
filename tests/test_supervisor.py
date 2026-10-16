@@ -927,6 +927,25 @@ def test_the_gap_after_an_outage_is_reported_to_the_operator(
     assert "39.0 hours" in message
 
 
+def test_the_planned_wait_is_recorded_and_never_stops_a_cycle(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from services.uptime_heartbeat import SupervisorHeartbeat
+
+    heartbeat = SupervisorHeartbeat(tmp_path, interval_seconds=900.0)
+    supervisor._expect_next_cycle(heartbeat, 3600.0)
+    state = json.loads(heartbeat.path.read_text(encoding="utf-8"))
+    assert "next_cycle_due_at" in state
+
+    class _Broken:
+        def expect_next_cycle(self, delay_seconds: float) -> None:
+            raise RuntimeError("state is unwritable")
+
+    supervisor._expect_next_cycle(_Broken(), 900.0)  # type: ignore[arg-type]
+
+
 def test_a_broken_uptime_monitor_never_stops_a_cycle() -> None:
     class _Broken:
         def beat(self) -> None:
