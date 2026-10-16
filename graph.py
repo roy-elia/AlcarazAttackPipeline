@@ -2269,25 +2269,23 @@ def _expand_metadata_for_reach(
         return metadata
     brief = state.active_brief
     analysis = brief.source.media_analysis
-    compact = _compact_text(
-        " ".join(
-            (
-                brief.hook_text or "",
-                brief.source.raw_transcript or "",
-                brief.source.audio_id or "",
-                " ".join(analysis.visible_player_names) if analysis is not None else "",
-                (analysis.visible_event_text or "") if analysis is not None else "",
-                metadata.title,
-                metadata.caption,
-            )
+    searchable = " ".join(
+        (
+            brief.hook_text or "",
+            brief.source.raw_transcript or "",
+            brief.source.audio_id or "",
+            " ".join(analysis.visible_player_names) if analysis is not None else "",
+            (analysis.visible_event_text or "") if analysis is not None else "",
+            metadata.title,
+            metadata.caption,
         )
     )
-    players = [name for name in sorted(GROUNDED_PLAYER_NAMES) if name in compact]
+    players = sorted(_grounded_names_in(searchable, GROUNDED_PLAYER_NAMES))
     # Longest match first. The roster is built from OCR aliases, so "madrid" and
     # "madridopen" both match the same board; alphabetical order handed the tag
     # to the vaguer one and produced #Madrid where #MadridOpen was meant.
     events = sorted(
-        (name for name in GROUNDED_EVENT_NAMES if name in compact),
+        _grounded_names_in(searchable, GROUNDED_EVENT_NAMES),
         key=lambda name: (-len(name), name),
     )
     youtube = state.destination_platform == Platform.YOUTUBE_SHORTS
@@ -2696,13 +2694,13 @@ def _grounded_player_names(state: PipelineState | None) -> list[str]:
             " ".join(analysis.visible_player_names) if analysis is not None else "",
         )
     )
-    compact = _compact_text(searchable_text)
+    roster_matches = _grounded_names_in(searchable_text, GROUNDED_PLAYER_NAMES)
     visible_players = list(analysis.visible_player_names) if analysis is not None else []
     players: list[str] = []
     for name in (*visible_players, *sorted(GROUNDED_PLAYER_NAMES)):
         if not name or name.casefold() in {player.casefold() for player in players}:
             continue
-        if name in visible_players or name in compact:
+        if name in visible_players or name in roster_matches:
             players.append(name)
     return players
 
@@ -2735,13 +2733,12 @@ def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
             (analysis.visible_event_text or "") if analysis is not None else "",
         )
     ).casefold()
-    compact = _compact_text(searchable_text)
 
     # Names vision actually read off the screen are grounded by definition and
     # are kept verbatim, including players outside the known roster. The roster
     # then catches names that only appear in the source's caption or transcript.
     players = _grounded_player_names(state)
-    events = [name for name in sorted(GROUNDED_EVENT_NAMES) if name in compact]
+    events = sorted(_grounded_names_in(searchable_text, GROUNDED_EVENT_NAMES))
 
     title = _bounded_text(
         brief.hook_text,
@@ -2902,10 +2899,40 @@ def _optimizer_metadata_grounding_failures(
 
 
 def _grounded_entities(value: str) -> set[str]:
-    compact = _compact_text(value)
-    entities = {name for name in GROUNDED_PLAYER_NAMES if name in compact}
-    entities.update(name for name in GROUNDED_EVENT_NAMES if name in compact)
-    return entities
+    return _grounded_names_in(value, GROUNDED_PLAYER_NAMES | GROUNDED_EVENT_NAMES)
+
+
+#: Roster names are compact ("usopen", "deminaur"); the longest spans four words
+#: of ordinary text ("Qatar ExxonMobil Open"), so six leaves room.
+_GROUNDED_NAME_MAX_WORDS = 6
+_CAMEL_CASE_BOUNDARY = re.compile(r"(?<=[a-z])(?=[A-Z])")
+
+
+def _name_tokens(value: str) -> list[str]:
+    """Lowercase ASCII words: accents dropped, camelCase hashtags split."""
+
+    split = _CAMEL_CASE_BOUNDARY.sub(" ", value)
+    decomposed = unicodedata.normalize("NFKD", split.casefold())
+    plain = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.findall(r"[a-z0-9]+", plain)
+
+
+def _grounded_names_in(value: str, names: frozenset[str] | set[str]) -> set[str]:
+    """Roster names that appear in ``value`` as whole words.
+
+    A compact roster name matches one word or a run of adjacent words joined
+    together, so "US Open", "us-open" and "#USOpen" all ground "usopen", while
+    "baseline" no longer grounds "basel" and "Basel's" still does.
+    """
+
+    tokens = _name_tokens(value)
+    runs: set[str] = set()
+    for start in range(len(tokens)):
+        joined = ""
+        for token in tokens[start : start + _GROUNDED_NAME_MAX_WORDS]:
+            joined += token
+            runs.add(joined)
+    return {name for name in names if name in runs}
 
 
 def _compact_text(value: str) -> str:
