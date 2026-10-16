@@ -517,7 +517,17 @@ class SourceMediaAnalysisService:
                         self._source_feedback_reports_watermark(video)
                         and not self._source_requires_watermark_cleanup(video)
                     ):
+                        # Reviewer feedback keeps this source rejected as
+                        # watermarked even though local vision never ran;
+                        # the reason must stay exact so clean-source
+                        # substitution still picks it up. Log the actual
+                        # failure separately so a vision outage stays visible.
                         failure_reason = FOREIGN_WATERMARK_REJECTION_REASON
+                        logs.append(
+                            f"Local analysis of {identifier} did not complete "
+                            "(reviewer feedback already flags it as "
+                            f"watermarked): {_local_analysis_failure_reason(exc)}."
+                        )
                     elif isinstance(exc, HardMediaRequirementError):
                         # A hard gate is a judgment about the source, not a
                         # failure of the analysis; its message is the reason.
