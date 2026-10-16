@@ -134,6 +134,30 @@ class VisionCandidateLimitReached(RuntimeError):
     """Raised when a cycle has consumed its uncached local-vision allowance."""
 
 
+class VisionAssessmentUnavailable(RuntimeError):
+    """Vision could not run at all: API budget, key, or transport.
+
+    This is never a verdict about the source. Callers must not turn it into a
+    rejection, a negative-verdict cache entry, or a source-health penalty, the
+    same rule a timeout follows.
+    """
+
+    def __init__(self, reason: str, detail: str = "", *, stops_cycle: bool) -> None:
+        self.reason = reason
+        self.stops_cycle = stops_cycle
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+class VisionRefusal(RuntimeError):
+    """The vision model refused to assess the window; the window fails closed."""
+
+    def __init__(self, category: str | None) -> None:
+        self.category = category
+        super().__init__(
+            f"vision model refused the window (category: {category or 'unspecified'})"
+        )
+
+
 class OcrEngineUnavailableError(RuntimeError):
     """The configured creator-text OCR engine cannot run on this host.
 
@@ -506,6 +530,18 @@ class SourceMediaAnalysisService:
                         f"Stopped local analysis after the {exc}."
                     )
                     break
+                except VisionAssessmentUnavailable as exc:
+                    # Not a judgment of the source: nothing is rejected or
+                    # cached, so the candidate is assessed again next cycle.
+                    if full_cache_acquired and not full_was_approved:
+                        await self._downloader.discard_cached_source(video)
+                    logs.append(
+                        "Required vision assessment is unavailable "
+                        f"({exc.reason}); {identifier} was not judged."
+                    )
+                    if exc.stops_cycle:
+                        break
+                    continue
                 except OcrEngineUnavailableError:
                     if full_cache_acquired and not full_was_approved:
                         await self._downloader.discard_cached_source(video)
@@ -1545,8 +1581,16 @@ class SourceMediaAnalysisService:
         response_label: str,
         schema: dict[str, Any] | None = None,
     ) -> _StructuredVision:
-        """Run one bounded structured-output round-trip against local Ollama."""
+        """Run one bounded structured-output round-trip against the vision model."""
 
+        if self.settings.source_vision_provider == "anthropic":
+            return await self._request_claude_vision(
+                model,
+                prompt=prompt,
+                images=images,
+                response_label=response_label,
+                schema=schema,
+            )
         response = await self._request_ollama_chat(
             {
                 "model": self.settings.source_vision_model,
@@ -1574,6 +1618,78 @@ class SourceMediaAnalysisService:
                 f"Ollama {response_label} response did not contain JSON content"
             )
         return model.model_validate_json(content)
+
+    async def _request_claude_vision(
+        self,
+        model: type[_StructuredVision],
+        *,
+        prompt: str,
+        images: list[str],
+        response_label: str,
+        schema: dict[str, Any] | None,
+    ) -> _StructuredVision:
+        """One Claude vision request, mapped onto the Ollama path's outcomes.
+
+        Malformed or truncated output raises ``ValidationError`` like a bad
+        Ollama reply; a refusal fails the window closed; anything that stops
+        the request from running at all is ``VisionAssessmentUnavailable``.
+        """
+
+        # Imported here so the Ollama path never needs the Anthropic SDK.
+        from services.anthropic_errors import AnthropicCallFailed
+        from services.anthropic_llm import call_claude_structured
+        from services.api_spend import ApiSpendBlocked
+
+        content: list[dict[str, Any]] = [
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": image},
+            }
+            for image in images
+        ]
+        content.append({"type": "text", "text": prompt})
+        try:
+            result = await call_claude_structured(
+                settings=self.settings,
+                model=self.settings.anthropic_vision_model,
+                effort=self.settings.anthropic_vision_effort,
+                max_tokens=self.settings.anthropic_vision_max_tokens,
+                system=None,
+                user_content=content,
+                schema=model if schema is None else schema,
+                purpose=f"vision:{response_label}",
+            )
+        except ApiSpendBlocked as exc:
+            raise VisionAssessmentUnavailable(
+                exc.reason, str(exc), stops_cycle=True
+            ) from None
+        except AnthropicCallFailed as exc:
+            if exc.reason == "refusal":
+                raise VisionRefusal(exc.category) from None
+            if exc.reason in {"max_tokens", "invalid_output"} or exc.reason.startswith(
+                "stop_"
+            ):
+                raise ValidationError.from_exception_data(
+                    model.__name__,
+                    [
+                        {
+                            "type": "value_error",
+                            "loc": ("response",),
+                            "input": exc.reason,
+                            "ctx": {
+                                "error": ValueError(
+                                    f"Claude {response_label} attempt failed: {exc.reason}"
+                                )
+                            },
+                        }
+                    ],
+                ) from None
+            raise VisionAssessmentUnavailable(
+                exc.reason,
+                str(exc),
+                stops_cycle=exc.reason in {"key_unavailable", "insecure_environment"},
+            ) from None
+        return model.model_validate(result.parsed)
 
     async def _request_highlight_window_selection(
         self,

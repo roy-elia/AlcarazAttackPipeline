@@ -27,13 +27,9 @@ SECURITY_BINARY = "/usr/bin/security"
 _ITEM_NOT_FOUND = 44
 _TIMEOUT_SECONDS = 15
 
-# Environment names that would let the SDK pick up or redirect credentials.
-FORBIDDEN_ENVIRONMENT_NAMES = (
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_PROFILE",
-)
+# Credential variables the SDK would read on its own. ANTHROPIC_BASE_URL is
+# not refused: the adapter pins the API host explicitly, so it has no effect.
+FORBIDDEN_ENVIRONMENT_NAMES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 # Anthropic keys (sk-ant-api03-..., sk-ant-admin01-...). No leading word
 # boundary, so a key glued to other text is still caught.

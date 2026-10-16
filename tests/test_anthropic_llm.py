@@ -101,8 +101,10 @@ def settings(tmp_path: Path) -> Settings:
 
 @pytest.fixture(autouse=True)
 def _clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_PROFILE"):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         monkeypatch.delenv(name, raising=False)
+    # Claude Code's own shell exports this; the adapter must ignore it.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.invalid")
 
 
 def _llm(settings: Settings, factory: Factory, **kwargs: Any) -> AnthropicStructuredLLM:
@@ -313,7 +315,7 @@ async def test_sdk_and_http_debug_logging_stay_off(settings: Settings) -> None:
 async def test_credential_environment_variables_block_the_call(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "not-a-real-token")
     factory = Factory(_response())
     with pytest.raises(AnthropicCallFailed) as failure:
         await _llm(settings, factory).ainvoke(MESSAGES)

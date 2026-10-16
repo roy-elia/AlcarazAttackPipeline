@@ -7,10 +7,21 @@ import shutil
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from pathlib import Path
+
 import httpx
 
 from config import Settings, get_settings, secret_value
 from models import DiscoveryMode, PipelineState, Platform
+from services.anthropic_key import (
+    AnthropicKeyMissing,
+    KeyBackend,
+    KeyStoreUnavailable,
+    env_file_names_forbidden_keys,
+    forbidden_environment_names,
+    read_api_key,
+)
+from services.api_spend import ApiSpendBlocked, ledger_from_settings
 from services.oauth_tokens import (
     OAuthTokenError,
     OAuthTokenStore,
@@ -64,8 +75,16 @@ class PreflightService:
         self,
         settings: Settings | None = None,
         client: httpx.AsyncClient | None = None,
+        *,
+        anthropic_key_backend: KeyBackend | None = None,
+        env_file: Path | None = None,
     ) -> None:
         self.settings = settings or get_settings()
+        self._anthropic_key_backend = anthropic_key_backend
+        configured_env_file = self.settings.model_config.get("env_file")
+        self._env_file = env_file or Path(
+            configured_env_file if isinstance(configured_env_file, str) else ".env"
+        )
         self._client = client or httpx.AsyncClient(timeout=5.0)
         self._owns_client = client is None
         # Backups whose rights do not cover this route. Populated by validate()
@@ -87,6 +106,8 @@ class PreflightService:
 
         checks: list[str] = []
         self.unusable_backup_accounts = ()
+        # Runs on every route, mocked or not; it only ever raises.
+        self._validate_no_anthropic_credentials_in_environment()
         if not self.settings.use_mock_scraper:
             # A live scrape downloads and renders real third-party footage
             # whatever the publisher route is, so named-profile rights follow
@@ -122,7 +143,18 @@ class PreflightService:
                 raise ValueError(str(exc)) from None
             checks.append("TikTok browser impersonation available")
 
-        if not self.settings.use_mock_strategist or not self.settings.use_mock_optimizer:
+        text_llm_live = (
+            not self.settings.use_mock_strategist or not self.settings.use_mock_optimizer
+        )
+        vision_live = (
+            not self.settings.use_mock_renderer and self.settings.source_vision_enabled
+        )
+        if (text_llm_live and self.settings.llm_provider == "anthropic") or (
+            vision_live and self.settings.source_vision_provider == "anthropic"
+        ):
+            checks.extend(self._validate_anthropic())
+
+        if text_llm_live:
             await self._validate_llm()
             checks.append(f"{self.settings.llm_provider} text model available")
 
@@ -138,7 +170,10 @@ class PreflightService:
                 finally:
                     await tunnel.aclose()
                 checks.append("private GPU SSH tunnel available")
-            if self.settings.source_vision_enabled:
+            if (
+                self.settings.source_vision_enabled
+                and self.settings.source_vision_provider == "ollama"
+            ):
                 await self._validate_ollama_model(self.settings.source_vision_model)
                 checks.append("local tennis vision model available")
 
@@ -300,7 +335,52 @@ class PreflightService:
             if secret_value(self.settings.openai_api_key) is None:
                 raise ValueError("live OpenAI text generation requires OPENAI_API_KEY")
             return
+        if self.settings.llm_provider == "anthropic":
+            # Key and budget were checked once in _validate_anthropic.
+            return
         await self._validate_ollama_model(self.settings.ollama_model)
+
+    def _validate_no_anthropic_credentials_in_environment(self) -> None:
+        """Refuse an Anthropic credential in the environment or in .env.
+
+        Both are readable by every tool working in any worktree, because .env
+        is symlinked into each one. Only variable names are inspected.
+        """
+
+        in_process = forbidden_environment_names()
+        if in_process:
+            raise ValueError(
+                "Anthropic credential variables must not be set in the process "
+                "environment: " + ", ".join(in_process)
+            )
+        in_file = env_file_names_forbidden_keys(self._env_file)
+        if in_file:
+            raise ValueError(
+                f"Anthropic credential variables must not be set in {self._env_file}: "
+                + ", ".join(in_file)
+                + "; store the key with manage_anthropic_key.py set and revoke the old one"
+            )
+
+    def _validate_anthropic(self) -> list[str]:
+        try:
+            key = read_api_key(self._anthropic_key_backend)
+        except (AnthropicKeyMissing, KeyStoreUnavailable) as exc:
+            raise ValueError(str(exc)) from None
+        del key
+        try:
+            headroom = ledger_from_settings(self.settings).run_headroom()
+        except ApiSpendBlocked as exc:
+            raise ValueError(str(exc)) from None
+        needed = self.settings.anthropic_run_budget_usd
+        if headroom < needed:
+            raise ValueError(
+                "api_budget_exhausted: Claude API headroom "
+                f"${headroom} is below one run's ${needed} ceiling"
+            )
+        return [
+            "Anthropic API key present in the Keychain",
+            f"Claude API budget headroom ${headroom} covers one run",
+        ]
 
     async def _validate_ollama_model(self, model_name: str) -> None:
         url = f"{str(self.settings.ollama_base_url).rstrip('/')}/api/tags"
