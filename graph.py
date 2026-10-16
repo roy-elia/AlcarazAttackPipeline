@@ -67,6 +67,8 @@ from services.audit import AuditService
 from services.downloader import SourceDownloadService
 from services.highlight_miner import HighlightWindow
 from services.failure_policy import render_failure_policy
+from services.anthropic_errors import AnthropicCallFailed
+from services.api_spend import ApiSpendBlocked
 from services.llm import create_structured_llm, structured_output_instructions
 from services.media_analysis import (
     FOREIGN_WATERMARK_REJECTION_REASON,
@@ -1177,7 +1179,22 @@ async def strategy_node(state: PipelineState) -> dict:
     """Agent 2: generate the CreativeBrief."""
 
     state = PipelineState.model_validate(state)
-    update = await run_strategist(state)
+    try:
+        update = await run_strategist(state)
+    except ApiSpendBlocked as exc:
+        # The hook cannot be written without spending past a hard limit, so the
+        # run stops here with a typed reason instead of rendering anything.
+        update = {
+            "current_stage": PipelineStage.FAILED.value,
+            "logs": [*state.logs, f"Strategist stopped: {exc.reason}: {exc}"],
+        }
+        _audit_transition(
+            "strategy_blocked",
+            state,
+            update,
+            {"reason": exc.reason, "scope": getattr(exc, "scope", None)},
+        )
+        return update
     active_brief = update.get("active_brief") or {}
     _audit_transition(
         "strategy_completed",
@@ -1813,6 +1830,7 @@ async def optimize_node(state: PipelineState) -> dict:
         return update
 
     structured_llm = create_structured_llm(OptimizedMetadata, settings=settings)
+    anthropic_path = settings.llm_provider == "anthropic"
     preference_instructions = learned_preference_instructions(
         settings,
         destination_platform=state.destination_platform,
@@ -1907,7 +1925,10 @@ async def optimize_node(state: PipelineState) -> dict:
             "avoid generic viral hype, and make the title understandable without "
             "hashtags. Optimize for an honest curiosity gap and replayable payoff, "
             "never clickbait."
-            f"{preference_block}{schema_instructions}",
+            # On the Claude path the system turn stays byte-identical across
+            # runs for prompt caching; the learned preferences move to the end
+            # of the user turn below.
+            + ("" if anthropic_path else f"{preference_block}{schema_instructions}"),
         ),
         (
             "human",
@@ -1940,15 +1961,30 @@ async def optimize_node(state: PipelineState) -> dict:
             "the caption.\n"
             "Return 3-5 tightly relevant hashtags mixing one broad (#tennis) and "
             "source-grounded specific tags. "
-            "For YouTube, return concise keyword tags separately without # where useful.",
+            "For YouTube, return concise keyword tags separately without # where useful."
+            + (preference_block if anthropic_path else ""),
         ),
     ]
     metadata_repaired = False
     fallback_used = False
     fallback_reason: str | None = None
     generation_attempts = 1
+    api_blocked = False
+    first_attempt_failure: str | None = None
     try:
         metadata = await structured_llm.ainvoke(prompt)
+    except ApiSpendBlocked as exc:
+        # Out of API budget: the deterministic fallback below needs no call.
+        metadata = _fallback_optimized_metadata(state)
+        api_blocked = True
+        fallback_used = True
+        metadata_repaired = True
+        fallback_reason = exc.reason
+    except AnthropicCallFailed as exc:
+        # A cheap first attempt that hit max_tokens, refused, or returned
+        # invalid output goes to the one stronger retry, like an ungrounded one.
+        metadata = _fallback_optimized_metadata(state)
+        first_attempt_failure = f"first_attempt_{exc.reason}"
     except OutputParserException as exc:
         metadata = _repair_optimizer_output(exc.llm_output, state)
         metadata_repaired = True
@@ -1960,6 +1996,8 @@ async def optimize_node(state: PipelineState) -> dict:
     metadata, platform_repaired = _bind_metadata_to_destination(metadata, state)
     metadata_repaired = metadata_repaired or platform_repaired
     grounding_failures = _optimizer_metadata_grounding_failures(metadata, state)
+    if first_attempt_failure is not None:
+        grounding_failures = (first_attempt_failure,)
     metadata_grounded = not grounding_failures
     if not metadata_grounded and not fallback_used:
         generation_attempts = 2
@@ -1967,19 +2005,34 @@ async def optimize_node(state: PipelineState) -> dict:
             *prompt,
             (
                 "human",
-                "Your previous response used a player, tournament, action, or "
-                "outcome absent from the supplied source facts. Try once more. "
-                "Use only the names listed in HARD NAMING LIMITS, generic tennis "
+                (
+                    "Your previous response could not be used. Try once more. "
+                    if first_attempt_failure is not None
+                    else "Your previous response used a player, tournament, "
+                    "action, or outcome absent from the supplied source facts. "
+                    "Try once more. "
+                )
+                + "Use only the names listed in HARD NAMING LIMITS, generic tennis "
                 "terms, and actions stated in the hook or source description. "
                 "Correct every failed check listed here: "
                 + ", ".join(grounding_failures),
             ),
         ]
+        repair_llm = (
+            create_structured_llm(OptimizedMetadata, settings=settings, repair=True)
+            if anthropic_path
+            else structured_llm
+        )
         try:
-            regenerated = await structured_llm.ainvoke(correction_prompt)
+            regenerated = await repair_llm.ainvoke(correction_prompt)
             if not isinstance(regenerated, OptimizedMetadata):
                 regenerated = OptimizedMetadata.model_validate(regenerated)
             regenerated, _ = _bind_metadata_to_destination(regenerated, state)
+        except ApiSpendBlocked as exc:
+            api_blocked = True
+            fallback_reason = exc.reason
+        except AnthropicCallFailed as exc:
+            fallback_reason = f"regeneration_{exc.reason}"
         except (OutputParserException, TypeError, ValueError):
             fallback_reason = "regeneration_invalid"
         else:
@@ -2070,6 +2123,7 @@ async def optimize_node(state: PipelineState) -> dict:
             "fallback_used": fallback_used,
             "fallback_reason": fallback_reason,
             "generation_attempts": generation_attempts,
+            "api_budget_blocked": api_blocked,
             "grounding_failures": list(grounding_failures),
             "platform_rule_failures": platform_rule_failures,
             "optimizer_policy_fingerprint": optimizer_metadata_policy_fingerprint(),
@@ -3433,6 +3487,7 @@ def build_graph(checkpointer: Any | None = None):
         {
             "render": "render",
             "optimize": "optimize",
+            "end": END,
         },
     )
     workflow.add_conditional_edges(
@@ -3576,6 +3631,8 @@ def _route_after_strategy(state: PipelineState) -> str:
     """
 
     state = PipelineState.model_validate(state)
+    if state.current_stage == PipelineStage.FAILED:
+        return "end"
     if (
         state.revision_reason == FeedbackCategory.WEAK_HOOK.value
         and state.render_output is not None

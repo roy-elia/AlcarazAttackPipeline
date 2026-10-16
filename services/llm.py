@@ -42,16 +42,41 @@ def create_chat_model(settings: Settings | None = None) -> BaseChatModel:
             },
         )
 
+    if resolved_settings.llm_provider == "anthropic":
+        raise ValueError(
+            "LLM_PROVIDER=anthropic has no LangChain chat model; use "
+            "create_structured_llm, which calls the Anthropic SDK directly"
+        )
+
     raise ValueError(f"Unsupported LLM_PROVIDER={resolved_settings.llm_provider!r}")
 
 
 def create_structured_llm(
     schema: type[SchemaT],
     settings: Settings | None = None,
+    *,
+    repair: bool = False,
 ) -> Any:
-    """Create a configured chat model constrained to a Pydantic output schema."""
+    """Create a configured chat model constrained to a Pydantic output schema.
+
+    ``repair`` marks the one-time retry after a failed or ungrounded first
+    attempt. Only the Anthropic path uses it, to run that retry at higher effort.
+    """
 
     resolved_settings = settings or get_settings()
+    if resolved_settings.llm_provider == "anthropic":
+        from services.anthropic_llm import AnthropicStructuredLLM
+
+        return AnthropicStructuredLLM(
+            schema,
+            settings=resolved_settings,
+            effort=(
+                resolved_settings.anthropic_text_repair_effort
+                if repair
+                else resolved_settings.anthropic_text_effort
+            ),
+            purpose=f"{schema.__name__}{':repair' if repair else ''}",
+        )
     chat_model = create_chat_model(settings=resolved_settings)
     if resolved_settings.llm_provider == "ollama":
         return chat_model.with_structured_output(schema, method="json_mode")

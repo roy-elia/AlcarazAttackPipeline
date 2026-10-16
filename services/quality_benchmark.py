@@ -29,7 +29,7 @@ _PLATFORM_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,49}$")
 _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 _TELEGRAM_TOKEN_PATTERN = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b")
 _KNOWN_TOKEN_PATTERN = re.compile(
-    r"\b(?:sk-(?:proj-)?|ghp_|github_pat_|xox[baprs]-|AIza)"
+    r"\b(?:sk-(?:ant-|proj-)?|ghp_|github_pat_|xox[baprs]-|AIza)"
     r"[A-Za-z0-9_-]{8,}\b"
 )
 _SECRET_ASSIGNMENT_PATTERN = re.compile(

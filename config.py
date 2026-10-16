@@ -537,7 +537,7 @@ class Settings(BaseSettings):
         default=None,
         description="OpenAI API key used by LangChain OpenAI clients.",
     )
-    llm_provider: Literal["openai", "ollama"] = Field(
+    llm_provider: Literal["openai", "ollama", "anthropic"] = Field(
         default="openai",
         description="LLM backend used for live strategist and optimizer agents.",
     )
@@ -566,6 +566,85 @@ class Settings(BaseSettings):
             "Read/connect/write deadline for strategist and optimizer requests to "
             "the local Ollama server. This bounds a server that stops producing "
             "without closing its response."
+        ),
+    )
+    anthropic_text_model: str = Field(
+        default="claude-sonnet-5-5",
+        description="Claude model for the strategist and metadata optimizer.",
+    )
+    anthropic_text_effort: Literal["low", "medium", "high", "xhigh", "max"] = Field(
+        default="low",
+        description="Effort for the first strategist and optimizer attempt.",
+    )
+    anthropic_text_repair_effort: Literal["low", "medium", "high", "xhigh", "max"] = Field(
+        default="high",
+        description="Effort for the optimizer's one-time repair retry.",
+    )
+    anthropic_text_max_tokens: int = Field(
+        default=8000,
+        ge=256,
+        le=32000,
+        description=(
+            "max_tokens for text calls. Thinking counts toward it and is billed "
+            "as output, so it also bounds each call's worst-case cost."
+        ),
+    )
+    anthropic_vision_model: str = Field(
+        default="claude-haiku-5-5",
+        description="Claude model for the source vision gate.",
+    )
+    anthropic_vision_effort: Literal["low", "medium", "high", "xhigh", "max"] = Field(
+        default="low",
+        description="Effort for the source vision gate.",
+    )
+    anthropic_vision_max_tokens: int = Field(
+        default=2000,
+        ge=256,
+        le=16000,
+        description="max_tokens for one vision request, thinking included.",
+    )
+    anthropic_request_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        le=600,
+        description="Deadline for one Claude API request. The SDK does not retry.",
+    )
+    anthropic_prompt_cache_enabled: bool = Field(
+        default=True,
+        description=(
+            "Mark the byte-stable text system prompt for 5-minute prompt caching. "
+            "Prompts under the model's minimum cacheable length are not cached."
+        ),
+    )
+    anthropic_monthly_budget_usd: Decimal = Field(
+        default=Decimal("90"),
+        gt=Decimal("0"),
+        le=Decimal("100"),
+        description=(
+            "Hard UTC-month ceiling on Claude API spend, kept under the key's "
+            "$100 Console limit to absorb estimation error and billing-period skew."
+        ),
+    )
+    anthropic_daily_budget_usd: Decimal = Field(
+        default=Decimal("5"),
+        gt=Decimal("0"),
+        description="Hard UTC-day ceiling on Claude API spend.",
+    )
+    anthropic_run_budget_usd: Decimal = Field(
+        default=Decimal("1.50"),
+        gt=Decimal("0"),
+        description="Hard per-run ceiling on Claude API spend.",
+    )
+    anthropic_spend_ledger_path: Path = Field(
+        default=Path("runs/api_spend.sqlite"),
+        description="Private SQLite ledger of Claude API reservations and settlements.",
+    )
+    anthropic_reservation_stale_seconds: int = Field(
+        default=900,
+        ge=60,
+        description=(
+            "Age after which an unsettled reservation is reported as spent. It "
+            "keeps counting at its full amount either way."
         ),
     )
 
@@ -1453,6 +1532,10 @@ class Settings(BaseSettings):
     source_vision_enabled: bool = Field(
         default=False,
         description="Use a local Ollama vision model to verify visible tennis action.",
+    )
+    source_vision_provider: Literal["ollama", "anthropic"] = Field(
+        default="ollama",
+        description="Backend for the source vision gate.",
     )
     source_vision_required: bool = Field(
         default=False,
@@ -3214,6 +3297,33 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("anthropic_text_model", "anthropic_vision_model")
+    @classmethod
+    def validate_anthropic_model(cls, value: str) -> str:
+        """Refuse a model the spend guard has no pinned price for."""
+
+        from services.api_spend import PRICING
+
+        if value not in PRICING:
+            raise ValueError(
+                f"{value!r} has no pinned price; known models: {sorted(PRICING)}"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def validate_anthropic_budgets(self) -> "Settings":
+        """Keep the per-run ceiling inside the day and the day inside the month."""
+
+        if self.anthropic_daily_budget_usd > self.anthropic_monthly_budget_usd:
+            raise ValueError(
+                "ANTHROPIC_DAILY_BUDGET_USD must not exceed ANTHROPIC_MONTHLY_BUDGET_USD"
+            )
+        if self.anthropic_run_budget_usd > self.anthropic_daily_budget_usd:
+            raise ValueError(
+                "ANTHROPIC_RUN_BUDGET_USD must not exceed ANTHROPIC_DAILY_BUDGET_USD"
+            )
+        return self
 
     @field_validator("tiktok_oauth_redirect_uri")
     @classmethod

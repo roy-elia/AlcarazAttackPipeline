@@ -21,6 +21,7 @@ import fcntl
 from pydantic import BaseModel
 
 from config import Settings, get_settings
+from services.anthropic_key import redact_anthropic_keys
 from services.checkpoint_security import (
     dedicated_storage_directory,
     ensure_dedicated_storage_directory,
@@ -533,6 +534,7 @@ class AuditService:
     @staticmethod
     def _redact_string(value: str) -> str:
         redacted = TELEGRAM_TOKEN_PATTERN.sub("[redacted-token]", value)
+        redacted = redact_anthropic_keys(redacted)
         redacted = BEARER_PATTERN.sub("Bearer [redacted]", redacted)
         return URL_PATTERN.sub(
             lambda match: AuditService._redact_url(match.group(0)),
