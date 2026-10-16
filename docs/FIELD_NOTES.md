@@ -178,6 +178,36 @@ last four characters for checking which key is stored.
 The Linux backend refuses on purpose. The Oracle VM has no designed secret store
 yet; do not copy the key into its environment as a shortcut.
 
+### The Anthropic key on the Oracle VM: systemd credentials (2026-10-16)
+
+On Linux the key is a systemd credential: `/etc/credstore.encrypted/anthropic_api_key`,
+encrypted by `systemd-creds` with the host key. The VM (Ubuntu 24.04, systemd
+255, A1 shape) has no TPM (`systemd-creds has-tpm2`: `partial`, no firmware or
+driver), so the host key at `/var/lib/systemd/credential.secret` is the only
+binding. Consequences:
+
+- Root on the VM can always decrypt it. So can anyone with the Oracle console.
+- The blob is useless on any other machine, including a VM restored from
+  backup. Re-enter the key after a rebuild; that is intended.
+- The unit's user can read the decrypted copy. systemd 255 writes the file
+  root-owned with mode 0400 and grants that user read access through a POSIX
+  ACL (it only falls back to `chown` on a filesystem without ACLs), so `stat`
+  shows group-read from the ACL mask. The backend accepts that shape only when
+  the ACL names this user alone. A check that insisted on "owned by me, no
+  group bits" would refuse every real credential.
+- The service runs as `ubuntu`, the SSH login user, which also has
+  `NOPASSWD: ALL` sudo. Any `ubuntu` session, human or AI, can therefore get
+  the key through sudo regardless of where systemd puts the plaintext. Whether
+  a plain `ubuntu` process can also open
+  `/run/credentials/alcaraz-attack-pipeline.service/anthropic_api_key` while
+  the unit runs is still to be measured with a dummy credential (CI smoke step
+  and the VM test). Record the answer here.
+- `docs/VM_SERVICE_USER_PLAN.md` is the fix: a dedicated no-login service user,
+  which only helps once `ubuntu`'s sudo needs a password.
+
+The backstops are unchanged: a key used only by this pipeline, a Console spend
+limit at or below $100, and rotation.
+
 ### Claude API spend: how the cap is enforced (2026-10-15)
 
 Each request reserves a worst case before it is sent: one token per UTF-8 byte

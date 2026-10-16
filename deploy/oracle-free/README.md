@@ -258,3 +258,75 @@ cd ~/AlcarazAttackPipeline && sudo ./deploy/oracle-free/install-backup-timer.sh 
 
 Off-host copy: `deploy/oracle-free/pull-backups.sh ubuntu@<vm>` on the laptop
 copies new archives to `~/AlcarazBackups/vm` and verifies the newest one.
+
+## Claude API key on the VM
+
+The VM keeps the Anthropic key as a systemd credential: a blob in
+`/etc/credstore.encrypted/anthropic_api_key`, encrypted by `systemd-creds` with
+this host's key (`/var/lib/systemd/credential.secret`, root-only; this shape has
+no TPM). When `.env` selects a Claude provider, the installer renders the unit
+with `LoadCredentialEncrypted=anthropic_api_key:...`, and systemd decrypts it
+into the unit's `$CREDENTIALS_DIRECTORY` at start. The key is never in `.env`,
+the environment, argv, a log, a backup or git; preflight refuses
+`ANTHROPIC_API_KEY` in `.env` or the environment.
+
+Store it, over SSH as `ubuntu` (prompts without echo; the key goes straight
+into `systemd-creds` through a pipe):
+
+```bash
+systemd-ask-password -n "Anthropic API key:" | sudo systemd-creds encrypt --name=anthropic_api_key - /etc/credstore.encrypted/anthropic_api_key && sudo chmod 0600 /etc/credstore.encrypted/anthropic_api_key
+```
+
+`.venv/bin/python manage_anthropic_key.py set` prints the same command. Check it
+without printing the key:
+
+```bash
+sudo .venv/bin/python manage_anthropic_key.py status
+sudo deploy/oracle-free/run-with-anthropic-key.sh .venv/bin/python manage_anthropic_key.py status
+```
+
+The first shows whether the blob is root:root 0600 and whether the running unit
+loads it; the second decrypts it in a throwaway unit and shows the last four
+characters. `deploy/oracle-free/verify.sh` runs both checks once `.env` selects
+Claude.
+
+Anything interactive that needs the key (the vision replay, a manual check)
+runs through the same wrapper, never by reading the blob in a shell:
+
+```bash
+sudo deploy/oracle-free/run-with-anthropic-key.sh .venv/bin/python replay_vision.py --audit-dir runs/.alcaraz-attack-pipeline-audit
+```
+
+Switching providers is an `.env` change (`LLM_PROVIDER=anthropic`,
+`SOURCE_VISION_PROVIDER=anthropic`) followed by `sudo systemctl stop
+alcaraz-attack-pipeline.service`, `sudo ./deploy/oracle-free/install-service.sh`
+and `sudo systemctl start alcaraz-attack-pipeline.service`. The installer
+refuses a Claude configuration while the blob is missing, drops
+`Requires=ollama.service` only when nothing still uses Ollama, and leaves out the
+CPU-tuned vision pins (900 s, 2 candidates) once vision runs on Claude. Ollama
+stays installed. Rollback: set both providers back to `ollama`, reinstall the
+unit the same way, then optionally `sudo rm` the blob.
+
+`--with-hardening` adds `alcaraz-attack-pipeline.service.d/hardening.conf`
+(`ProtectSystem=full` and kernel/cgroup protections). CI starts the unit with it
+in mock mode, which does not render; run one real render with it before keeping
+it.
+
+Limits, stated plainly:
+
+- The blob is bound to this VM's host key. A restored or rebuilt VM cannot
+  decrypt it; enter the key again with the command above. Backups never carry
+  it: `backup_private_state.py` collects only state files inside the project,
+  `pull-backups.sh` copies only `*.aapbackup` archives, and
+  `/var/lib/systemd/credential.secret` is outside both.
+- The service runs as `ubuntu`, the account people and AI sessions SSH in as.
+  systemd makes the decrypted credential readable by the unit's user (and
+  root). Whether another `ubuntu` process can open
+  `/run/credentials/alcaraz-attack-pipeline.service/anthropic_api_key` while
+  the unit runs is recorded in docs/FIELD_NOTES.md; if it can, anyone who can
+  SSH in as `ubuntu`, including an AI session over SSH, can read the key.
+  `docs/VM_SERVICE_USER_PLAN.md` describes the fix: a dedicated no-login
+  service user.
+- The backstops stay the same: a key used only by this pipeline, a Console
+  workspace spend limit at or below $100, and rotation whenever the key may
+  have been seen.
