@@ -23,6 +23,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from models import Platform
+from services.api_spend import ApiSpendBlocked, ApiSpendUnavailable, ledger_from_settings
 from services.run_budget import (
     BudgetAmounts,
     BudgetExceeded,
@@ -153,6 +154,11 @@ class SchedulerConfig:
     #: above: `main()` passes the Settings value, so unplugged production
     #: pauses, while a config built directly opts in on purpose.
     pause_on_battery: bool = False
+    #: Worst-case Claude API cost of one run, or None when the configured route
+    #: makes no Claude calls. A run is only started when this much headroom is
+    #: left in every Claude API limit, because the per-run ceiling is the most
+    #: one run can spend.
+    api_run_budget_usd: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -266,7 +272,8 @@ def sanitized_environment(
     environment = {
         key: value
         for key, value in source.items()
-        if key in _BASE_ENV_KEYS or key.upper() in application_keys
+        if (key in _BASE_ENV_KEYS or key.upper() in application_keys)
+        and not _is_anthropic_secret_name(key)
     }
     environment["PATH"] = sanitized_path(source.get("PATH", os.defpath))
     environment["LANGGRAPH_STRICT_MSGPACK"] = "true"
@@ -371,6 +378,7 @@ class CycleDecision:
 
     should_run: bool
     # ok | posting_window_closed | cadence_met | frequency_capped | budget_exhausted
+    # | api_budget_exhausted
     reason: str
     alert: bool          # whether this warrants a Telegram operational alert
     message: str
@@ -405,6 +413,7 @@ def evaluate_cycle(
     queued_candidates: Callable[[Platform], int] | None = None,
     search_requested: bool = False,
     resources: Callable[[], MachineResources | None] | None = None,
+    api_headroom: Callable[[], Decimal] | None = None,
 ) -> CycleDecision:
     """Decide, using only free local state, whether a paid discovery cycle may run.
 
@@ -551,8 +560,44 @@ def evaluate_cycle(
             ),
             EXIT_BUDGET_EXHAUSTED,
         )
+    api_block = _api_budget_block(config, api_headroom)
+    if api_block is not None:
+        return api_block
 
     return CycleDecision(True, "ok", False, "Discovery cycle authorized.", 0)
+
+
+def _api_budget_block(
+    config: SchedulerConfig,
+    api_headroom: Callable[[], Decimal] | None,
+) -> CycleDecision | None:
+    """Part of the budget gate: refuse a run whose worst-case API cost cannot fit."""
+
+    required = config.api_run_budget_usd
+    if required is None:
+        return None
+    try:
+        if api_headroom is None:
+            raise ApiSpendUnavailable("no Claude API spend ledger was provided")
+        headroom = api_headroom()
+    except ApiSpendBlocked as exc:
+        return CycleDecision(
+            False,
+            "api_budget_exhausted",
+            True,
+            f"Claude API spending cannot be bounded, so no run starts: {exc}",
+            EXIT_BUDGET_EXHAUSTED,
+        )
+    if headroom < required:
+        return CycleDecision(
+            False,
+            "api_budget_exhausted",
+            True,
+            f"Claude API headroom is ${headroom}, below one run's ${required} "
+            "ceiling. Runs resume when the UTC day or month rolls over.",
+            EXIT_BUDGET_EXHAUSTED,
+        )
+    return None
 
 
 def _time_is_within_window(
@@ -580,6 +625,7 @@ def run_scheduled_cycle(
     run: Callable[[SchedulerConfig, RunBudget], int] = run_cycle,
     queued_candidates: Callable[[Platform], int] | None = None,
     request_store: Any | None = None,
+    api_headroom: Callable[[], Decimal] | None = None,
 ) -> int:
     """Gate, run (or skip), and notify for exactly one cycle. Pure of timers/locks.
 
@@ -606,6 +652,7 @@ def run_scheduled_cycle(
         now=now,
         queued_candidates=queued_candidates,
         search_requested=bool(pending_searches),
+        api_headroom=api_headroom,
     )
     if not decision.should_run:
         print(
@@ -1307,6 +1354,23 @@ def _scraper_runs_in_current_slot(
     return int(row[0]) if row is not None else 0
 
 
+def _is_anthropic_secret_name(key: str) -> bool:
+    """Every ANTHROPIC_* variable except the pipeline's own non-secret settings.
+
+    The key lives in the Keychain and is read by the process that needs it; no
+    child process inherits it, or anything else Anthropic-shaped, from here.
+    """
+
+    from config import Settings
+
+    upper = key.upper()
+    if not upper.startswith("ANTHROPIC_"):
+        return False
+    return upper not in {
+        name.upper() for name in Settings.model_fields if name.startswith("anthropic_")
+    }
+
+
 def _application_environment_keys() -> frozenset[str]:
     from config import Settings
 
@@ -1396,9 +1460,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         candidate_preparation_window_start=(
             settings.candidate_preparation_window_start
         ),
+        api_run_budget_usd=(
+            settings.anthropic_run_budget_usd if settings.uses_anthropic_api() else None
+        ),
     )
 
     clock = lambda: datetime.now(timezone.utc)  # noqa: E731
+
+    def api_headroom() -> Decimal:
+        return ledger_from_settings(settings, clock=clock).run_headroom()
+
     budget = RunBudget(
         invocation.budget_db_path,
         ceilings,
@@ -1424,6 +1495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     now=clock(),
                     queued_candidates=queued_candidates,
                     request_store=request_store,
+                    api_headroom=api_headroom,
                 )
                 if config.once or config.dry_run:
                     return return_code

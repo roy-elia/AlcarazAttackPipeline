@@ -2978,6 +2978,15 @@ class Settings(BaseSettings):
 
         return self.mock_mode if self.mock_optimizer is None else self.mock_optimizer
 
+    def uses_anthropic_api(self) -> bool:
+        """Whether a run on this configuration can make a billed Claude call."""
+
+        text = self.llm_provider == "anthropic" and (
+            not self.use_mock_strategist or not self.use_mock_optimizer
+        )
+        vision = self.source_vision_provider == "anthropic" and self.source_vision_enabled
+        return text or vision
+
     @property
     def use_mock_publisher(self) -> bool:
         """Resolve publisher mock behavior from service override or global default."""

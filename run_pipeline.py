@@ -42,6 +42,7 @@ from services.discovery_diagnostics import (
     count_discovery_failure_reasons,
 )
 from services.discovery_funnel import DiscoveryFunnelLedger
+from services.api_spend import set_current_run_id
 from services.run_budget import (
     BudgetAmounts,
     BudgetExceeded,
@@ -462,6 +463,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
         },
         state=initial_state,
     )
+
+    # Every Claude call in this run is charged against one per-run ceiling.
+    set_current_run_id(thread_id)
 
     # The backup tier can issue its own profile request inside the same cycle,
     # so it is reserved as a second discovery pass rather than spent outside the
