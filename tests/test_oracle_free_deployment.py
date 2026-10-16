@@ -28,10 +28,36 @@ def test_shell_scripts_parse() -> None:
         assert result.returncode == 0, result.stderr
 
 
-def test_service_is_linux_bounded_and_matches_live_route() -> None:
-    service = (DEPLOY_DIR / "alcaraz-attack-pipeline.service.in").read_text()
+def _rendered_ollama_unit() -> str:
+    """The unit as the installer renders it for today's Ollama configuration."""
 
-    assert "User=@@SERVICE_USER@@" in service
+    from config import Settings
+    from services.systemd_unit import render_pipeline_unit, unit_needs
+
+    return render_pipeline_unit(
+        (DEPLOY_DIR / "alcaraz-attack-pipeline.service.in").read_text(),
+        unit_needs(
+            Settings(
+                _env_file=None,
+                llm_provider="ollama",
+                source_analysis_enabled=True,
+                source_vision_enabled=True,
+            )
+        ),
+        project_root="/home/ubuntu/AlcarazAttackPipeline",
+        user="ubuntu",
+        group="ubuntu",
+        home="/home/ubuntu",
+    )
+
+
+def test_service_is_linux_bounded_and_matches_live_route() -> None:
+    template = (DEPLOY_DIR / "alcaraz-attack-pipeline.service.in").read_text()
+    assert "User=@@SERVICE_USER@@" in template
+    service = _rendered_ollama_unit()
+
+    assert "User=ubuntu" in service
+    assert "@@" not in service
     assert "UMask=0077" in service
     assert "NoNewPrivileges=true" in service
     assert "SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract" in service
@@ -64,7 +90,17 @@ def test_installer_never_enables_or_starts_the_unit() -> None:
         for command in commands
     )
     assert "--start" not in installer
-    assert "SOURCE_CREATOR_TEXT_OCR_ENGINE=tesseract" in installer
+    # Verification runs with the unit's own environment, rendered by the same
+    # code, which carries the tesseract OCR engine.
+    assert 'render_unit.py" environment' in installer
+    assert 'env "${environment[@]}" "${verify_command[@]}"' in installer
+    from config import Settings
+    from services.systemd_unit import service_environment, unit_needs
+
+    pairs = service_environment(
+        unit_needs(Settings(_env_file=None)), project_root="/p", home="/h"
+    )
+    assert ("SOURCE_CREATOR_TEXT_OCR_ENGINE", "tesseract") in pairs
 
 
 def test_installer_requires_a_claimed_publisher_host_before_verifying() -> None:
@@ -165,8 +201,13 @@ def test_impersonation_requirements_are_pinned_and_kept_separate() -> None:
 def test_verify_script_is_read_only_and_contacts_tiktok_only_with_a_url() -> None:
     verify = (DEPLOY_DIR / "verify.sh").read_text()
 
-    for forbidden in ("pip install", "apt-get", "systemctl", "ollama pull", "rm -"):
+    for forbidden in ("pip install", "apt-get", "ollama pull", "rm -"):
         assert forbidden not in verify
+    # Reading unit state is allowed; changing it is not.
+    import re
+
+    for verb in re.findall(r"systemctl\s+(?:--\S+\s+)*(\S+)", verify):
+        assert verb in {"cat", "is-active"}, verb
     assert 'if [[ -n "$PROBE_URL" ]]; then' in verify
     assert "--simulate" in verify
     assert "--preflight-only" in verify
