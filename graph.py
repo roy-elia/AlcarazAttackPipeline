@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -23,6 +24,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from config import get_settings
+
+_log = logging.getLogger(__name__)
 
 try:
     from langgraph.checkpoint.memory import MemorySaver
@@ -1989,26 +1992,37 @@ async def optimize_node(state: PipelineState) -> dict:
     generation_attempts = 1
     api_blocked = False
     first_attempt_failure: str | None = None
-    try:
-        metadata = await structured_llm.ainvoke(prompt)
-    except ApiSpendBlocked as exc:
-        # Out of API budget: the deterministic fallback below needs no call.
-        metadata = _fallback_optimized_metadata(state)
-        api_blocked = True
-        fallback_used = True
-        metadata_repaired = True
-        fallback_reason = exc.reason
-    except AnthropicCallFailed as exc:
-        # A cheap first attempt that hit max_tokens, refused, or returned
-        # invalid output goes to the one stronger retry, like an ungrounded one.
-        metadata = _fallback_optimized_metadata(state)
-        first_attempt_failure = f"first_attempt_{exc.reason}"
-    except OutputParserException as exc:
-        metadata = _repair_optimizer_output(exc.llm_output, state)
-        metadata_repaired = True
-        fallback_used = not _optimizer_output_is_object(exc.llm_output)
-        if fallback_used:
-            fallback_reason = "parser_non_object"
+    claude_metadata, metadata_writer, writer_fallback_reason, writer_details = (
+        await _claude_writer_metadata(
+            state,
+            settings,
+            allowed_players=allowed_players,
+            allowed_events=allowed_events,
+        )
+    )
+    if claude_metadata is not None:
+        metadata = claude_metadata
+    else:
+        try:
+            metadata = await structured_llm.ainvoke(prompt)
+        except ApiSpendBlocked as exc:
+            # Out of API budget: the deterministic fallback below needs no call.
+            metadata = _fallback_optimized_metadata(state)
+            api_blocked = True
+            fallback_used = True
+            metadata_repaired = True
+            fallback_reason = exc.reason
+        except AnthropicCallFailed as exc:
+            # A cheap first attempt that hit max_tokens, refused, or returned
+            # invalid output goes to the one stronger retry, like an ungrounded one.
+            metadata = _fallback_optimized_metadata(state)
+            first_attempt_failure = f"first_attempt_{exc.reason}"
+        except OutputParserException as exc:
+            metadata = _repair_optimizer_output(exc.llm_output, state)
+            metadata_repaired = True
+            fallback_used = not _optimizer_output_is_object(exc.llm_output)
+            if fallback_used:
+                fallback_reason = "parser_non_object"
     if not isinstance(metadata, OptimizedMetadata):
         metadata = OptimizedMetadata.model_validate(metadata)
     metadata, platform_repaired = _bind_metadata_to_destination(metadata, state)
@@ -2122,6 +2136,25 @@ async def optimize_node(state: PipelineState) -> dict:
             f"Optimizer generated metadata for {state.destination_platform.value}."
         )
 
+    if metadata_writer == "claude":
+        optimizer_log = optimizer_log.replace("local model metadata", "metadata")
+        optimizer_log = f"{optimizer_log} Drafted by the Claude metadata writer."
+    elif writer_fallback_reason is not None:
+        optimizer_log = (
+            f"{optimizer_log} Claude metadata writer fell back to the local model "
+            f"({writer_fallback_reason})."
+        )
+    if state.destination_platform == Platform.YOUTUBE_SHORTS:
+        _record_metadata_backend(
+            state,
+            settings,
+            metadata,
+            writer=metadata_writer,
+            writer_fallback_reason=writer_fallback_reason,
+            writer_details=writer_details,
+            pipeline_fallback_reason=fallback_reason,
+        )
+
     updated_metadata = {
         **state.optimized_metadata,
         state.destination_platform: metadata,
@@ -2152,6 +2185,8 @@ async def optimize_node(state: PipelineState) -> dict:
             "grounding_failures": list(grounding_failures),
             "platform_rule_failures": platform_rule_failures,
             "optimizer_policy_fingerprint": optimizer_metadata_policy_fingerprint(),
+            "metadata_writer": metadata_writer,
+            "metadata_writer_fallback_reason": writer_fallback_reason,
         },
     )
     return update
@@ -2713,6 +2748,209 @@ def _repair_optimizer_output(
         caption=caption,
         tags=tags,
         hashtags=hashtags,
+    )
+
+
+async def _claude_writer_metadata(
+    state: PipelineState,
+    settings: Any,
+    *,
+    allowed_players: list[str],
+    allowed_events: list[str],
+) -> tuple[OptimizedMetadata | None, str, str | None, dict[str, str | None]]:
+    """Draft YouTube Shorts metadata with the Claude writer when it is enabled.
+
+    Returns (metadata, writer, fallback_reason, writer_details). ``None`` metadata means the
+    caller runs its local-model path; nothing here may raise or block the
+    pipeline. TikTok always stays on the local model.
+    """
+
+    if (
+        state.destination_platform != Platform.YOUTUBE_SHORTS
+        or getattr(settings, "metadata_writer_backend", "local") != "claude"
+        or state.active_brief is None
+    ):
+        return None, "local", None, {}
+    try:
+        from pydantic import ValidationError
+
+        from metadata_engine.settings import load_config
+        from metadata_engine.writer import VideoContext, write_with_fallback
+    except ImportError:
+        return None, "local", "engine_unavailable", {}
+    try:
+        config = load_config(settings.metadata_engine_config_path)
+    except Exception as exc:  # noqa: BLE001 - a bad engine config means local model
+        _log.warning(
+            "metadata engine config unreadable, using the local model: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return None, "local", "config_error", {}
+
+    brief = state.active_brief
+    analysis = brief.source.media_analysis
+    notes = [f"Source description: {brief.source.raw_transcript[:1000]}"]
+    if analysis is not None and analysis.visible_event_text:
+        notes.append(f"Visible on-screen text: {analysis.visible_event_text[:120]}")
+    context = VideoContext(
+        players=list(allowed_players),
+        event=", ".join(allowed_events) or None,
+        date=None,
+        moment=brief.hook_text,
+        notes="\n".join(notes),
+    )
+
+    rules = youtube_rules(settings)
+
+    def validate(candidate: Any) -> list[str]:
+        try:
+            draft = OptimizedMetadata(
+                platform=state.destination_platform,
+                title=candidate.title,
+                caption=candidate.description,
+                tags=candidate.tags,
+                hashtags=candidate.hashtags,
+            )
+        except ValidationError as exc:
+            return [
+                f"schema: {'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+                for error in exc.errors()[:5]
+            ]
+        draft, _ = _bind_metadata_to_destination(draft, state)
+        grounding = _optimizer_metadata_grounding_failures(draft, state)
+        if grounding:
+            return [f"grounding check failed: {code}" for code in grounding]
+        shaped = _with_required_attribution(
+            _shape_caption_for_platform(
+                _expand_metadata_for_reach(draft, state, rules=rules),
+                True,
+                state=state,
+                rules=rules,
+            ),
+            state,
+            settings,
+        )
+        return [
+            f"pipeline rule failed: {code}"
+            for code in _metadata_platform_rule_failures(shaped, state, rules=rules)
+        ]
+
+    # Two attempts at most, and the adapter's SDK client does not retry on its
+    # own; past this the local path is the faster answer. A cancelled request is
+    # settled in the spend ledger at its full reservation.
+    deadline = config.writer.timeout_seconds * 2 + 30
+    try:
+        outcome = await asyncio.wait_for(
+            write_with_fallback(
+                config,
+                context,
+                settings=settings,
+                house_rules=rules.writer_text(),
+                extra_validator=validate,
+            ),
+            timeout=deadline,
+        )
+    except asyncio.TimeoutError:
+        return None, "local", "timeout", {}
+    except Exception:  # noqa: BLE001 - the pipeline never blocks on this feature
+        return None, "local", "writer_error", {}
+    if outcome.metadata is None:
+        return None, "local", outcome.fallback_reason or "unknown", {}
+    written = outcome.metadata
+    return (
+        OptimizedMetadata(
+            platform=state.destination_platform,
+            title=written.title,
+            caption=written.description,
+            tags=written.tags,
+            hashtags=written.hashtags,
+        ),
+        "claude",
+        None,
+        {
+            "model": outcome.model,
+            "effort": outcome.effort,
+            "playbook_version": outcome.playbook_version,
+        },
+    )
+
+
+def _record_metadata_backend(
+    state: PipelineState,
+    settings: Any,
+    metadata: OptimizedMetadata,
+    *,
+    writer: str,
+    writer_fallback_reason: str | None,
+    writer_details: dict[str, str | None],
+    pipeline_fallback_reason: str | None,
+) -> None:
+    """Note which backend wrote this Short's final metadata, for the report.
+
+    Skipped for test runs (thread "local"), matching render telemetry. Nothing
+    here may fail or hold up the run: any error is logged as a warning and the
+    optimizer carries on with the metadata it already has.
+    """
+
+    try:
+        _record_metadata_backend_unguarded(
+            state,
+            settings,
+            metadata,
+            writer=writer,
+            writer_fallback_reason=writer_fallback_reason,
+            writer_details=writer_details,
+            pipeline_fallback_reason=pipeline_fallback_reason,
+        )
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        _log.warning(
+            "metadata engine could not record this upload: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+
+
+def _record_metadata_backend_unguarded(
+    state: PipelineState,
+    settings: Any,
+    metadata: OptimizedMetadata,
+    *,
+    writer: str,
+    writer_fallback_reason: str | None,
+    writer_details: dict[str, str | None],
+    pipeline_fallback_reason: str | None,
+) -> None:
+    thread_id = _audit_thread_id()
+    if thread_id == "local" or state.render_output is None:
+        return
+    from metadata_engine.settings import load_config
+    from metadata_engine.uploads import record_from_pipeline
+
+    config = load_config(settings.metadata_engine_config_path)
+    if writer == "claude":
+        backend = "claude"
+    elif getattr(settings, "metadata_writer_backend", "local") == "claude":
+        backend = "local_fallback"
+    else:
+        backend = "local"
+    # "local" means the pipeline's own optimizer, whatever LLM_PROVIDER runs it.
+    local_model = {
+        "ollama": settings.ollama_model,
+        "openai": settings.openai_model,
+        "anthropic": getattr(settings, "anthropic_text_model", None),
+    }.get(settings.llm_provider)
+    record_from_pipeline(
+        config.storage.database,
+        thread_id=thread_id,
+        render_id=state.render_output.render_id,
+        backend=backend,
+        writer_model=writer_details.get("model") if backend == "claude" else local_model,
+        writer_effort=writer_details.get("effort") if backend == "claude" else None,
+        playbook_version=writer_details.get("playbook_version") if backend == "claude" else None,
+        writer_fallback_reason=writer_fallback_reason,
+        pipeline_fallback_reason=pipeline_fallback_reason,
+        metadata=metadata,
     )
 
 

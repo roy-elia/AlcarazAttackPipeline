@@ -543,6 +543,16 @@ class Settings(BaseSettings):
         default="openai",
         description="LLM backend used for live strategist and optimizer agents.",
     )
+    metadata_writer_backend: Literal["local", "claude"] = Field(
+        default="local",
+        description=(
+            "Who drafts YouTube Shorts metadata. 'claude' uses the metadata "
+            "engine's playbook-driven Claude writer through the pipeline's Claude "
+            "adapter (Keychain key, shared spend ledger) and falls back to the "
+            "optimizer's own LLM_PROVIDER path on any failure. TikTok metadata "
+            "never uses the engine."
+        ),
+    )
     # YouTube Shorts formatting rules (services/youtube_metadata_rules.py).
     # Each defaults to on, which is the pipeline's behaviour before the flags.
     youtube_rule_title_pattern: bool = Field(
@@ -560,6 +570,10 @@ class Settings(BaseSettings):
     youtube_rule_reach_expansion: bool = Field(
         default=True,
         description="Rebuild YouTube hashtags and tags around grounded names for reach.",
+    )
+    metadata_engine_config_path: Path = Field(
+        default=Path("config/sources.yaml"),
+        description="Metadata engine YAML config (seed channels, models, quota).",
     )
     openai_model: str = Field(
         default="gpt-4o-mini",
@@ -3005,7 +3019,9 @@ class Settings(BaseSettings):
             not self.use_mock_strategist or not self.use_mock_optimizer
         )
         vision = self.source_vision_provider == "anthropic" and self.source_vision_enabled
-        return text or vision
+        # The metadata engine's writer runs inside the live optimizer.
+        writer = self.metadata_writer_backend == "claude" and not self.use_mock_optimizer
+        return text or vision or writer
 
     @property
     def use_mock_publisher(self) -> bool:
