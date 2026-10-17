@@ -29,6 +29,7 @@ from services.media_analysis import (
 )
 from services.highlight_miner import HighlightWindow
 from services.media_analysis_cache import (
+    SourceAnalysisFailureBackoff,
     SourceMediaAnalysisCache,
     SourceRejectionCache,
 )
@@ -4133,6 +4134,174 @@ async def test_feedback_watermark_rejection_still_logs_the_analysis_failure(
         in log
         for log in result.logs
     )
+
+
+async def _run_cycle(
+    settings: Settings,
+    tmp_path,
+    analyze_file,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    flagged_accounts: frozenset[str] = frozenset({"wimbledon"}),
+):
+    downloader = _PreviewDownloader(tmp_path)
+    service = SourceMediaAnalysisService(settings=settings, downloader=downloader)
+    service._feedback_watermarked_accounts = flagged_accounts
+    monkeypatch.setattr(service, "analyze_file", analyze_file)
+    result = await service.analyze_candidates_detailed([_long_source()])
+    await service.aclose()
+    return result, downloader
+
+
+@pytest.mark.asyncio
+async def test_repeatedly_failing_flagged_source_stops_taking_the_vision_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A source whose analysis always raises must not be re-analysed every cycle.
+
+    From 2026-10-16 the VM spent the backup pool's single vision slot on one
+    reviewer-flagged source for 35 cycles running: the model said watermark
+    without evidence, WatermarkConfirmation raised, and nothing was cached.
+    After two consecutive failures the source is deferred. It is still
+    rejected with the exact watermark reason, and no negative verdict is
+    persisted, so clean-source substitution keeps seeing it.
+    """
+
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    calls = 0
+
+    async def evidence_missing(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        nonlocal calls
+        calls += 1
+        raise ValueError("foreign watermark decisions require visible evidence")
+
+    for _cycle in range(2):
+        result, _downloader = await _run_cycle(
+            settings, tmp_path, evidence_missing, monkeypatch
+        )
+        assert result.rejected[0].reason == FOREIGN_WATERMARK_REJECTION_REASON
+    assert calls == 2
+
+    result, downloader = await _run_cycle(
+        settings, tmp_path, evidence_missing, monkeypatch
+    )
+
+    assert calls == 2
+    assert downloader.full_downloads == 0
+    assert downloader.preview_downloads == 0
+    assert result.accepted == ()
+    assert [rejection.reason for rejection in result.rejected] == [
+        FOREIGN_WATERMARK_REJECTION_REASON
+    ]
+    assert any(
+        "Deferred local analysis of longpreview until" in log
+        and "after 2 consecutive failures" in log
+        for log in result.logs
+    )
+    assert SourceRejectionCache(settings).rejection_reason(_long_source()) is None
+
+
+@pytest.mark.asyncio
+async def test_repeatedly_failing_unflagged_source_is_deferred_not_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    calls = 0
+
+    async def broken_answer(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        nonlocal calls
+        calls += 1
+        raise ValueError("malformed vision answer")
+
+    for _cycle in range(3):
+        result, _downloader = await _run_cycle(
+            settings,
+            tmp_path,
+            broken_answer,
+            monkeypatch,
+            flagged_accounts=frozenset(),
+        )
+
+    assert calls == 2
+    assert result.accepted == ()
+    assert [rejection.reason for rejection in result.rejected] == [
+        "local analysis failed on 2 consecutive attempts"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_preview_hard_gate_on_unflagged_source_does_not_start_a_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """The preview rendition may not condemn a source, so it never defers one."""
+
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_preview_enabled": False}
+    )
+    calls = 0
+
+    async def low_bitrate(*_args: object, **_kwargs: object) -> SourceMediaAnalysis:
+        nonlocal calls
+        calls += 1
+        raise HardMediaRequirementError("source bitrate is too low to preserve detail")
+
+    for _cycle in range(3):
+        await _run_cycle(
+            settings,
+            tmp_path,
+            low_bitrate,
+            monkeypatch,
+            flagged_accounts=frozenset(),
+        )
+
+    assert SourceAnalysisFailureBackoff(settings).deferral(_long_source()) is None
+
+
+def test_analysis_failure_backoff_doubles_then_clears(tmp_path) -> None:
+    settings = _preview_settings(tmp_path)
+    now = 1_000_000.0
+    backoff = SourceAnalysisFailureBackoff(settings, clock=lambda: now)
+    source = _long_source()
+
+    backoff.record_failure(source)
+    assert backoff.deferral(source) is None
+    backoff.record_failure(source)
+    assert backoff.deferral(source) == (2, now + 2 * 60 * 60)
+
+    now += 2 * 60 * 60
+    assert backoff.deferral(source) is None
+    backoff.record_failure(source)
+    assert backoff.deferral(source) == (3, now + 4 * 60 * 60)
+
+    for _ in range(10):
+        backoff.record_failure(source)
+    assert backoff.deferral(source) == (13, now + 24 * 60 * 60)
+
+    retuned = SourceAnalysisFailureBackoff(
+        settings.model_copy(update={"source_vision_timeout_seconds": 1800.0}),
+        clock=lambda: now,
+    )
+    assert retuned.deferral(source) is None
+
+    backoff.clear(source)
+    assert backoff.deferral(source) is None
+
+
+def test_analysis_failure_backoff_is_off_with_the_analysis_cache(tmp_path) -> None:
+    settings = _preview_settings(tmp_path).model_copy(
+        update={"source_analysis_cache_enabled": False}
+    )
+    backoff = SourceAnalysisFailureBackoff(settings)
+    for _ in range(3):
+        backoff.record_failure(_long_source())
+    assert backoff.deferral(_long_source()) is None
 
 
 @pytest.mark.asyncio

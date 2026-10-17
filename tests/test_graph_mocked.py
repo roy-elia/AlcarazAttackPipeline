@@ -45,7 +45,7 @@ from services.media_analysis import (
     CandidateAnalysisResult,
     SourceCandidateRejection,
 )
-from services.media_analysis_cache import SourceRejectionCache
+from services.media_analysis_cache import SourceAnalysisFailureBackoff, SourceRejectionCache
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.tennis_calendar import TournamentContext
 from services.telegram_review_registry import TelegramReviewLink, TelegramReviewRegistry
@@ -364,6 +364,95 @@ async def test_scout_skips_sources_a_previous_verdict_already_rejected(
     ]
     assert any(
         "rejected by an unexpired local analysis verdict" in log
+        for log in update["logs"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_scout_does_not_spend_an_analysis_slot_on_a_deferred_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """A source whose analysis keeps failing must not hold the bounded slots.
+
+    Reviewer-flagged sources are never cached as verdicts, so on the VM the
+    same ones ranked first and took every analysis slot each cycle while the
+    candidates under them were never analysed.
+    """
+
+    failing = _youtube_candidate("failingsource")
+    fresh = _youtube_candidate("freshcandidate")
+    analyzed_ids: list[str] = []
+    settings = _youtube_fallback_settings(tmp_path).model_copy(
+        update={"source_analysis_candidate_limit": 1}
+    )
+    backoff = SourceAnalysisFailureBackoff(settings)
+
+    class FakeScraper:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "FakeScraper":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        async def fetch_recent_profiles(
+            self,
+            accounts: list[str],
+            platform: Platform,
+        ) -> list[SourceVideoAsset]:
+            return [failing, fresh]
+
+        async def search_youtube_fallback_videos(
+            self,
+            **_kwargs: object,
+        ) -> list[SourceVideoAsset]:
+            return []
+
+    class AcceptingAnalyzer:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> "AcceptingAnalyzer":
+            return self
+
+        async def __aexit__(self, *_exc_info: object) -> None:
+            return None
+
+        def analysis_deferred(self, video: SourceVideoAsset) -> bool:
+            return backoff.deferral(video) is not None
+
+        async def analyze_candidates(
+            self,
+            videos: list[SourceVideoAsset],
+            *,
+            uncached_vision_limit: int | None = None,
+        ) -> tuple[list[SourceVideoAsset], list[str]]:
+            analyzed_ids.extend(video.source_id or "" for video in videos)
+            return videos, []
+
+    backoff.record_failure(failing)
+    backoff.record_failure(failing)
+    monkeypatch.setattr(pipeline_graph, "ScraperService", FakeScraper)
+    monkeypatch.setattr(pipeline_graph, "SourceMediaAnalysisService", AcceptingAnalyzer)
+    monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
+
+    update = await pipeline_graph.scout_node(
+        PipelineState(
+            source_platform=Platform.YOUTUBE_SHORTS,
+            destination_platform=Platform.TIKTOK,
+            target_accounts=["example_creator_a"],
+        )
+    )
+
+    assert analyzed_ids == ["freshcandidate"]
+    assert [item["source_id"] for item in update["scouted_videos"]] == [
+        "freshcandidate"
+    ]
+    assert any(
+        "deferred after local analysis failed repeatedly" in log
         for log in update["logs"]
     )
 

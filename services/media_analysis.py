@@ -11,6 +11,7 @@ import shutil
 import statistics
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence, TypeVar
@@ -36,6 +37,7 @@ from models import (
 from services.downloader import SourceDownloadService
 from services.highlight_miner import HighlightSegmentMiner, HighlightWindow, TimedSample
 from services.media_analysis_cache import (
+    SourceAnalysisFailureBackoff,
     SourceMediaAnalysisCache,
     SourceRejectionCache,
 )
@@ -364,6 +366,7 @@ class SourceMediaAnalysisService:
         self._vision_candidate_count = 0
         self._vision_reserved_for_candidate = False
         self._rejection_cache = SourceRejectionCache(self.settings)
+        self._analysis_failure_backoff = SourceAnalysisFailureBackoff(self.settings)
 
     async def __aenter__(self) -> "SourceMediaAnalysisService":
         return self
@@ -376,6 +379,11 @@ class SourceMediaAnalysisService:
             await self._downloader.aclose()
         if self._owns_client:
             await self._client.aclose()
+
+    def analysis_deferred(self, video: SourceVideoAsset) -> bool:
+        """Return whether repeated analysis failures currently defer this source."""
+
+        return self._analysis_failure_backoff.deferral(video) is not None
 
     async def analyze_candidates(
         self,
@@ -424,6 +432,33 @@ class SourceMediaAnalysisService:
                 preview_acquired = False
                 full_cache_acquired = False
                 full_was_approved = self._downloader.has_approved_cached_source(video)
+                deferral = self._analysis_failure_backoff.deferral(video)
+                if deferral is not None:
+                    # Same rejection the failure path below would produce, minus
+                    # the download and the vision slot it keeps re-spending.
+                    failures, retry_at = deferral
+                    if (
+                        self._source_feedback_reports_watermark(video)
+                        and not self._source_requires_watermark_cleanup(video)
+                    ):
+                        failure_reason = FOREIGN_WATERMARK_REJECTION_REASON
+                    else:
+                        failure_reason = (
+                            f"local analysis failed on {failures} consecutive "
+                            "attempts"
+                        )
+                    retry_text = datetime.fromtimestamp(
+                        retry_at, timezone.utc
+                    ).strftime("%Y-%m-%d %H:%M")
+                    logs.append(
+                        f"Deferred local analysis of {identifier} until "
+                        f"{retry_text} UTC after {failures} consecutive failures."
+                    )
+                    rejected.append(
+                        SourceCandidateRejection(source=video, reason=failure_reason)
+                    )
+                    logs.append(f"Rejected source {identifier}: {failure_reason}.")
+                    continue
                 try:
                     if self._should_use_preview(video):
                         preview_path = await self._downloader.download_preview_to_cache(
@@ -564,6 +599,7 @@ class SourceMediaAnalysisService:
                             "(reviewer feedback already flags it as "
                             f"watermarked): {_local_analysis_failure_reason(exc)}."
                         )
+                        self._analysis_failure_backoff.record_failure(video)
                     elif isinstance(exc, HardMediaRequirementError):
                         # A hard gate is a judgment about the source, not a
                         # failure of the analysis; its message is the reason.
@@ -580,6 +616,7 @@ class SourceMediaAnalysisService:
                             self._record_negative_verdict(video, failure_reason)
                     else:
                         failure_reason = _local_analysis_failure_reason(exc)
+                        self._analysis_failure_backoff.record_failure(video)
                     rejected.append(
                         SourceCandidateRejection(
                             source=video,
@@ -594,6 +631,7 @@ class SourceMediaAnalysisService:
                     if preview_acquired:
                         await self._downloader.discard_preview(video)
 
+                self._analysis_failure_backoff.clear(video)
                 analyzed_video = video.model_copy(
                     update={
                         "duration_seconds": analysis.duration_seconds,

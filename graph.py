@@ -1038,6 +1038,19 @@ async def _qualify_scout_candidates(
             "rejected by an unexpired local analysis verdict."
         )
 
+    # A source whose local analysis keeps raising has no verdict to cache, so
+    # without this it would hold one of the bounded analysis slots below on
+    # every cycle while the candidates ranked under it are never looked at.
+    analysis_deferred = getattr(analyzer, "analysis_deferred", None)
+    if callable(analysis_deferred):
+        before_deferral_count = len(qualified)
+        qualified = [video for video in qualified if not analysis_deferred(video)]
+        if before_deferral_count != len(qualified):
+            logs.append(
+                f"Filtered {before_deferral_count - len(qualified)} sources "
+                "deferred after local analysis failed repeatedly."
+            )
+
     if (
         settings.scheduler_youtube_daily_post_goal_enabled
         and state.destination_platform == Platform.YOUTUBE_SHORTS

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,6 +22,11 @@ from services.watermark_policy import (
 ANALYSIS_CACHE_VERSION = "source-analysis-v19-short-edit-rescue"
 REJECTION_CACHE_VERSION = "source-rejection-v2-short-edit-rescue"
 REJECTION_CACHE_DIRNAME = "rejected"
+FAILURE_BACKOFF_VERSION = "source-analysis-failure-v1"
+FAILURE_BACKOFF_DIRNAME = "analysis-failures"
+FAILURE_BACKOFF_THRESHOLD = 2
+FAILURE_BACKOFF_BASE_SECONDS = 2 * 60 * 60
+FAILURE_BACKOFF_MAX_SECONDS = 24 * 60 * 60
 
 
 def _source_identity(source: SourceVideoAsset) -> str:
@@ -304,5 +310,125 @@ class SourceRejectionCache:
                 "watermark_cleanup_accounts": sorted(
                     self.settings.source_watermark_cleanup_accounts
                 ),
+            }
+        )
+
+
+class SourceAnalysisFailureBackoff:
+    """Stop a source whose local analysis keeps raising from taking a vision slot.
+
+    A raise is not a verdict, so the rejection cache never records it and the
+    next cycle downloads and analyses the same source again. When the failure
+    is deterministic - a vision answer that always fails its schema, say - the
+    source takes the pool's vision slot every cycle and no other candidate is
+    ever looked at. On 2026-10-16 one backup-pool source did this for 35
+    cycles running.
+
+    After FAILURE_BACKOFF_THRESHOLD consecutive failures the source is deferred,
+    doubling from FAILURE_BACKOFF_BASE_SECONDS up to FAILURE_BACKOFF_MAX_SECONDS.
+    A deferred source is still rejected, never accepted. A successful analysis,
+    a change to how sources are analysed, or a record older than the analysis
+    cache TTL clears the count.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.settings = settings
+        self._clock = clock
+
+    def deferral(self, source: SourceVideoAsset) -> tuple[int, float] | None:
+        """Return (failure count, retry-at epoch) while the source is deferred."""
+
+        record = self._load(source)
+        if record is None:
+            return None
+        failures, last_failed_at = record
+        if failures < FAILURE_BACKOFF_THRESHOLD:
+            return None
+        delay = min(
+            FAILURE_BACKOFF_BASE_SECONDS
+            * 2 ** (failures - FAILURE_BACKOFF_THRESHOLD),
+            FAILURE_BACKOFF_MAX_SECONDS,
+        )
+        retry_at = last_failed_at + delay
+        if self._clock() >= retry_at:
+            return None
+        return failures, retry_at
+
+    def record_failure(self, source: SourceVideoAsset) -> None:
+        """Count one more consecutive analysis failure for this source."""
+
+        if not self.settings.source_analysis_cache_enabled:
+            return
+        record = self._load(source)
+        failures = record[0] if record is not None else 0
+        try:
+            _write_private_json(
+                self._path(source),
+                {
+                    "last_failed_at": self._clock(),
+                    "failures": failures + 1,
+                    "settings_fingerprint": self._settings_fingerprint(),
+                    "source_identity": _source_identity(source),
+                },
+            )
+        except (OSError, ValueError):
+            # The backoff only saves vision time; never fail a cycle over it.
+            return
+
+    def clear(self, source: SourceVideoAsset) -> None:
+        """Forget the failure count once the source has been analysed."""
+
+        if not self.settings.source_analysis_cache_enabled:
+            return
+        try:
+            self._path(source).unlink(missing_ok=True)
+        except (OSError, ValueError):
+            return
+
+    def _load(self, source: SourceVideoAsset) -> tuple[int, float] | None:
+        if not self.settings.source_analysis_cache_enabled:
+            return None
+        try:
+            path = self._path(source)
+            if not path.is_file() or path.is_symlink():
+                return None
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if payload["settings_fingerprint"] != self._settings_fingerprint():
+                return None
+            last_failed_at = float(payload["last_failed_at"])
+            if self._clock() - last_failed_at > (
+                self.settings.source_analysis_cache_ttl_seconds
+            ):
+                return None
+            failures = int(payload["failures"])
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return None
+        if failures < 1:
+            return None
+        return failures, last_failed_at
+
+    def _path(self, source: SourceVideoAsset) -> Path:
+        digest = hashlib.sha256(
+            _source_identity(source).encode("utf-8")
+        ).hexdigest()
+        root = self.settings.source_analysis_cache_dir.expanduser()
+        if root.is_symlink():
+            raise ValueError("source analysis cache directory must not be a symlink")
+        return root.resolve() / FAILURE_BACKOFF_DIRNAME / f"{digest}.json"
+
+    def _settings_fingerprint(self) -> str:
+        """Reset the count when anything that could change the outcome changes."""
+
+        return _fingerprint(
+            {
+                "version": FAILURE_BACKOFF_VERSION,
+                "analysis": _analysis_settings_fingerprint(self.settings),
+                "vision_provider": self.settings.source_vision_provider,
+                "vision_timeout": self.settings.source_vision_timeout_seconds,
             }
         )
