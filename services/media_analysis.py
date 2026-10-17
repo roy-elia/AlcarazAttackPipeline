@@ -2267,11 +2267,16 @@ class SourceMediaAnalysisService:
         assessment: SourceVisualAssessment,
     ) -> bool:
         threshold = self.settings.source_vision_min_vertical_fit_score
-        return bool(
+        live_point = (
             assessment.content_type == "live_match"
             and assessment.active_point_visible
-            and assessment.tennis_court_visible
             and assessment.multiple_players_visible
+        )
+        # An admitted edit format gets the same one-point borderline check; it
+        # can only raise a 5 to a 6 on unanimous safe evidence.
+        return bool(
+            (live_point or self._admits_edit_format(assessment))
+            and assessment.tennis_court_visible
             and not assessment.large_obstructive_text
             and assessment.vertical_fit_score == threshold - 1
         )

@@ -465,3 +465,18 @@ async def test_confirmation_failures_reach_the_candidate_log(
         for line in result.logs
     )
     assert len(result.accepted) == 1
+
+
+def test_borderline_framing_check_covers_admitted_edits_only_when_on() -> None:
+    borderline = _tribute(vertical_fit_score=THRESHOLD - 1)
+    assert _gate()._assessment_needs_framing_confirmation(borderline) is False
+    assert _edit_gate()._assessment_needs_framing_confirmation(borderline) is True
+    assert (
+        _edit_gate()._assessment_needs_framing_confirmation(
+            borderline.model_copy(update={"content_type": "graphics"})
+        )
+        is False
+    )
+    # The live-point trigger is unchanged.
+    live = _visual_assessment(vertical_fit_score=THRESHOLD - 1)
+    assert _gate()._assessment_needs_framing_confirmation(live) is True
