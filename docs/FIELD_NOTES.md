@@ -247,6 +247,41 @@ The Mac's production venv (main checkout `.venv`) did not have `anthropic`
 installed on 2026-10-16; the replay ran with the worktree's venv and the same
 commit. Install `requirements.txt` there before the Mac uses a Claude provider.
 
+### Why Claude rejects them: content and inputs more than thresholds — measured 2026-10-17
+
+Second replay with per-field scores kept (`vision-replay-20261017T201804Z`, 55
+requests, $0.0283 charged; `--limit 18`, because 19 items reserved $0.1428
+against a $0.14 approval). Of 18 items, 17 were good clips. 14 were assessed and
+13 of those were good; Claude passed 4 of the 13.
+
+- Ollama's scores carry no signal: video quality 7 on all 18, action 8 on 17,
+  viral 9 or 10 on all. The thresholds were never really tested by it.
+- Claude scores vertical fit 5 on 19 of 27 replies and never 6 on a first
+  pass, so under the threshold of 6 every Claude clip depends on the framing
+  confirmation. That confirmation discriminates: 6 of 8 replies said safe.
+- All 4 unassessed items and 4 confirmations failed only on `string_too_long`
+  (summary 501-526 of 500, evidence_text 204-259 of 200). Structured outputs
+  move `maxLength` into the description and do not enforce it. One good clip
+  lost a "safe" framing confirmation this way. Fixed on
+  `claude/vision-free-text-clamp` by cutting free text to its limit.
+- The quality-floor rejections are not threshold effects. With
+  `SOURCE_ANALYSIS_MIN_SCORE=0` the same 4 good clips fail on "no active
+  competitive tennis point": Claude describes a tribute montage, a post-match
+  montage, an interview and a caption edit. The gate's single-live-point rule
+  excludes content the operator approves.
+- Frames are 4 over 20-30 s, about 7-10 s apart, and Claude repeatedly says
+  they "span different game states". The Ollama-era action reassessment fires
+  on 10 of 18 items and usually lowers the scores; on one good clip it removed
+  a payoff (a handshake) that the first pass had seen.
+- Four vision summaries call the 2x2 contact sheet "split-screen", one saying
+  the split layout reduces framing. Whether that is a misreading or a real
+  split-screen edit cannot be told without the frames, which are deleted.
+
+Offline rescore, vertical-fit threshold 5: 6 of 13 good clips pass instead of
+4. One of the two gains is the clip the text fix already recovers. The other
+had a framing confirmation that called it unsafe. Not adopted: one clip is not
+evidence, and no negative control exists in this sample.
+
 ### Claude API spend: how the cap is enforced (2026-10-15)
 
 Each request reserves a worst case before it is sent: one token per UTF-8 byte
