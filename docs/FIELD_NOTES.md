@@ -282,6 +282,16 @@ Offline rescore, vertical-fit threshold 5: 6 of 13 good clips pass instead of
 had a framing confirmation that called it unsafe. Not adopted: one clip is not
 evidence, and no negative control exists in this sample.
 
+No human-rejected clip exists to use as a negative control (2026-10-17): every
+one of the 23 production `approval_worker_decision` events is an approval,
+`runs/quality_reviews.sqlite` is empty, and the review registry and candidate
+queue files do not exist at their configured paths. The only negatives are the
+rejection cache's Ollama verdicts. It keeps `platform:source_id` and the
+reason, not the URL or window; joining on the scraper cache recovers 5 vision
+rejections with a URL, all from the one rights-granted account. Another 5 have
+no URL anywhere on disk. So false accepts can be measured only against the
+Ollama gate's judgment, not a human's.
+
 ### Claude API spend: how the cap is enforced (2026-10-15)
 
 Each request reserves a worst case before it is sent: one token per UTF-8 byte

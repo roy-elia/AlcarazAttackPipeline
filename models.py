@@ -374,6 +374,29 @@ class SourceVisualAssessment(StrictSchema):
         description="Brief grounded description of what is visible in the sampled frames.",
     )
 
+# Footage content types an edited tennis format may carry. Graphics, slideshows,
+# talking heads, practice and unknown content never qualify as one.
+EDIT_FORMAT_CONTENT_TYPES = frozenset(
+    {"live_match", "reaction", "interview", "behind_the_scenes"}
+)
+
+
+def admits_edit_format(assessment: SourceVisualAssessment, *, enabled: bool) -> bool:
+    """Whether an assessment is a tribute, montage, interview or caption edit of
+    real tennis footage that the operator chose to accept.
+
+    Only the single-live-point requirements are waived for it: a visible court
+    and real footage are required here, and every text, watermark, framing and
+    story-strength gate still applies where it is checked.
+    """
+
+    return bool(
+        enabled
+        and assessment.tennis_court_visible
+        and assessment.content_type in EDIT_FORMAT_CONTENT_TYPES
+    )
+
+
 class SourceMediaAnalysis(StrictSchema):
     """Deterministic local probe and optional vision analysis of one source."""
 
@@ -485,6 +508,16 @@ class SourceMediaAnalysis(StrictSchema):
     def quality_score(self) -> float:
         """Combine technical quality with semantic tennis-action quality."""
 
+        return self.combined_quality_score()
+
+    def combined_quality_score(self, *, admitted_edit_format: bool = False) -> float:
+        """The combined score; an admitted edit format skips the live-point penalty.
+
+        ``quality_score`` cannot read settings, so the gate passes
+        ``admitted_edit_format`` itself when the operator accepts edited
+        formats. Every other penalty applies unchanged.
+        """
+
         if self.visual_assessment is None:
             return round(self.technical_quality_score, 2)
 
@@ -503,7 +536,7 @@ class SourceMediaAnalysis(StrictSchema):
             semantic_score -= 30
         if assessment.persistent_decorative_text:
             semantic_score -= 20
-        if not assessment.active_point_visible:
+        if not assessment.active_point_visible and not admitted_edit_format:
             semantic_score -= 20
         semantic_score = min(100.0, max(0.0, semantic_score))
         return round((self.technical_quality_score * 0.4) + (semantic_score * 0.6), 2)

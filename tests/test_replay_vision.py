@@ -279,3 +279,218 @@ def test_field_comparison_shows_where_the_providers_differ() -> None:
     assert fields["scores"]["action_score"] == {"ollama_mean": 8.0, "claude_mean": 5.0}
     assert fields["flags"]["point_payoff_visible"] == {"ollama_true": 2, "claude_true": 1}
     assert fields["quality_score"] == {"ollama_mean": 80.0, "claude_mean": 60.0}
+
+
+def _claude_result(parsed: dict):
+    from decimal import Decimal
+
+    from services import anthropic_llm
+
+    return anthropic_llm.ClaudeResult(
+        parsed=parsed,
+        text="",
+        model="claude-haiku-5-5",
+        stop_reason="end_turn",
+        cost_usd=Decimal("0"),
+        input_tokens=1,
+        output_tokens=1,
+        cache_creation_input_tokens=0,
+        cache_read_input_tokens=0,
+    )
+
+
+def _replay_with_claude(tmp_path, monkeypatch, items, reply_for, **settings_updates):
+    """Run replay() with the real service request path and a faked Claude call."""
+
+    from services import anthropic_llm
+    from services.downloader import SourceDownloadService
+    from services.media_analysis import (
+        FramingConfirmation,
+        SourceMediaAnalysisService,
+    )
+
+    async def download(self, source):
+        return tmp_path / "source.mp4"
+
+    async def fake_call(**kwargs):
+        return _claude_result(reply_for(kwargs["purpose"]))
+
+    async def assess(self, *, path, source, start_time, end_time):
+        # The main request, then a framing confirmation the service swallows.
+        assessment = await self._request_structured_vision(
+            SourceVisualAssessment,
+            prompt="Assess.",
+            images=[],
+            num_predict=1,
+            response_label="vision",
+        )
+        try:
+            await self._request_structured_vision(
+                FramingConfirmation,
+                prompt="Frame.",
+                images=[],
+                num_predict=1,
+                response_label="framing",
+            )
+        except ValidationError as exc:
+            self._note_confirmation_failure("framing", exc)
+        return assessment
+
+    monkeypatch.setattr(SourceDownloadService, "download_to_cache", download)
+    monkeypatch.setattr(SourceMediaAnalysisService, "_assess_with_local_vision", assess)
+    monkeypatch.setattr(anthropic_llm, "call_claude_structured", fake_call)
+    settings = replay_settings(
+        Settings(_env_file=None, source_analysis_min_score=0, **settings_updates),
+        tmp_path / "scratch",
+        tmp_path / "ledger.sqlite",
+    )
+    outcomes = asyncio.run(replay(items, settings))
+    return outcomes, anthropic_llm
+
+
+_BAD_FRAMING = {
+    "natural_proportions": False,
+    "safe_with_contain_letterboxing": True,
+    "tight_crop_zoom_or_distortion": False,
+    # Assembled at run time so the tracked-file key scan does not match it.
+    "evidence_text": "Leaked " + "sk-" + "ant-api03-abcdefghijklmnop in a frame.",
+}
+
+
+def test_failed_replies_are_kept_whole_and_redacted(tmp_path, monkeypatch) -> None:
+    audit = tmp_path / "audit"
+    _write(audit, "t1", _state("https://example.com/a", "approved", False))
+    items = collect_items(audit, limit=30)
+
+    def reply_for(purpose: str) -> dict:
+        if purpose == "vision:vision":
+            return _assessment(action_score=11, summary="Out of range.")
+        return _BAD_FRAMING
+
+    outcomes, anthropic_llm = _replay_with_claude(tmp_path, monkeypatch, items, reply_for)
+    outcome = outcomes[0]
+
+    assert outcome.claude_status == "error:ValidationError"
+    assert outcome.error_detail[0]["loc"] == ["action_score"]
+    # The whole reply, not only the failing field.
+    assert outcome.error_reply["action_score"] == 11
+    assert outcome.error_reply["summary"] == "Out of range."
+    assert outcome.claude_calls[0]["reply"] == outcome.error_reply
+    # The replay restores the module's call when it ends.
+    assert anthropic_llm.call_claude_structured.__name__ == "fake_call"
+
+
+def test_swallowed_framing_failure_is_in_the_output_with_its_reply(
+    tmp_path, monkeypatch
+) -> None:
+    audit = tmp_path / "audit"
+    _write(audit, "t1", _state("https://example.com/a", "approved", False))
+    items = collect_items(audit, limit=30)
+
+    def reply_for(purpose: str) -> dict:
+        return _assessment() if purpose == "vision:vision" else _BAD_FRAMING
+
+    outcomes, _ = _replay_with_claude(tmp_path, monkeypatch, items, reply_for)
+    outcome = outcomes[0]
+
+    # Pass/fail is decided without the failed confirmation, as before.
+    assert outcome.claude_status == "assessed" and outcome.claude_passed is True
+    assert outcome.confirmation_failures == [
+        "framing confirmation failed validation (value_error)"
+    ]
+    framing = outcome.claude_calls[1]
+    assert framing["label"] == "framing"
+    assert framing["error"][0]["type"] == "value_error"
+    assert framing["reply"]["natural_proportions"] is False
+    assert "ant-api03" not in json.dumps(framing["reply"])
+    assert "[redacted-anthropic-key]" in framing["reply"]["evidence_text"]
+    assert summarise(outcomes, {})["confirmation_failures"] == {
+        "framing confirmation failed validation (value_error)": 1
+    }
+
+
+def _negatives_file(tmp_path) -> Path:
+    path = tmp_path / "negatives.json"
+    source = _state("https://example.com/neg", "pending", False)["scouted_videos"][0]
+    source = {key: value for key, value in source.items() if key != "media_analysis"}
+    # As model_dump(mode="json") writes it: computed fields included.
+    source.update(engagement_score=3, weighted_engagement_rate=0.1)
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "kind": "ollama_rejected",
+                    "ollama_reason": "local vision did not confirm a point conclusion or reaction",
+                    "rejected_at": "2026-10-10T00:00:00+00:00",
+                    "source": source,
+                }
+            ]
+        )
+    )
+    return path
+
+
+def test_negative_controls_get_a_window_without_vision_and_count_separately(
+    tmp_path, monkeypatch
+) -> None:
+    from replay_vision import load_negatives
+    from services.media_analysis import SourceMediaAnalysisService
+
+    items = load_negatives(_negatives_file(tmp_path))
+    probed: list[bool] = []
+    window = json.loads(json.dumps(_state("u", "x", False)))["scouted_videos"][0][
+        "media_analysis"
+    ]
+    window.pop("visual_assessment")
+
+    async def analyze_file(self, path, source, **_kwargs):
+        probed.append(self.settings.source_vision_enabled)
+        from models import SourceMediaAnalysis
+
+        return SourceMediaAnalysis.model_validate(window)
+
+    monkeypatch.setattr(SourceMediaAnalysisService, "analyze_file", analyze_file)
+    outcomes, _ = _replay_with_claude(
+        tmp_path, monkeypatch, items, lambda purpose: _assessment()
+    )
+    outcome = outcomes[0]
+
+    assert probed == [False]
+    assert outcome.kind == "ollama_rejected" and outcome.good_clip is False
+    assert outcome.ollama_passed is False
+    assert outcome.ollama_reason == (
+        "local vision did not confirm a point conclusion or reaction"
+    )
+    assert outcome.ollama_assessment is None
+    assert outcome.stored_analysis["recommended_end_time"] == 29.0
+    summary = summarise(outcomes, {})
+    assert summary["negatives"] == 1
+    assert summary["negatives_accepted_by_claude"] == 1
+
+
+def test_plan_reports_a_true_ceiling_and_the_negatives(tmp_path, capsys) -> None:
+    from replay_vision import REQUESTS_PER_ITEM, item_ceiling_usd
+
+    audit = tmp_path / "audit"
+    _write(audit, "t1", _state("https://example.com/a", "approved", False))
+    args = ["--audit-dir", str(audit), "--negatives", str(_negatives_file(tmp_path))]
+    assert main(args) == 0
+    plan = json.loads(capsys.readouterr().out)
+
+    assert plan["items"] == 2 and plan["negatives"] == 1
+    assert len(plan["requests_per_item"]) == len(REQUESTS_PER_ITEM) == 6
+    per_item = item_ceiling_usd(Settings())
+    assert plan["per_item_ceiling_usd"] == format(per_item, "f")
+    assert plan["worst_case_usd"] == format(per_item * 2, "f")
+
+
+def test_more_frames_raise_the_ceiling(monkeypatch) -> None:
+    from decimal import Decimal
+
+    from replay_vision import item_ceiling_usd, request_plan
+
+    four = Settings(_env_file=None)
+    eight = Settings(_env_file=None, anthropic_vision_frame_count=8)
+    assert [images for _, images in request_plan(four)] == [1, 1, 2, 1, 1, 1]
+    assert [images for _, images in request_plan(eight)] == [2, 2, 2, 2, 2, 2]
+    assert item_ceiling_usd(eight) > item_ceiling_usd(four) > Decimal("0")
