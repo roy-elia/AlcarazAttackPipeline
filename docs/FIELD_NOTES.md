@@ -292,6 +292,27 @@ rejections with a URL, all from the one rights-granted account. Another 5 have
 no URL anywhere on disk. So false accepts can be measured only against the
 Ollama gate's judgment, not a human's.
 
+### Third replay: inputs and wording help, the edit-format rule does not yet — measured 2026-10-17
+
+`vision-replay-20261017T211901Z`, 74 requests, $0.0471 charged against a
+$0.4599 ceiling. Same 18 audit items plus the 5 Ollama-rejected negatives, with
+`ANTHROPIC_VISION_FRAME_COUNT=8`, `..._REASSESS_ONLY_WHEN_CONTRADICTED`,
+`..._CONTACT_SHEET_WORDING` and `SOURCE_VISION_ADMIT_EDIT_FORMATS` on.
+
+- All 23 were assessed; there were no validation errors, no swallowed
+  confirmations, and no max_tokens stops.
+- 7 of 17 good clips passed, against 4 of 13 assessed the run before. Vertical
+  fit now reaches 6 on a first pass, and payoffs survive without the second
+  pass.
+- 3 of 5 negatives were rejected. Agreement with Ollama is 10/23.
+- The edit-format rule gained no good clip. Rescored offline with it off: the
+  same 10 good clips fail, and one fewer negative passes. Of the 10, 4 are
+  caption edits stopped by the text gates that the rule deliberately keeps
+  (persistent decorative text on 2; large obstructive text on 2, reported as
+  framing because that check runs first). 3 have a viral score of 5 against a
+  threshold of 6, and 3 fail the combined quality score.
+- Viral threshold 5, rescored: 1 more good clip passes. Not adopted.
+
 ### Claude API spend: how the cap is enforced (2026-10-15)
 
 Each request reserves a worst case before it is sent: one token per UTF-8 byte
