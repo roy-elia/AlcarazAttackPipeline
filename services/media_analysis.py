@@ -215,6 +215,36 @@ def _local_analysis_failure_reason(exc: BaseException) -> str:
     return f"local analysis failed ({exc.__class__.__name__}: {message})"
 
 
+def _cut_overlong_text(model: type[BaseModel], parsed: Any) -> Any:
+    """Cut free-text fields Claude overran back to their declared length.
+
+    Structured outputs cannot enforce ``maxLength``; the SDK moves it into the
+    field description, and Claude overshoots by a few characters. The
+    2026-10-17 replay lost 4 of 18 windows to that alone, each one with valid
+    flags and scores. Only strings change: every flag, score and cross-field
+    rule is still validated as returned.
+    """
+
+    if not isinstance(parsed, dict):
+        return parsed
+    cut = dict(parsed)
+    for name, info in model.model_fields.items():
+        value = cut.get(name)
+        if not isinstance(value, str):
+            continue
+        limit = next(
+            (
+                rule.max_length
+                for rule in info.metadata
+                if getattr(rule, "max_length", None) is not None
+            ),
+            None,
+        )
+        if limit is not None and len(value) > limit:
+            cut[name] = value[:limit]
+    return cut
+
+
 class WatermarkConfirmation(StrictSchema):
     """Focused second-pass distinction between social and broadcast marks."""
 
@@ -1737,7 +1767,7 @@ class SourceMediaAnalysisService:
                 str(exc),
                 stops_cycle=exc.reason in {"key_unavailable", "insecure_environment"},
             ) from None
-        return model.model_validate(result.parsed)
+        return model.model_validate(_cut_overlong_text(model, result.parsed))
 
     async def _request_highlight_window_selection(
         self,
