@@ -36,6 +36,7 @@ from services.api_spend import (
     ApiSpendLedger,
     ApiSpendUnavailable,
     CacheTtl,
+    RequestEstimate,
     SpendReservation,
     cost_from_usage,
     estimate_request,
@@ -116,6 +117,42 @@ def _quiet_sdk_logging() -> None:
             logger.setLevel(logging.WARNING)
 
 
+def estimate_structured_request(
+    *,
+    model: str,
+    max_tokens: int,
+    system: str | None,
+    user_content: list[dict[str, Any]],
+    output_schema: dict[str, Any],
+    cache_ttl: CacheTtl | None,
+) -> RequestEstimate:
+    """The reservation one structured request makes, before it is sent.
+
+    Shared with the vision replay's plan so its stated ceiling is computed the
+    same way the ledger reserves.
+    """
+
+    schema_text = json.dumps(output_schema, sort_keys=True, separators=(",", ":"))
+    texts = [schema_text]
+    if system:
+        texts.append(system)
+    image_count = 0
+    for block in user_content:
+        if block.get("type") == "text":
+            texts.append(str(block.get("text", "")))
+        elif block.get("type") == "image":
+            image_count += 1
+        else:
+            raise ValueError(f"unsupported content block {block.get('type')!r}")
+    return estimate_request(
+        model=model,
+        texts=texts,
+        image_count=image_count,
+        max_output_tokens=max_tokens,
+        cache_ttl=cache_ttl,
+    )
+
+
 async def call_claude_structured(
     *,
     settings: Settings,
@@ -154,24 +191,13 @@ async def call_claude_structured(
         raise AnthropicCallFailed("key_unavailable", str(exc)) from None
 
     output_schema = anthropic.transform_schema(schema)
-    schema_text = json.dumps(output_schema, sort_keys=True, separators=(",", ":"))
     cache_ttl: CacheTtl | None = "5m" if cache_system and system else None
-    texts = [schema_text]
-    if system:
-        texts.append(system)
-    image_count = 0
-    for block in user_content:
-        if block.get("type") == "text":
-            texts.append(str(block.get("text", "")))
-        elif block.get("type") == "image":
-            image_count += 1
-        else:
-            raise ValueError(f"unsupported content block {block.get('type')!r}")
-    estimate = estimate_request(
+    estimate = estimate_structured_request(
         model=model,
-        texts=texts,
-        image_count=image_count,
-        max_output_tokens=max_tokens,
+        max_tokens=max_tokens,
+        system=system,
+        user_content=user_content,
+        output_schema=output_schema,
         cache_ttl=cache_ttl,
     )
     spend = ledger or ledger_from_settings(settings)

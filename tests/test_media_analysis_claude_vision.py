@@ -9,13 +9,14 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from services import anthropic_llm
 from services.anthropic_errors import AnthropicCallFailed
 from services.api_spend import ApiBudgetExhausted
 from services.discovery_diagnostics import classify_discovery_failure_logs
 from services.media_analysis import (
+    FramingConfirmation,
     SourceMediaAnalysisService,
     VisionAssessmentUnavailable,
     VisionRefusal,
@@ -204,3 +205,80 @@ async def test_ollama_vision_path_is_unchanged(monkeypatch: pytest.MonkeyPatch, 
     await service.aclose()
     assert verdict == Verdict(tennis_action_visible=False)
     assert sent[0]["model"] == service.settings.source_vision_model
+
+
+def _result(parsed: dict[str, Any]) -> anthropic_llm.ClaudeResult:
+    return anthropic_llm.ClaudeResult(
+        parsed=parsed,
+        text="",
+        model="claude-haiku-5-5",
+        stop_reason="end_turn",
+        cost_usd=Decimal("0.001"),
+        input_tokens=1,
+        output_tokens=1,
+        cache_creation_input_tokens=0,
+        cache_read_input_tokens=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlong_free_text_is_cut_to_its_limit_not_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    # Structured outputs cannot enforce maxLength, and the 2026-10-17 replay saw
+    # Claude overrun summary (501-526 of 500) and evidence_text (204-259 of 200).
+    # Each overrun failed the whole window although every judgment was valid.
+    reply = {
+        "natural_proportions": True,
+        "safe_with_contain_letterboxing": True,
+        "tight_crop_zoom_or_distortion": False,
+        "evidence_text": "Full court lines and players at natural proportions. " * 5,
+    }
+    monkeypatch.setattr(anthropic_llm, "call_claude_structured", _fake_call(_result(reply), []))
+    service = _service(tmp_path)
+    confirmation = await service._request_structured_vision(
+        FramingConfirmation, prompt="Frame.", images=["AAAA"], num_predict=300, response_label="framing"
+    )
+    await service.aclose()
+
+    assert confirmation.evidence_text == reply["evidence_text"][:200].strip()
+    assert confirmation.natural_proportions is True
+    assert confirmation.safe_with_contain_letterboxing is True
+    assert confirmation.tight_crop_zoom_or_distortion is False
+
+
+@pytest.mark.asyncio
+async def test_only_text_length_is_repaired(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    # A contradictory verdict still fails, even when its text was also too long.
+    reply = {
+        "natural_proportions": False,
+        "safe_with_contain_letterboxing": True,
+        "tight_crop_zoom_or_distortion": False,
+        "evidence_text": "x" * 260,
+    }
+    monkeypatch.setattr(anthropic_llm, "call_claude_structured", _fake_call(_result(reply), []))
+    service = _service(tmp_path)
+    with pytest.raises(ValidationError):
+        await service._request_structured_vision(
+            FramingConfirmation, prompt="Frame.", images=["AAAA"], num_predict=300, response_label="framing"
+        )
+    await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_out_of_range_score_still_fails(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    class Scored(BaseModel):
+        score: int = Field(..., ge=0, le=10)
+        note: str = Field(..., max_length=10)
+
+    monkeypatch.setattr(
+        anthropic_llm,
+        "call_claude_structured",
+        _fake_call(_result({"score": 11, "note": "fine"}), []),
+    )
+    service = _service(tmp_path)
+    with pytest.raises(ValidationError):
+        await service._request_structured_vision(
+            Scored, prompt="Score.", images=["AAAA"], num_predict=120, response_label="test"
+        )
+    await service.aclose()

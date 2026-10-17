@@ -32,6 +32,7 @@ from models import (
     SourceVideoAsset,
     SourceVisualAssessment,
     StrictSchema,
+    admits_edit_format,
     widened_render_window,
 )
 from services.downloader import SourceDownloadService
@@ -213,6 +214,36 @@ def _local_analysis_failure_reason(exc: BaseException) -> str:
     if not message:
         return f"local analysis failed ({exc.__class__.__name__})"
     return f"local analysis failed ({exc.__class__.__name__}: {message})"
+
+
+def _cut_overlong_text(model: type[BaseModel], parsed: Any) -> Any:
+    """Cut free-text fields Claude overran back to their declared length.
+
+    Structured outputs cannot enforce ``maxLength``; the SDK moves it into the
+    field description, and Claude overshoots by a few characters. The
+    2026-10-17 replay lost 4 of 18 windows to that alone, each one with valid
+    flags and scores. Only strings change: every flag, score and cross-field
+    rule is still validated as returned.
+    """
+
+    if not isinstance(parsed, dict):
+        return parsed
+    cut = dict(parsed)
+    for name, info in model.model_fields.items():
+        value = cut.get(name)
+        if not isinstance(value, str):
+            continue
+        limit = next(
+            (
+                rule.max_length
+                for rule in info.metadata
+                if getattr(rule, "max_length", None) is not None
+            ),
+            None,
+        )
+        if limit is not None and len(value) > limit:
+            cut[name] = value[:limit]
+    return cut
 
 
 class WatermarkConfirmation(StrictSchema):
@@ -423,6 +454,7 @@ class SourceMediaAnalysisService:
                 # analyze_file calls it makes: the preview pass and the full-quality
                 # revalidation of the same source are one semantic decision.
                 self._vision_reserved_for_candidate = False
+                self.drain_confirmation_failures()
                 identifier = video.source_id or video.origin_account
                 requested_window = (
                     preferred_windows.get(self._same_moment_source_key(video))
@@ -617,6 +649,10 @@ class SourceMediaAnalysisService:
                     else:
                         failure_reason = _local_analysis_failure_reason(exc)
                         self._analysis_failure_backoff.record_failure(video)
+                    logs.extend(
+                        f"Vision {note} for {identifier}."
+                        for note in self.drain_confirmation_failures()
+                    )
                     rejected.append(
                         SourceCandidateRejection(
                             source=video,
@@ -632,6 +668,10 @@ class SourceMediaAnalysisService:
                         await self._downloader.discard_preview(video)
 
                 self._analysis_failure_backoff.clear(video)
+                logs.extend(
+                    f"Vision {note} for {identifier}; judged without it."
+                    for note in self.drain_confirmation_failures()
+                )
                 analyzed_video = video.model_copy(
                     update={
                         "duration_seconds": analysis.duration_seconds,
@@ -1233,6 +1273,29 @@ class SourceMediaAnalysisService:
         self._vision_candidate_count += 1
         self._vision_reserved_for_candidate = True
 
+    def _note_confirmation_failure(self, label: str, exc: ValidationError) -> None:
+        """Keep a swallowed confirmation failure visible; the verdict is unchanged.
+
+        A failed confirmation leaves the assessment as the main pass returned
+        it, which can decide the verdict: a lost framing confirmation keeps a
+        borderline score below the threshold. Only the pydantic error codes are
+        kept, never the reply, because the reply can quote untrusted source text.
+        """
+
+        kinds = sorted({str(error.get("type")) for error in exc.errors()})
+        notes = getattr(self, "_confirmation_failures", None)
+        if notes is None:
+            notes = []
+            self._confirmation_failures = notes
+        notes.append(f"{label} confirmation failed validation ({', '.join(kinds)})")
+
+    def drain_confirmation_failures(self) -> list[str]:
+        """Return and clear the confirmation failures noted since the last drain."""
+
+        notes = list(getattr(self, "_confirmation_failures", None) or [])
+        self._confirmation_failures = []
+        return notes
+
     async def _probe(self, path: Path) -> dict[str, Any]:
         command = [
             self.settings.ffprobe_bin,
@@ -1553,7 +1616,8 @@ class SourceMediaAnalysisService:
                     confirmation = await self._request_payoff_confirmation(
                         images=payoff_images
                     )
-                except ValidationError:
+                except ValidationError as exc:
+                    self._note_confirmation_failure("payoff", exc)
                     confirmation = None
                 if confirmation is not None:
                     assessment = self._apply_payoff_confirmation(
@@ -1575,7 +1639,8 @@ class SourceMediaAnalysisService:
                     text_confirmation = await self._request_creator_text_confirmation(
                         images=candidate_contact_images[selected_index]
                     )
-                except ValidationError:
+                except ValidationError as exc:
+                    self._note_confirmation_failure("creator-text", exc)
                     text_confirmation = None
                 if text_confirmation is not None:
                     assessment = self._apply_creator_text_confirmation(
@@ -1737,7 +1802,7 @@ class SourceMediaAnalysisService:
                 str(exc),
                 stops_cycle=exc.reason in {"key_unavailable", "insecure_environment"},
             ) from None
-        return model.model_validate(result.parsed)
+        return model.model_validate(_cut_overlong_text(model, result.parsed))
 
     async def _request_highlight_window_selection(
         self,
@@ -1815,6 +1880,7 @@ class SourceMediaAnalysisService:
                 frame_dir,
                 start_time,
                 end_time,
+                frame_count=self._assessment_frame_count(),
             )
             raw_images = [
                 base64.b64encode(frame_path.read_bytes()).decode("ascii")
@@ -1835,8 +1901,10 @@ class SourceMediaAnalysisService:
             prompt = (
                 "Assess these ordered tennis-video frames. Attachments are "
                 "chronological contact sheets read left-to-right, top-to-bottom. "
+                f"{self._contact_sheet_wording()}"
                 "Their approximate "
                 f"timestamps are {timestamps}. Decide only from visible evidence. "
+                f"{self._edit_format_wording()}"
                 "An active point means players are visibly competing on court, "
                 "not merely posing, warming up, speaking, or appearing in a photo. "
                 "Set shot_exchange_visible only when ordered frames show opponents "
@@ -1877,10 +1945,7 @@ class SourceMediaAnalysisService:
                 images=images,
                 schema=schema,
             )
-            if (
-                self._assessment_is_internally_inconsistent(assessment)
-                or self._assessment_needs_action_reassessment(assessment)
-            ):
+            if self._assessment_needs_second_pass(assessment):
                 assessment = await self._request_visual_assessment(
                     prompt=(
                         "Re-evaluate these ordered frames because a prior assessment "
@@ -1929,7 +1994,8 @@ class SourceMediaAnalysisService:
                     payoff_confirmation = await self._request_payoff_confirmation(
                         images=payoff_images
                     )
-                except ValidationError:
+                except ValidationError as exc:
+                    self._note_confirmation_failure("payoff", exc)
                     payoff_confirmation = None
                 if payoff_confirmation is not None:
                     assessment = self._apply_payoff_confirmation(
@@ -1949,7 +2015,8 @@ class SourceMediaAnalysisService:
                     text_confirmation = await self._request_creator_text_confirmation(
                         images=images
                     )
-                except ValidationError:
+                except ValidationError as exc:
+                    self._note_confirmation_failure("creator-text", exc)
                     text_confirmation = None
                 if text_confirmation is not None:
                     assessment = self._apply_creator_text_confirmation(
@@ -2002,7 +2069,8 @@ class SourceMediaAnalysisService:
                     framing_confirmation = await self._request_framing_confirmation(
                         images=images
                     )
-                except ValidationError:
+                except ValidationError as exc:
+                    self._note_confirmation_failure("framing", exc)
                     framing_confirmation = None
                 if framing_confirmation is not None:
                     assessment = self._apply_framing_confirmation(
@@ -2199,13 +2267,94 @@ class SourceMediaAnalysisService:
         assessment: SourceVisualAssessment,
     ) -> bool:
         threshold = self.settings.source_vision_min_vertical_fit_score
-        return bool(
+        live_point = (
             assessment.content_type == "live_match"
             and assessment.active_point_visible
-            and assessment.tennis_court_visible
             and assessment.multiple_players_visible
+        )
+        # An admitted edit format gets the same one-point borderline check; it
+        # can only raise a 5 to a 6 on unanimous safe evidence.
+        return bool(
+            (live_point or self._admits_edit_format(assessment))
+            and assessment.tennis_court_visible
             and not assessment.large_obstructive_text
             and assessment.vertical_fit_score == threshold - 1
+        )
+
+    def _claude_vision(self) -> bool:
+        return self.settings.source_vision_provider == "anthropic"
+
+    def _assessment_frame_count(self) -> int | None:
+        """Frames per assessed window: Claude's own count when one is set."""
+
+        if self._claude_vision():
+            return self.settings.anthropic_vision_frame_count
+        return None
+
+    def _contact_sheet_wording(self) -> str:
+        if not (
+            self._claude_vision()
+            and self.settings.anthropic_vision_contact_sheet_wording
+        ):
+            return ""
+        return (
+            "Each contact sheet is our own tiling of up to four frames taken "
+            "seconds apart: the panel grid is not part of the source and is not "
+            "a split-screen edit, so judge each panel as its own moment. A "
+            "broadcast close-up, replay angle, or camera cut is normal footage, "
+            "not a crop or zoom defect; judge framing by whether the source "
+            "footage itself was cropped, zoomed, squeezed, or stretched. "
+        )
+
+    def _edit_format_wording(self) -> str:
+        if not self.settings.source_vision_admit_edit_formats:
+            return ""
+        return (
+            "Edited tennis formats are acceptable sources: a tribute, a "
+            "post-match montage, an interview intercut with tennis footage, or "
+            "a caption edit of real match footage. For these, set content_type "
+            "to the dominant real footage (live_match, reaction, interview, or "
+            "behind_the_scenes); graphics and slideshow mean frames that are "
+            "mostly graphics or still photos. Score viral_moment_score for the "
+            "strength of the complete edited story. Still report "
+            "active_point_visible, shot_exchange_visible, and "
+            "point_payoff_visible exactly as seen, and keep every text and "
+            "watermark judgment strict. "
+        )
+
+    def _assessment_needs_second_pass(
+        self,
+        assessment: SourceVisualAssessment,
+    ) -> bool:
+        """Whether to ask for a second main assessment of the same frames.
+
+        The action reassessment was built for an Ollama model that contradicted
+        its own summary. Claude reports a montage without a shot exchange
+        honestly, and the second pass then tends to lower every score, so with
+        the setting on Claude is asked again only on a real contradiction.
+        """
+
+        if self._assessment_is_internally_inconsistent(assessment):
+            return True
+        if (
+            self._claude_vision()
+            and self.settings.anthropic_vision_reassess_only_when_contradicted
+        ):
+            return False
+        return self._assessment_needs_action_reassessment(assessment)
+
+    def _admits_edit_format(self, assessment: SourceVisualAssessment) -> bool:
+        """An edited tennis format the operator chose to accept, when enabled.
+
+        It must still be real tennis footage: a visible court and a footage
+        content type. Graphics, slideshows, talking heads, practice and unknown
+        content never qualify. Text, watermark, framing and story-strength gates
+        are applied by the caller exactly as for a live point.
+        """
+
+        return admits_edit_format(
+            assessment,
+            enabled=self.settings.source_vision_admit_edit_formats,
         )
 
     def _assessment_needs_action_reassessment(
@@ -2262,7 +2411,9 @@ class SourceMediaAnalysisService:
                 "followable after contain scaling. It is unsafe when the "
                 "source itself is already "
                 "tightly cropped, zoomed, squeezed, distorted, or loses a "
-                "side of the point. Decide only from visible evidence and "
+                "side of the point. "
+                f"{self._contact_sheet_wording()}"
+                "Decide only from visible evidence and "
                 "return the required structured JSON."
             ),
             images=images,
@@ -2935,7 +3086,13 @@ class SourceMediaAnalysisService:
             )
 
     def _rejection_reason(self, analysis: SourceMediaAnalysis) -> str | None:
-        if analysis.quality_score < self.settings.source_analysis_min_score:
+        edit_format = analysis.visual_assessment is not None and (
+            self._admits_edit_format(analysis.visual_assessment)
+        )
+        if (
+            analysis.combined_quality_score(admitted_edit_format=edit_format)
+            < self.settings.source_analysis_min_score
+        ):
             return "combined media quality score is too low"
         minimum_render_seconds = (
             self.settings.source_short_edit_rescue_min_seconds
@@ -2980,6 +3137,10 @@ class SourceMediaAnalysisService:
                     "local vision did not confirm one coherent moment in the "
                     "high-edit source"
                 )
+            if edit_format:
+                # A montage is many moments by design; only the hard transition
+                # ceiling above and the visual gates apply to it.
+                return visual_reason
             if (
                 not assessment.coherent_single_moment
                 and not self._premium_high_edit_story(assessment)
@@ -3023,6 +3184,7 @@ class SourceMediaAnalysisService:
             if assessment is None or (
                 not assessment.coherent_single_moment
                 and not self._premium_high_edit_story(assessment)
+                and not self._admits_edit_format(assessment)
             ):
                 return (
                     "local vision did not confirm one coherent moment in the "
@@ -3056,20 +3218,26 @@ class SourceMediaAnalysisService:
         self,
         assessment: SourceVisualAssessment,
     ) -> str | None:
-        if not assessment.active_point_visible:
+        # An admitted edit format need not show one live point, both sides of
+        # it, its payoff, or rally intensity. Everything after still applies.
+        edit_format = self._admits_edit_format(assessment)
+        if not assessment.active_point_visible and not edit_format:
             return "local vision found no active competitive tennis point"
         if not assessment.tennis_court_visible:
             return "local vision found no clearly visible tennis court"
-        if not assessment.multiple_players_visible:
+        if not assessment.multiple_players_visible and not edit_format:
             return "local vision did not confirm both sides of the point"
-        if not assessment.point_payoff_visible:
+        if not assessment.point_payoff_visible and not edit_format:
             return "local vision did not confirm a point conclusion or reaction"
         if (
             assessment.vertical_fit_score
             < self.settings.source_vision_min_vertical_fit_score
         ):
             return "local vision found unsafe zoomed or distorted vertical framing"
-        if assessment.action_score < self.settings.source_vision_min_action_score:
+        if (
+            assessment.action_score < self.settings.source_vision_min_action_score
+            and not edit_format
+        ):
             return "local vision action intensity is too low"
         if (
             assessment.viral_moment_score

@@ -603,6 +603,31 @@ class Settings(BaseSettings):
         le=16000,
         description="max_tokens for one vision request, thinking included.",
     )
+    anthropic_vision_frame_count: int | None = Field(
+        default=None,
+        ge=4,
+        le=16,
+        description=(
+            "Frames Claude sees per assessed window, tiled four to a contact "
+            "sheet. Unset keeps SOURCE_VISION_FRAME_COUNT. Ignored for Ollama."
+        ),
+    )
+    anthropic_vision_reassess_only_when_contradicted: bool = Field(
+        default=False,
+        description=(
+            "Ask Claude for a second assessment only when its first one "
+            "contradicts its own summary, not merely because it saw no shot "
+            "exchange. The second pass was built for Ollama. Ignored for Ollama."
+        ),
+    )
+    anthropic_vision_contact_sheet_wording: bool = Field(
+        default=False,
+        description=(
+            "Tell Claude that the panel grid is our contact sheet, not a "
+            "split-screen edit, and that a broadcast close-up is not a crop "
+            "defect. Ignored for Ollama."
+        ),
+    )
     anthropic_request_timeout_seconds: float = Field(
         default=120.0,
         gt=0,
@@ -1608,6 +1633,16 @@ class Settings(BaseSettings):
         ge=0,
         le=10,
         description="Minimum complete-moment score accepted by the vision gate.",
+    )
+    source_vision_admit_edit_formats: bool = Field(
+        default=False,
+        description=(
+            "Also accept edited tennis formats: tributes, post-match montages, "
+            "interviews and caption edits, which need not show one live point "
+            "with a visible payoff. They still need a visible tennis court, real "
+            "footage rather than graphics or photos, a strong complete story, "
+            "safe framing, and must pass every watermark and creator-text gate."
+        ),
     )
     ytdlp_format: str = Field(
         default=(
@@ -4000,6 +4035,13 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SOURCE_VISION_FRAME_COUNT must provide at least four frames per "
                 "SOURCE_SEGMENT_VISUAL_CANDIDATE"
+            )
+
+        if self.source_vision_admit_edit_formats and not self.source_vision_enabled:
+            # The edit-format rule is a vision judgment; without vision there is
+            # nothing to tell a tribute from a slideshow.
+            raise ValueError(
+                "SOURCE_VISION_ADMIT_EDIT_FORMATS requires SOURCE_VISION_ENABLED"
             )
 
         if self.source_vision_required and not self.source_vision_enabled:

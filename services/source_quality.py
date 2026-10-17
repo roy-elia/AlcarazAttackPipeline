@@ -15,6 +15,7 @@ from models import (
     Platform,
     SOURCE_END_TOLERANCE_SECONDS,
     SourceVideoAsset,
+    admits_edit_format,
 )
 
 
@@ -368,7 +369,15 @@ def filter_source_quality(
             if video.media_analysis is None
             or (
                 video.media_analysis.visual_assessment is not None
-                and video.media_analysis.visual_assessment.active_point_visible
+                and (
+                    video.media_analysis.visual_assessment.active_point_visible
+                    or admits_edit_format(
+                        video.media_analysis.visual_assessment,
+                        enabled=getattr(
+                            settings, "source_vision_admit_edit_formats", False
+                        ),
+                    )
+                )
             )
         ]
         if before_vision_count != len(filtered):
