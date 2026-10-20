@@ -530,7 +530,7 @@ class Store:
         return self._conn.execute(
             """
             SELECT u.backend, u.writer_model, u.playbook_version, u.youtube_video_id,
-                   v.published_at, v.view_count, v.fetched_at
+                   u.pipeline_fallback_reason, v.published_at, v.view_count, v.fetched_at
             FROM uploads u
             LEFT JOIN videos v ON v.video_id = u.youtube_video_id
             WHERE u.youtube_video_id IS NOT NULL

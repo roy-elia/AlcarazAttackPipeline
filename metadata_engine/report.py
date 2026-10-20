@@ -127,10 +127,16 @@ def build_report(store: Store, now: datetime | None = None) -> dict[str, Any]:
     measured: dict[tuple[str, str], list[float]] = defaultdict(list)
     awaiting_stats: dict[tuple[str, str], int] = defaultdict(int)
     too_young: dict[tuple[str, str], int] = defaultdict(int)
+    # The optimizer replaced the writer's draft with its deterministic fallback,
+    # so the published metadata says nothing about the backend that was asked.
+    replaced: dict[tuple[str, str], int] = defaultdict(int)
     # Playbook versions behind each backend's measurable videos.
     playbooks: dict[str, set[str]] = defaultdict(set)
     for row in rows:
         key = _group_key(row)
+        if row["pipeline_fallback_reason"]:
+            replaced[key] += 1
+            continue
         if row["view_count"] is None or row["published_at"] is None:
             awaiting_stats[key] += 1
             continue
@@ -170,6 +176,7 @@ def build_report(store: Store, now: datetime | None = None) -> dict[str, Any]:
             "uploaded_and_linked": linked_counts[(backend, model)],
             "awaiting_stats": awaiting_stats[(backend, model)],
             f"younger_than_{MIN_AGE_DAYS}_days": too_young[(backend, model)],
+            "replaced_by_fallback": replaced[(backend, model)],
             **group_row(measured[(backend, model)]),
         }
         for backend, model in _ordered(set(recorded_counts))
@@ -207,7 +214,9 @@ def build_report(store: Store, now: datetime | None = None) -> dict[str, Any]:
         "cautions": cautions,
         "method": (
             f"Views per day since publish, measured at the last statistics fetch; "
-            f"videos younger than {MIN_AGE_DAYS} days at that fetch are left out."
+            f"videos younger than {MIN_AGE_DAYS} days at that fetch are left out, "
+            "as are videos whose draft the optimizer replaced with its deterministic "
+            "fallback."
         ),
     }
 

@@ -462,11 +462,13 @@ def test_collect_snapshots_own_channel_but_analyst_ignores_it(tmp_path: Path) ->
 def _upload(
     store: Store, n: int, backend: str, *, views: int, age_days: float,
     model: str | None = "m", playbook: str | None = None,
+    pipeline_fallback_reason: str | None = None,
 ) -> None:
     store.record_upload(
         thread_id=f"t{backend}{n}", render_id=f"r{n}", backend=backend, writer_model=model,
         writer_effort=None, playbook_version=playbook, writer_fallback_reason=None,
-        pipeline_fallback_reason=None, title="t", description="d", hashtags=[], tags=[], now=NOW,
+        pipeline_fallback_reason=pipeline_fallback_reason, title="t", description="d",
+        hashtags=[], tags=[], now=NOW,
     )
     video_id = f"v{backend}{n}"
     store.link_upload(thread_id=f"t{backend}{n}", render_id=f"r{n}", video_id=video_id, now=NOW)
@@ -545,6 +547,31 @@ def test_report_splits_each_backend_by_model_and_flags_a_mix(tmp_path: Path) -> 
     assert any("claude mixes playbook versions (pb1, pb2)" in caution for caution in mixed)
     text = report.format_report(result)
     assert "qwen3:8b" in text and "models: gemma3:4b, qwen3:8b, unknown" in text
+
+
+def test_report_leaves_out_drafts_the_optimizer_replaced(tmp_path: Path) -> None:
+    # The deterministic fallback shipped, not the backend's draft, so counting
+    # it would credit the fallback's views to whichever backend was asked.
+    store = Store(tmp_path / "e.sqlite3")
+    _upload(store, 1, "local", views=500, age_days=10)  # 50/day
+    _upload(
+        store, 2, "local", views=100, age_days=10, pipeline_fallback_reason="ungrounded"
+    )
+    _upload(
+        store, 3, "claude", views=9000, age_days=10,
+        pipeline_fallback_reason="platform_rule_failed",
+    )
+
+    result = report.build_report(store, now=NOW)
+
+    rows = {(row["backend"], row["model"]): row for row in result["by_backend_and_model"]}
+    local = rows[("local", "m")]
+    assert (local["recorded"], local["measurable_videos"]) == (2, 1)
+    assert local["replaced_by_fallback"] == 1
+    assert local["median_views_per_day"] == 50.0
+    assert rows[("claude", "m")]["measurable_videos"] == 0
+    assert result["comparison"]["claude"]["median_views_per_day"] is None
+    assert "deterministic fallback" in result["method"]
 
 
 def test_report_shows_an_unused_backend_as_a_zero_row(tmp_path: Path) -> None:
