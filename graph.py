@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -24,6 +25,8 @@ from langgraph.types import interrupt
 
 from config import get_settings
 
+_log = logging.getLogger(__name__)
+
 try:
     from langgraph.checkpoint.memory import MemorySaver
 except ImportError:  # pragma: no cover - compatibility for newer LangGraph aliases
@@ -36,6 +39,7 @@ from models import (
     ApprovalDecision,
     DiscoveryMode,
     OptimizedMetadata,
+    PipelineRoute,
     Platform,
     PublicationResult,
     PublicationState,
@@ -89,6 +93,8 @@ from services.candidate_queue import CandidateQueue
 from services.creative_experiments import CreativeExperimentStore
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.watermark_policy import watermark_repair_policy_fingerprint
+from services import youtube_metadata_rules as youtube_rules_module
+from services.youtube_metadata_rules import YouTubeRuleSet, youtube_rules
 from services.watermark_quality import avoided_source_mark_auto_approval_enabled
 from services.watermark_quarantine import WatermarkQuarantineStore
 from services.youtube_performance import learned_youtube_performance_instructions
@@ -1821,12 +1827,14 @@ async def optimize_node(state: PipelineState) -> dict:
                 hashtags=hashtags,
             ),
             state,
+            rules=youtube_rules(settings),
         )
         metadata = _with_required_attribution(
             _shape_caption_for_platform(
                 mock_metadata,
                 state.destination_platform == Platform.YOUTUBE_SHORTS,
                 state=state,
+                rules=youtube_rules(settings),
             ),
             state,
             settings,
@@ -1998,26 +2006,37 @@ async def optimize_node(state: PipelineState) -> dict:
     generation_attempts = 1
     api_blocked = False
     first_attempt_failure: str | None = None
-    try:
-        metadata = await structured_llm.ainvoke(prompt)
-    except ApiSpendBlocked as exc:
-        # Out of API budget: the deterministic fallback below needs no call.
-        metadata = _fallback_optimized_metadata(state)
-        api_blocked = True
-        fallback_used = True
-        metadata_repaired = True
-        fallback_reason = exc.reason
-    except AnthropicCallFailed as exc:
-        # A cheap first attempt that hit max_tokens, refused, or returned
-        # invalid output goes to the one stronger retry, like an ungrounded one.
-        metadata = _fallback_optimized_metadata(state)
-        first_attempt_failure = f"first_attempt_{exc.reason}"
-    except OutputParserException as exc:
-        metadata = _repair_optimizer_output(exc.llm_output, state)
-        metadata_repaired = True
-        fallback_used = not _optimizer_output_is_object(exc.llm_output)
-        if fallback_used:
-            fallback_reason = "parser_non_object"
+    claude_metadata, metadata_writer, writer_fallback_reason, writer_details = (
+        await _claude_writer_metadata(
+            state,
+            settings,
+            allowed_players=allowed_players,
+            allowed_events=allowed_events,
+        )
+    )
+    if claude_metadata is not None:
+        metadata = claude_metadata
+    else:
+        try:
+            metadata = await structured_llm.ainvoke(prompt)
+        except ApiSpendBlocked as exc:
+            # Out of API budget: the deterministic fallback below needs no call.
+            metadata = _fallback_optimized_metadata(state)
+            api_blocked = True
+            fallback_used = True
+            metadata_repaired = True
+            fallback_reason = exc.reason
+        except AnthropicCallFailed as exc:
+            # A cheap first attempt that hit max_tokens, refused, or returned
+            # invalid output goes to the one stronger retry, like an ungrounded one.
+            metadata = _fallback_optimized_metadata(state)
+            first_attempt_failure = f"first_attempt_{exc.reason}"
+        except OutputParserException as exc:
+            metadata = _repair_optimizer_output(exc.llm_output, state)
+            metadata_repaired = True
+            fallback_used = not _optimizer_output_is_object(exc.llm_output)
+            if fallback_used:
+                fallback_reason = "parser_non_object"
     if not isinstance(metadata, OptimizedMetadata):
         metadata = OptimizedMetadata.model_validate(metadata)
     metadata, platform_repaired = _bind_metadata_to_destination(metadata, state)
@@ -2083,27 +2102,34 @@ async def optimize_node(state: PipelineState) -> dict:
     # Applies to BOTH paths: the model's own output and the fallback. Whichever
     # shipped, it spends the platform's real metadata budget rather than a
     # fraction of it.
-    metadata = _expand_metadata_for_reach(metadata, state)
+    rules = youtube_rules(settings)
+    metadata = _expand_metadata_for_reach(metadata, state, rules=rules)
     metadata = _shape_caption_for_platform(
         metadata,
         state.destination_platform == Platform.YOUTUBE_SHORTS,
         state=state,
+        rules=rules,
     )
     metadata = _with_required_attribution(metadata, state, settings)
-    platform_rule_failures = _metadata_platform_rule_failures(metadata, state)
+    platform_rule_failures = _metadata_platform_rule_failures(
+        metadata, state, rules=rules
+    )
     if platform_rule_failures and not fallback_used:
         metadata = _fallback_optimized_metadata(state)
-        metadata = _expand_metadata_for_reach(metadata, state)
+        metadata = _expand_metadata_for_reach(metadata, state, rules=rules)
         metadata = _shape_caption_for_platform(
             metadata,
             state.destination_platform == Platform.YOUTUBE_SHORTS,
             state=state,
+            rules=rules,
         )
         metadata = _with_required_attribution(metadata, state, settings)
         metadata_repaired = True
         fallback_used = True
         fallback_reason = "platform_rule_failed"
-        platform_rule_failures = _metadata_platform_rule_failures(metadata, state)
+        platform_rule_failures = _metadata_platform_rule_failures(
+            metadata, state, rules=rules
+        )
     if platform_rule_failures:
         raise ValueError(
             "optimizer metadata could not satisfy deterministic platform rules"
@@ -2122,6 +2148,25 @@ async def optimize_node(state: PipelineState) -> dict:
     else:
         optimizer_log = (
             f"Optimizer generated metadata for {state.destination_platform.value}."
+        )
+
+    if metadata_writer == "claude":
+        optimizer_log = optimizer_log.replace("local model metadata", "metadata")
+        optimizer_log = f"{optimizer_log} Drafted by the Claude metadata writer."
+    elif writer_fallback_reason is not None:
+        optimizer_log = (
+            f"{optimizer_log} Claude metadata writer fell back to the local model "
+            f"({writer_fallback_reason})."
+        )
+    if state.destination_platform == Platform.YOUTUBE_SHORTS:
+        _record_metadata_backend(
+            state,
+            settings,
+            metadata,
+            writer=metadata_writer,
+            writer_fallback_reason=writer_fallback_reason,
+            writer_details=writer_details,
+            pipeline_fallback_reason=fallback_reason,
         )
 
     updated_metadata = {
@@ -2154,6 +2199,8 @@ async def optimize_node(state: PipelineState) -> dict:
             "grounding_failures": list(grounding_failures),
             "platform_rule_failures": platform_rule_failures,
             "optimizer_policy_fingerprint": optimizer_metadata_policy_fingerprint(),
+            "metadata_writer": metadata_writer,
+            "metadata_writer_fallback_reason": writer_fallback_reason,
         },
     )
     return update
@@ -2185,7 +2232,7 @@ YOUTUBE_TAG_FIELD_LIMIT = 500
 #: metadata feature correlates with views at all. Spending 480 characters here
 #: bought nothing; a player's name and the ways it gets misspelled is the whole
 #: defensible case for the field.
-YOUTUBE_TAG_COUNT = 10
+YOUTUBE_TAG_COUNT = youtube_rules_module.TAG_COUNT
 
 #: Name variants and common misspellings, keyed by the roster name. These are
 #: what people actually type. Every entry is a spelling of a player the source
@@ -2222,9 +2269,11 @@ GOAT_PLAYERS = frozenset({"federer", "nadal", "djokovic"})
 #: behind a "more" tap, which costs the hook.
 TIKTOK_CAPTION_LINE_MAX_LENGTH = 150
 TIKTOK_HASHTAG_COUNT = 5
-YOUTUBE_HASHTAG_COUNT = 5
+YOUTUBE_HASHTAG_COUNT = youtube_rules_module.HASHTAG_COUNT
 #: A YouTube description opens with a one-line payoff and one line of context.
-YOUTUBE_CAPTION_MAX_LINES = 2
+YOUTUBE_CAPTION_MAX_LINES = youtube_rules_module.CAPTION_LINES
+#: Every switchable YouTube rule on: the behaviour before the flags existed.
+DEFAULT_YOUTUBE_RULES = youtube_rules(None)
 
 #: Tournaments as people actually search them. The roster stores compacted names
 #: because that is what survives OCR of a courtside board, but "madridopen" is a
@@ -2264,6 +2313,8 @@ TENNIS_NICHE_TAGS = (
 def _expand_metadata_for_reach(
     metadata: OptimizedMetadata,
     state: PipelineState,
+    *,
+    rules: YouTubeRuleSet = DEFAULT_YOUTUBE_RULES,
 ) -> OptimizedMetadata:
     """Spend the platform's real metadata budget instead of a fraction of it.
 
@@ -2282,28 +2333,30 @@ def _expand_metadata_for_reach(
         return metadata
     brief = state.active_brief
     analysis = brief.source.media_analysis
-    compact = _compact_text(
-        " ".join(
-            (
-                brief.hook_text or "",
-                brief.source.raw_transcript or "",
-                brief.source.audio_id or "",
-                " ".join(analysis.visible_player_names) if analysis is not None else "",
-                (analysis.visible_event_text or "") if analysis is not None else "",
-                metadata.title,
-                metadata.caption,
-            )
+    searchable = " ".join(
+        (
+            brief.hook_text or "",
+            brief.source.raw_transcript or "",
+            brief.source.audio_id or "",
+            " ".join(analysis.visible_player_names) if analysis is not None else "",
+            (analysis.visible_event_text or "") if analysis is not None else "",
+            metadata.title,
+            metadata.caption,
         )
     )
-    players = [name for name in sorted(GROUNDED_PLAYER_NAMES) if name in compact]
+    players = sorted(_grounded_names_in(searchable, GROUNDED_PLAYER_NAMES))
     # Longest match first. The roster is built from OCR aliases, so "madrid" and
     # "madridopen" both match the same board; alphabetical order handed the tag
     # to the vaguer one and produced #Madrid where #MadridOpen was meant.
     events = sorted(
-        (name for name in GROUNDED_EVENT_NAMES if name in compact),
+        _grounded_names_in(searchable, GROUNDED_EVENT_NAMES),
         key=lambda name: (-len(name), name),
     )
     youtube = state.destination_platform == Platform.YOUTUBE_SHORTS
+    if youtube and not rules.enabled(youtube_rules_module.REACH_EXPANSION):
+        # Rule off: the writer's hashtags and tags ship as written. Playlist
+        # filing is not part of the rule and still happens.
+        return metadata.model_copy(update={"playlist": _playlist_for_players(players)})
 
     def _dedupe(values: list[str]) -> list[str]:
         seen: set[str] = set()
@@ -2443,6 +2496,7 @@ def _shape_caption_for_platform(
     youtube: bool,
     *,
     state: PipelineState | None = None,
+    rules: YouTubeRuleSet = DEFAULT_YOUTUBE_RULES,
 ) -> OptimizedMetadata:
     """Cut metadata to the shape each platform actually renders.
 
@@ -2454,19 +2508,31 @@ def _shape_caption_for_platform(
     """
 
     if youtube:
+        two_lines = rules.enabled(youtube_rules_module.TWO_LINE_DESCRIPTION)
+        no_questions = rules.enabled(youtube_rules_module.NO_QUESTIONS)
         lines = [line.strip() for line in metadata.caption.splitlines() if line.strip()]
-        if len(lines) == 1:
+        if two_lines and len(lines) == 1:
             lines = _split_sentences(lines[0], YOUTUBE_CAPTION_MAX_LINES)
-        lines = [line for line in lines if "?" not in line]
+        if no_questions:
+            lines = [line for line in lines if "?" not in line]
         if not lines:
             lines = [_statement_from_metadata(metadata.title)]
-        if len(lines) == 1:
+        if two_lines and len(lines) == 1:
             context = _statement_from_metadata(metadata.title)
             if context.casefold() == lines[0].casefold():
                 context = "Full tennis point from start to finish."
             lines.append(context)
-        caption = "\n".join(lines[:YOUTUBE_CAPTION_MAX_LINES])
-        title = _shape_youtube_title(metadata.title, state=state)
+        caption = "\n".join(lines[:YOUTUBE_CAPTION_MAX_LINES] if two_lines else lines)
+        if rules.enabled(youtube_rules_module.TITLE_PATTERN):
+            title = _shape_youtube_title(
+                metadata.title, state=state, keep_questions=not no_questions
+            )
+        elif no_questions:
+            title = " ".join(metadata.title.replace("?", " ").split()) or (
+                "Tennis point worth watching"
+            )
+        else:
+            title = metadata.title
     else:
         flattened = " ".join(metadata.caption.split())
         statements = [
@@ -2506,14 +2572,16 @@ def _shape_youtube_title(
     value: str,
     *,
     state: PipelineState | None,
+    keep_questions: bool = False,
 ) -> str:
     """Enforce the measured 4-5 word, one-emoji YouTube title pattern."""
 
+    dropped = {"\ufe0f", "\u200d"} if keep_questions else {"\ufe0f", "\u200d", "?"}
     clean = "".join(
         character
         for character in value
         if unicodedata.category(character) not in {"So", "Sk"}
-        and character not in {"\ufe0f", "\u200d", "?"}
+        and character not in dropped
     )
     words = " ".join(clean.split()).strip(" .!,:;-").split()
     grounded_players = _grounded_player_names(state)
@@ -2522,9 +2590,9 @@ def _shape_youtube_title(
         for player in grounded_players
     ):
         words = [*grounded_players[0].title().split(), *words]
-    words = words[:5]
+    words = words[: youtube_rules_module.TITLE_MAX_WORDS]
     for filler in ("tennis", "point", "moment", "replay"):
-        if len(words) >= 4:
+        if len(words) >= youtube_rules_module.TITLE_MIN_WORDS:
             break
         if filler.casefold() not in {word.casefold() for word in words}:
             words.append(filler)
@@ -2538,12 +2606,14 @@ def _shape_youtube_title(
         )
         words = [word[:per_word_limit] for word in words]
         title = " ".join(words)
-    return f"{title} 🔥"
+    return f"{title}{youtube_rules_module.TITLE_SUFFIX}"
 
 
 def _metadata_platform_rule_failures(
     metadata: OptimizedMetadata,
     state: PipelineState,
+    *,
+    rules: YouTubeRuleSet = DEFAULT_YOUTUBE_RULES,
 ) -> list[str]:
     """Return bounded rule codes after every shaping and fallback step."""
 
@@ -2551,17 +2621,27 @@ def _metadata_platform_rule_failures(
     if metadata.platform != state.destination_platform:
         failures.append("platform_mismatch")
     if state.destination_platform == Platform.YOUTUBE_SHORTS:
-        title_words = metadata.title.removesuffix(" 🔥").split()
-        if not 4 <= len(title_words) <= 5:
-            failures.append("youtube_title_word_count")
-        if not metadata.title.endswith(" 🔥"):
-            failures.append("youtube_title_emoji")
+        suffix = youtube_rules_module.TITLE_SUFFIX
+        if rules.enabled(youtube_rules_module.TITLE_PATTERN):
+            title_words = metadata.title.removesuffix(suffix).split()
+            if not (
+                youtube_rules_module.TITLE_MIN_WORDS
+                <= len(title_words)
+                <= youtube_rules_module.TITLE_MAX_WORDS
+            ):
+                failures.append("youtube_title_word_count")
+            if not metadata.title.endswith(suffix):
+                failures.append("youtube_title_emoji")
         caption_lines = [
             line for line in metadata.caption.splitlines() if line.strip()
         ]
-        if len(caption_lines) != YOUTUBE_CAPTION_MAX_LINES:
+        if rules.enabled(youtube_rules_module.TWO_LINE_DESCRIPTION) and (
+            len(caption_lines) != YOUTUBE_CAPTION_MAX_LINES
+        ):
             failures.append("youtube_caption_lines")
-        if "?" in metadata.title or "?" in metadata.caption:
+        if rules.enabled(youtube_rules_module.NO_QUESTIONS) and (
+            "?" in metadata.title or "?" in metadata.caption
+        ):
             failures.append("youtube_question")
         if len(metadata.tags) > YOUTUBE_TAG_COUNT:
             failures.append("youtube_tag_count")
@@ -2685,6 +2765,220 @@ def _repair_optimizer_output(
     )
 
 
+def _uses_claude_writer(state: PipelineState, settings: Any) -> bool:
+    """Whether this run's route is one the operator put on the Claude writer."""
+
+    routes = getattr(settings, "metadata_writer_claude_routes", frozenset())
+    route = {
+        (Platform.TIKTOK, Platform.YOUTUBE_SHORTS): PipelineRoute.TIKTOK_TO_YOUTUBE,
+        (Platform.YOUTUBE_SHORTS, Platform.TIKTOK): PipelineRoute.YOUTUBE_TO_TIKTOK,
+    }.get((state.source_platform, state.destination_platform))
+    return route is not None and route in routes
+
+
+async def _claude_writer_metadata(
+    state: PipelineState,
+    settings: Any,
+    *,
+    allowed_players: list[str],
+    allowed_events: list[str],
+) -> tuple[OptimizedMetadata | None, str, str | None, dict[str, str | None]]:
+    """Draft YouTube Shorts metadata with the Claude writer when it is enabled.
+
+    Returns (metadata, writer, fallback_reason, writer_details). ``None`` metadata means the
+    caller runs its local-model path; nothing here may raise or block the
+    pipeline. TikTok always stays on the local model.
+    """
+
+    if (
+        state.destination_platform != Platform.YOUTUBE_SHORTS
+        or not _uses_claude_writer(state, settings)
+        or state.active_brief is None
+    ):
+        return None, "local", None, {}
+    try:
+        from pydantic import ValidationError
+
+        from metadata_engine.settings import load_config
+        from metadata_engine.writer import VideoContext, write_with_fallback
+    except ImportError:
+        return None, "local", "engine_unavailable", {}
+    try:
+        config = load_config(settings.metadata_engine_config_path)
+    except Exception as exc:  # noqa: BLE001 - a bad engine config means local model
+        _log.warning(
+            "metadata engine config unreadable, using the local model: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return None, "local", "config_error", {}
+
+    brief = state.active_brief
+    analysis = brief.source.media_analysis
+    notes = [f"Source description: {brief.source.raw_transcript[:1000]}"]
+    if analysis is not None and analysis.visible_event_text:
+        notes.append(f"Visible on-screen text: {analysis.visible_event_text[:120]}")
+    context = VideoContext(
+        players=list(allowed_players),
+        event=", ".join(allowed_events) or None,
+        date=None,
+        moment=brief.hook_text,
+        notes="\n".join(notes),
+    )
+
+    rules = youtube_rules(settings)
+
+    def validate(candidate: Any) -> list[str]:
+        try:
+            draft = OptimizedMetadata(
+                platform=state.destination_platform,
+                title=candidate.title,
+                caption=candidate.description,
+                tags=candidate.tags,
+                hashtags=candidate.hashtags,
+            )
+        except ValidationError as exc:
+            return [
+                f"schema: {'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+                for error in exc.errors()[:5]
+            ]
+        draft, _ = _bind_metadata_to_destination(draft, state)
+        grounding = _optimizer_metadata_grounding_failures(draft, state)
+        if grounding:
+            return [f"grounding check failed: {code}" for code in grounding]
+        shaped = _with_required_attribution(
+            _shape_caption_for_platform(
+                _expand_metadata_for_reach(draft, state, rules=rules),
+                True,
+                state=state,
+                rules=rules,
+            ),
+            state,
+            settings,
+        )
+        return [
+            f"pipeline rule failed: {code}"
+            for code in _metadata_platform_rule_failures(shaped, state, rules=rules)
+        ]
+
+    # Two attempts at most, and the adapter's SDK client does not retry on its
+    # own; past this the local path is the faster answer. A cancelled request is
+    # settled in the spend ledger at its full reservation.
+    deadline = config.writer.total_seconds
+    try:
+        outcome = await asyncio.wait_for(
+            write_with_fallback(
+                config,
+                context,
+                settings=settings,
+                house_rules=rules.writer_text(),
+                extra_validator=validate,
+            ),
+            timeout=deadline,
+        )
+    except asyncio.TimeoutError:
+        return None, "local", "timeout", {}
+    except Exception:  # noqa: BLE001 - the pipeline never blocks on this feature
+        return None, "local", "writer_error", {}
+    if outcome.metadata is None:
+        return None, "local", outcome.fallback_reason or "unknown", {}
+    written = outcome.metadata
+    return (
+        OptimizedMetadata(
+            platform=state.destination_platform,
+            title=written.title,
+            caption=written.description,
+            tags=written.tags,
+            hashtags=written.hashtags,
+        ),
+        "claude",
+        None,
+        {
+            "model": outcome.model,
+            "effort": outcome.effort,
+            "playbook_version": outcome.playbook_version,
+        },
+    )
+
+
+def _record_metadata_backend(
+    state: PipelineState,
+    settings: Any,
+    metadata: OptimizedMetadata,
+    *,
+    writer: str,
+    writer_fallback_reason: str | None,
+    writer_details: dict[str, str | None],
+    pipeline_fallback_reason: str | None,
+) -> None:
+    """Note which backend wrote this Short's final metadata, for the report.
+
+    Skipped for test runs (thread "local"), matching render telemetry. Nothing
+    here may fail or hold up the run: any error is logged as a warning and the
+    optimizer carries on with the metadata it already has.
+    """
+
+    try:
+        _record_metadata_backend_unguarded(
+            state,
+            settings,
+            metadata,
+            writer=writer,
+            writer_fallback_reason=writer_fallback_reason,
+            writer_details=writer_details,
+            pipeline_fallback_reason=pipeline_fallback_reason,
+        )
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        _log.warning(
+            "metadata engine could not record this upload: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+
+
+def _record_metadata_backend_unguarded(
+    state: PipelineState,
+    settings: Any,
+    metadata: OptimizedMetadata,
+    *,
+    writer: str,
+    writer_fallback_reason: str | None,
+    writer_details: dict[str, str | None],
+    pipeline_fallback_reason: str | None,
+) -> None:
+    thread_id = _audit_thread_id()
+    if thread_id == "local" or state.render_output is None:
+        return
+    from metadata_engine.settings import load_config
+    from metadata_engine.uploads import record_from_pipeline
+
+    config = load_config(settings.metadata_engine_config_path)
+    if writer == "claude":
+        backend = "claude"
+    elif _uses_claude_writer(state, settings):
+        backend = "local_fallback"
+    else:
+        backend = "local"
+    # "local" means the pipeline's own optimizer, whatever LLM_PROVIDER runs it.
+    local_model = {
+        "ollama": settings.ollama_model,
+        "openai": settings.openai_model,
+        "anthropic": getattr(settings, "anthropic_text_model", None),
+    }.get(settings.llm_provider)
+    record_from_pipeline(
+        config.storage.database,
+        thread_id=thread_id,
+        render_id=state.render_output.render_id,
+        backend=backend,
+        writer_model=writer_details.get("model") if backend == "claude" else local_model,
+        writer_effort=writer_details.get("effort") if backend == "claude" else None,
+        playbook_version=writer_details.get("playbook_version") if backend == "claude" else None,
+        writer_fallback_reason=writer_fallback_reason,
+        pipeline_fallback_reason=pipeline_fallback_reason,
+        metadata=metadata,
+    )
+
+
 def _optimizer_output_is_object(llm_output: str | None) -> bool:
     """Return whether parser recovery had a metadata object to normalize."""
 
@@ -2709,13 +3003,13 @@ def _grounded_player_names(state: PipelineState | None) -> list[str]:
             " ".join(analysis.visible_player_names) if analysis is not None else "",
         )
     )
-    compact = _compact_text(searchable_text)
+    roster_matches = _grounded_names_in(searchable_text, GROUNDED_PLAYER_NAMES)
     visible_players = list(analysis.visible_player_names) if analysis is not None else []
     players: list[str] = []
     for name in (*visible_players, *sorted(GROUNDED_PLAYER_NAMES)):
         if not name or name.casefold() in {player.casefold() for player in players}:
             continue
-        if name in visible_players or name in compact:
+        if name in visible_players or name in roster_matches:
             players.append(name)
     return players
 
@@ -2748,13 +3042,12 @@ def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
             (analysis.visible_event_text or "") if analysis is not None else "",
         )
     ).casefold()
-    compact = _compact_text(searchable_text)
 
     # Names vision actually read off the screen are grounded by definition and
     # are kept verbatim, including players outside the known roster. The roster
     # then catches names that only appear in the source's caption or transcript.
     players = _grounded_player_names(state)
-    events = [name for name in sorted(GROUNDED_EVENT_NAMES) if name in compact]
+    events = sorted(_grounded_names_in(searchable_text, GROUNDED_EVENT_NAMES))
 
     title = _bounded_text(
         brief.hook_text,
@@ -2915,10 +3208,40 @@ def _optimizer_metadata_grounding_failures(
 
 
 def _grounded_entities(value: str) -> set[str]:
-    compact = _compact_text(value)
-    entities = {name for name in GROUNDED_PLAYER_NAMES if name in compact}
-    entities.update(name for name in GROUNDED_EVENT_NAMES if name in compact)
-    return entities
+    return _grounded_names_in(value, GROUNDED_PLAYER_NAMES | GROUNDED_EVENT_NAMES)
+
+
+#: Roster names are compact ("usopen", "deminaur"); the longest spans four words
+#: of ordinary text ("Qatar ExxonMobil Open"), so six leaves room.
+_GROUNDED_NAME_MAX_WORDS = 6
+_CAMEL_CASE_BOUNDARY = re.compile(r"(?<=[a-z])(?=[A-Z])")
+
+
+def _name_tokens(value: str) -> list[str]:
+    """Lowercase ASCII words: accents dropped, camelCase hashtags split."""
+
+    split = _CAMEL_CASE_BOUNDARY.sub(" ", value)
+    decomposed = unicodedata.normalize("NFKD", split.casefold())
+    plain = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.findall(r"[a-z0-9]+", plain)
+
+
+def _grounded_names_in(value: str, names: frozenset[str] | set[str]) -> set[str]:
+    """Roster names that appear in ``value`` as whole words.
+
+    A compact roster name matches one word or a run of adjacent words joined
+    together, so "US Open", "us-open" and "#USOpen" all ground "usopen", while
+    "baseline" no longer grounds "basel" and "Basel's" still does.
+    """
+
+    tokens = _name_tokens(value)
+    runs: set[str] = set()
+    for start in range(len(tokens)):
+        joined = ""
+        for token in tokens[start : start + _GROUNDED_NAME_MAX_WORDS]:
+            joined += token
+            runs.add(joined)
+    return {name for name in names if name in runs}
 
 
 def _compact_text(value: str) -> str:

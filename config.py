@@ -28,6 +28,7 @@ from models import (
     MIN_TARGET_RENDER_SECONDS,
     PREFERRED_TARGET_RENDER_SECONDS,
     RENDER_DURATION_TOLERANCE_SECONDS,
+    PipelineRoute,
     Platform,
     RenderProvider,
     TikTokPrivacyLevel,
@@ -44,6 +45,8 @@ TIKTOK_SEC_UID_PATTERN = re.compile(r"MS4wLjABAAAA[A-Za-z0-9_-]{20,160}")
 SCHEDULER_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _DOCUMENTED_PASSTHROUGH_ENV_KEYS = frozenset(
     {
+        # Read by the metadata engine directly, never through Settings.
+        "YOUTUBE_API_KEY",
         "TIKTOK_OPEN_ID",
         "TIKTOK_REFRESH_EXPIRES_AT",
         "TIKTOK_REFRESH_EXPIRES_IN",
@@ -540,6 +543,39 @@ class Settings(BaseSettings):
     llm_provider: Literal["openai", "ollama", "anthropic"] = Field(
         default="openai",
         description="LLM backend used for live strategist and optimizer agents.",
+    )
+    metadata_writer_claude_routes: Annotated[frozenset[PipelineRoute], NoDecode] = Field(
+        default_factory=frozenset,
+        description=(
+            "Comma-separated routes whose YouTube Shorts metadata the metadata "
+            "engine's playbook-driven Claude writer drafts, through the pipeline's "
+            "Claude adapter (stored key, shared spend ledger). It falls back to the "
+            "optimizer's own LLM_PROVIDER path on any failure. Empty keeps every "
+            "route on the optimizer. Only routes that publish to YouTube qualify; "
+            "TikTok metadata never uses the engine."
+        ),
+    )
+    # YouTube Shorts formatting rules (services/youtube_metadata_rules.py).
+    # Each defaults to on, which is the pipeline's behaviour before the flags.
+    youtube_rule_title_pattern: bool = Field(
+        default=True,
+        description="Force YouTube titles to 4-5 words ending in a fire emoji.",
+    )
+    youtube_rule_two_line_description: bool = Field(
+        default=True,
+        description="Force the YouTube description to exactly two lines.",
+    )
+    youtube_rule_no_questions: bool = Field(
+        default=True,
+        description="Strip question marks from YouTube titles and question lines from descriptions.",
+    )
+    youtube_rule_reach_expansion: bool = Field(
+        default=True,
+        description="Rebuild YouTube hashtags and tags around grounded names for reach.",
+    )
+    metadata_engine_config_path: Path = Field(
+        default=Path("config/sources.yaml"),
+        description="Metadata engine YAML config (seed channels, models, quota).",
     )
     openai_model: str = Field(
         default="gpt-4o-mini",
@@ -3046,7 +3082,9 @@ class Settings(BaseSettings):
             not self.use_mock_strategist or not self.use_mock_optimizer
         )
         vision = self.source_vision_provider == "anthropic" and self.source_vision_enabled
-        return text or vision
+        # The metadata engine's writer runs inside the live optimizer.
+        writer = bool(self.metadata_writer_claude_routes) and not self.use_mock_optimizer
+        return text or vision or writer
 
     @property
     def use_mock_publisher(self) -> bool:
@@ -3282,6 +3320,28 @@ class Settings(BaseSettings):
         value: frozenset[str],
     ) -> frozenset[str]:
         return frozenset(account.casefold().lstrip("@") for account in value)
+
+    @field_validator("metadata_writer_claude_routes", mode="before")
+    @classmethod
+    def parse_metadata_writer_claude_routes(cls, value: object) -> object:
+        """Accept a comma-separated route list from the environment."""
+
+        if isinstance(value, str):
+            return frozenset(part.strip() for part in value.split(",") if part.strip())
+        return value
+
+    @field_validator("metadata_writer_claude_routes")
+    @classmethod
+    def require_youtube_destination_for_writer_routes(
+        cls,
+        value: frozenset[PipelineRoute],
+    ) -> frozenset[PipelineRoute]:
+        if PipelineRoute.YOUTUBE_TO_TIKTOK in value:
+            raise ValueError(
+                "METADATA_WRITER_CLAUDE_ROUTES may only name routes that publish to "
+                "YouTube; youtube_to_tiktok publishes to TikTok"
+            )
+        return value
 
     @field_validator("propainter_commercial_license_reference", mode="before")
     @classmethod
