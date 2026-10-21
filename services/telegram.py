@@ -238,6 +238,7 @@ class HumanApprovalService:
         alternate_source_count: int = 0,
         qa_preview_paths: Sequence[str] = (),
         qa_preview_sha256: Sequence[str] = (),
+        advisory_note: str | None = None,
     ) -> TelegramReviewSession:
         """Send a creator-facing review and return its opaque message handle.
 
@@ -247,6 +248,10 @@ class HumanApprovalService:
         ``rounds_remaining`` is how many revisions the run can still afford; at
         zero the reviewer is not offered a reason, because nothing could act on
         one.
+
+        ``advisory_note`` is sent after the exact post details as its own
+        message. It is not part of the digest-bound details, and a failure to
+        deliver it never stops the review.
         """
 
         resolved = validate_local_video_source(video_path, self.settings)
@@ -301,6 +306,14 @@ class HumanApprovalService:
                 summary_message_id = summary_message.get("message_id")
                 if not isinstance(summary_message_id, int):
                     raise ValueError("Telegram approval summary is missing message_id")
+                if advisory_note:
+                    try:
+                        await self._send_text(
+                            advisory_note,
+                            reply_to_message_id=details_message_id,
+                        )
+                    except Exception:  # noqa: BLE001 - advisory; the review stands
+                        pass
             except BaseException:
                 # The video is already in the chat with a live keyboard. Nothing
                 # will poll for its callbacks once this review aborts, so the

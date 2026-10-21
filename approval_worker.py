@@ -44,6 +44,7 @@ from services.telegram_review_registry import TelegramReviewLink, TelegramReview
 from services.audit import AuditService
 from services.candidate_queue import CandidateQueue, QueuedCandidate
 from services.checkpoint_security import private_sqlite_checkpointer
+from services.review_second_opinion import assess_render
 from services.run_budget import BudgetAmounts, BudgetExceeded, DailyCeilings, RunBudget
 from services.watermark_policy import watermark_repair_policy_fingerprint
 from services.watermark_quarantine import WatermarkQuarantineStore
@@ -238,6 +239,19 @@ async def _run_review_round(
 ) -> "_ReviewRoundOutcome":
     """Send one review, record the decision, and resume the graph with it."""
 
+    second_opinion = await assess_render(output_path, settings)
+    if second_opinion is not None:
+        audit.record_event(
+            thread_id=args.thread_id,
+            event_type="review_second_opinion",
+            stage="awaiting_approval",
+            payload={
+                **second_opinion.verdict.model_dump(),
+                "frame_count": second_opinion.frame_count,
+                "cost_usd": second_opinion.cost_usd,
+                "round_index": round_index,
+            },
+        )
     try:
         async with HumanApprovalService(settings=settings) as approval_service:
             qa_payload = interrupt_payload.get("watermark_repair_qa")
@@ -260,6 +274,9 @@ async def _run_review_round(
                 qa_preview_sha256=tuple(
                     str(digest)
                     for digest in qa_payload.get("preview_sha256", ())
+                ),
+                advisory_note=(
+                    second_opinion.as_note() if second_opinion is not None else None
                 ),
             )
     except TimeoutError:

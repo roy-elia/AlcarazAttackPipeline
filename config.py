@@ -641,6 +641,32 @@ class Settings(BaseSettings):
             "Prompts under the model's minimum cacheable length are not cached."
         ),
     )
+    review_second_opinion_enabled: bool = Field(
+        default=False,
+        description=(
+            "Before each Telegram review, ask ANTHROPIC_VISION_MODEL whether the "
+            "render shows creator captions, a foreign watermark or a mid-rally "
+            "ending, and send its fixed-wording answer beside the review. "
+            "Advisory only: it never approves, rejects or delays a review, and "
+            "any failure sends the review without it. Each note is one capped "
+            "Claude request on the API spend ledger."
+        ),
+    )
+    review_second_opinion_frame_count: int = Field(
+        default=6,
+        ge=3,
+        le=12,
+        description="Frames of the render the second opinion looks at.",
+    )
+    review_second_opinion_timeout_seconds: float = Field(
+        default=90.0,
+        gt=0,
+        le=300,
+        description=(
+            "Longest the second opinion may hold up a review before it is "
+            "skipped and the review goes out without it."
+        ),
+    )
     anthropic_monthly_budget_usd: Decimal = Field(
         default=Decimal("90"),
         gt=Decimal("0"),
