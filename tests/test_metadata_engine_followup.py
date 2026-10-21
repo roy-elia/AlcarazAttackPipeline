@@ -107,6 +107,7 @@ def _settings(tmp_path: Path, **overrides: Any) -> Settings:
         "audit_runs_dir": tmp_path,
         "metadata_engine_config_path": config_path,
         "anthropic_spend_ledger_path": tmp_path / "api_spend.sqlite",
+        "youtube_derived_metrics_compliance_accepted": True,
         "_env_file": None,
         **overrides,
     }
@@ -318,7 +319,7 @@ def _recorded(
             return OptimizedMetadata(platform=Platform.YOUTUBE_SHORTS, **LOCAL_REPLY)
 
     monkeypatch.setattr(pipeline_graph, "create_structured_llm", lambda *_a, **_k: Llm())
-    settings = _settings(tmp_path, metadata_writer_backend=backend, **overrides)
+    settings = _settings(tmp_path, metadata_writer_claude_routes="tiktok_to_youtube" if backend == "claude" else "", **overrides)
     monkeypatch.setattr(pipeline_graph, "get_settings", lambda: settings)
     if outcome is not None:
         async def fake_write(*_args: Any, **_kwargs: Any) -> WriteOutcome:
@@ -494,7 +495,7 @@ def test_report_groups_by_backend_and_warns_on_small_samples(tmp_path: Path) -> 
         title="t", description="d", hashtags=[], tags=[], now=NOW,
     )
 
-    result = report.build_report(store, now=NOW)
+    result = report.build_report(store, now=NOW, derived_allowed=True)
 
     rows = {(row["backend"], row["model"]): row for row in result["by_backend_and_model"]}
     claude = rows[("claude", "m")]
@@ -516,7 +517,23 @@ def test_report_drops_the_caution_at_twenty_per_group(tmp_path: Path) -> None:
     for n in range(20):
         _upload(store, n, "claude", views=1000, age_days=10)
         _upload(store, n, "local", views=1000, age_days=10)
-    assert report.build_report(store, now=NOW)["cautions"] == []
+    assert report.build_report(store, now=NOW, derived_allowed=True)["cautions"] == []
+
+
+def test_report_hides_derived_metrics_until_compliance_is_accepted(tmp_path: Path) -> None:
+    store = Store(tmp_path / "e.sqlite3")
+    _upload(store, 1, "claude", views=1000, age_days=10)
+    _upload(store, 2, "local", views=500, age_days=10)
+
+    result = report.build_report(store, now=NOW)
+
+    assert result["derived_metrics"] == "suppressed"
+    assert result["comparison"] == {}
+    assert result["cautions"] == [report.DERIVED_SUPPRESSED]
+    rows = {row["backend"]: row for row in result["by_backend_and_model"]}
+    assert rows["claude"]["recorded"] == 1
+    assert rows["claude"]["median_views_per_day"] is None
+    assert "YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED" in report.format_report(result)
 
 
 def test_report_splits_each_backend_by_model_and_flags_a_mix(tmp_path: Path) -> None:
@@ -527,7 +544,7 @@ def test_report_splits_each_backend_by_model_and_flags_a_mix(tmp_path: Path) -> 
     _upload(store, 4, "local", views=900, age_days=10, model="gemma3:4b")
     _upload(store, 5, "local_fallback", views=700, age_days=10, model=None)
 
-    result = report.build_report(store, now=NOW)
+    result = report.build_report(store, now=NOW, derived_allowed=True)
 
     keys = [(row["backend"], row["model"]) for row in result["by_backend_and_model"]]
     assert keys == [
@@ -562,7 +579,7 @@ def test_report_leaves_out_drafts_the_optimizer_replaced(tmp_path: Path) -> None
         pipeline_fallback_reason="platform_rule_failed",
     )
 
-    result = report.build_report(store, now=NOW)
+    result = report.build_report(store, now=NOW, derived_allowed=True)
 
     rows = {(row["backend"], row["model"]): row for row in result["by_backend_and_model"]}
     local = rows[("local", "m")]
@@ -577,7 +594,7 @@ def test_report_leaves_out_drafts_the_optimizer_replaced(tmp_path: Path) -> None
 def test_report_shows_an_unused_backend_as_a_zero_row(tmp_path: Path) -> None:
     store = Store(tmp_path / "e.sqlite3")
     _upload(store, 1, "local", views=500, age_days=10)
-    rows = report.build_report(store, now=NOW)["by_backend_and_model"]
+    rows = report.build_report(store, now=NOW, derived_allowed=True)["by_backend_and_model"]
     assert [(row["backend"], row["model"], row["recorded"]) for row in rows] == [
         ("claude", "-", 0), ("local", "m", 1), ("local_fallback", "-", 0),
     ]

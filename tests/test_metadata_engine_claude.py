@@ -21,6 +21,7 @@ from pydantic import SecretStr
 
 from config import Settings
 from metadata_engine import analyst, cli, stats
+from metadata_engine import writer as writer_module
 from metadata_engine import claude as engine_claude
 from metadata_engine.claude import ClaudeCallFailed
 from metadata_engine.settings import EngineConfig, StorageConfig
@@ -88,11 +89,14 @@ def _config(tmp_path: Path) -> EngineConfig:
 
 
 def _settings(tmp_path: Path, **overrides: Any) -> Settings:
-    return Settings(
-        anthropic_spend_ledger_path=tmp_path / "api_spend.sqlite",
-        _env_file=None,
+    values: dict[str, Any] = {
+        "anthropic_spend_ledger_path": tmp_path / "api_spend.sqlite",
+        # The engine's derived-metric gates are tested on their own.
+        "youtube_derived_metrics_compliance_accepted": True,
+        "_env_file": None,
         **overrides,
-    )
+    }
+    return Settings(**values)
 
 
 GOOD = {
@@ -361,10 +365,86 @@ def test_analyze_writes_playbook_and_dated_copy(tmp_path: Path, adapter) -> None
     assert call["max_tokens"] >= 16_000
     assert call["purpose"] == "metadata_analyst"
     assert call["schema"]["required"] == ["playbook_markdown"]
-    assert outcome.playbook_path.read_text().endswith(PLAYBOOK + "\n")
+    assert outcome.staged_path == config.staged_playbook_path
+    assert outcome.staged_path.read_text().endswith(PLAYBOOK + "\n")
+    assert outcome.staged_sha256 == analyst.sha256_text(outcome.staged_path.read_text())
     assert outcome.dated_path.name == "playbook-20261015T180000Z.md"
-    assert outcome.dated_path.read_text() == outcome.playbook_path.read_text()
+    assert outcome.dated_path.read_text() == outcome.staged_path.read_text()
     assert outcome.cost_usd == pytest.approx(0.0123)
+    # Competitor titles shaped it: nothing reaches the writer until approved.
+    assert not config.playbook_path.exists()
+
+
+def test_approving_the_staged_playbook_makes_it_live(tmp_path: Path, adapter) -> None:
+    config = _config(tmp_path)
+    store = Store(config.storage.database)
+    _seed_videos(store)
+    adapter(result({"playbook_markdown": PLAYBOOK}))
+    outcome = _analyze(config, store, tmp_path)
+    staged_text = outcome.staged_path.read_text()
+
+    live = analyst.approve_playbook(config, _settings(tmp_path), sha256=outcome.staged_sha256)
+
+    assert live == config.playbook_path
+    assert live.read_text() == staged_text
+    assert not config.staged_playbook_path.exists()
+    # The writer's version lookup still finds the dated copy.
+    assert writer_module.playbook_version(config, live.read_text()) == outcome.dated_path.name
+
+
+def test_approval_refuses_a_staged_playbook_that_changed(tmp_path: Path, adapter) -> None:
+    config = _config(tmp_path)
+    store = Store(config.storage.database)
+    _seed_videos(store)
+    adapter(result({"playbook_markdown": PLAYBOOK}))
+    outcome = _analyze(config, store, tmp_path)
+    outcome.staged_path.write_text("# Something else\n")
+
+    with pytest.raises(analyst.PlaybookApprovalError, match="does not match"):
+        analyst.approve_playbook(config, _settings(tmp_path), sha256=outcome.staged_sha256)
+    assert not config.playbook_path.exists()
+
+
+def test_approval_refuses_without_derived_metric_compliance(tmp_path: Path, adapter) -> None:
+    config = _config(tmp_path)
+    store = Store(config.storage.database)
+    _seed_videos(store)
+    adapter(result({"playbook_markdown": PLAYBOOK}))
+    outcome = _analyze(config, store, tmp_path)
+    settings = _settings(tmp_path, youtube_derived_metrics_compliance_accepted=False)
+
+    with pytest.raises(analyst.PlaybookApprovalError, match="COMPLIANCE_ACCEPTED"):
+        analyst.approve_playbook(config, settings, sha256=outcome.staged_sha256)
+    assert not config.playbook_path.exists()
+
+
+def test_analyze_refuses_before_calling_without_compliance(tmp_path: Path, adapter) -> None:
+    config = _config(tmp_path)
+    store = Store(config.storage.database)
+    _seed_videos(store)
+    fake = adapter(result({"playbook_markdown": PLAYBOOK}))
+    settings = _settings(tmp_path, youtube_derived_metrics_compliance_accepted=False)
+
+    with pytest.raises(ClaudeCallFailed, match="derived_metrics_not_accepted"):
+        asyncio.run(
+            analyst.analyze(config, store, settings, rules=youtube_rules(None), clock=lambda: NOW)
+        )
+    assert fake.calls == []
+    assert not config.staged_playbook_path.exists()
+
+
+def test_writer_falls_back_without_compliance(tmp_path: Path, adapter) -> None:
+    config = _config(tmp_path)
+    config.playbook_path.parent.mkdir(parents=True, exist_ok=True)
+    config.playbook_path.write_text(PLAYBOOK)
+    fake = adapter(result(GOOD))
+    settings = _settings(tmp_path, youtube_derived_metrics_compliance_accepted=False)
+
+    outcome = asyncio.run(write_with_fallback(config, CONTEXT, settings=settings))
+
+    assert outcome.metadata is None
+    assert outcome.fallback_reason == "derived_metrics_not_accepted"
+    assert fake.calls == []
 
 
 def test_analyze_retries_when_playbook_copies_competitor_titles(tmp_path: Path, adapter) -> None:

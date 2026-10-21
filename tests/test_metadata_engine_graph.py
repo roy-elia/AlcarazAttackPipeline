@@ -14,6 +14,7 @@ from services.youtube_metadata_rules import youtube_rules
 from models import (
     CreativeBrief,
     OptimizedMetadata,
+    PipelineRoute,
     PipelineState,
     Platform,
     RenderedAsset,
@@ -96,7 +97,7 @@ def _settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str) -> 
             llm_provider="ollama",
             audit_enabled=False,
             audit_runs_dir=tmp_path,
-            metadata_writer_backend=backend,
+            metadata_writer_claude_routes="tiktok_to_youtube" if backend == "claude" else "",
             metadata_engine_config_path=tmp_path / "sources.yaml",
             _env_file=None,
         ),
@@ -209,8 +210,39 @@ def test_claude_writer_makes_the_vm_unit_load_the_key(
         llm_provider="ollama",
         source_vision_provider="ollama",
         mock_optimizer=mock_optimizer,
-        metadata_writer_backend=backend,
+        metadata_writer_claude_routes="tiktok_to_youtube" if backend == "claude" else "",
         _env_file=None,
     )
     assert settings.uses_anthropic_api() is expected
     assert unit_needs(settings).anthropic is expected
+
+
+def test_claude_writer_routes_parse_from_a_comma_list() -> None:
+    settings = Settings(metadata_writer_claude_routes=" tiktok_to_youtube, ", _env_file=None)
+
+    assert settings.metadata_writer_claude_routes == frozenset({PipelineRoute.TIKTOK_TO_YOUTUBE})
+    assert Settings(_env_file=None).metadata_writer_claude_routes == frozenset()
+
+
+def test_claude_writer_refuses_a_route_that_publishes_to_tiktok() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="youtube_to_tiktok publishes to TikTok"):
+        Settings(metadata_writer_claude_routes="youtube_to_tiktok", _env_file=None)
+
+
+@pytest.mark.parametrize(
+    ("source", "destination", "routes", "expected"),
+    [
+        (Platform.TIKTOK, Platform.YOUTUBE_SHORTS, "tiktok_to_youtube", True),
+        (Platform.TIKTOK, Platform.YOUTUBE_SHORTS, "", False),
+        (Platform.YOUTUBE_SHORTS, Platform.TIKTOK, "tiktok_to_youtube", False),
+    ],
+)
+def test_claude_writer_follows_the_run_route(
+    source: Platform, destination: Platform, routes: str, expected: bool
+) -> None:
+    settings = Settings(metadata_writer_claude_routes=routes, _env_file=None)
+    state = _state(destination).model_copy(update={"source_platform": source})
+
+    assert pipeline_graph._uses_claude_writer(state, settings) is expected

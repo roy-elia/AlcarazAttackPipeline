@@ -96,7 +96,18 @@ class WriterConfig:
     effort: str = "medium"
     max_tokens: int = 8_000
     max_hashtags: int = 5
-    timeout_seconds: float = 90.0
+    # One request. A metadata draft is a few hundred output tokens; past this
+    # the request is stuck, not thinking.
+    timeout_seconds: float = 30.0
+    # Both attempts together, before the pipeline gives up and runs its own
+    # optimizer path, which has its own deadline after this one.
+    total_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds <= 0:
+            raise ConfigError("writer.timeout_seconds must be positive")
+        if self.total_seconds < self.timeout_seconds:
+            raise ConfigError("writer.total_seconds must be at least writer.timeout_seconds")
 
 
 @dataclass
@@ -120,7 +131,15 @@ class EngineConfig:
 
     @property
     def playbook_path(self) -> Path:
+        """The playbook the writer uses. Only ``approve-playbook`` writes it."""
+
         return self.storage.playbook_dir / "playbook.md"
+
+    @property
+    def staged_playbook_path(self) -> Path:
+        """Where ``analyze`` leaves a new playbook for the owner to read."""
+
+        return self.storage.playbook_dir / "playbook.staged.md"
 
 
 class ConfigError(ValueError):

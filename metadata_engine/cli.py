@@ -1,4 +1,5 @@
-"""Command line: collect, discover, analyze, write-metadata, report, smoke-test, stats.
+"""Command line: collect, discover, analyze, approve-playbook, write-metadata, report,
+smoke-test, stats.
 
     .venv/bin/python -m metadata_engine <command> [--dry-run]
 """
@@ -49,6 +50,12 @@ def _pipeline_settings():
     from config import get_settings
 
     return get_settings()
+
+
+def _derived_metrics_allowed() -> bool:
+    """Google's derived-metrics amendment, as the operator attested it."""
+
+    return bool(_pipeline_settings().youtube_derived_metrics_compliance_accepted)
 
 
 def _rules() -> YouTubeRuleSet:
@@ -159,13 +166,32 @@ def cmd_analyze(config: EngineConfig, store: Store, args: argparse.Namespace) ->
                 "eligible_videos": len(scored),
                 "approx_input_tokens": (len(analyst.SYSTEM_PROMPT) + len(message)) // 4,
                 "max_tokens": config.analyst.max_tokens,
-                "playbook_path": str(config.playbook_path),
+                "staged_playbook_path": str(config.staged_playbook_path),
+                "derived_metrics_accepted": _derived_metrics_allowed(),
                 "rules": {rule.key: rule.enabled for rule in rules.rules},
             }
         )
         return 0
     result = asyncio.run(analyst.analyze(config, store, _pipeline_settings(), rules=rules))
-    _print(asdict(result))
+    _print(
+        {
+            **asdict(result),
+            "next": (
+                f"read {result.staged_path}, then make it live with: "
+                f"approve-playbook --sha256 {result.staged_sha256}"
+            ),
+        }
+    )
+    return 0
+
+
+def cmd_approve_playbook(config: EngineConfig, store: Store, args: argparse.Namespace) -> int:
+    try:
+        live = analyst.approve_playbook(config, _pipeline_settings(), sha256=args.sha256)
+    except analyst.PlaybookApprovalError as exc:
+        log.error("playbook not approved: %s", exc)
+        return 1
+    _print({"approved": True, "playbook_path": str(live)})
     return 0
 
 
@@ -224,7 +250,7 @@ def cmd_report(config: EngineConfig, store: Store, args: argparse.Namespace) -> 
         else:
             print(report.format_check_links(links))
         return 0
-    result = report.build_report(store)
+    result = report.build_report(store, derived_allowed=_derived_metrics_allowed())
     if args.json:
         _print(result)
     else:
@@ -349,7 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, helptext in (
         ("collect", "fetch recent uploads and stats for seed channels"),
         ("discover", "propose new channels with search.list (off by default)"),
-        ("analyze", "compute stats and write playbook.md with Claude"),
+        ("analyze", "compute stats and stage a new playbook with Claude for approval"),
         ("write-metadata", "draft metadata for one video (testing)"),
         ("smoke-test", "one real, billed writer call with a fixed sample (needs --live)"),
     ):
@@ -375,6 +401,12 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser.add_argument(
         "--no-link", action="store_true", help="skip reading the publish ledger"
     )
+    approve_parser = sub.add_parser(
+        "approve-playbook", help="make the staged playbook the one the writer uses"
+    )
+    approve_parser.add_argument(
+        "--sha256", required=True, help="the staged playbook's digest, as analyze printed it"
+    )
     sub.add_parser("stats", help="quota and Claude spend")
     return parser
 
@@ -383,6 +415,7 @@ COMMANDS = {
     "collect": cmd_collect,
     "discover": cmd_discover,
     "analyze": cmd_analyze,
+    "approve-playbook": cmd_approve_playbook,
     "write-metadata": cmd_write,
     "report": cmd_report,
     "smoke-test": cmd_smoke,

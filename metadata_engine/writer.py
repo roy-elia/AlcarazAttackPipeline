@@ -315,6 +315,11 @@ async def write_with_fallback(
 ) -> WriteOutcome:
     """Build a writer and write. Never raises: a failure is a fallback reason."""
 
+    from metadata_engine.analyst import derived_metrics_accepted
+
+    # The playbook is optimisation guidance derived from YouTube statistics.
+    if not derived_metrics_accepted(settings):
+        return WriteOutcome(metadata=None, fallback_reason="derived_metrics_not_accepted")
     if not config.playbook_path.is_file():
         return WriteOutcome(metadata=None, fallback_reason="no_playbook")
     try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -78,11 +79,31 @@ playbook_markdown field.
 
 @dataclass
 class AnalyzeResult:
-    playbook_path: Path
+    staged_path: Path
+    staged_sha256: str
     dated_path: Path
     videos_considered: int
     estimated_tokens: int
     cost_usd: float
+
+
+class PlaybookApprovalError(RuntimeError):
+    """The staged playbook cannot be made live as asked."""
+
+
+DERIVED_METRICS_REQUIRED = (
+    "the playbook is guidance derived from YouTube statistics; set "
+    "YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED=true only after Google's written "
+    "acceptance"
+)
+
+
+def derived_metrics_accepted(settings: Any) -> bool:
+    return bool(getattr(settings, "youtube_derived_metrics_compliance_accepted", False))
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def build_inputs(
@@ -168,6 +189,8 @@ async def analyze(
     rules: YouTubeRuleSet,
     clock: Callable[[], datetime] = utc_now,
 ) -> AnalyzeResult:
+    if not derived_metrics_accepted(settings):
+        raise ClaudeCallFailed("derived_metrics_not_accepted", DERIVED_METRICS_REQUIRED)
     now = clock()
     summary, examples, scored = build_inputs(config, store)
     if not scored:
@@ -235,11 +258,37 @@ async def analyze(
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     dated = config.storage.playbook_dir / "history" / f"playbook-{stamp}.md"
     _write_atomic(dated, text)
-    _write_atomic(config.playbook_path, text)
+    # Competitor titles shaped this text, so it waits for the owner to read it;
+    # only approve_playbook moves it to the path the writer reads.
+    _write_atomic(config.staged_playbook_path, text)
     return AnalyzeResult(
-        playbook_path=config.playbook_path,
+        staged_path=config.staged_playbook_path,
+        staged_sha256=sha256_text(text),
         dated_path=dated,
         videos_considered=len(scored),
         estimated_tokens=estimated_tokens,
         cost_usd=cost,
     )
+
+
+def approve_playbook(config: EngineConfig, settings: Any, *, sha256: str) -> Path:
+    """Make the staged playbook live, if it is byte for byte what was approved.
+
+    ``sha256`` is the digest ``analyze`` printed, so the owner approves the text
+    they read and not whatever a later run left in the staging file.
+    """
+
+    if not derived_metrics_accepted(settings):
+        raise PlaybookApprovalError(DERIVED_METRICS_REQUIRED)
+    staged = config.staged_playbook_path
+    if not staged.is_file() or staged.is_symlink():
+        raise PlaybookApprovalError(f"no staged playbook at {staged}; run analyze first")
+    text = staged.read_text(encoding="utf-8")
+    if sha256_text(text) != sha256.strip().lower():
+        raise PlaybookApprovalError(
+            "the staged playbook does not match that sha256; read it again and "
+            "approve the digest analyze printed for it"
+        )
+    _write_atomic(config.playbook_path, text)
+    staged.unlink()
+    return config.playbook_path

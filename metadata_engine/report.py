@@ -45,6 +45,12 @@ MIXED_CAUTION = (
     "per-model rows before drawing a conclusion."
 )
 
+DERIVED_SUPPRESSED = (
+    "Views per day, medians and the backend comparison are derived YouTube "
+    "metrics and stay hidden until YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED is "
+    "true. Counts above come from the pipeline's own records."
+)
+
 CAUTION = (
     "Caution: {group} has {n} measurable videos (fewer than {minimum}). Shorts "
     "views are noisy, so this comparison is not yet reliable."
@@ -121,7 +127,17 @@ def _ordered(keys: set[tuple[str, str]]) -> list[tuple[str, str]]:
     return sorted(keys, key=lambda key: (rank.get(key[0], len(BACKENDS)), key[0], key[1]))
 
 
-def build_report(store: Store, now: datetime | None = None) -> dict[str, Any]:
+def build_report(
+    store: Store, now: datetime | None = None, *, derived_allowed: bool = False
+) -> dict[str, Any]:
+    """Per-backend counts, plus derived medians only when ``derived_allowed``.
+
+    ``derived_allowed`` is the pipeline's
+    ``youtube_derived_metrics_compliance_accepted``: until Google accepts the
+    derived-metrics amendment, ratios and comparisons built from API statistics
+    are suppressed, as they are in the rest of the pipeline.
+    """
+
     recorded = store.uploads()
     rows = store.upload_rows_with_stats()
     measured: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -163,10 +179,8 @@ def build_report(store: Store, now: datetime | None = None) -> dict[str, Any]:
             linked_counts[key] += 1
 
     def group_row(values: list[float]) -> dict[str, Any]:
-        return {
-            "measurable_videos": len(values),
-            "median_views_per_day": round(statistics.median(values), 1) if values else None,
-        }
+        median = round(statistics.median(values), 1) if values and derived_allowed else None
+        return {"measurable_videos": len(values), "median_views_per_day": median}
 
     by_backend_and_model = [
         {
@@ -182,8 +196,8 @@ def build_report(store: Store, now: datetime | None = None) -> dict[str, Any]:
         for backend, model in _ordered(set(recorded_counts))
     ]
     comparison = {}
-    cautions = []
-    for name, members in COMPARISON_GROUPS.items():
+    cautions = [] if derived_allowed else [DERIVED_SUPPRESSED]
+    for name, members in COMPARISON_GROUPS.items() if derived_allowed else ():
         keys = [key for key in measured if key[0] in members and measured[key]]
         models = sorted({model for _, model in keys})
         comparison[name] = {
@@ -208,6 +222,7 @@ def build_report(store: Store, now: datetime | None = None) -> dict[str, Any]:
         [UNLINKED_WARNING.format(n=stale, hours=UNLINKED_WARNING_HOURS)] if stale else []
     )
     return {
+        "derived_metrics": "shown" if derived_allowed else "suppressed",
         "warnings": warnings,
         "by_backend_and_model": by_backend_and_model,
         "comparison": comparison,

@@ -28,6 +28,7 @@ from models import (
     MIN_TARGET_RENDER_SECONDS,
     PREFERRED_TARGET_RENDER_SECONDS,
     RENDER_DURATION_TOLERANCE_SECONDS,
+    PipelineRoute,
     Platform,
     RenderProvider,
     TikTokPrivacyLevel,
@@ -543,14 +544,15 @@ class Settings(BaseSettings):
         default="openai",
         description="LLM backend used for live strategist and optimizer agents.",
     )
-    metadata_writer_backend: Literal["local", "claude"] = Field(
-        default="local",
+    metadata_writer_claude_routes: Annotated[frozenset[PipelineRoute], NoDecode] = Field(
+        default_factory=frozenset,
         description=(
-            "Who drafts YouTube Shorts metadata. 'claude' uses the metadata "
-            "engine's playbook-driven Claude writer through the pipeline's Claude "
-            "adapter (Keychain key, shared spend ledger) and falls back to the "
-            "optimizer's own LLM_PROVIDER path on any failure. TikTok metadata "
-            "never uses the engine."
+            "Comma-separated routes whose YouTube Shorts metadata the metadata "
+            "engine's playbook-driven Claude writer drafts, through the pipeline's "
+            "Claude adapter (stored key, shared spend ledger). It falls back to the "
+            "optimizer's own LLM_PROVIDER path on any failure. Empty keeps every "
+            "route on the optimizer. Only routes that publish to YouTube qualify; "
+            "TikTok metadata never uses the engine."
         ),
     )
     # YouTube Shorts formatting rules (services/youtube_metadata_rules.py).
@@ -3020,7 +3022,7 @@ class Settings(BaseSettings):
         )
         vision = self.source_vision_provider == "anthropic" and self.source_vision_enabled
         # The metadata engine's writer runs inside the live optimizer.
-        writer = self.metadata_writer_backend == "claude" and not self.use_mock_optimizer
+        writer = bool(self.metadata_writer_claude_routes) and not self.use_mock_optimizer
         return text or vision or writer
 
     @property
@@ -3257,6 +3259,28 @@ class Settings(BaseSettings):
         value: frozenset[str],
     ) -> frozenset[str]:
         return frozenset(account.casefold().lstrip("@") for account in value)
+
+    @field_validator("metadata_writer_claude_routes", mode="before")
+    @classmethod
+    def parse_metadata_writer_claude_routes(cls, value: object) -> object:
+        """Accept a comma-separated route list from the environment."""
+
+        if isinstance(value, str):
+            return frozenset(part.strip() for part in value.split(",") if part.strip())
+        return value
+
+    @field_validator("metadata_writer_claude_routes")
+    @classmethod
+    def require_youtube_destination_for_writer_routes(
+        cls,
+        value: frozenset[PipelineRoute],
+    ) -> frozenset[PipelineRoute]:
+        if PipelineRoute.YOUTUBE_TO_TIKTOK in value:
+            raise ValueError(
+                "METADATA_WRITER_CLAUDE_ROUTES may only name routes that publish to "
+                "YouTube; youtube_to_tiktok publishes to TikTok"
+            )
+        return value
 
     @field_validator("propainter_commercial_license_reference", mode="before")
     @classmethod

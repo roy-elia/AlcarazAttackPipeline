@@ -39,6 +39,7 @@ from models import (
     ApprovalDecision,
     DiscoveryMode,
     OptimizedMetadata,
+    PipelineRoute,
     Platform,
     PublicationResult,
     PublicationState,
@@ -2751,6 +2752,17 @@ def _repair_optimizer_output(
     )
 
 
+def _uses_claude_writer(state: PipelineState, settings: Any) -> bool:
+    """Whether this run's route is one the operator put on the Claude writer."""
+
+    routes = getattr(settings, "metadata_writer_claude_routes", frozenset())
+    route = {
+        (Platform.TIKTOK, Platform.YOUTUBE_SHORTS): PipelineRoute.TIKTOK_TO_YOUTUBE,
+        (Platform.YOUTUBE_SHORTS, Platform.TIKTOK): PipelineRoute.YOUTUBE_TO_TIKTOK,
+    }.get((state.source_platform, state.destination_platform))
+    return route is not None and route in routes
+
+
 async def _claude_writer_metadata(
     state: PipelineState,
     settings: Any,
@@ -2767,7 +2779,7 @@ async def _claude_writer_metadata(
 
     if (
         state.destination_platform != Platform.YOUTUBE_SHORTS
-        or getattr(settings, "metadata_writer_backend", "local") != "claude"
+        or not _uses_claude_writer(state, settings)
         or state.active_brief is None
     ):
         return None, "local", None, {}
@@ -2839,7 +2851,7 @@ async def _claude_writer_metadata(
     # Two attempts at most, and the adapter's SDK client does not retry on its
     # own; past this the local path is the faster answer. A cancelled request is
     # settled in the spend ledger at its full reservation.
-    deadline = config.writer.timeout_seconds * 2 + 30
+    deadline = config.writer.total_seconds
     try:
         outcome = await asyncio.wait_for(
             write_with_fallback(
@@ -2930,7 +2942,7 @@ def _record_metadata_backend_unguarded(
     config = load_config(settings.metadata_engine_config_path)
     if writer == "claude":
         backend = "claude"
-    elif getattr(settings, "metadata_writer_backend", "local") == "claude":
+    elif _uses_claude_writer(state, settings):
         backend = "local_fallback"
     else:
         backend = "local"

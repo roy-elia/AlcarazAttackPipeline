@@ -46,7 +46,7 @@ def test_all_linked(store: Store) -> None:
     result = report.check_links(store)
     assert (result["uploads"], result["linked"], result["linked_without_stats"]) == (3, 3, 0)
     assert result["unlinked"] == []
-    assert report.build_report(store, now=NOW + timedelta(days=5))["warnings"] == []
+    assert report.build_report(store, now=NOW + timedelta(days=5), derived_allowed=True)["warnings"] == []
 
 
 def test_some_unlinked_are_listed_by_thread_and_render(store: Store) -> None:
@@ -66,7 +66,7 @@ def test_none_linked_warns_in_the_normal_report(store: Store) -> None:
         _row(store, n, video_id=None, stats=False, recorded=NOW - timedelta(hours=30))
     result = report.check_links(store)
     assert (result["uploads"], result["linked"], len(result["unlinked"])) == (2, 0, 2)
-    built = report.build_report(store, now=NOW)
+    built = report.build_report(store, now=NOW, derived_allowed=True)
     assert len(built["warnings"]) == 1
     assert "2 recorded upload(s) older than 24 hours" in built["warnings"][0]
     assert "--check-links" in report.format_report(built).splitlines()[2]
@@ -74,7 +74,7 @@ def test_none_linked_warns_in_the_normal_report(store: Store) -> None:
 
 def test_recent_unlinked_upload_does_not_warn(store: Store) -> None:
     _row(store, 1, video_id=None, stats=False, recorded=NOW - timedelta(hours=2))
-    assert report.build_report(store, now=NOW)["warnings"] == []
+    assert report.build_report(store, now=NOW, derived_allowed=True)["warnings"] == []
 
 
 def test_linked_but_no_stats(store: Store) -> None:

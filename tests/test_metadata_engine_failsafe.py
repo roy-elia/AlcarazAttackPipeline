@@ -96,7 +96,8 @@ def _optimize(
         audit_enabled=False,
         audit_runs_dir=tmp_path,
         metadata_engine_config_path=config_path,
-        metadata_writer_backend=backend,
+        metadata_writer_claude_routes="tiktok_to_youtube" if backend == "claude" else "",
+        youtube_derived_metrics_compliance_accepted=True,
         _env_file=None,
     )
     monkeypatch.setattr(pipeline_graph, "create_structured_llm", lambda *_a, **_k: Llm())
@@ -222,3 +223,37 @@ def test_claude_key_unavailable_on_linux_falls_back_unchanged(
     assert "fell back to the local model (key_unavailable)" in update["logs"][-1]
     (row,) = Store(tmp_path / "engine.sqlite3").uploads()
     assert (row["backend"], row["writer_fallback_reason"]) == ("local_fallback", "key_unavailable")
+
+
+def test_a_stuck_claude_writer_gives_up_at_the_total_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, baseline: dict
+) -> None:
+    """The local path must start within writer.total_seconds, not minutes later."""
+
+    import time
+
+    from metadata_engine import claude as engine_claude
+
+    async def stuck(**_kwargs: Any) -> Any:
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(engine_claude, "call_claude_structured", stuck)
+    (tmp_path / "pb").mkdir()
+    (tmp_path / "pb" / "playbook.md").write_text("# Playbook")
+    config_text = (
+        f"storage:\n  database: {tmp_path / 'engine.sqlite3'}\n  playbook_dir: {tmp_path / 'pb'}\n"
+        "writer:\n  timeout_seconds: 0.1\n  total_seconds: 0.2\n"
+    )
+    started = time.monotonic()
+    update = _optimize(monkeypatch, tmp_path, config_text=config_text, backend="claude")
+
+    assert time.monotonic() - started < 5
+    assert update["optimized_metadata"] == baseline["optimized_metadata"]
+    assert "fell back to the local model (timeout)" in update["logs"][-1]
+
+
+def test_writer_total_deadline_cannot_undercut_one_request() -> None:
+    from metadata_engine.settings import ConfigError, WriterConfig
+
+    with pytest.raises(ConfigError, match="total_seconds"):
+        WriterConfig(timeout_seconds=30, total_seconds=10)
