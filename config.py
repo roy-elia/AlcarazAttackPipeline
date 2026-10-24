@@ -703,6 +703,47 @@ class Settings(BaseSettings):
             "skipped and the review goes out without it."
         ),
     )
+    performance_review_enabled: bool = Field(
+        default=False,
+        description=(
+            "Weekly Claude review of published Shorts and Telegram rejects: it "
+            "diagnoses what the evidence supports and proposes at most three "
+            "changes for the operator to approve. It never edits settings, "
+            "routes, or code. While YOUTUBE_DERIVED_METRICS_COMPLIANCE_ACCEPTED "
+            "is false it reads raw counts and first-party facts only and rates "
+            "no video. Each review is one capped Claude request on the API "
+            "spend ledger."
+        ),
+    )
+    performance_review_ledger_path: Path = Field(
+        default=Path("runs/performance_review.sqlite"),
+        description="Private SQLite store for performance reviews and proposals.",
+    )
+    performance_review_effort: Literal["low", "medium", "high", "xhigh", "max"] = Field(
+        default="medium",
+        description="Effort for the performance review request.",
+    )
+    performance_review_lookback_days: int = Field(
+        default=30,
+        ge=7,
+        le=30,
+        description=(
+            "Days of posts and reviews a performance review reads. Capped at the "
+            "30-day window raw YouTube statistics may be kept for."
+        ),
+    )
+    performance_review_max_videos: int = Field(
+        default=8,
+        ge=1,
+        le=12,
+        description="Most recent posts a single performance review diagnoses.",
+    )
+    performance_review_timeout_seconds: float = Field(
+        default=180.0,
+        gt=0,
+        le=600,
+        description="Longest one performance review request may run.",
+    )
     anthropic_monthly_budget_usd: Decimal = Field(
         default=Decimal("90"),
         gt=Decimal("0"),

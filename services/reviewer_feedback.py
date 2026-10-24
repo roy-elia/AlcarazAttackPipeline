@@ -8,6 +8,7 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -747,6 +748,16 @@ def feedback_requests_editorial_edit(settings: Settings | None = None) -> bool:
     return counts.get(FeedbackCategory.NEEDS_MEANINGFUL_EDIT, 0) > 0
 
 
+@dataclass(frozen=True, slots=True)
+class ReviewOutcomeCounts:
+    """Aggregate review decisions over a window; counts only."""
+
+    approved: int
+    rejected: int
+    reasons: Counter[FeedbackCategory]
+    rejected_by_account: Counter[str]
+
+
 class FeedbackStore:
     """Concurrency-safe private SQLite store for bounded reviewer feedback."""
 
@@ -958,6 +969,48 @@ class FeedbackStore:
             if reason is not None:
                 counts[reason] += 1
         return counts
+
+    def outcomes_since(self, since: datetime) -> "ReviewOutcomeCounts":
+        """Fixed-category review totals since a moment, with no free text.
+
+        Built for aggregate readers such as the performance review: it exposes
+        counts keyed by the authoritative tapped reason and the origin account,
+        and never a note, so nothing a reviewer typed can leave this store.
+        """
+
+        cutoff = since.astimezone(timezone.utc).isoformat()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT approved, reason, origin_account FROM reviewer_feedback
+                WHERE created_at >= ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (cutoff, self.max_examples),
+            ).fetchall()
+        approved = 0
+        rejected = 0
+        reasons: Counter[FeedbackCategory] = Counter()
+        rejected_by_account: Counter[str] = Counter()
+        for row in rows:
+            if bool(row["approved"]):
+                approved += 1
+                continue
+            rejected += 1
+            reason = _parse_stored_reason(row["reason"])
+            if reason is not None:
+                reasons[reason] += 1
+            if row["origin_account"]:
+                rejected_by_account[
+                    str(row["origin_account"]).casefold().lstrip("@")
+                ] += 1
+        return ReviewOutcomeCounts(
+            approved=approved,
+            rejected=rejected,
+            reasons=reasons,
+            rejected_by_account=rejected_by_account,
+        )
 
     def creative_preference_profile(
         self,
