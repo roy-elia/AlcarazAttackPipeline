@@ -15,6 +15,7 @@ def test_shell_scripts_parse() -> None:
         "bootstrap.sh",
         "install-service.sh",
         "install-digest-timer.sh",
+        "install-performance-review-timer.sh",
         "install-backup-timer.sh",
         "pull-backups.sh",
         "verify.sh",
@@ -314,3 +315,24 @@ def test_backup_pull_runs_only_on_the_laptop_and_verifies() -> None:
 
     assert '"$(uname -s)" != "Darwin"' in script
     assert "backup_private_state.py" in script and "verify" in script
+
+
+def test_performance_review_timer_runs_before_the_digest_and_is_never_enabled() -> None:
+    service = (DEPLOY_DIR / "alcaraz-performance-review.service.in").read_text()
+    timer = (DEPLOY_DIR / "alcaraz-performance-review.timer").read_text()
+    installer = (DEPLOY_DIR / "install-performance-review-timer.sh").read_text()
+    commands = [
+        line.strip()
+        for line in installer.splitlines()
+        if line.strip() and not line.strip().startswith(("#", "printf"))
+    ]
+
+    assert "performance_review_worker.py" in service
+    assert "LoadCredentialEncrypted=anthropic_api_key:" in service
+    assert "UMask=0077" in service
+    # The digest sends Monday 09:00 and must find the review already stored.
+    assert "OnCalendar=Mon *-*-* 08:30:00 America/Toronto" in timer
+    assert not any("systemctl enable" in line for line in commands)
+    assert not any("systemctl start" in line for line in commands)
+    assert "root:root 600" in installer
+    assert "this_machine_publishes" in installer

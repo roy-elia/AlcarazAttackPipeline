@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from config import Settings
 from models import Platform
 from services.candidate_queue import CandidateQueue
+from services.performance_review import PerformanceReviewStore
 from services.publish_ledger import PublishLedger
 from services.telegram_commands import (
     HELP_TEXT,
@@ -91,6 +92,11 @@ def respond_to_command(
     if instruction.action is CommandAction.ACTION_CENTER:
         return _action_center(registry, now=now)
     if instruction.action in {
+        CommandAction.PROPOSALS,
+        CommandAction.PROPOSAL_DECISION,
+    }:
+        return _performance_proposals(instruction, settings=settings, now=now)
+    if instruction.action in {
         CommandAction.TIKTOK_PUBLISHED,
         CommandAction.TIKTOK_FAILED,
     }:
@@ -101,6 +107,51 @@ def respond_to_command(
             settings=settings,
         )
     return _record(registry, instruction)
+
+
+def _performance_proposals(
+    instruction: ActionInstruction,
+    *,
+    settings: Settings | None,
+    now: datetime | None,
+) -> RenderedMessage:
+    """List or decide performance review proposals; a decision is only recorded."""
+
+    if settings is None or not settings.performance_review_enabled:
+        return render_text("The performance review is not enabled.")
+    store = PerformanceReviewStore(settings=settings)
+    if instruction.action is CommandAction.PROPOSAL_DECISION:
+        assert instruction.proposal_id is not None and instruction.decision is not None
+        status = {"approve": "approved", "reject": "rejected", "defer": "deferred"}[
+            instruction.decision
+        ]
+        if not store.decide(instruction.proposal_id, status, now=now):  # type: ignore[arg-type]
+            return render_text(
+                f"No undecided proposal #{instruction.proposal_id}. "
+                "Send /proposals to see what is waiting."
+            )
+        return render_text(
+            f"Proposal #{instruction.proposal_id} {status}. "
+            "Recorded only; nothing was changed."
+        )
+    review = store.latest(
+        derived_allowed=settings.youtube_derived_metrics_compliance_accepted
+    )
+    waiting = [
+        item
+        for item in (review.proposals if review else ())
+        if item.status in {"pending", "deferred"}
+    ]
+    if not waiting:
+        return render_text("No proposals are waiting for a decision.")
+    lines = ["Proposals waiting for you:"]
+    for item in waiting:
+        lines.append(
+            f"#{item.id} [{item.kind}] {item.change} "
+            f"(measure over {item.minimum_posts}+ posts; {item.status})"
+        )
+    lines.append("Reply /proposal <number> approve, reject or defer.")
+    return render_text("\n".join(lines))
 
 
 def _video_from_reply(
