@@ -287,3 +287,56 @@ def test_a_consumed_request_stops_being_listed(stores) -> None:
     reply = _respond(stores, "/status")
 
     assert "retry" not in reply.plain.casefold()
+
+
+def test_proposal_commands_list_and_record_decisions(stores, tmp_path) -> None:
+    from services.performance_review import (
+        PerformanceReviewStore,
+        ReviewEvidence,
+        ReviewResult,
+    )
+
+    settings = Settings(
+        performance_review_enabled=True,
+        performance_review_ledger_path=tmp_path / "review.sqlite",
+        mock_mode=True,
+        _env_file=None,
+    )
+    store = PerformanceReviewStore(settings=settings)
+    result = ReviewResult.model_validate(
+        {
+            "summary": "One sentence summary of the week.",
+            "proposals": [
+                {
+                    "kind": "register_experiment",
+                    "change": "Pre-register a hook-wording test.",
+                    "expected_effect": "A clearer view of hook effect.",
+                    "measure": "Manual 1-5 scores over eight posts.",
+                    "evidence_keys": ["reviews.approved"],
+                    "minimum_posts": 8,
+                }
+            ],
+        }
+    )
+    store.add_review(
+        evidence=ReviewEvidence(mode="raw_only", facts={"reviews.approved": 3}, video_ids=()),
+        result=result,
+        model="m",
+        cost_usd=0.01,
+        created_at=NOW,
+    )
+
+    listing = _respond(stores, "/proposals", settings=settings)
+    decided = _respond(stores, "/proposal 1 approve", settings=settings)
+    again = _respond(stores, "/proposal 1 reject", settings=settings)
+    bad = _respond(stores, "/proposal one approve", settings=settings)
+    off = _respond(
+        stores, "/proposals",
+        settings=Settings(mock_mode=True, _env_file=None),
+    )
+
+    assert "#1 [register_experiment]" in listing.plain
+    assert "Recorded only" in decided.plain
+    assert "No undecided proposal #1" in again.plain
+    assert "/proposal <number>" in bad.plain
+    assert "not enabled" in off.plain

@@ -160,6 +160,19 @@ The channel's title rule (4-5 words, names a player, one trailing emoji, no
 question) is measured; you may not propose overriding it without evidence from
 this input.
 
+Fixed pipeline rules. Never propose changing them; a proposal that depends on
+breaking one is discarded:
+- Renders are 1080x1920 and 30-45 seconds long. Shorter clips exist only as a
+  documented rescue for complete native sources, so do not propose clip length
+  outside 30-45 seconds. Footage is never padded, zoomed or replayed.
+- A human approves every post; the posting window, daily cadence and queue
+  depth are scheduler limits, and only the operator changes them.
+- Rights, watermark and platform-policy gates are not tunable.
+
+When sample.mature_posts is below sample.floor, a view-count difference between
+a few posts is not evidence. In that case propose only register_experiment, or
+a change that cites a rejects.* fact; otherwise propose nothing and say the
+sample is too small.
 All text you write is for the channel owner to read. Write plain sentences."""
 
 
@@ -296,8 +309,19 @@ def validate_result(result: ReviewResult, evidence: ReviewEvidence) -> list[str]
             problems.append(f"{diagnosis.video_id} rated without derived data/sample")
         for cause in diagnosis.causes:
             problems.extend(_unknown_keys(cause.evidence_keys, known))
+    thin_sample = int(evidence.facts.get("sample.mature_posts", 0)) < int(
+        evidence.facts["sample.floor"]
+    )
     for proposal in result.proposals:
         problems.extend(_unknown_keys(proposal.evidence_keys, known))
+        if (
+            thin_sample
+            and proposal.kind != "register_experiment"
+            and not any(key.startswith("rejects.") for key in proposal.evidence_keys)
+        ):
+            problems.append(f"{proposal.kind} rests on a sample below the floor")
+        if _length_outside_render_window(proposal):
+            problems.append("proposes a clip length outside the 30-45 s render window")
         if evidence.mode == "raw_only" and proposal.kind not in RAW_ONLY_PROPOSAL_KINDS:
             problems.append(f"{proposal.kind} needs derived metrics")
         if proposal.kind == "source_weighting" and not any(
@@ -305,6 +329,32 @@ def validate_result(result: ReviewResult, evidence: ReviewEvidence) -> list[str]
         ):
             problems.append("source_weighting cites no source evidence")
     return problems
+
+
+_SECONDS_PATTERN = re.compile(
+    r"(\d+(?:\.\d+)?)(?:\s*(?:-|to)\s*(\d+(?:\.\d+)?))?\s*(?:s|secs?|seconds?)\b",
+    re.IGNORECASE,
+)
+_LENGTH_CONTEXT = re.compile(r"\b(?:length|duration|runtime)\b|\bclips? of\b", re.IGNORECASE)
+RENDER_WINDOW_SECONDS = (30.0, 45.0)
+
+
+def _length_outside_render_window(proposal: Proposal) -> bool:
+    """Whether a proposal about clip length names a duration the renderer refuses.
+
+    Only proposals that talk about length are checked, so a hook that is "the
+    first 3 seconds" is not mistaken for a clip duration.
+    """
+
+    text = f"{proposal.change} {proposal.expected_effect}"
+    if not _LENGTH_CONTEXT.search(text):
+        return False
+    low, high = RENDER_WINDOW_SECONDS
+    for match in _SECONDS_PATTERN.finditer(text):
+        values = [float(group) for group in match.groups() if group is not None]
+        if any(value < low or value > high for value in values):
+            return True
+    return False
 
 
 def _unknown_keys(keys: list[str], known: set[str]) -> list[str]:

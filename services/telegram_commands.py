@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
+from pydantic import Field
+
 from models import StrictSchema
 
 
@@ -36,6 +38,8 @@ HELP_TEXT = (
     "/actions — reviews and Inbox handoffs needing you\n"
     "/search [keywords] — start a new video search\n"
     "/report — this week's numbers\n"
+    "/proposals — performance review proposals awaiting a decision\n"
+    "/proposal <id> approve|reject|defer — records your decision only\n"
     "/tiktok_published <id>, /tiktok_failed <id> — reconcile an Inbox handoff\n"
     "/retry <id>, /approve <id>, /reject <id> — asks you to confirm\n"
     "Reply to a video to skip typing its id. Anything else is saved as feedback."
@@ -55,6 +59,8 @@ class CommandAction(str, Enum):
     ACTION_CENTER = "action_center"
     TIKTOK_PUBLISHED = "tiktok_published"
     TIKTOK_FAILED = "tiktok_failed"
+    PROPOSALS = "proposals"
+    PROPOSAL_DECISION = "proposal_decision"
 
 
 class ActionInstruction(StrictSchema):
@@ -63,6 +69,8 @@ class ActionInstruction(StrictSchema):
     action: CommandAction
     video_id: str | None = None
     query: str | None = None
+    proposal_id: int | None = Field(default=None, ge=1, le=10_000_000)
+    decision: Literal["approve", "reject", "defer"] | None = None
 
     def as_dict(self) -> dict[str, str]:
         """Serialize to the documented instruction shape, omitting absent fields."""
@@ -72,6 +80,10 @@ class ActionInstruction(StrictSchema):
             payload["video_id"] = self.video_id
         if self.query is not None:
             payload["query"] = self.query
+        if self.proposal_id is not None:
+            payload["proposal_id"] = str(self.proposal_id)
+        if self.decision is not None:
+            payload["decision"] = self.decision
         return payload
 
 
@@ -106,6 +118,7 @@ _COMMANDS: dict[str, _CommandSpec] = {
         CommandAction.SEARCH_VIDEOS, True, "none", accepts_query=True
     ),
     "report": _CommandSpec(CommandAction.WEEKLY_REPORT, True, "none"),
+    "proposals": _CommandSpec(CommandAction.PROPOSALS, True, "none"),
     "help": _CommandSpec(CommandAction.HELP, True, "none"),
     "tiktok_published": _CommandSpec(
         CommandAction.TIKTOK_PUBLISHED, True, "required"
@@ -139,6 +152,9 @@ def parse_command(
         # "/10 for that edit" is a review note, not a malformed command.
         return None
 
+    if name == "proposal":
+        return _proposal_decision(rest.split())
+
     spec = _COMMANDS.get(name)
     if spec is None:
         return AmbiguousCommand(
@@ -157,6 +173,25 @@ def parse_command(
             executes_immediately=spec.executes_immediately,
         )
     return _with_video(spec, name, arguments, reply_video_id)
+
+
+def _proposal_decision(arguments: list[str]) -> RecognizedCommand | AmbiguousCommand:
+    """``/proposal 7 approve``: a record of the operator's call, nothing applied."""
+
+    usage = "Use /proposal <number> approve, reject or defer. /proposals lists them."
+    if len(arguments) != 2 or not arguments[0].isdecimal() or len(arguments[0]) > 7:
+        return AmbiguousCommand(usage)
+    decision = arguments[1].casefold()
+    if decision not in {"approve", "reject", "defer"} or int(arguments[0]) < 1:
+        return AmbiguousCommand(usage)
+    return RecognizedCommand(
+        instruction=ActionInstruction(
+            action=CommandAction.PROPOSAL_DECISION,
+            proposal_id=int(arguments[0]),
+            decision=decision,  # type: ignore[arg-type]
+        ),
+        executes_immediately=True,
+    )
 
 
 def _with_query(

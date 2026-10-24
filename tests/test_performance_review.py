@@ -301,3 +301,44 @@ def test_digest_section_shows_proposals_only_when_enabled(tmp_path: Path) -> Non
         performance_review_store=store,
     )
     assert "Performance review" not in off.as_message()
+
+
+def test_clip_length_outside_the_render_window_is_rejected(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    performance, feedback = _seed(settings)
+    evidence = build_evidence(
+        settings, now=NOW, performance_store=performance, feedback_store=feedback,
+        review_store=PerformanceReviewStore(settings=settings),
+    )
+    keys = ["rejects.reason.weak_moment"]
+
+    def check(change: str) -> list[str]:
+        parsed = _result(keys)
+        parsed["proposals"][0]["change"] = change
+        return validate_result(ReviewResult.model_validate(parsed), evidence)
+
+    assert any("render window" in p for p in check("Post more clips of about 20 to 23 seconds."))
+    assert any("render window" in p for p in check("Try a clip length of 50 seconds."))
+    assert check("Target a clip length of 32 to 38 seconds.") == []
+    # A hook is not a clip length.
+    assert check("Open on the rally in the first 3 seconds of the hook.") == []
+
+
+def test_thin_samples_need_a_first_party_signal_or_an_experiment(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    performance, feedback = _seed(settings)
+    evidence = build_evidence(
+        settings, now=NOW, performance_store=performance, feedback_store=feedback,
+        review_store=PerformanceReviewStore(settings=settings),
+    )
+    views_only = _result(["video.vid_aaaaaa.views_72h"])
+    experiment = _result(["video.vid_aaaaaa.views_72h"], kind="register_experiment")
+
+    assert any(
+        "below the floor" in p
+        for p in validate_result(ReviewResult.model_validate(views_only), evidence)
+    )
+    assert validate_result(ReviewResult.model_validate(experiment), evidence) == []
+    assert validate_result(
+        ReviewResult.model_validate(_result(["rejects.reason.weak_moment"])), evidence
+    ) == []
