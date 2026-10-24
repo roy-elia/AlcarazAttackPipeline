@@ -561,3 +561,104 @@ def test_phase_capture_installs_one_named_variant_per_timestamp(monkeypatch) -> 
         (2.0, "animated-phase-01"),
         (3.0, "animated-phase-02"),
     ]
+
+
+def _drawn_mask(scale: float) -> bytes:
+    """The synthetic wordmark drawn natively at ``scale``, centred on a fixed point."""
+
+    mask = bytearray(cli.CAPTURE_PIXELS)
+    centre_x, centre_y = 540, 1300
+
+    def fill(x0: float, y0: float, width: float, height: float) -> None:
+        for y in range(round(centre_y + y0 * scale), round(centre_y + (y0 + height) * scale)):
+            for x in range(round(centre_x + x0 * scale), round(centre_x + (x0 + width) * scale)):
+                mask[y * cli.CAPTURE_WIDTH + x] = 1
+
+    for delta_x, delta_y, height in STROKES:
+        fill(delta_x - MARK_WIDTH / 2, delta_y - 20, 4, height)
+    fill(-MARK_WIDTH / 2, 18, MARK_WIDTH, 3)
+    return bytes(mask)
+
+
+def _iou(left: bytes, right: bytes) -> float:
+    both = sum(1 for a, b in zip(left, right) if a and b)
+    either = sum(1 for a, b in zip(left, right) if a or b)
+    return both / either
+
+
+def test_scaled_variant_follows_a_mark_drawn_at_another_size() -> None:
+    capture = _drawn_mask(1.0)
+    native = _drawn_mask(1.15)
+    resampled = cli._scale_mask(capture, 1.15)
+
+    unscaled_iou = _iou(capture, native)
+    scaled_iou = _iou(resampled, native)
+
+    assert scaled_iou > unscaled_iou
+    assert scaled_iou >= renderer_module._WATERMARK_TEMPLATE_MIN_IOU
+    assert unscaled_iou < renderer_module._WATERMARK_TEMPLATE_MIN_IOU
+    build_watermark_template("synth", resampled)
+
+
+def test_scale_down_keeps_the_strokes_and_the_centre() -> None:
+    capture = _drawn_mask(1.0)
+    small = cli._scale_mask(capture, 0.85)
+    original = build_watermark_template("synth", capture)
+    shrunk = build_watermark_template("synth", small)
+
+    assert shrunk.population < original.population
+    assert shrunk.width < original.width and shrunk.height < original.height
+    assert abs((shrunk.x + shrunk.width / 2) - (original.x + original.width / 2)) <= 1
+    assert abs((shrunk.y + shrunk.height / 2) - (original.y + original.height / 2)) <= 1
+
+
+def test_scale_of_one_is_the_identity_and_empty_stays_empty() -> None:
+    capture = _drawn_mask(1.0)
+    assert cli._scale_mask(capture, 1.0) == capture
+    empty = bytes(cli.CAPTURE_PIXELS)
+    assert cli._scale_mask(empty, 1.2) == empty
+
+
+@pytest.mark.parametrize("value", ["", "1.0", "0.3", "2.5", "abc", "0.9,0.9", "0.7,0.8,0.9,1.1,1.2,1.3,1.4"])
+def test_scales_are_bounded(value: str) -> None:
+    with pytest.raises(Exception):
+        cli._parse_scales(value)
+
+
+def test_scales_parse_a_short_list() -> None:
+    assert cli._parse_scales("0.85, 1.15") == (0.85, 1.15)
+
+
+def test_capture_with_scales_installs_the_capture_and_one_variant_per_size(tmp_path) -> None:
+    _require_ffmpeg()
+    clip = tmp_path / "clip.mp4"
+    _synth_clip(clip, court_text=False)
+    root = tmp_path / "templates"
+
+    exit_code = cli.main(
+        [
+            "--template-dir", str(root),
+            "capture",
+            "--account", "synth_account",
+            "--video", str(clip),
+            "--timestamp", "4.0",
+            "--scales", "0.85,1.15",
+        ]
+    )
+
+    assert exit_code == 0
+    names = sorted(path.name for path in root.glob(f"*{SUFFIX}"))
+    assert names == [
+        f"synth_account{SUFFIX}",
+        f"synth_account@s085{SUFFIX}",
+        f"synth_account@s115{SUFFIX}",
+    ]
+    populations = {
+        name: build_watermark_template(
+            "synth_account",
+            decode_watermark_template_pgm((root / name).read_bytes()),
+        ).population
+        for name in names
+    }
+    assert populations[f"synth_account@s085{SUFFIX}"] < populations[f"synth_account{SUFFIX}"]
+    assert populations[f"synth_account{SUFFIX}"] < populations[f"synth_account@s115{SUFFIX}"]

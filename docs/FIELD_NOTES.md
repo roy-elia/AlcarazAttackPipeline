@@ -800,6 +800,21 @@ Template audit, 2026-08-31, one clip each through the production scan:
 | `example_creator_k` | none (caption edit) | 0 | correct |
 | `example_creator_n` | none (caption + broadcast) | 0 | correct |
 
+### A creator who redraws the mark at a different size needs scale variants
+
+Measured 2026-10-24 on `example_creator_j`: the grey italic wordmark is 0.12-0.15 of the
+frame width and sits 0.85-0.91 down, differing per edit. Two local-contrast
+templates captured from two clips each matched only their own clip and found
+nothing on three other example_creator_j clips. The matcher compares a fixed mask at
+IoU 0.6, so a 15 % size change is enough to miss. Position is not the problem:
+anchors are seeded from residue blobs.
+
+`manage_watermark_templates.py capture --scales 0.85,1.15` installs the capture
+plus one resampled variant per size (`<handle>@s085`, `@s115`). Variants cost
+matching time only, no extra ffmpeg pass. This is capability, not calibration:
+prove the variants on held-out clips and the account's clean negative control,
+under the strict canary, before the account is added to cleanup.
+
 ### Captioned narrative edits should be rejected, not repaired
 
 Confirmed for `example_creator_a`, YouTube Short `eir3qs5BZU8`, 2026-08-16. Some
