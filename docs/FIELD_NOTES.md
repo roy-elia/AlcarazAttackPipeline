@@ -800,6 +800,42 @@ Template audit, 2026-08-31, one clip each through the production scan:
 | `example_creator_k` | none (caption edit) | 0 | correct |
 | `example_creator_n` | none (caption + broadcast) | 0 | correct |
 
+### The 2026-10-23 TikTok sources: one mark, and templates cannot follow it
+
+Audited 2026-10-24, five clips per account (the newest five of eight for
+`example_creator_j`), contact sheets plus `tools/detect_overlay.py`. Marks last about
+3 s and a single clip cannot prove absence, so these are verdicts on this sample.
+
+| Account | What is on screen | Verdict |
+|---|---|---|
+| `example_creator_r_` | centred burned-in captions | captioned edit, no template |
+| `example_creator_m` | lyric-style text over cuts from many sources | captioned edit, no template |
+| `tgt.editzz` | landscape compilations, subtitles, an ATP Tour broadcast bug | captioned edit, no template |
+| `example_creator_b_` | heavy subtitles; its own "MADE BY example_creator_b" tag for about 1 s, moving between clips | captioned edit, no stable mark |
+| `example_creator_j` | dim grey italic wordmark near bottom-centre on nearly every shot, plus an end card | own mark, not removable by template |
+
+`example_creator_j` draws the wordmark at 0.12-0.15 of frame width and 0.85-0.91 down,
+differing per edit. Templates do not follow it:
+
+- Two `--local-contrast` captures from two clips each matched only their own
+  clip and found nothing on three other example_creator_j clips.
+- `capture --scales 0.85,0.92,1.08,1.15` (PR #12) over both captures, ten
+  templates, still found nothing on the three held-out clips. The scale range
+  covers the measured widths, so the mismatch is in the glyphs, not the size.
+- It matched 3 of 20 control clips (two `example_creator_m`, one `example_creator_b_`). Each hit sits
+  on the edge between the black letterbox and the picture, where there is no
+  text; the dense variants (fill 0.434 of a 0.45 limit) light on the edge.
+- Scans ran 5-7x slower: 30-53 s against 5-8 s for 25-36 s clips, and 118-156 s
+  against 17-21 s for a 61 s clip, on the Mac. The default
+  `SOURCE_ANALYSIS_TIMEOUT_SECONDS` is 120 s and the VM measured about 2.3x slower
+  than the Mac on renders.
+
+Disposition: `example_creator_j` stays out of `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`; its
+marked clips keep being rejected. Do not retry larger scale lists. A route would
+need a different detector (for example masking letterbox edges out of the
+local-contrast mask, which removes the false positives but not the misses),
+and it would still need held-out clips and a strict canary.
+
 ### A creator who redraws the mark at a different size needs scale variants
 
 Measured 2026-10-24 on `example_creator_j`: the grey italic wordmark is 0.12-0.15 of the
@@ -811,7 +847,7 @@ anchors are seeded from residue blobs.
 
 `manage_watermark_templates.py capture --scales 0.85,1.15` installs the capture
 plus one resampled variant per size (`<handle>@s085`, `@s115`). Variants cost
-matching time only, no extra ffmpeg pass. This is capability, not calibration:
+matching time only, no extra ffmpeg pass. This is capability, not calibration, and it did not pass for `example_creator_j` (see the section above):
 prove the variants on held-out clips and the account's clean negative control,
 under the strict canary, before the account is added to cleanup.
 
