@@ -369,6 +369,7 @@ def test_claude_backend_and_fallback_are_labelled(monkeypatch: pytest.MonkeyPatc
     assert row["backend"] == "claude"
     assert (row["writer_model"], row["writer_effort"]) == ("claude-sonnet-5-5", "medium")
     assert row["playbook_version"] == "playbook-20261012T220000Z.md"
+    assert row["audience_segment"] in {"alcaraz_fans", "matchup", "shot_focus", "general"}
 
     failed = WriteOutcome(metadata=None, fallback_reason="refusal", attempts=1)
     (tmp_path / "b").mkdir()
@@ -376,6 +377,7 @@ def test_claude_backend_and_fallback_are_labelled(monkeypatch: pytest.MonkeyPatc
     assert row["backend"] == "local_fallback"
     assert row["writer_fallback_reason"] == "refusal"
     assert row["writer_model"] == "qwen2.5:7b"
+    assert row["audience_segment"] is not None
 
 
 def test_test_runs_are_not_recorded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

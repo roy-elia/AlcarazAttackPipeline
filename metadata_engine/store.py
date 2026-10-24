@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS uploads (
     playbook_version TEXT,
     writer_fallback_reason TEXT,
     pipeline_fallback_reason TEXT,
+    audience_segment TEXT,
     title TEXT NOT NULL,
     description TEXT NOT NULL,
     hashtags_json TEXT NOT NULL,
@@ -156,6 +157,9 @@ class Store:
             self._conn.execute(
                 "ALTER TABLE channels ADD COLUMN role TEXT NOT NULL DEFAULT 'seed'"
             )
+        upload_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(uploads)")}
+        if "audience_segment" not in upload_columns:
+            self._conn.execute("ALTER TABLE uploads ADD COLUMN audience_segment TEXT")
         self._conn.commit()
 
     def close(self) -> None:
@@ -454,6 +458,7 @@ class Store:
         hashtags: list[str],
         tags: list[str],
         now: datetime,
+        audience_segment: str | None = None,
     ) -> None:
         """Insert or replace the metadata row for one pipeline render.
 
@@ -468,8 +473,8 @@ class Store:
                 INSERT INTO uploads (thread_id, render_id, backend, writer_model,
                     writer_effort, playbook_version, writer_fallback_reason,
                     pipeline_fallback_reason, title, description, hashtags_json,
-                    tags_json, recorded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tags_json, recorded_at, audience_segment)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(thread_id, render_id) DO UPDATE SET
                     backend = excluded.backend,
                     writer_model = excluded.writer_model,
@@ -481,13 +486,15 @@ class Store:
                     description = excluded.description,
                     hashtags_json = excluded.hashtags_json,
                     tags_json = excluded.tags_json,
-                    recorded_at = excluded.recorded_at
+                    recorded_at = excluded.recorded_at,
+                    audience_segment = excluded.audience_segment
                 """,
                 (
                     thread_id, render_id, backend, writer_model, writer_effort,
                     playbook_version, writer_fallback_reason, pipeline_fallback_reason,
                     title, description, json.dumps(hashtags, ensure_ascii=False),
                     json.dumps(tags, ensure_ascii=False), iso(now),
+                    audience_segment,
                 ),
             )
 
@@ -530,7 +537,8 @@ class Store:
         return self._conn.execute(
             """
             SELECT u.backend, u.writer_model, u.playbook_version, u.youtube_video_id,
-                   u.pipeline_fallback_reason, v.published_at, v.view_count, v.fetched_at
+                   u.pipeline_fallback_reason, u.audience_segment,
+                   v.published_at, v.view_count, v.fetched_at
             FROM uploads u
             LEFT JOIN videos v ON v.video_id = u.youtube_video_id
             WHERE u.youtube_video_id IS NOT NULL

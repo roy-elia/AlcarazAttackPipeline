@@ -57,6 +57,7 @@ def record_from_pipeline(
     writer_fallback_reason: str | None,
     pipeline_fallback_reason: str | None,
     metadata: Any,
+    audience_segment: str | None = None,
     clock: Callable[[], datetime] = utc_now,
 ) -> bool:
     """Store one row. Never raises: recording must not block a render."""
@@ -76,6 +77,7 @@ def record_from_pipeline(
                 playbook_version=playbook_version,
                 writer_fallback_reason=writer_fallback_reason,
                 pipeline_fallback_reason=pipeline_fallback_reason,
+                audience_segment=audience_segment,
                 title=title,
                 description=description,
                 hashtags=list(metadata.hashtags),
