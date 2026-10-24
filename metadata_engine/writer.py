@@ -63,6 +63,8 @@ class VideoContext:
     date: str | None = None
     moment: str = ""
     notes: str | None = None
+    # Fixed guidance line from metadata_engine.audience; not video facts.
+    audience: str | None = None
 
     def known_text(self) -> str:
         return " ".join(
@@ -77,6 +79,8 @@ class VideoContext:
             f"Moment: {self.moment or 'not provided'}",
             f"Notes: {self.notes or 'none'}",
         ]
+        if self.audience:
+            lines.append(self.audience)
         return "Video context:\n" + "\n".join(lines)
 
 

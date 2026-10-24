@@ -2799,6 +2799,7 @@ async def _claude_writer_metadata(
     try:
         from pydantic import ValidationError
 
+        from metadata_engine.audience import audience_prompt, select_segment
         from metadata_engine.settings import load_config
         from metadata_engine.writer import VideoContext, write_with_fallback
     except ImportError:
@@ -2824,6 +2825,7 @@ async def _claude_writer_metadata(
         date=None,
         moment=brief.hook_text,
         notes="\n".join(notes),
+        audience=audience_prompt(select_segment(allowed_players, brief.hook_text)),
     )
 
     rules = youtube_rules(settings)
