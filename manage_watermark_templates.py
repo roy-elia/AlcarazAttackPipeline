@@ -81,6 +81,12 @@ PREVIEW_SCALE = 1
 # --box without opening the PNG.
 ASCII_COLUMNS = 66
 ASCII_ROWS = 26
+# Scale variants: a source size outside this band is a different mark, and every
+# variant is matched against each scan, so the count stays small.
+_MIN_SCALE = 0.6
+_MAX_SCALE = 1.6
+_MAX_SCALES = 6
+_SCALE_MIN_COVERAGE = 0.4
 
 
 def _grab_masks(
@@ -220,6 +226,66 @@ def _apply_box(mask: bytes, box: tuple[int, int, int, int] | None) -> bytes:
         end = offset + min(left + width, CAPTURE_WIDTH)
         kept[start:end] = mask[start:end]
     return bytes(kept)
+
+
+def _scale_mask(mask: bytes, scale: float) -> bytes:
+    """Resample the mark about its own centre, keeping the frame geometry.
+
+    A creator who redraws the same wordmark at a different size in each edit
+    defeats a fixed-shape matcher, so each plausible size is installed as its
+    own variant. A destination pixel is lit when at least ``_SCALE_MIN_COVERAGE``
+    of the source area it maps back to is lit, which keeps thin strokes
+    connected at scales below 1.
+    """
+
+    if scale == 1.0:
+        return mask
+    lit = [index for index, value in enumerate(mask) if value]
+    if not lit:
+        return mask
+    rows = [index // CAPTURE_WIDTH for index in lit]
+    cols = [index % CAPTURE_WIDTH for index in lit]
+    top, bottom, left, right = min(rows), max(rows), min(cols), max(cols)
+    centre_x = (left + right + 1) / 2
+    centre_y = (top + bottom + 1) / 2
+    half_w = (right - left + 1) * scale / 2
+    half_h = (bottom - top + 1) * scale / 2
+    scaled = bytearray(CAPTURE_PIXELS)
+    for y in range(max(0, int(centre_y - half_h) - 1), min(CAPTURE_HEIGHT, int(centre_y + half_h) + 2)):
+        src_top = int(centre_y + (y - centre_y) / scale)
+        src_bottom = max(src_top + 1, int(centre_y + (y + 1 - centre_y) / scale))
+        for x in range(max(0, int(centre_x - half_w) - 1), min(CAPTURE_WIDTH, int(centre_x + half_w) + 2)):
+            src_left = int(centre_x + (x - centre_x) / scale)
+            src_right = max(src_left + 1, int(centre_x + (x + 1 - centre_x) / scale))
+            total = 0
+            hits = 0
+            for sy in range(max(0, src_top), min(CAPTURE_HEIGHT, src_bottom)):
+                base = sy * CAPTURE_WIDTH
+                window = mask[base + max(0, src_left) : base + min(CAPTURE_WIDTH, src_right)]
+                total += len(window)
+                hits += sum(window)
+            if total and hits / total >= _SCALE_MIN_COVERAGE:
+                scaled[y * CAPTURE_WIDTH + x] = 1
+    return bytes(scaled)
+
+
+def _parse_scales(value: str) -> tuple[float, ...]:
+    """Parse ``--scales`` as a short comma list of sizes relative to the capture."""
+
+    try:
+        scales = tuple(float(part) for part in value.split(",") if part.strip())
+    except ValueError as exc:  # pragma: no cover - argparse surfaces the message
+        raise argparse.ArgumentTypeError("--scales must be comma-separated numbers") from exc
+    if not scales or len(scales) > _MAX_SCALES:
+        raise argparse.ArgumentTypeError(f"--scales takes 1 to {_MAX_SCALES} values")
+    if any(not _MIN_SCALE <= item <= _MAX_SCALE or item == 1.0 for item in scales):
+        raise argparse.ArgumentTypeError(
+            f"--scales values must lie in {_MIN_SCALE}-{_MAX_SCALE} and differ from 1.0 "
+            "(the capture itself is always installed)"
+        )
+    if len({round(item, 2) for item in scales}) != len(scales):
+        raise argparse.ArgumentTypeError("--scales values must differ at two decimals")
+    return scales
 
 
 def _parse_box(value: str) -> tuple[int, int, int, int]:
@@ -400,6 +466,10 @@ def capture(namespace: argparse.Namespace) -> int:
         lit = sum(1 for value in mask if value > 127)
         print(f"  sample {index}: {lit} lit px")
     mask = _apply_box(_static_mask(masks), namespace.box)
+    scale = getattr(namespace, "scale", 1.0)
+    if scale != 1.0:
+        mask = _scale_mask(mask, scale)
+        print(f"resampled the capture to {scale:.2f}x about its centre")
     print(f"static mask after --box: {_row_profile(mask)}")
     print(_ascii_map(mask))
 
@@ -465,6 +535,26 @@ def capture(namespace: argparse.Namespace) -> int:
 def capture_phase_set(namespace: argparse.Namespace) -> int:
     """Install distinct templates for the visible phases of an animated mark."""
 
+    scales = getattr(namespace, "scales", None)
+    if scales:
+        # The capture itself, then one resampled variant per scale.
+        base = namespace.variant
+        first = argparse.Namespace(**{**vars(namespace), "scales": None})
+        result = capture_phase_set(first)
+        for scale in scales:
+            if result:
+                return result
+            label = f"s{round(scale * 100):03d}"
+            child = argparse.Namespace(
+                **{
+                    **vars(namespace),
+                    "scales": None,
+                    "scale": scale,
+                    "variant": f"{base}-{label}" if base else label,
+                }
+            )
+            result = capture_phase_set(child)
+        return result
     timestamps = (namespace.timestamp, *namespace.phase_timestamp)
     if len(timestamps) == 1:
         return capture(namespace)
@@ -663,6 +753,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "Use the polarity-independent local-contrast detector for a dim grey "
             "or brightness-inverting mark. This installs .wmcontrast templates and "
             "does not lower the global bright-mask threshold."
+        ),
+    )
+    capture_parser.add_argument(
+        "--scales",
+        type=_parse_scales,
+        default=None,
+        help=(
+            "Comma-separated sizes (for example 0.85,1.15) relative to this capture. "
+            "Installs the capture plus one resampled variant per size, for a creator "
+            "who redraws the same wordmark at a different size in each edit. Every "
+            "variant must be proven on held-out clips and the account's clean "
+            "negative control before cleanup is enabled."
         ),
     )
     capture_parser.set_defaults(handler=capture_phase_set)
