@@ -60,6 +60,13 @@ allow. Include a pattern only when the statistics show real support. If the
 data is too thin, say so plainly instead of listing a pattern. If nothing
 qualifies, write one line saying so.
 
+The writer is also told which viewer segment a video targets: alcaraz_fans,
+matchup (two named players), shot_focus (a named shot), or general. If, and only
+if, the statistics support a difference between those viewers, add a short
+"Audience segments" sub-heading inside the first section with one or two
+evidence-cited lines per supported segment. Otherwise omit it; do not invent
+segment advice.
+
 For every recommendation in either section, cite the evidence from the
 statistics (sample size and median relative performance or lift). Say plainly
 when a sample is small (under about 20 videos) or the difference is weak, and

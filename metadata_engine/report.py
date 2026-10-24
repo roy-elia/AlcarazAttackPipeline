@@ -146,6 +146,8 @@ def build_report(
     # The optimizer replaced the writer's draft with its deterministic fallback,
     # so the published metadata says nothing about the backend that was asked.
     replaced: dict[tuple[str, str], int] = defaultdict(int)
+    # Claude-written Shorts only: the writer is the one that is told the segment.
+    segment_measured: dict[str, list[float]] = defaultdict(list)
     # Playbook versions behind each backend's measurable videos.
     playbooks: dict[str, set[str]] = defaultdict(set)
     for row in rows:
@@ -167,6 +169,8 @@ def build_report(
             too_young[key] += 1
             continue
         measured[key].append(result[1])
+        if row["backend"] == "claude" and row["audience_segment"]:
+            segment_measured[row["audience_segment"]].append(result[1])
         if row["playbook_version"]:
             playbooks[row["backend"]].add(row["playbook_version"])
 
@@ -217,6 +221,25 @@ def build_report(
             cautions.append(MIXED_CAUTION.format(
                 group=name, what="playbook versions", values=", ".join(versions),
             ))
+    segment_recorded: dict[str, int] = defaultdict(int)
+    for row in recorded:
+        if row["backend"] == "claude" and row["audience_segment"]:
+            segment_recorded[row["audience_segment"]] += 1
+    by_segment = [
+        {
+            "segment": segment,
+            "recorded": segment_recorded[segment],
+            **group_row(segment_measured[segment]),
+        }
+        for segment in sorted(set(segment_recorded) | set(segment_measured))
+    ]
+    for entry in by_segment if derived_allowed else ():
+        if 0 < entry["measurable_videos"] < MIN_GROUP_SIZE:
+            cautions.append(CAUTION.format(
+                group=f"segment {entry['segment']}",
+                n=entry["measurable_videos"],
+                minimum=MIN_GROUP_SIZE,
+            ))
     stale = stale_unlinked(store, now or utc_now())
     warnings = (
         [UNLINKED_WARNING.format(n=stale, hours=UNLINKED_WARNING_HOURS)] if stale else []
@@ -226,6 +249,7 @@ def build_report(
         "warnings": warnings,
         "by_backend_and_model": by_backend_and_model,
         "comparison": comparison,
+        "by_segment": by_segment,
         "cautions": cautions,
         "method": (
             f"Views per day since publish, measured at the last statistics fetch; "
@@ -261,6 +285,15 @@ def format_report(report: dict[str, Any]) -> str:
         )
         if row["models"]:
             lines.append(f"  models: {', '.join(row['models'])}")
+    if report.get("by_segment"):
+        lines.append("")
+        lines.append("Claude-written Shorts by audience segment")
+        for row in report["by_segment"]:
+            median = row["median_views_per_day"]
+            lines.append(
+                f"{row['segment']:<44}{row['recorded']:>9}{row['measurable_videos']:>10}"
+                f"{'-' if median is None else median:>18}"
+            )
     lines.append("")
     lines.append(report["method"])
     lines.extend(report["cautions"])

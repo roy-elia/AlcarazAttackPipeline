@@ -2819,13 +2819,15 @@ async def _claude_writer_metadata(
     notes = [f"Source description: {brief.source.raw_transcript[:1000]}"]
     if analysis is not None and analysis.visible_event_text:
         notes.append(f"Visible on-screen text: {analysis.visible_event_text[:120]}")
+    segment = select_segment(allowed_players, brief.hook_text)
+    segment_details: dict[str, str | None] = {"audience_segment": segment.value}
     context = VideoContext(
         players=list(allowed_players),
         event=", ".join(allowed_events) or None,
         date=None,
         moment=brief.hook_text,
         notes="\n".join(notes),
-        audience=audience_prompt(select_segment(allowed_players, brief.hook_text)),
+        audience=audience_prompt(segment),
     )
 
     rules = youtube_rules(settings)
@@ -2879,11 +2881,11 @@ async def _claude_writer_metadata(
             timeout=deadline,
         )
     except asyncio.TimeoutError:
-        return None, "local", "timeout", {}
+        return None, "local", "timeout", segment_details
     except Exception:  # noqa: BLE001 - the pipeline never blocks on this feature
-        return None, "local", "writer_error", {}
+        return None, "local", "writer_error", segment_details
     if outcome.metadata is None:
-        return None, "local", outcome.fallback_reason or "unknown", {}
+        return None, "local", outcome.fallback_reason or "unknown", segment_details
     written = outcome.metadata
     return (
         OptimizedMetadata(
@@ -2899,6 +2901,7 @@ async def _claude_writer_metadata(
             "model": outcome.model,
             "effort": outcome.effort,
             "playbook_version": outcome.playbook_version,
+            **segment_details,
         },
     )
 
@@ -2975,6 +2978,7 @@ def _record_metadata_backend_unguarded(
         writer_model=writer_details.get("model") if backend == "claude" else local_model,
         writer_effort=writer_details.get("effort") if backend == "claude" else None,
         playbook_version=writer_details.get("playbook_version") if backend == "claude" else None,
+        audience_segment=writer_details.get("audience_segment"),
         writer_fallback_reason=writer_fallback_reason,
         pipeline_fallback_reason=pipeline_fallback_reason,
         metadata=metadata,
