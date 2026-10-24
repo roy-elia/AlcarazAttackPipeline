@@ -39,6 +39,7 @@ from services.digest_analysis import (
 )
 from services.digest_report import DeepReport, build_deep_report
 from services.publish_ledger import PublishLedger
+from services.performance_review import PerformanceReviewStore, render_review_lines
 from services.render_telemetry import RenderTelemetryStore
 from services.source_scorecard import SourceAccountScore, build_source_scorecard
 from services.telegram import TELEGRAM_MESSAGE_LIMIT
@@ -139,6 +140,7 @@ def build_digest(
     review_registry: TelegramReviewRegistry | None = None,
     deep_report: DeepReport | None = None,
     pipeline_summary: PipelineRunSummary | None = None,
+    performance_review_store: PerformanceReviewStore | None = None,
 ) -> DigestReport:
     """Assemble the weekly digest from the ledgers, without touching a network.
 
@@ -189,11 +191,34 @@ def build_digest(
         _competitor_section(patterns, competitors.channel_counts()),
         _api_spend_section(settings, instant),
     ]
+    if settings.performance_review_enabled:
+        sections.append(_performance_review_section(settings, performance_review_store))
     return DigestReport(
         generated_at=instant,
         sections=tuple(sections),
         proposals=_proposals(patterns),
     )
+
+
+def _performance_review_section(
+    settings: Settings,
+    store: PerformanceReviewStore | None,
+) -> DigestSection:
+    """The latest review's findings and the proposals waiting on a decision."""
+
+    try:
+        review = (store or PerformanceReviewStore(settings=settings)).latest(
+            derived_allowed=settings.youtube_derived_metrics_compliance_accepted
+        )
+    except Exception as exc:  # noqa: BLE001 - a digest section must not sink the digest
+        lines: tuple[str, ...] = (f"review ledger unreadable: {type(exc).__name__}",)
+    else:
+        lines = (
+            render_review_lines(review)
+            if review is not None
+            else ("no review yet",)
+        )
+    return DigestSection(title="Performance review", lines=lines, priority=95)
 
 
 def _api_spend_section(settings: Settings, now: datetime) -> DigestSection:
