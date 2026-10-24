@@ -108,6 +108,12 @@ fixture passes the strict full repair/render/rescan gate and the same account
 also has a clean negative control. Re-enable one account at a time and retain
 human review for the first repaired outputs.
 
+The read-only `tools/watermark_qualify.py --accounts <handles>` reports each
+licensed account's stage on that path (rights, mark audit, fixtures, strict
+canary) and the single next step; the `watermark-qualifier` subagent
+(`.claude/agents/watermark-qualifier.md`) drives it from an isolated worktree.
+Neither enables cleanup or changes `.env`.
+
 ## Failure triage
 
 Run these before reading raw logs:
