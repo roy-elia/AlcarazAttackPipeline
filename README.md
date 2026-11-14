@@ -387,6 +387,16 @@ The first review card also exposes the two highest-frequency repairs directly:
 available. These shortcuts disappear on the final round, when no further repair
 can be performed. The full reason menu remains behind **Reject**.
 
+**Name players** opens the fixed player roster (`services/player_roster.py`).
+Tap up to two players, then **Done**: the title, caption and tags are
+regenerated against the same render with those players grounded, as if the
+source had named them, and a new card comes back for approval. With two
+players picked the title leads "A vs B", the measured best shape. It is a
+metadata revision, so it costs a round but no render, and it is offered only
+while a round remains. The picks are roster keys, never typed text, and they
+are forgotten if a later revision replaces the clip. Source captions that tag a
+full name (`#carlosalcaraz`, `#JannikSinner`) now ground that player too.
+
 What each reason costs differs, and the cheap ones are the common ones:
 
 - **Bad title/caption** and **Weak hook** regenerate text against the render you

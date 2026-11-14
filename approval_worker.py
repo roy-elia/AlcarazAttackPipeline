@@ -352,6 +352,7 @@ async def _run_review_round(
                 category.value for category in review.categories
             ],
             "feedback_length": len(review.feedback_text or ""),
+            "named_players": [player.value for player in review.named_players],
             "watermark_cleanup_quarantined": watermark_cleanup_quarantined,
             "interrupt": interrupt_payload,
         },
@@ -509,6 +510,10 @@ async def _run_review_round(
                         else None
                     ),
                     "feedback_text": review.feedback_text,
+                    # Roster keys only; the graph refuses anything else.
+                    "named_players": [
+                        player.value for player in review.named_players
+                    ],
                 }
             ),
             config=config,

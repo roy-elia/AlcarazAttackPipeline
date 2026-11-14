@@ -84,6 +84,14 @@ from services.media_analysis import (
 from services.media_analysis_cache import SourceRejectionCache
 from services.niche_trend_guidance import build_niche_trend_guidance
 from services.optimizer_policy import optimizer_metadata_policy_fingerprint
+from services.player_roster import (
+    GROUNDED_PLAYER_NAMES as ROSTER_PLAYER_NAMES,
+    MAX_REVIEWER_NAMED_PLAYERS,
+    ROSTER as PLAYER_ROSTER,
+    RosterPlayer,
+    matching_players,
+    player_display_name,
+)
 from services.preflight import PreflightService
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
@@ -121,28 +129,10 @@ PROCESSING_NOTE_MAX_LENGTH = 200
 PROCESSING_NOTES_SUMMARY_MAX_LENGTH = 600
 OPTIMIZED_HASHTAG_MAX_COUNT = 8
 OPTIMIZED_HASHTAG_MAX_LENGTH = 50
-GROUNDED_PLAYER_NAMES = frozenset(
-    {
-        "alcaraz",
-        "sinner",
-        "nadal",
-        "djokovic",
-        "federer",
-        "murray",
-        "zverev",
-        "medvedev",
-        "shelton",
-        "fritz",
-        "rune",
-        "ruud",
-        "tsitsipas",
-        "rublev",
-        "draper",
-        "fonseca",
-        "kyrgios",
-        "deminaur",
-    }
-)
+# The roster, its aliases and its display spellings live in
+# services.player_roster so the reviewer's player picker offers exactly the
+# names this module can ground.
+GROUNDED_PLAYER_NAMES = ROSTER_PLAYER_NAMES
 # Derived from the list the OCR itself can produce, rather than restated. The
 # two had already drifted: OCR could report Toronto and this set could not
 # recognise it, so a correctly read tournament was dropped as ungrounded.
@@ -1694,6 +1684,7 @@ def human_approval_node(state: PipelineState) -> dict:
         expected_approval_sha256=approval_sha256,
     )
     reason = _approval_response_reason(approval_response)
+    named_players = _approval_response_named_players(approval_response)
     approval_status = (
         ApprovalDecision.APPROVED if approved else ApprovalDecision.REJECTED
     )
@@ -1713,11 +1704,20 @@ def human_approval_node(state: PipelineState) -> dict:
             f"Human approval returned {approval_status.value}.",
         ],
     }
+    if named_players and not approved:
+        # Kept for the rest of the run: who is in the clip does not change
+        # between rounds unless the source does, and revision_node clears it
+        # when the source is replaced.
+        update["reviewer_named_players"] = named_players
     _audit_transition(
         "approval_completed",
         state,
         update,
-        {"approved": approved, "decision": approval_status.value},
+        {
+            "approved": approved,
+            "decision": approval_status.value,
+            "named_players": named_players,
+        },
     )
     return update
 
@@ -1767,6 +1767,9 @@ async def revision_node(state: PipelineState) -> dict:
         # rest of the run. Without this the strategist would rank its way
         # straight back to the video the reviewer just turned down.
         discarded = canonical_source_key(state.active_brief.source)
+        # The reviewer named the players in the clip being retired, not in
+        # whichever clip the strategist picks next.
+        update["reviewer_named_players"] = []
         if discarded not in state.excluded_source_keys:
             update["excluded_source_keys"] = [
                 *state.excluded_source_keys,
@@ -1912,6 +1915,7 @@ async def optimize_node(state: PipelineState) -> dict:
                 state.active_brief.source.raw_transcript,
                 visible_players if visible_players != "None readable" else "",
                 visible_event if visible_event != "None readable" else "",
+                _reviewer_player_text(state),
             )
         )
     )
@@ -1976,6 +1980,7 @@ async def optimize_node(state: PipelineState) -> dict:
             f"Source description: {state.active_brief.source.raw_transcript[:1000]}\n\n"
             f"Exact visible player labels: {visible_players[:300]}\n"
             f"Exact visible event/location text: {visible_event[:120]}"
+            f"{_reviewer_player_line(state)}"
             f"{grounding_block}\n\n"
             f"Niche trend profile:\n{trend_context}{movement_block}\n\n"
             "YouTube Shorts rules: the title is 4-5 words and about 30 "
@@ -2238,24 +2243,7 @@ YOUTUBE_TAG_COUNT = youtube_rules_module.TAG_COUNT
 #: what people actually type. Every entry is a spelling of a player the source
 #: itself named, so nothing here invents a subject.
 PLAYER_NAME_VARIANTS = {
-    "alcaraz": ("carlos alcaraz", "alcarez", "alcaraz garfia", "charly alcaraz"),
-    "sinner": ("jannik sinner", "janick sinner", "yannick sinner"),
-    "djokovic": ("novak djokovic", "djokovich", "djoker", "nole"),
-    "nadal": ("rafael nadal", "rafa nadal", "nadel"),
-    "federer": ("roger federer", "fed", "federrer"),
-    "medvedev": ("daniil medvedev", "medvedev tennis"),
-    "tsitsipas": ("stefanos tsitsipas", "tsitipas"),
-    "zverev": ("alexander zverev", "sascha zverev"),
-    "rune": ("holger rune",),
-    "ruud": ("casper ruud",),
-    "fritz": ("taylor fritz",),
-    "shelton": ("ben shelton",),
-    "rublev": ("andrey rublev",),
-    "draper": ("jack draper",),
-    "fonseca": ("joao fonseca",),
-    "kyrgios": ("nick kyrgios",),
-    "murray": ("andy murray",),
-    "deminaur": ("alex de minaur", "de minaur"),
+    player.value: entry.search_variants for player, entry in PLAYER_ROSTER.items()
 }
 
 #: Playlist rosters. A video showing a next-gen player files under Next Gen even
@@ -2340,11 +2328,12 @@ def _expand_metadata_for_reach(
             brief.source.audio_id or "",
             " ".join(analysis.visible_player_names) if analysis is not None else "",
             (analysis.visible_event_text or "") if analysis is not None else "",
+            _reviewer_player_text(state),
             metadata.title,
             metadata.caption,
         )
     )
-    players = sorted(_grounded_names_in(searchable, GROUNDED_PLAYER_NAMES))
+    players = sorted(_grounded_player_names_in(searchable))
     # Longest match first. The roster is built from OCR aliases, so "madrid" and
     # "madridopen" both match the same board; alphabetical order handed the tag
     # to the vaguer one and produced #Madrid where #MadridOpen was meant.
@@ -2589,7 +2578,16 @@ def _shape_youtube_title(
         player.casefold() in " ".join(words).casefold()
         for player in grounded_players
     ):
-        words = [*grounded_players[0].title().split(), *words]
+        lead = player_display_name(grounded_players[0])
+        if state is not None and len(state.reviewer_named_players) >= 2:
+            # The reviewer named both sides of the point, and the two-player
+            # hook is the measured best title shape, so both lead.
+            first, second = state.reviewer_named_players[:2]
+            lead = (
+                f"{player_display_name(first.value)} vs "
+                f"{player_display_name(second.value)}"
+            )
+        words = [*lead.split(), *words]
     words = words[: youtube_rules_module.TITLE_MAX_WORDS]
     for filler in ("tennis", "point", "moment", "replay"):
         if len(words) >= youtube_rules_module.TITLE_MIN_WORDS:
@@ -3009,15 +3007,45 @@ def _grounded_player_names(state: PipelineState | None) -> list[str]:
             " ".join(analysis.visible_player_names) if analysis is not None else "",
         )
     )
-    roster_matches = _grounded_names_in(searchable_text, GROUNDED_PLAYER_NAMES)
+    roster_matches = _grounded_player_names_in(searchable_text)
     visible_players = list(analysis.visible_player_names) if analysis is not None else []
+    # The reviewer's picks lead: they watched the clip and chose the order.
+    reviewer_players = [player.value for player in state.reviewer_named_players]
     players: list[str] = []
-    for name in (*visible_players, *sorted(GROUNDED_PLAYER_NAMES)):
+    for name in (*reviewer_players, *visible_players, *sorted(GROUNDED_PLAYER_NAMES)):
         if not name or name.casefold() in {player.casefold() for player in players}:
             continue
-        if name in visible_players or name in roster_matches:
+        if (
+            name in reviewer_players
+            or name in visible_players
+            or name in roster_matches
+        ):
             players.append(name)
     return players
+
+
+def _reviewer_player_text(state: PipelineState | None) -> str:
+    """Roster keys the reviewer picked, as grounding text.
+
+    Only enum values cross here, never anything the reviewer typed, so this is
+    as safe to ground on as the roster itself.
+    """
+
+    if state is None:
+        return ""
+    return " ".join(player.value for player in state.reviewer_named_players)
+
+
+def _reviewer_player_line(state: PipelineState) -> str:
+    if not state.reviewer_named_players:
+        return ""
+    names = ", ".join(
+        player_display_name(player.value) for player in state.reviewer_named_players
+    )
+    return (
+        f"\nPlayers the reviewer confirmed are in the clip: {names}. "
+        "Name them in the title."
+    )
 
 
 def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
@@ -3062,10 +3090,11 @@ def _fallback_optimized_metadata(state: PipelineState) -> OptimizedMetadata:
     )
     hook_statement = _statement_from_metadata(title)
     if len(players) >= 2:
-        first, second = players[0].title(), players[1].title()
+        first = player_display_name(players[0])
+        second = player_display_name(players[1])
         lead = f"{first} vs {second}."
     elif players:
-        lead = f"{players[0].title()} in this tennis point."
+        lead = f"{player_display_name(players[0])} in this tennis point."
     else:
         lead = hook_statement
     if state.destination_platform == Platform.YOUTUBE_SHORTS:
@@ -3192,6 +3221,7 @@ def _optimizer_metadata_grounding_failures(
             source.raw_transcript,
             visible_players,
             visible_event or "",
+            _reviewer_player_text(state),
         )
     )
     candidate_text = " ".join(
@@ -3214,7 +3244,9 @@ def _optimizer_metadata_grounding_failures(
 
 
 def _grounded_entities(value: str) -> set[str]:
-    return _grounded_names_in(value, GROUNDED_PLAYER_NAMES | GROUNDED_EVENT_NAMES)
+    return _grounded_player_names_in(value) | _grounded_names_in(
+        value, GROUNDED_EVENT_NAMES
+    )
 
 
 #: Roster names are compact ("usopen", "deminaur"); the longest spans four words
@@ -3240,6 +3272,13 @@ def _grounded_names_in(value: str, names: frozenset[str] | set[str]) -> set[str]
     "baseline" no longer grounds "basel" and "Basel's" still does.
     """
 
+    runs = _name_runs(value)
+    return {name for name in names if name in runs}
+
+
+def _name_runs(value: str) -> set[str]:
+    """Every word and run of up to six adjacent words, joined and compacted."""
+
     tokens = _name_tokens(value)
     runs: set[str] = set()
     for start in range(len(tokens)):
@@ -3247,7 +3286,17 @@ def _grounded_names_in(value: str, names: frozenset[str] | set[str]) -> set[str]
         for token in tokens[start : start + _GROUNDED_NAME_MAX_WORDS]:
             joined += token
             runs.add(joined)
-    return {name for name in names if name in runs}
+    return runs
+
+
+def _grounded_player_names_in(value: str) -> set[str]:
+    """Roster keys named in ``value`` by surname or by a listed alias.
+
+    The alias pass is what grounds a caption tagged "#carlosalcaraz" or
+    "#JannikSinner": one token each, so the surname alone never matched.
+    """
+
+    return matching_players(_name_runs(value))
 
 
 def _compact_text(value: str) -> str:
@@ -4050,6 +4099,36 @@ def _approval_response_reason(response: Any) -> str | None:
         raise ValueError(
             "approval resume payload names an unknown rejection reason"
         ) from exc
+
+
+def _approval_response_named_players(response: Any) -> list[str]:
+    """Extract the roster players the reviewer picked, refusing anything else.
+
+    The picker sends roster keys only. Anything outside the roster is a bug or
+    a tampered payload, and grounding a name on it would let it into a title,
+    so it fails the resume rather than being dropped quietly.
+    """
+
+    if not isinstance(response, dict):
+        raise ValueError("approval resume payload must be a JSON object")
+    raw = response.get("named_players")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_REVIEWER_NAMED_PLAYERS:
+        raise ValueError("approval resume payload named_players is malformed")
+    players: list[str] = []
+    for value in raw:
+        if not isinstance(value, str):
+            raise ValueError("approval resume payload named_players is malformed")
+        try:
+            player = RosterPlayer(value).value
+        except ValueError as exc:
+            raise ValueError(
+                "approval resume payload names a player outside the roster"
+            ) from exc
+        if player not in players:
+            players.append(player)
+    return players
 
 
 def _approval_payload_sha256(state: PipelineState) -> str:

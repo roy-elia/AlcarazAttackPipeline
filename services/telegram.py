@@ -29,6 +29,11 @@ from services.checkpoint_security import (
     open_private_file,
 )
 from services.media_integrity import probe_media_file, require_matching_sha256
+from services.player_roster import (
+    MAX_REVIEWER_NAMED_PLAYERS,
+    RosterPlayer,
+    player_display_name,
+)
 from services.publisher import validate_local_video_source
 from services.reviewer_feedback import (
     MAX_FEEDBACK_TEXT_LENGTH,
@@ -83,6 +88,10 @@ REJECT_REASONS: tuple[tuple[FeedbackCategory, str], ...] = (
     (FeedbackCategory.BORING_SOURCE, "Wrong clip"),
     (FeedbackCategory.OTHER, "Other"),
 )
+
+
+#: Roster buttons per keyboard row. Three short surnames fit a phone screen.
+PLAYER_PICKER_ROW_WIDTH = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +335,13 @@ class HumanApprovalService:
                     details_message_id=details_message_id,
                     summary_message_id=summary_message_id,
                     rounds_remaining=rounds_remaining,
+                    review_markup=self._reply_markup(
+                        approval_id,
+                        publish_target,
+                        queue_enabled=self.settings.candidate_queue_enabled,
+                        rounds_remaining=rounds_remaining,
+                        alternate_source_count=alternate_source_count,
+                    ),
                 )
             except BaseException:
                 # A timed-out or failed poller cannot consume this callback.
@@ -537,12 +553,54 @@ class HumanApprovalService:
                     }
                 )
             rows.append(shortcuts)
+        feedback_row = [
+            {
+                "text": "Add feedback",
+                "callback_data": f"feedback:{approval_id}",
+            }
+        ]
+        if rounds_remaining > 0:
+            # Naming players regenerates the metadata, which is a revision, so
+            # it is offered only while one can still be afforded.
+            feedback_row.append(
+                {"text": "Name players", "callback_data": f"names:{approval_id}"}
+            )
+        rows.append(feedback_row)
+        return {"inline_keyboard": rows}
+
+    @staticmethod
+    def _player_markup(
+        approval_id: str,
+        picked: Sequence[RosterPlayer] = (),
+    ) -> dict[str, Any]:
+        """The fixed roster as buttons, with the reviewer's picks ticked.
+
+        A fixed keyboard rather than a typed reply: a typed name would be
+        reviewer prose, which never reaches a prompt or a title.
+        """
+
+        buttons = [
+            {
+                "text": (
+                    f"✓ {player_display_name(player.value)}"
+                    if player in picked
+                    else player_display_name(player.value)
+                ),
+                "callback_data": f"player:{player.value}:{approval_id}",
+            }
+            for player in RosterPlayer
+        ]
+        rows = [
+            buttons[index : index + PLAYER_PICKER_ROW_WIDTH]
+            for index in range(0, len(buttons), PLAYER_PICKER_ROW_WIDTH)
+        ]
+        done_label = (
+            f"Done ({len(picked)})" if picked else "Done"
+        )
         rows.append(
             [
-                {
-                    "text": "Add feedback",
-                    "callback_data": f"feedback:{approval_id}",
-                }
+                {"text": done_label, "callback_data": f"names_done:{approval_id}"},
+                {"text": "Cancel", "callback_data": f"names_cancel:{approval_id}"},
             ]
         )
         return {"inline_keyboard": rows}
@@ -580,12 +638,17 @@ class HumanApprovalService:
         details_message_id: int | None,
         summary_message_id: int | None = None,
         rounds_remaining: int = 1,
+        review_markup: dict[str, Any] | None = None,
     ) -> TelegramReviewOutcome:
         """Wait for scoped text feedback and a matching terminal button press.
 
         ``rounds_remaining`` is how many revisions the run can still afford. At
         zero the reason list is never offered, because a reason nothing can act
-        on is a question asked for show.
+        on is a question asked for show. The player picker is withheld at zero
+        for the same reason.
+
+        ``review_markup`` is the keyboard the review was sent with, restored
+        when the reviewer cancels the player picker.
         """
 
         deadline = time.monotonic() + self.settings.telegram_approval_timeout_seconds
@@ -599,6 +662,17 @@ class HumanApprovalService:
         categories: list[FeedbackCategory] = []
         feedback_prompt_ids: set[int] = set()
         pending_rejection: object | None = None
+        picked_players: list[RosterPlayer] = []
+        picker_actions: set[str] = (
+            {
+                f"names:{approval_id}",
+                f"names_done:{approval_id}",
+                f"names_cancel:{approval_id}",
+                *(f"player:{player.value}:{approval_id}" for player in RosterPlayer),
+            }
+            if rounds_remaining > 0
+            else set()
+        )
 
         while time.monotonic() < deadline:
             remaining = max(1, int(deadline - time.monotonic()))
@@ -650,6 +724,8 @@ class HumanApprovalService:
                         f"reason:{category.value}:{approval_id}"
                         for category, _label in REJECT_REASONS
                     ),
+                    # Same rule for players: only roster keys are heard.
+                    *picker_actions,
                 }
                 if data not in expected_actions:
                     continue
@@ -678,6 +754,83 @@ class HumanApprovalService:
                     prompt_id = await self._send_feedback_prompt(details_message_id)
                     feedback_prompt_ids.add(prompt_id)
                     continue
+
+                if data.startswith("names:"):
+                    if callback_query_id:
+                        await self._answer_callback_query(
+                            callback_query_id=str(callback_query_id),
+                            text="Pick up to two players",
+                        )
+                    await self._replace_inline_keyboard(
+                        callback_message,
+                        self._player_markup(approval_id, picked_players),
+                    )
+                    continue
+
+                if data.startswith("player:"):
+                    _prefix, raw_player, _identifier = data.split(":", 2)
+                    player = RosterPlayer(raw_player)
+                    if player in picked_players:
+                        picked_players.remove(player)
+                        answer = "Removed"
+                    elif len(picked_players) >= MAX_REVIEWER_NAMED_PLAYERS:
+                        if callback_query_id:
+                            await self._answer_callback_query(
+                                callback_query_id=str(callback_query_id),
+                                text="Two players at most",
+                            )
+                        continue
+                    else:
+                        picked_players.append(player)
+                        answer = "Added"
+                    if callback_query_id:
+                        await self._answer_callback_query(
+                            callback_query_id=str(callback_query_id),
+                            text=answer,
+                        )
+                    await self._replace_inline_keyboard(
+                        callback_message,
+                        self._player_markup(approval_id, picked_players),
+                    )
+                    continue
+
+                if data.startswith("names_cancel:") or (
+                    data.startswith("names_done:") and not picked_players
+                ):
+                    picked_players = []
+                    if callback_query_id:
+                        await self._answer_callback_query(
+                            callback_query_id=str(callback_query_id),
+                            text="No players named",
+                        )
+                    await self._replace_inline_keyboard(
+                        callback_message,
+                        review_markup
+                        or self._reply_markup(
+                            approval_id, rounds_remaining=rounds_remaining
+                        ),
+                    )
+                    continue
+
+                if data.startswith("names_done:"):
+                    # Naming players is a request to rewrite the title around
+                    # them, which is the metadata revision the reviewer could
+                    # already ask for, now with the names it was missing.
+                    if callback_query_id:
+                        await self._answer_callback_query(
+                            callback_query_id=str(callback_query_id),
+                            text="Rewriting the title",
+                        )
+                    await self._finalize_review_message(
+                        callback_message, approved=False
+                    )
+                    return TelegramReviewOutcome(
+                        approved=False,
+                        feedback_text=feedback_text,
+                        categories=categories,
+                        reason=FeedbackCategory.BAD_METADATA,
+                        named_players=list(picked_players),
+                    )
 
                 if data.startswith("reject:"):
                     reason_markup = self._reason_markup(
