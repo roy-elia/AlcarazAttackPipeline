@@ -165,8 +165,16 @@ exploration; `watermark-qualifier` (`.claude/agents/watermark-qualifier.md`) for
 report-only watermark-cleanup qualification, run from a worktree.
 
 ## Commands
-Moved to [`docs/working-rules-reference.md`](docs/working-rules-reference.md) ("Commands"); read when you need a build, test, lint or restart command.
-Status checks and zero-cost verification: `docs/PIPELINE_REFERENCE.md` §17 (read when diagnosing a failed cycle).
+| Task | Command |
+|---|---|
+| Start a session | `./new-worktree.sh <short-name>` |
+| Python tests (CI runs the full suite) | `.venv/bin/python -m pytest -q` (targeted files during pipeline hours, §6) |
+| Lint (CI) | `ruff check .` |
+| Remotion lint and tests (CI) | `npm run --prefix watermark lint` and `npm test --prefix watermark` |
+| Status and zero-cost checks | `docs/PIPELINE_REFERENCE.md` §17 ("Fast orientation", "Zero-cost verification") |
+| Apply an `.env` change | `.venv/bin/python manage_launch_agent.py --label <label> restart` |
+| Bounded output for noisy commands | `bin/q <command> <args>` |
+| Health check (standard) | `bash .github/scripts/ai-health-check.sh` |
 
 ## Conventions
 - Git, commit messages and writing style: §9 and §10.
