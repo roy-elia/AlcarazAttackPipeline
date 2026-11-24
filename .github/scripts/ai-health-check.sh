@@ -64,9 +64,12 @@ run_checks() {
        ':!.github/scripts/ai-health-check.sh' ':!.claude/hooks/block_secrets.py' 2>/dev/null \
     | while read -r s; do echo "FAIL possible secret in tracked file: $s (rotate it, then remove it)"; done
 
-  # 8. No nested git repositories (worktrees under .claude/worktrees are fine).
+  # 8. No nested git repositories (worktrees under .claude/worktrees and git-ignored local clones are fine).
   find . -mindepth 2 -maxdepth 4 -name .git -type d -not -path './node_modules/*' -not -path './.claude/worktrees/*' 2>/dev/null \
-    | while read -r g; do echo "FAIL nested git repository: $(dirname "$g")"; done
+    | while read -r g; do
+        d="$(dirname "$g")"; git check-ignore -q "${d#./}" 2>/dev/null && continue
+        echo "FAIL nested git repository: $d"
+      done
 
   # 9. Each sources/ folder has a summary beside it.
   git ls-files | grep -oE '^(.*/)?sources/' | sort -u | while read -r s; do
