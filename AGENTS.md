@@ -234,6 +234,7 @@ a human approves.
 | Need | File | Read when |
 |---|---|---|
 | Current state and next actions | `state/alcaraz-attack-pipeline/HANDOFF.md` | Start of every session |
+| Every docs file, placement table, sources of truth | `docs/INDEX.md` | Placing or finding any file |
 | What the system is and how it works | `docs/PIPELINE_REFERENCE.md` | New to the project, or changing architecture |
 | Measured findings and eliminated hypotheses | `docs/FIELD_NOTES.md` | Before any investigation or measurement |
 | Open work | `docs/NEXT_STEPS.md` | Picking the next task (parts are stale) |
@@ -270,6 +271,7 @@ a human approves.
 - Decisions: `docs/decisions/YYYY-MM-DD-<topic>.md` (created on first use).
 - Session handoff: `state/alcaraz-attack-pipeline/HANDOFF.md`.
 - Runtime state, ledgers, templates and audit data stay in `runs` (ignored). Drafts go in `output/`, scratch in `temp/` (both ignored, created on first use).
+- Full lookup table and sources of truth: `docs/INDEX.md` ("Where does X go").
 - If no row fits, ask before creating a new location.
 
 ## People and owners
@@ -328,6 +330,7 @@ report-only watermark-cleanup qualification, run from a worktree.
 
 ## More detail
 
+- `docs/INDEX.md`: every docs file with a "read when" note (read when placing or finding a file).
 - `.claude/settings.json`: hooks and permission denies (read before changing guardrails).
 - `skills-lock.json`: pinned source of vendored skills (read before updating one).
 - Standard this repo follows: roy-elia/ai-standards `standard.md` (read when changing structure).
