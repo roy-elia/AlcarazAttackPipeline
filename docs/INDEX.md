@@ -22,7 +22,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `PRIVATE_BACKUPS.md` | Encrypted private-state backups: key handling, create, verify, drill | Taking, checking or restoring a backup | roy-elia |
 | `WARM_RECOVERY.md` | Off-machine recovery kit and quarterly test | Planning disaster recovery | roy-elia |
 | `VM_SERVICE_USER_PLAN.md` | Plan (not implemented) to run the VM service as a no-login user | Hardening the Oracle VM | roy-elia |
-| `SESSION_HANDOFF_2026-08-24.md` | Dated handoff from a remote session; historical record | Tracing what was true on 2026-08-24 | roy-elia |
+| `archive/2026-08-24-session-handoff.md` | Dated handoff from a remote session; historical record (superseded by `state/alcaraz-attack-pipeline/HANDOFF.md`) | Tracing what was true on 2026-08-24 | roy-elia |
 
 ## Sources, rights and content formats
 

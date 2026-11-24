@@ -174,7 +174,7 @@ Status checks and zero-cost verification: `docs/PIPELINE_REFERENCE.md` §17 (rea
   upper-case doc names are legacy and are not renamed without an owner decision.
 - Every Markdown file under `docs/` starts with front matter (`owner`, `status`,
   `last_updated`, `source_of_truth`).
-- Dated records (`docs/SESSION_HANDOFF_2026-08-24.md`, the superpowers plans) are
+- Dated records (`docs/archive/2026-08-24-session-handoff.md`, the superpowers plans) are
   left as written; read claude/review-fixes in them as `main` (§2).
 - Update files in place. Do not delete a file others route to: mark it
   `status: superseded` and point to the replacement.

@@ -718,7 +718,7 @@ Two opt-in integration suites that render real frames:
 
 ### `docs/`
 `NEXT_STEPS.md` (short current operational queue) · `GROWTH_OPTIMIZATION_PLAN.md` ·
-`SESSION_HANDOFF_2026-08-24.md` · `PRIVATE_BACKUPS.md` · `PRIVACY_POLICY.md` ·
+`archive/2026-08-24-session-handoff.md` · `PRIVATE_BACKUPS.md` · `PRIVACY_POLICY.md` ·
 `TERMS_OF_SERVICE.md` · `docs/tiktok-audit/APP_REVIEW_PAYLOAD.md` ·
 `superpowers/{plans,specs}/` — TDD plans and designs written before the work.
 
@@ -1428,7 +1428,7 @@ Each of these has produced at least one wrong conclusion.
 - [`docs/NEXT_STEPS.md`](NEXT_STEPS.md) — open work with full measurement notes
 - [`docs/GROWTH_OPTIMIZATION_PLAN.md`](GROWTH_OPTIMIZATION_PLAN.md) — supply,
   retention and monetization strategy
-- [`docs/SESSION_HANDOFF_2026-08-24.md`](SESSION_HANDOFF_2026-08-24.md) — the
+- [`docs/archive/2026-08-24-session-handoff.md`](archive/2026-08-24-session-handoff.md) — the
   remote-session handoff that set the current LaunchAgent configuration
 - [`docs/PRIVATE_BACKUPS.md`](PRIVATE_BACKUPS.md) — encrypted backup recovery
 The measurement records this document draws on were moved into
