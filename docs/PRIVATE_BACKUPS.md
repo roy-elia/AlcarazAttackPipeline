@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-09-25
+last_updated: 2026-11-24
 source_of_truth: local
 tags: []
 ---
@@ -146,3 +146,17 @@ and authenticates every candidate immediately before deletion:
 .venv/bin/python backup_private_state.py prune
 .venv/bin/python backup_private_state.py prune --apply
 ```
+
+## Known gap: storage markers are not in the archive
+
+Each private storage directory carries a `.app-storage` marker
+(`services/checkpoint_security.py`). `discover_state_files` in
+`backup_private_state.py` collects SQLite files, `oauth_tokens.json` and
+`publisher-host.json`, but not the markers. A restore therefore produces private
+directories that hold data and no marker, and the pipeline refuses them with
+`unmarked private storage directory is not empty`.
+
+This happened on the 2026-10-14 restore onto the Oracle VM and was fixed by hand
+by copying the markers from the source machine. Checked against the code on
+2026-11-24: the gap is still open. Until the markers are included in
+`discover_state_files`, copy them across after a restore to a new machine.

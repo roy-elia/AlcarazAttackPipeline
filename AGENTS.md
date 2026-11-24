@@ -238,6 +238,7 @@ a human approves.
 | What the system is and how it works | `docs/PIPELINE_REFERENCE.md` | New to the project, or changing architecture |
 | Measured findings and eliminated hypotheses | `docs/FIELD_NOTES.md` | Before any investigation or measurement |
 | Open work | `docs/NEXT_STEPS.md` | Picking the next task (parts are stale) |
+| Owner decisions and why | `docs/decisions/` | Before reopening a settled choice |
 | Feature-level docs and settings | `README.md` | Changing a feature or a setting |
 | Mock-to-live canary ladder | `GO_LIVE.md` | Before any live canary |
 | Host paths, Python versions, Codex move | `docs/CODEX_MIGRATION.md` | New machine or new agent tool |
@@ -268,7 +269,7 @@ a human approves.
 - Render project: `watermark/` (launchd renders from it; see `docs/FIELD_NOTES.md` before deleting anything there).
 - One-off tools: `tools/`. Deployment targets: `deploy/`. Tracked configuration: `config/`.
 - Measured findings: `docs/FIELD_NOTES.md`. Design specs and plans: `docs/superpowers/specs/` and `docs/superpowers/plans/`, date-prefixed.
-- Decisions: `docs/decisions/YYYY-MM-DD-<topic>.md` (created on first use).
+- Decisions: `docs/decisions/YYYY-MM-DD-<topic>.md`.
 - Session handoff: `state/alcaraz-attack-pipeline/HANDOFF.md`.
 - Runtime state, ledgers, templates and audit data stay in `runs` (ignored). Drafts go in `output/`, scratch in `temp/` (both ignored, created on first use).
 - Full lookup table and sources of truth: `docs/INDEX.md` ("Where does X go").

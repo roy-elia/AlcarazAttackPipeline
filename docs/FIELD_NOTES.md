@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-10-24
+last_updated: 2026-11-24
 source_of_truth: local
 tags: []
 ---
@@ -140,12 +140,31 @@ Only then ask anyone to delete their own files. The pipeline tree is 2.5 GB and
 `runs/` about 300 MB, so cache eviction is working; `League of Legends.app` alone
 is 38 GB.
 
+### The battery gate rested on a bad inference — corrected 2026-09-03
+
+`config.py` and `services/resource_preflight.py` still say every render attempted
+on battery on 2026-09-01/02 timed out throttled, and `SCHEDULER_PAUSE_ON_BATTERY`
+still defaults to `True` on that basis. A review of the logs on 2026-09-03 did
+not support it: they held exactly **one** `delayRender` timeout, ever. The eight render failures on
+2026-09-02 were seven instances of the trim bug producing sub-30 s videos that
+duration validation refused (fixed in `8c26b85`) and one clean-plate timeout.
+
+The battery theory was inferred from that single timeout, stated as established,
+and merged into a gate that then blocked the pipeline outright. The live `.env`
+has run with `SCHEDULER_PAUSE_ON_BATTERY=false` since 2026-09-03. Renders on
+battery are likely slower, not doomed: **measure before re-enabling the gate.**
+The disk gate, by contrast, is sound (see the snapshot entry above).
+
 ### Migration to always-on hosting: assessed and declined
 
 2026-08-16. Oracle Cloud Always Free (4 ARM cores / 24 GB) is the only viable
 free host, but it is CPU-only, needs a cookie workaround for yt-dlp bot checks
 from a datacenter IP, and output is capped by external blockers rather than by
 uptime. Revisit if those clear.
+
+**Reversed 2026-10-10:** the owner chose Oracle Always Free as the always-on
+host. See `docs/decisions/2026-10-10-oracle-always-free-host.md`; the deployment
+is in `deploy/oracle-free/README.md`.
 
 ### macOS screen recordings cannot be read
 
@@ -484,6 +503,13 @@ Pre-2026-09-02 rows record only the exception class. Verified by reproduction
 Rows written after the 2026-09-02 merge describe themselves; the decode ring is
 only needed for older ones.
 
+**Trends across that date are a re-labelling, not an improvement.** Since the
+merge, hard-gate rejections raise `HardMediaRequirementError` (still a
+`ValueError`, `services/media_analysis.py`) and are recorded under the gate's own
+message, billed to `technical_quality`; genuine failures keep billing to
+`local_analysis_failed`. So `local_analysis_failed` drops and `technical_quality`
+rises across 2026-09-02 without anything getting healthier.
+
 ---
 
 ## Renders
@@ -757,6 +783,31 @@ Verified on `@example_creator_b` / `IJ0QdWpuazI` with the stored template and st
 constants: 0 regions before, `1 region 17.25–22.25 s box=(401,1438,282,112)`
 after, in 23 s wall — within 12 px and 0.25 s of a box that took four hand-tuning
 runs to find.
+
+**It was not a stale template, and recapturing was the wrong advice** (given
+twice before it was tested, 2026-08-23). The stored shape scored IoU ~0.90 at the
+right placement. A second, smaller issue sits beside the blob split: a template's
+recorded *home* lives in 1080×1920 fit coordinates and bakes in the letterbox, so
+a source of a different aspect shifts it. On this source the home was 39 px off
+(y=1512 against a mark at y=1473), beyond `_WATERMARK_TEMPLATE_SEARCH_RADIUS = 5`.
+Widening the radius alone does nothing, because `(2r+1)²` placements are charged
+against `_WATERMARK_ANCHOR_FRAME_BUDGET = 2048`; radius 48 needs a frame budget of
+~40 k before it detects. All four combinations were measured. Fixing the blob
+split alone was enough here.
+
+### A clipped template fails silently
+
+`manage_watermark_templates.py list` prints each template's bbox. A template whose
+width equals the capture crop width and whose x is 0 is a slice of a wider mark,
+not the mark. On 2026-08-18 `@example_creator_c` read `330x40 at (0,178)` against a
+330 px legacy crop: it had lost the "MADE BY" line and both ends of the wordmark.
+Detection returned no regions, the renderer saw nothing to repair, and the video
+shipped with the watermark untouched. There is no error anywhere. Recaptured at
+344×64 (density 0.128), detection found the mark at 4.75–10.50 s on the same
+source.
+
+**When a reviewer says a watermark "was not removed", check the template geometry
+before assuming the repair failed.**
 
 ### Which accounts actually carry a mark
 
@@ -1378,6 +1429,21 @@ message's buttons do anything — tapping the older one is silently ignored.
 opens the registry now, so an unset path writes the *production* store — the
 `Settings(extra="ignore")` trap. `test_telegram_feedback.py` and
 `test_telegram_video.py` were both missing it.
+
+### Reject takes two taps, and the copy has to say so
+
+Since commit `c37869e` (2026-08-14) Reject opens a reason list instead of
+deciding. The revision only starts on the reason tap, because
+`_route_after_approval` in `graph.py` requires `revision_reason is not None`. The
+reviewer-facing copy was not updated with it and still said "Reject to discard",
+so between 2026-08-14 and 2026-08-18 not one production rejection completed:
+8 videos reached the gate, 2 were approved, 3 timed out, and `revision_planned`
+never fired outside the test suite.
+
+Fixed 2026-08-18: the caption and details text describe the reason step, and a
+tapped Reject is settled as a plain rejection at timeout instead of raising
+`TimeoutError` and recording nothing. When the review flow changes, change the
+words the reviewer reads in the same commit.
 
 ### The original "renders used up, no video processed" complaint
 

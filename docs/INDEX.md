@@ -46,6 +46,13 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `PRIVACY_POLICY.md` | Privacy policy text (effective 2026-09-11) | Changing data handling or the public policy | roy-elia |
 | `TERMS_OF_SERVICE.md` | Terms of service text (effective 2026-09-11) | Changing the public terms | roy-elia |
 
+## Decisions (`decisions/`)
+
+| File | Summary (one line) | Read when | Owner |
+|---|---|---|---|
+| `decisions/2026-08-16-keep-letterbox-bars.md` | Keep black letterbox bars; blurred, branded and crop-to-fill were declined | Before proposing a framing change | roy-elia |
+| `decisions/2026-10-10-oracle-always-free-host.md` | Run on an Oracle Always Free VM; reverses the 2026-08-16 assessment | Touching hosting or the VM | roy-elia |
+
 ## Design specs and implementation plans (`superpowers/`)
 
 | File | Summary (one line) | Read when | Owner |
@@ -76,7 +83,7 @@ as `main` (AGENTS.md §2).
 | Tracked configuration | `config/` | manual | Yes |
 | A measured finding or eliminated hypothesis | `docs/FIELD_NOTES.md`, in the section that owns the topic | manual | Yes |
 | Design spec or implementation plan | `docs/superpowers/specs/` or `docs/superpowers/plans/`, `YYYY-MM-DD-<topic>.md` | manual | Yes |
-| A decision and its reasoning | `docs/decisions/YYYY-MM-DD-<topic>.md` (created on first use) | manual | Yes |
+| A decision and its reasoning | `docs/decisions/YYYY-MM-DD-<topic>.md` | manual | Yes |
 | Session handoff | `state/alcaraz-attack-pipeline/HANDOFF.md` | handoff | Yes |
 | Migration or coordinator log for a host move | `state/alcaraz-attack-pipeline/` | manual | Yes |
 | Runtime state, ledgers, audit data, watermark templates | `runs/` (ignored; production copy is the main checkout's) | pipeline | No |
