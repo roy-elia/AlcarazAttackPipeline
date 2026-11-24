@@ -1,3 +1,10 @@
+---
+owner: roy-elia
+status: active
+last_updated: 2026-08-26
+source_of_truth: local
+tags: []
+---
 # Handoff — Alcaraz Attack Pipeline, 2026-08-24
 
 Written at the end of a remote session that had no filesystem access to the

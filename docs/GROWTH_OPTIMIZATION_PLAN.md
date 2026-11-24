@@ -1,3 +1,10 @@
+---
+owner: roy-elia
+status: active
+last_updated: 2026-09-13
+source_of_truth: local
+tags: []
+---
 # Growth Optimization Plan
 
 ## Scope and success criteria
