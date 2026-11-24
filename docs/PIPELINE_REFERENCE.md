@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-09-26
+last_updated: 2026-11-24
 source_of_truth: local
 tags: []
 ---
@@ -718,7 +718,7 @@ Two opt-in integration suites that render real frames:
 
 ### `docs/`
 `NEXT_STEPS.md` (short current operational queue) · `GROWTH_OPTIMIZATION_PLAN.md` ·
-`SESSION_HANDOFF_2026-08-24.md` · `PRIVATE_BACKUPS.md` · `PRIVACY_POLICY.md` ·
+`archive/2026-08-24-session-handoff.md` · `PRIVATE_BACKUPS.md` · `PRIVACY_POLICY.md` ·
 `TERMS_OF_SERVICE.md` · `docs/tiktok-audit/APP_REVIEW_PAYLOAD.md` ·
 `superpowers/{plans,specs}/` — TDD plans and designs written before the work.
 
@@ -1297,6 +1297,37 @@ fires and why raising it is wrong.
    downstream.
 5. Filter `thread_id != "local"` on anything from the audit store.
 
+### Fast orientation
+
+```bash
+.venv/bin/python manage_launch_agent.py status   # are the supervisors up?
+.venv/bin/python diagnose.py                     # one read-only pass over deps
+.venv/bin/python operations.py status            # local projection
+```
+
+If cycles are exiting 21 with no stage events, read
+`runs/.alcaraz-attack-pipeline-audit/<thread>/latest_state.json` `logs[-1]`
+**first**, not `events.jsonl` — `preflight_failed` carries an empty payload. Then
+check `ollama list`.
+
+Exit 21 is `EXIT_PIPELINE_ERROR`, the generic bucket. It covers preflight
+failures, scout crashes, render failures and OAuth rejections alike. It is not a
+diagnosis.
+
+When reading the audit store, always filter `thread_id != "local"` — the test
+suite writes to the same store and dominates the counts.
+
+### Zero-cost verification
+
+```bash
+.venv/bin/python simulate_pipeline.py --local-llm
+.venv/bin/python supervisor.py --dry-run -- --accounts example_creator_d
+.venv/bin/python run_pipeline.py --accounts example_creator_d \
+  --route youtube_to_tiktok --preflight-only
+```
+
+None of these discover, render, message Telegram, or publish.
+
 ### Making a change safely
 The repo's own working style, visible in `docs/superpowers/`: write the design
 first, break it into TDD tasks, then build. Commit messages describe the
@@ -1397,7 +1428,7 @@ Each of these has produced at least one wrong conclusion.
 - [`docs/NEXT_STEPS.md`](NEXT_STEPS.md) — open work with full measurement notes
 - [`docs/GROWTH_OPTIMIZATION_PLAN.md`](GROWTH_OPTIMIZATION_PLAN.md) — supply,
   retention and monetization strategy
-- [`docs/SESSION_HANDOFF_2026-08-24.md`](SESSION_HANDOFF_2026-08-24.md) — the
+- [`docs/archive/2026-08-24-session-handoff.md`](archive/2026-08-24-session-handoff.md) — the
   remote-session handoff that set the current LaunchAgent configuration
 - [`docs/PRIVATE_BACKUPS.md`](PRIVATE_BACKUPS.md) — encrypted backup recovery
 The measurement records this document draws on were moved into
