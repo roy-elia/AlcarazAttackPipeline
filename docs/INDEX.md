@@ -17,6 +17,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `PIPELINE_REFERENCE.md` | What the system is, how it works, what runs where, what is broken, what is next | New to the project, or changing architecture | roy-elia |
 | `FIELD_NOTES.md` | Measured findings, eliminated hypotheses and gotchas, dated | Before any investigation or measurement | roy-elia |
 | `NEXT_STEPS.md` | Short operational queue (current as of 2026-09-11; parts stale) | Picking the next task | roy-elia |
+| `working-rules-reference.md` | Background, traps and command table behind the `AGENTS.md` rules (moved from it) | A rule in `AGENTS.md` points there, or you need a command | roy-elia |
 | `CODEX_MIGRATION.md` | What was tied to Claude Code, what carries over, what protection is lost | New machine or new agent tool | roy-elia |
 | `PRIVATE_BACKUPS.md` | Encrypted private-state backups: key handling, create, verify, drill | Taking, checking or restoring a backup | roy-elia |
 | `WARM_RECOVERY.md` | Off-machine recovery kit and quarterly test | Planning disaster recovery | roy-elia |
@@ -69,7 +70,44 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `superpowers/plans/2026-08-18-weekly-digest-deep-analysis.md` | Task plan for the weekly digest | Tracing how the digest was built | roy-elia |
 
 Plans and specs are dated records. Several still name claude/review-fixes; read it
-as `main` (AGENTS.md §2).
+as `main` (`working-rules-reference.md` §2).
+
+## Whole-repository document index
+
+Moved verbatim from `AGENTS.md` on 2026-11-24. Paths in this table and the next
+are from the repository root.
+
+| Need | File | Read when |
+|---|---|---|
+| Current state and next actions | `state/alcaraz-attack-pipeline/HANDOFF.md` | Start of every session |
+| Every docs file, placement table, sources of truth | `docs/INDEX.md` | Placing or finding any file |
+| What the system is and how it works | `docs/PIPELINE_REFERENCE.md` | New to the project, or changing architecture |
+| Measured findings and eliminated hypotheses | `docs/FIELD_NOTES.md` | Before any investigation or measurement |
+| Open work | `docs/NEXT_STEPS.md` | Picking the next task (parts are stale) |
+| Owner decisions and why | `docs/decisions/` | Before reopening a settled choice |
+| Feature-level docs and settings | `README.md` | Changing a feature or a setting |
+| Mock-to-live canary ladder | `GO_LIVE.md` | Before any live canary |
+| Host paths, Python versions, Codex move | `docs/CODEX_MIGRATION.md` | New machine or new agent tool |
+| Oracle VM deployment and rollback | `deploy/oracle-free/README.md` | Touching the VM or the publisher-host guard |
+| Clean-plate watermark repair tool | `tools/README-clean-plate.md` | Running or tuning `tools/clean_plate.py` |
+| Remotion project and sign-off asset | `watermark/README.md`, `watermark/READ_ME_watermark.md` | Editing compositions or the channel mark |
+| Agent helper scripts | `bin/README.md` | Using `bin/q`, `bin/claude-fast`, `bin/claude-job` |
+
+## Task-to-context routing
+
+| Request type | Read first | Load if needed |
+|---|---|---|
+| Low output, failed cycles, exit 21 | `docs/FIELD_NOTES.md` (Reading the instruments, Renders) | `docs/PIPELINE_REFERENCE.md` (§17 "Fast orientation") |
+| Watermark detection or removal | `docs/FIELD_NOTES.md` (Watermarks) | `tools/README-clean-plate.md`, `.claude/agents/watermark-qualifier.md` |
+| Remotion render or composition | `watermark/README.md` | `remotion-best-practices` skill, `docs/FIELD_NOTES.md` (Renders, sign-off asset) |
+| Discovery, sources, rights | `docs/SOURCE_SCOUT.md`, `docs/SOURCE_ONBOARDING_BUNDLE.md` | `docs/RIGHTS_OUTREACH.md`, `docs/SOURCE_PERMISSION_REQUEST.md` |
+| Publishing, OAuth, platform audits | `docs/FIELD_NOTES.md` (Publishing, External blockers) | `docs/google-oauth-verification.md`, `docs/YOUTUBE_COMPLIANCE_AUDIT.md`, `docs/tiktok-audit/APP_REVIEW_PAYLOAD.md` |
+| Telegram review and feedback | `docs/FIELD_NOTES.md` (Review, feedback and Telegram) | `docs/superpowers/specs/2026-08-13-reject-reason-revision-loop-design.md` |
+| Hosting, VM, deploy | `deploy/oracle-free/README.md` | `state/alcaraz-attack-pipeline/ORACLE_MIGRATION_NOTES.md`, `docs/VM_SERVICE_USER_PLAN.md` |
+| Backups and recovery | `docs/PRIVATE_BACKUPS.md` | `docs/WARM_RECOVERY.md` |
+| Original content and growth | `docs/GROWTH_OPTIMIZATION_PLAN.md` | `docs/CREATOR_ORIGINAL_PILOT.md`, `docs/ORIGINAL_ANALYSIS_FORMAT.md`, `docs/NEXT_LEVEL_CONTROLS.md` |
+| Weekly metadata engine | `deploy/metadata-engine/README.md` | `metadata_engine/` |
+| Broad read-only exploration | `.claude/agents/repo-scout.md` | none |
 
 ## Where does X go
 
@@ -90,6 +128,17 @@ as `main` (AGENTS.md §2).
 | Credentials and keys | `.env` and the Keychain (never tracked) | manual | No |
 | Exploratory draft | `output/` (created on first use) | any | No |
 | Scratch or pulled copy of an external page | `temp/` (created on first use) | any | No |
+
+### Short version (moved from `AGENTS.md`)
+
+- Pipeline code: top-level entry points, `services/`, `agents/`, `metadata_engine/`. Tests: `tests/`.
+- Render project: `watermark/` (launchd renders from it; see `docs/FIELD_NOTES.md` before deleting anything there).
+- One-off tools: `tools/`. Deployment targets: `deploy/`. Tracked configuration: `config/`.
+- Measured findings: `docs/FIELD_NOTES.md`. Design specs and plans: `docs/superpowers/specs/` and `docs/superpowers/plans/`, date-prefixed.
+- Decisions: `docs/decisions/YYYY-MM-DD-<topic>.md`.
+- Session handoff: `state/alcaraz-attack-pipeline/HANDOFF.md`.
+- Runtime state, ledgers, templates and audit data stay in `runs` (ignored). Drafts go in `output/`, scratch in `temp/` (both ignored, created on first use).
+- Full lookup table and sources of truth: `docs/INDEX.md` ("Where does X go").
 
 ## Sources of truth
 
