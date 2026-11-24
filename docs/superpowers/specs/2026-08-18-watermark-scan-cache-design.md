@@ -1,3 +1,10 @@
+---
+owner: roy-elia
+status: active
+last_updated: 2026-08-18
+source_of_truth: local
+tags: []
+---
 # Caching the source watermark scan
 
 ## The waste

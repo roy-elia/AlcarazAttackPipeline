@@ -1,3 +1,10 @@
+---
+owner: roy-elia
+status: active
+last_updated: 2026-09-06
+source_of_truth: local
+tags: []
+---
 # TikTok Direct Post App Review Payload
 
 ## Current review status

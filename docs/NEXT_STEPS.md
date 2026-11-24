@@ -1,3 +1,10 @@
+---
+owner: roy-elia
+status: active
+last_updated: 2026-10-24
+source_of_truth: local
+tags: []
+---
 # Next steps
 
 Current as of 2026-09-11. This file is the short operational queue. Keep measured

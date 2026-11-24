@@ -1,3 +1,10 @@
+---
+owner: roy-elia
+status: active
+last_updated: 2026-08-16
+source_of_truth: local
+tags: []
+---
 # External uptime ping
 
 ## The gap this closes
