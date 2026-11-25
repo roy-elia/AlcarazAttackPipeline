@@ -18,6 +18,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `field-notes.md` | Measured findings, eliminated hypotheses and gotchas, dated | Before any investigation or measurement | roy-elia |
 | `next-steps.md` | Short operational queue (current as of 2026-09-11; parts stale) | Picking the next task | roy-elia |
 | `working-rules-reference.md` | Background, traps and command table behind the `AGENTS.md` rules (moved from it) | A rule in `AGENTS.md` points there, or you need a command | roy-elia |
+| `owner-questions.md` | Open questions only the owner can settle (moved from `AGENTS.md`) | A fact in the router conflicts with another file | roy-elia |
 | `codex-migration.md` | What was tied to Claude Code, what carries over, what protection is lost | New machine or new agent tool | roy-elia |
 | `go-live.md` | Staged mock-to-live canary ladder (moved from the repository root on 2026-11-24) | Before any live canary | roy-elia |
 | `private-backups.md` | Encrypted private-state backups: key handling, create, verify, drill | Taking, checking or restoring a backup | roy-elia |

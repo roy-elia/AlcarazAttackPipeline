@@ -97,6 +97,15 @@ It also trips the scheduler's own `machine_saturated` gate (`load_per_core` over
 4.0), which starves renders and makes gate tests fail on ambient load rather than
 on their subject.
 
+## 7. Before claiming something is fixed: why
+
+Moved from `AGENTS.md` §7 on 2026-11-24. CI runs `ruff check .`, and
+`from __future__ import annotations` hides missing imports from everything
+except the linter.
+
+Several expensive findings are recorded in `docs/field-notes.md`, including which
+watermark timeout actually fires and why raising it is the wrong fix.
+
 ## 8. An `.env` change does nothing until you restart the agent
 
 `get_settings()` is `@lru_cache`d and the supervisors are long-lived.
@@ -106,6 +115,20 @@ on their subject.
 ```
 
 Note that `--label` precedes the subcommand.
+
+## 9. Git conventions: incidents and the stash procedure
+
+Moved from `AGENTS.md` §9 on 2026-11-24.
+
+- **Never `git add -u`.** One commit swept 11 unrelated in-progress files and two
+  deletions into a commit about the budget.
+- **Guard every command chain with `&&`.** An unguarded block once ran
+  `manage_launch_agent.py restart` after a failed cherry-pick, starting the
+  supervisor against a tree full of `>>>>>>>` markers; it crash-looped with
+  `SyntaxError` until `git cherry-pick --abort`.
+- **Stash procedure.** If you must stash, use `git stash push -u -m "<tag>"`,
+  capture the SHA from `git stash list --format='%H %gs'`, restore with
+  `git stash apply <sha>`, then drop it.
 
 ## Commands
 
