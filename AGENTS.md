@@ -182,7 +182,7 @@ report-only watermark-cleanup qualification, run from a worktree.
   and folders are lowercase-hyphen (`INDEX.md` excepted); the upper-case names were renamed on 2026-11-24.
 - Every Markdown file under `docs/` starts with front matter (`owner`, `status`,
   `last_updated`, `source_of_truth`).
-- Dated records (`docs/archive/2026-08-24-session-handoff.md`, the superpowers plans) are
+- Dated records (`docs/archive/2026-08-24-session-handoff.md`, the plans in `docs/plans/`) are
   left as written; read claude/review-fixes in them as `main` (§2).
 - Update files in place. Do not delete a file others route to: mark it
   `status: superseded` and point to the replacement.

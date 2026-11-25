@@ -54,20 +54,20 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `decisions/2026-08-16-keep-letterbox-bars.md` | Keep black letterbox bars; blurred, branded and crop-to-fill were declined | Before proposing a framing change | roy-elia |
 | `decisions/2026-10-10-oracle-always-free-host.md` | Run on an Oracle Always Free VM; reverses the 2026-08-16 assessment | Touching hosting or the VM | roy-elia |
 
-## Design specs and implementation plans (`superpowers/`)
+## Design specs and implementation plans (`specs/`, `plans/`)
 
 | File | Summary (one line) | Read when | Owner |
 |---|---|---|---|
-| `superpowers/specs/2026-08-12-telegram-notifications-commands-design.md` | Telegram notification format, weekly report and reply commands | Changing Telegram messages or commands | roy-elia |
-| `superpowers/specs/2026-08-13-reject-reason-revision-loop-design.md` | Reject-with-reason revision loop (implemented) | Changing the reject or revision flow | roy-elia |
-| `superpowers/plans/2026-08-13-reject-reason-revision-loop-phase-1.md` | Task plan for phase 1 of the revision loop | Tracing how the loop was built | roy-elia |
-| `superpowers/specs/2026-08-16-external-uptime-ping-design.md` | External uptime ping design | Changing uptime monitoring | roy-elia |
-| `superpowers/specs/2026-08-18-madeby-sweep-design.md` | Bar-sweep rebuild of the sign-off tag | History of the sign-off asset | roy-elia |
-| `superpowers/plans/2026-08-18-madeby-sweep.md` | Task plan for the sign-off sweep | History of the sign-off asset | roy-elia |
-| `superpowers/plans/2026-08-18-source-mark-cover-ladder.md` | Plan: remove the source mark first, cover with the channel mark, crop last | Changing the watermark ladder | roy-elia |
-| `superpowers/specs/2026-08-18-watermark-scan-cache-design.md` | Caching the source watermark scan | Changing the scan or its cache | roy-elia |
-| `superpowers/specs/2026-08-18-weekly-digest-deep-analysis-design.md` | Weekly digest that says what to change | Changing the weekly digest | roy-elia |
-| `superpowers/plans/2026-08-18-weekly-digest-deep-analysis.md` | Task plan for the weekly digest | Tracing how the digest was built | roy-elia |
+| `specs/2026-08-12-telegram-notifications-commands-design.md` | Telegram notification format, weekly report and reply commands | Changing Telegram messages or commands | roy-elia |
+| `specs/2026-08-13-reject-reason-revision-loop-design.md` | Reject-with-reason revision loop (implemented) | Changing the reject or revision flow | roy-elia |
+| `plans/2026-08-13-reject-reason-revision-loop-phase-1.md` | Task plan for phase 1 of the revision loop | Tracing how the loop was built | roy-elia |
+| `specs/2026-08-16-external-uptime-ping-design.md` | External uptime ping design | Changing uptime monitoring | roy-elia |
+| `specs/2026-08-18-madeby-sweep-design.md` | Bar-sweep rebuild of the sign-off tag | History of the sign-off asset | roy-elia |
+| `plans/2026-08-18-madeby-sweep.md` | Task plan for the sign-off sweep | History of the sign-off asset | roy-elia |
+| `plans/2026-08-18-source-mark-cover-ladder.md` | Plan: remove the source mark first, cover with the channel mark, crop last | Changing the watermark ladder | roy-elia |
+| `specs/2026-08-18-watermark-scan-cache-design.md` | Caching the source watermark scan | Changing the scan or its cache | roy-elia |
+| `specs/2026-08-18-weekly-digest-deep-analysis-design.md` | Weekly digest that says what to change | Changing the weekly digest | roy-elia |
+| `plans/2026-08-18-weekly-digest-deep-analysis.md` | Task plan for the weekly digest | Tracing how the digest was built | roy-elia |
 
 Plans and specs are dated records. Several still name claude/review-fixes; read it
 as `main` (`working-rules-reference.md` §2).
@@ -102,7 +102,7 @@ are from the repository root.
 | Remotion render or composition | `watermark/README.md` | `remotion-best-practices` skill, `docs/field-notes.md` (Renders, sign-off asset) |
 | Discovery, sources, rights | `docs/source-scout.md`, `docs/source-onboarding-bundle.md` | `docs/rights-outreach.md`, `docs/source-permission-request.md` |
 | Publishing, OAuth, platform audits | `docs/field-notes.md` (Publishing, External blockers) | `docs/google-oauth-verification.md`, `docs/youtube-compliance-audit.md`, `docs/tiktok-audit/app-review-payload.md` |
-| Telegram review and feedback | `docs/field-notes.md` (Review, feedback and Telegram) | `docs/superpowers/specs/2026-08-13-reject-reason-revision-loop-design.md` |
+| Telegram review and feedback | `docs/field-notes.md` (Review, feedback and Telegram) | `docs/specs/2026-08-13-reject-reason-revision-loop-design.md` |
 | Hosting, VM, deploy | `deploy/oracle-free/README.md` | `state/alcaraz-attack-pipeline/ORACLE_MIGRATION_NOTES.md`, `docs/vm-service-user-plan.md` |
 | Backups and recovery | `docs/private-backups.md` | `docs/warm-recovery.md` |
 | Original content and growth | `docs/growth-optimization-plan.md` | `docs/creator-original-pilot.md`, `docs/original-analysis-format.md`, `docs/next-level-controls.md` |
@@ -120,7 +120,7 @@ are from the repository root.
 | Deployment files for a host | `deploy/<target>/` | manual | Yes |
 | Tracked configuration | `config/` | manual | Yes |
 | A measured finding or eliminated hypothesis | `docs/field-notes.md`, in the section that owns the topic | manual | Yes |
-| Design spec or implementation plan | `docs/superpowers/specs/` or `docs/superpowers/plans/`, `YYYY-MM-DD-<topic>.md` | manual | Yes |
+| Design spec or implementation plan | `docs/specs/` or `docs/plans/`, `YYYY-MM-DD-<topic>.md` | manual | Yes |
 | A decision and its reasoning | `docs/decisions/YYYY-MM-DD-<topic>.md` | manual | Yes |
 | Session handoff | `state/alcaraz-attack-pipeline/HANDOFF.md` | handoff | Yes |
 | Migration or coordinator log for a host move | `state/alcaraz-attack-pipeline/` | manual | Yes |
@@ -134,7 +134,7 @@ are from the repository root.
 - Pipeline code: top-level entry points, `services/`, `agents/`, `metadata_engine/`. Tests: `tests/`.
 - Render project: `watermark/` (launchd renders from it; see `docs/field-notes.md` before deleting anything there).
 - One-off tools: `tools/`. Deployment targets: `deploy/`. Tracked configuration: `config/`.
-- Measured findings: `docs/field-notes.md`. Design specs and plans: `docs/superpowers/specs/` and `docs/superpowers/plans/`, date-prefixed.
+- Measured findings: `docs/field-notes.md`. Design specs and plans: `docs/specs/` and `docs/plans/`, date-prefixed.
 - Decisions: `docs/decisions/YYYY-MM-DD-<topic>.md`.
 - Session handoff: `state/alcaraz-attack-pipeline/HANDOFF.md`.
 - Runtime state, ledgers, templates and audit data stay in `runs` (ignored). Drafts go in `output/`, scratch in `temp/` (both ignored, created on first use).
