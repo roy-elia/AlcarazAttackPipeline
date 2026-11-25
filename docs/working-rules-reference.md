@@ -15,15 +15,15 @@ match it. Read the section a rule in `AGENTS.md` points to.
 
 Deeper material, in the order you are likely to need it:
 
-- [`docs/PIPELINE_REFERENCE.md`](PIPELINE_REFERENCE.md) — what the system is,
+- [`docs/pipeline-reference.md`](pipeline-reference.md) — what the system is,
   how it works, what is broken, what is next. Start here if you are new.
-- [`docs/FIELD_NOTES.md`](FIELD_NOTES.md) — 30 measured findings that are
+- [`docs/field-notes.md`](field-notes.md) — 30 measured findings that are
   expensive to re-derive. Check it before investigating anything.
-- [`docs/NEXT_STEPS.md`](NEXT_STEPS.md) — open work. Parts are stale; the
+- [`docs/next-steps.md`](next-steps.md) — open work. Parts are stale; the
   reference names which.
 - [`README.md`](../README.md) — feature-level documentation.
-- [`GO_LIVE.md`](../GO_LIVE.md) — the staged mock-to-live canary ladder.
-- [`docs/CODEX_MIGRATION.md`](CODEX_MIGRATION.md) — host paths, which Python
+- [`docs/go-live.md`](go-live.md) — the staged mock-to-live canary ladder.
+- [`docs/codex-migration.md`](codex-migration.md) — host paths, which Python
   is which, and what the previous assistant harness provided that no longer
   exists. Read it once on a new machine or a new tool.
 
@@ -37,7 +37,7 @@ lost, but only because someone was watching.
 **This used to be enforced mechanically and no longer is.** A Claude Code
 `PreToolUse` hook denied writes into the main checkout. Codex has no equivalent
 in the same shape, so the rule is now yours to keep. See
-[`docs/CODEX_MIGRATION.md`](CODEX_MIGRATION.md) §3 for what to put in its
+[`docs/codex-migration.md`](codex-migration.md) §3 for what to put in its
 place. The hook script is still at `.claude/hooks/block-main-checkout-edits.sh`
 if you want to wire it into something.
 
@@ -51,8 +51,8 @@ worktrees were sitting in exactly that state. On 2026-09-05 `main` was
 fast-forwarded to that branch, the workflow moved onto it, and
 `claude/review-fixes` was retired.
 
-`docs/NEXT_STEPS.md`, `docs/archive/2026-08-24-session-handoff.md` and the plans under
-`docs/superpowers/` still name `claude/review-fixes`. They are dated records of
+`docs/next-steps.md`, `docs/archive/2026-08-24-session-handoff.md` and the plans under
+`docs/plans/` still name `claude/review-fixes`. They are dated records of
 what was true when they were written and were deliberately left alone; read
 `claude/review-fixes` as `main` in them.
 
@@ -97,6 +97,15 @@ It also trips the scheduler's own `machine_saturated` gate (`load_per_core` over
 4.0), which starves renders and makes gate tests fail on ambient load rather than
 on their subject.
 
+## 7. Before claiming something is fixed: why
+
+Moved from `AGENTS.md` §7 on 2026-11-24. CI runs `ruff check .`, and
+`from __future__ import annotations` hides missing imports from everything
+except the linter.
+
+Several expensive findings are recorded in `docs/field-notes.md`, including which
+watermark timeout actually fires and why raising it is the wrong fix.
+
 ## 8. An `.env` change does nothing until you restart the agent
 
 `get_settings()` is `@lru_cache`d and the supervisors are long-lived.
@@ -107,6 +116,20 @@ on their subject.
 
 Note that `--label` precedes the subcommand.
 
+## 9. Git conventions: incidents and the stash procedure
+
+Moved from `AGENTS.md` §9 on 2026-11-24.
+
+- **Never `git add -u`.** One commit swept 11 unrelated in-progress files and two
+  deletions into a commit about the budget.
+- **Guard every command chain with `&&`.** An unguarded block once ran
+  `manage_launch_agent.py restart` after a failed cherry-pick, starting the
+  supervisor against a tree full of `>>>>>>>` markers; it crash-looped with
+  `SyntaxError` until `git cherry-pick --abort`.
+- **Stash procedure.** If you must stash, use `git stash push -u -m "<tag>"`,
+  capture the SHA from `git stash list --format='%H %gs'`, restore with
+  `git stash apply <sha>`, then drop it.
+
 ## Commands
 
 | Task | Command |
@@ -115,7 +138,7 @@ Note that `--label` precedes the subcommand.
 | Python tests (CI runs the full suite) | `.venv/bin/python -m pytest -q` (targeted files during pipeline hours, §6) |
 | Lint (CI) | `ruff check .` |
 | Remotion lint and tests (CI) | `npm run --prefix watermark lint` and `npm test --prefix watermark` |
-| Status and zero-cost checks | `docs/PIPELINE_REFERENCE.md` §17 ("Fast orientation", "Zero-cost verification") |
+| Status and zero-cost checks | `docs/pipeline-reference.md` §17 ("Fast orientation", "Zero-cost verification") |
 | Apply an `.env` change | `.venv/bin/python manage_launch_agent.py --label <label> restart` |
 | Bounded output for noisy commands | `bin/q <command> <args>` |
 | Health check (standard) | `bash .github/scripts/ai-health-check.sh` |

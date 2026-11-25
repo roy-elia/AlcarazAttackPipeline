@@ -16,7 +16,7 @@ tags: [decision, hosting]
 ## Context
 
 The pipeline ran only on one MacBook, so nothing ran while the laptop was off,
-asleep or unplugged (`docs/FIELD_NOTES.md`, Host and environment). On 2026-08-16
+asleep or unplugged (`docs/field-notes.md`, Host and environment). On 2026-08-16
 always-on free hosting was assessed and declined: Oracle Always Free was the only
 viable free host, but it is CPU-only and yt-dlp from a datacenter IP needs a
 workaround.
@@ -38,8 +38,8 @@ CPU-only renders.
 | Claim | Source | Provenance |
 |---|---|---|
 | Owner chose Oracle over a used Mac mini on 2026-10-10, for zero monthly cost | Claude auto-memory note, promoted 2026-11-24 | verbal |
-| A real Remotion render took 2.3× longer on the VM than on the Mac | `docs/FIELD_NOTES.md` (External blockers) | documented |
-| Datacenter IPs need TikTok impersonation; YouTube yt-dlp is bot-walled | `docs/FIELD_NOTES.md` (External blockers) | documented |
+| A real Remotion render took 2.3× longer on the VM than on the Mac | `docs/field-notes.md` (External blockers) | documented |
+| Datacenter IPs need TikTok impersonation; YouTube yt-dlp is bot-walled | `docs/field-notes.md` (External blockers) | documented |
 | Cutover, publisher-host record and service start on 2026-10-14 | `state/alcaraz-attack-pipeline/ORACLE_MIGRATION_NOTES.md` | documented |
 
 ## What would reopen this decision
@@ -61,5 +61,5 @@ CPU-only renders.
 - A configured OCR engine that cannot run on the host (macOS Vision off macOS)
   now blocks preflight instead of reading as "no text".
 - Restores onto a new machine hit the storage-marker gap in
-  `docs/PRIVATE_BACKUPS.md`.
+  `docs/private-backups.md`.
 - When giving commands, always say which machine (Mac or VM) they are for.
