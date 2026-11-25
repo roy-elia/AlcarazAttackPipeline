@@ -59,16 +59,8 @@ placing or finding a file. The root router is `AGENTS.md`.
 
 | File | Summary (one line) | Read when | Owner |
 |---|---|---|---|
-| `specs/2026-08-12-telegram-notifications-commands-design.md` | Telegram notification format, weekly report and reply commands | Changing Telegram messages or commands | roy-elia |
-| `specs/2026-08-13-reject-reason-revision-loop-design.md` | Reject-with-reason revision loop (implemented) | Changing the reject or revision flow | roy-elia |
-| `plans/2026-08-13-reject-reason-revision-loop-phase-1.md` | Task plan for phase 1 of the revision loop | Tracing how the loop was built | roy-elia |
-| `specs/2026-08-16-external-uptime-ping-design.md` | External uptime ping design | Changing uptime monitoring | roy-elia |
-| `specs/2026-08-18-madeby-sweep-design.md` | Bar-sweep rebuild of the sign-off tag | History of the sign-off asset | roy-elia |
-| `plans/2026-08-18-madeby-sweep.md` | Task plan for the sign-off sweep | History of the sign-off asset | roy-elia |
-| `plans/2026-08-18-source-mark-cover-ladder.md` | Plan: remove the source mark first, cover with the channel mark, crop last | Changing the watermark ladder | roy-elia |
-| `specs/2026-08-18-watermark-scan-cache-design.md` | Caching the source watermark scan | Changing the scan or its cache | roy-elia |
-| `specs/2026-08-18-weekly-digest-deep-analysis-design.md` | Weekly digest that says what to change | Changing the weekly digest | roy-elia |
-| `plans/2026-08-18-weekly-digest-deep-analysis.md` | Task plan for the weekly digest | Tracing how the digest was built | roy-elia |
+| `specs/INDEX.md` | Index of the dated design specs (Telegram, revision loop, uptime ping, sign-off sweep, scan cache, weekly digest) | Changing a feature that has a spec, or writing a new spec | roy-elia |
+| `plans/INDEX.md` | Index of the dated implementation plans that follow those specs | Tracing how a feature was built | roy-elia |
 
 Plans and specs are dated records. Several still name claude/review-fixes; read it
 as `main` (`working-rules-reference.md` §2).

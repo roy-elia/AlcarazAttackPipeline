@@ -189,6 +189,7 @@ report-only watermark-cleanup qualification, run from a worktree.
 
 ## More detail
 - `docs/INDEX.md`: every docs file with a "read when" note (read when placing or finding a file).
+- `docs/specs/INDEX.md`, `docs/plans/INDEX.md`: dated design specs and implementation plans (read when changing a feature that has one).
 - `.claude/settings.json`: hooks and permission denies (read before changing guardrails).
 - `skills-lock.json`: pinned source of vendored skills (read before updating one).
 - Standard this repo follows: roy-elia/ai-standards `standard.md` (read when changing structure).
