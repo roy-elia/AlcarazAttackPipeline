@@ -14,7 +14,7 @@ tags: [decision, rendering]
 ## Context
 
 The composition contain-fits every source into 1080×1920 with uniform scaling
-and no zoom (`README.md`, `docs/PIPELINE_REFERENCE.md`). A 3:4 source therefore
+and no zoom (`README.md`, `docs/pipeline-reference.md`). A 3:4 source therefore
 carries about 25 % black bars, and a 4:3 landscape source about 58 %.
 
 ## Options considered
@@ -34,7 +34,7 @@ Keep the black bars. Do not re-propose the alternatives unprompted.
 |---|---|---|
 | The owner was offered the three alternatives and chose to keep the bars | Claude auto-memory note, promoted 2026-11-24 | verbal |
 | Rendering uses uniform contain scaling, clean letterboxing and no zoom | `README.md` | documented |
-| 3:4 and 4:5 sources are allowed only via contain/letterbox, never zoom-crop | `docs/PIPELINE_REFERENCE.md` | documented |
+| 3:4 and 4:5 sources are allowed only via contain/letterbox, never zoom-crop | `docs/pipeline-reference.md` | documented |
 
 ## What would reopen this decision
 
@@ -45,5 +45,5 @@ viewers.
 
 - The render path keeps contain-fit; crop-to-fill stays out of the composition.
 - Source framing that removes a watermark by cropping a strip of the frame is a
-  separate mechanism and is not affected (`docs/FIELD_NOTES.md`, Watermarks:
+  separate mechanism and is not affected (`docs/field-notes.md`, Watermarks:
   removal).
