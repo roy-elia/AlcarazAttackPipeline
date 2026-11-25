@@ -22,7 +22,7 @@ Deeper material, in the order you are likely to need it:
 - [`docs/next-steps.md`](next-steps.md) — open work. Parts are stale; the
   reference names which.
 - [`README.md`](../README.md) — feature-level documentation.
-- [`GO_LIVE.md`](../GO_LIVE.md) — the staged mock-to-live canary ladder.
+- [`docs/go-live.md`](go-live.md) — the staged mock-to-live canary ladder.
 - [`docs/codex-migration.md`](codex-migration.md) — host paths, which Python
   is which, and what the previous assistant harness provided that no longer
   exists. Read it once on a new machine or a new tool.

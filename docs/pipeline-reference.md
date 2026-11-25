@@ -1204,7 +1204,7 @@ This is calibration evidence, not a reason to weaken the current tested policy.
 | Date | Milestone |
 |---|---|
 | 2026-05-03 | Initial commit |
-| 2026-07-08 | Implementation snapshot; self-hosted Remotion render engine; local-file approval and publishing (no CDN); `GO_LIVE.md` canary ladder |
+| 2026-07-08 | Implementation snapshot; self-hosted Remotion render engine; local-file approval and publishing (no CDN); `docs/go-live.md` canary ladder |
 | 2026-07-12 | Budget-aware scheduling, Telegram alerts, OAuth refresh, private-first publication controls, quality calibration |
 | 2026-07-16 | Hardened discovery/review/rendering; watermark cleanup adapts to source geometry |
 | 2026-07-18 | GPU inpainting checkpoint |
@@ -1424,7 +1424,7 @@ Each of these has produced at least one wrong conclusion.
 - [`docs/codex-migration.md`](codex-migration.md) — what the assistant harness
   provided and what replaces it
 - [`README.md`](../README.md) — feature-level user documentation
-- [`GO_LIVE.md`](../GO_LIVE.md) — the staged mock-to-live canary ladder
+- [`docs/go-live.md`](go-live.md) — the staged mock-to-live canary ladder
 - [`docs/next-steps.md`](next-steps.md) — open work with full measurement notes
 - [`docs/growth-optimization-plan.md`](growth-optimization-plan.md) — supply,
   retention and monetization strategy

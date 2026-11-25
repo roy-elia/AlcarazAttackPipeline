@@ -19,6 +19,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `next-steps.md` | Short operational queue (current as of 2026-09-11; parts stale) | Picking the next task | roy-elia |
 | `working-rules-reference.md` | Background, traps and command table behind the `AGENTS.md` rules (moved from it) | A rule in `AGENTS.md` points there, or you need a command | roy-elia |
 | `codex-migration.md` | What was tied to Claude Code, what carries over, what protection is lost | New machine or new agent tool | roy-elia |
+| `go-live.md` | Staged mock-to-live canary ladder (moved from the repository root on 2026-11-24) | Before any live canary | roy-elia |
 | `private-backups.md` | Encrypted private-state backups: key handling, create, verify, drill | Taking, checking or restoring a backup | roy-elia |
 | `warm-recovery.md` | Off-machine recovery kit and quarterly test | Planning disaster recovery | roy-elia |
 | `vm-service-user-plan.md` | Plan (not implemented) to run the VM service as a no-login user | Hardening the Oracle VM | roy-elia |
@@ -86,7 +87,7 @@ are from the repository root.
 | Open work | `docs/next-steps.md` | Picking the next task (parts are stale) |
 | Owner decisions and why | `docs/decisions/` | Before reopening a settled choice |
 | Feature-level docs and settings | `README.md` | Changing a feature or a setting |
-| Mock-to-live canary ladder | `GO_LIVE.md` | Before any live canary |
+| Mock-to-live canary ladder | `docs/go-live.md` | Before any live canary |
 | Host paths, Python versions, Codex move | `docs/codex-migration.md` | New machine or new agent tool |
 | Oracle VM deployment and rollback | `deploy/oracle-free/README.md` | Touching the VM or the publisher-host guard |
 | Clean-plate watermark repair tool | `tools/README-clean-plate.md` | Running or tuning `tools/clean_plate.py` |
