@@ -298,8 +298,9 @@ async def test_publish_review_delivers_untruncated_details_after_the_video(
         details_message_id: int | None,
         summary_message_id: int | None = None,
         rounds_remaining: int = 1,
+        review_markup: dict[str, object] | None = None,
     ) -> TelegramReviewOutcome:
-        del rounds_remaining
+        del rounds_remaining, review_markup
         waited["details_message_id"] = details_message_id
         waited["summary_message_id"] = summary_message_id
         return TelegramReviewOutcome(approved=True)

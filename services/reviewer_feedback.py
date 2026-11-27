@@ -26,6 +26,7 @@ from models import (
     SourceVideoAsset,
     StrictSchema,
 )
+from services.player_roster import MAX_REVIEWER_NAMED_PLAYERS, RosterPlayer
 from services.checkpoint_security import (
     dedicated_storage_path,
     ensure_dedicated_storage_directory,
@@ -107,6 +108,22 @@ class TelegramReviewOutcome(StrictSchema):
             "render repairing something nobody complained about."
         ),
     )
+    named_players: list[RosterPlayer] = Field(
+        default_factory=list,
+        max_length=MAX_REVIEWER_NAMED_PLAYERS,
+        description=(
+            "Players the reviewer picked from the fixed roster keyboard. Only "
+            "roster keys can get here, so no reviewer prose rides along."
+        ),
+    )
+
+    @field_validator("named_players")
+    @classmethod
+    def deduplicate_named_players(
+        cls,
+        value: list[RosterPlayer],
+    ) -> list[RosterPlayer]:
+        return list(dict.fromkeys(value))
 
     @field_validator("feedback_text", mode="before")
     @classmethod

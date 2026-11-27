@@ -26,6 +26,8 @@ from pydantic import (
     model_validator,
 )
 
+from services.player_roster import MAX_REVIEWER_NAMED_PLAYERS, RosterPlayer
+
 
 MIN_ACCEPTABLE_SOURCE_SECONDS = 15.0
 # YouTube accepts vertical Shorts well below 30 seconds. Production still
@@ -1448,6 +1450,16 @@ class PipelineState(StrictSchema):
         default_factory=list,
         max_length=50,
         description="Source keys the reviewer rejected outright during this run.",
+    )
+    reviewer_named_players: list[RosterPlayer] = Field(
+        default_factory=list,
+        max_length=MAX_REVIEWER_NAMED_PLAYERS,
+        description=(
+            "Players the reviewer picked from the fixed roster on the review "
+            "card. Grounded like a name the source itself states, because the "
+            "reviewer watched the clip; a fixed enum, so no reviewer prose "
+            "reaches the metadata prompt this way."
+        ),
     )
     render_source_failovers: int = Field(
         default=0,
