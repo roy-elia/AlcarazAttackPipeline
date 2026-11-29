@@ -113,9 +113,8 @@ a file. If no row fits, ask before creating a new location.
 | `handoff` (`.claude/skills/handoff/SKILL.md`) | Before `/compact` or task completion; updates the state handoff. User-invoked only (`disable-model-invocation: true`). |
 | `remotion-best-practices` (`.agents/skills/remotion-best-practices/SKILL.md`, symlinked into `.claude/skills/`) | Any Remotion code in `watermark/`. Vendored from remotion-dev/skills and pinned in `skills-lock.json`. |
 
-Subagents: `repo-scout` (`.claude/agents/repo-scout.md`) for broad read-only
-exploration; `watermark-qualifier` (`.claude/agents/watermark-qualifier.md`) for
-report-only watermark-cleanup qualification, run from a worktree.
+Subagent: `repo-scout` (`.claude/agents/repo-scout.md`) for broad read-only
+exploration.
 
 ## Commands
 | Task | Command |
