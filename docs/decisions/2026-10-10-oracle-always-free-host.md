@@ -10,8 +10,7 @@ tags: [decision, hosting]
 - Date: 2026-10-10
 - Decided by: roy-elia (owner)
 - Status: decided and deployed 2026-10-14. Whether to keep the VM or roll back
-  to the Mac is a separate, open decision
-  (`state/alcaraz-attack-pipeline/ORACLE_MIGRATION_NOTES.md`).
+  to the Mac is a separate, open decision (tracked in private operator notes).
 
 ## Context
 
@@ -40,7 +39,7 @@ CPU-only renders.
 | Owner chose Oracle over a used Mac mini on 2026-10-10, for zero monthly cost | Claude auto-memory note, promoted 2026-11-24 | verbal |
 | A real Remotion render took 2.3× longer on the VM than on the Mac | `docs/field-notes.md` (External blockers) | documented |
 | Datacenter IPs need TikTok impersonation; YouTube yt-dlp is bot-walled | `docs/field-notes.md` (External blockers) | documented |
-| Cutover, publisher-host record and service start on 2026-10-14 | `state/alcaraz-attack-pipeline/ORACLE_MIGRATION_NOTES.md` | documented |
+| Cutover, publisher-host record and service start on 2026-10-14 | private operator notes | documented |
 
 ## What would reopen this decision
 

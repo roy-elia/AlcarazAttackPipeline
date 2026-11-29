@@ -347,9 +347,10 @@ pipeline.
 - Optional generated titles (1.25 s) and clip labels (capped at 1.5 s).
 - Opt-in grounded analysis callout (2.2 s), placed near mid-edit without
   overlapping opening or channel-brand windows.
-- Channel sign-off: `AlcarazAttack_watermark_ALPHA.mov`, ProRes 4444 + alpha,
-  1215×2160, 60 fps, 286 frames, built in DaVinci Resolve/Fusion — composited by
-  `AlcarazEdit`, placed at a quiet moment in the frame.
+- Channel sign-off: a ProRes 4444 + alpha master (1215×2160, 60 fps, 286 frames,
+  built in DaVinci Resolve/Fusion, kept outside the repository) delivered as
+  `watermark/assets/channel-mark.webm` — composited by `AlcarazEdit`, placed at a
+  quiet moment in the frame.
 - Subscribe cue (`subscribeCue.ts`) and MADE BY sweep (`madeBySweep.ts`), each
   with its own unit tests.
 - Persistent bundle cache, serialized bundle writes, render lock, retry before
@@ -605,7 +606,7 @@ One opt-in integration suite renders real frames:
 
 ### `docs/`
 `next-steps.md` (short current operational queue) · `growth-optimization-plan.md` ·
-`archive/2026-08-24-session-handoff.md` · `private-backups.md` · `privacy-policy.md` ·
+`private-backups.md` · `privacy-policy.md` ·
 `terms-of-service.md` · `docs/tiktok-audit/app-review-payload.md` ·
 `plans/`, `specs/` — TDD plans and designs written before the work.
 
@@ -769,27 +770,6 @@ Read from the live ledgers on 2026-09-05.
 
 Monthly: July 9 TikTok + 1 YouTube; August 13 YouTube + 2 drafts; September 1
 YouTube so far.
-
-### Channel performance (72-hour windows, 14 videos)
-- 91,372 views · 29 subscribers · **0.032 % conversion** · 71.5 % mean retention
-
-| Source account | Videos | Mean views | Best |
-|---|---|---|---|
-| `example_creator_b_0` | 4 | 15,716 | 23,306 |
-| `example_creator_d` | 9 | 3,148 | 9,528 |
-| `example_creator_c` | 1 | 173 | 173 |
-
-Top five titles: *Federer slices return, Sinner counters* (23,306, 81 % ret.) ·
-*Kyrgios slices past Alcaraz!* (19,845, 90 %) · *Alcaraz breaks serve, 6-5, 3-0*
-(12,190, 81 %) · *Kyrgios smashes return, deuce!* (9,528, 80 %) ·
-*Djokovic Slices Past Nadal!* (7,522, 75 %).
-
-Two named players still beats one: the top four all name two.
-
-Retention rose sharply in the second half of August — 64.6 % mean before
-2026-08-19 against 83.9 % after (n=9 and n=5). The subscribe cue landed
-2026-08-17 and conversion over the same split is 0.0282 % → 0.0348 %. Both splits
-are too small to attribute; record them and re-measure.
 
 ### Cycle funnel (279 audit threads, production only)
 Test rows (`thread_id = "local"`) are excluded — see §11.
@@ -1056,19 +1036,6 @@ This is calibration evidence, not a reason to weaken the current tested policy.
   explicitly *not* salvageable this way.
 - **A `scout_failed` payload** worth reading. Partly landed in `d3de5c3`.
 
-### Strategic, further out
-- **A separate 60–90 second creator-led analysis format.** TikTok Creator Rewards
-  requires original, high-quality, ≥1 minute video. The current 20–45 second
-  repurposing route can never qualify. This is a different content product, not a
-  setting.
-- **Monetization reality check.** YouTube Shorts into YPP needs 1,000 subscribers
-  and 10 M valid public Shorts views in 90 days, and YouTube separately reviews
-  the channel for reused and non-original content. A rights grant does not make a
-  minimally changed repost monetizable. This is the honest ceiling on the current
-  format.
-- **Better sources.** The only change that raises the quality floor is sourcing
-  footage closer to broadcast (§13.16).
-
 ### Deliberately not being done
 - Migrating to free always-on hosting. Oracle Cloud Always Free (4 ARM / 24 GB)
   is the only viable option and was assessed and declined on 2026-08-16.
@@ -1308,10 +1275,8 @@ Each of these has produced at least one wrong conclusion.
 - [`README.md`](../README.md) — feature-level user documentation
 - [`docs/go-live.md`](go-live.md) — the staged mock-to-live canary ladder
 - [`docs/next-steps.md`](next-steps.md) — open work with full measurement notes
-- [`docs/growth-optimization-plan.md`](growth-optimization-plan.md) — supply,
-  retention and monetization strategy
-- [`docs/archive/2026-08-24-session-handoff.md`](archive/2026-08-24-session-handoff.md) — the
-  remote-session handoff that set the current LaunchAgent configuration
+- [`docs/growth-optimization-plan.md`](growth-optimization-plan.md) — supply
+  and retention plan
 - [`docs/private-backups.md`](private-backups.md) — encrypted backup recovery
 The measurement records this document draws on were moved into
 [`docs/field-notes.md`](field-notes.md) on 2026-09-05; they previously lived in an

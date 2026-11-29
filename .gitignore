@@ -38,3 +38,11 @@ CLAUDE.local.md
 .claude/settings.local.json
 .vscode/
 .idea/
+
+# Local-only session handoffs and build artefacts.
+state/
+dist/
+
+# Large sign-off masters live outside the repository.
+watermark/*.mov
+watermark/AlcarazAttack_watermark_preview*.mp4

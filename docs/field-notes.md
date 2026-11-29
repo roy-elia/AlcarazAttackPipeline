@@ -31,7 +31,7 @@ several of these describe a pipeline that has since changed, and they say so.
 - [Discovery and sources](#discovery-and-sources)
 - [Review, feedback and Telegram](#review-feedback-and-telegram)
 - [Publishing](#publishing)
-- [Channel performance](#channel-performance)
+- [Titles, timing and the digest](#titles-timing-and-the-digest)
 - [External blockers](#external-blockers)
 
 ---
@@ -970,12 +970,12 @@ is retired for the rejection-cache TTL, and the next candidate goes through.
 ## The sign-off asset
 
 Since 2026-08-20 the mark every video carries is
-`watermark/AlcarazAttack_watermark_ALPHA.mov` — ProRes 4444 + alpha, 1215×2160,
+`AlcarazAttack_watermark_ALPHA.mov` — ProRes 4444 + alpha, 1215×2160,
 60 fps, 286 frames (4.767 s), built in DaVinci Resolve/Fusion. Orange, oblique,
-Orbitron Black. `AlcarazAttack_watermark.comp`, `READ_ME_watermark.md` and a
-VP9/alpha cut at `watermark/assets/channel-mark.webm` are all tracked; `awm4/`
-(286 RGBA stills) is gitignored and re-extractable from the master with one ffmpeg
-call.
+Orbitron Black. The 47 MB ProRes master is kept outside the repository;
+`AlcarazAttack_watermark.comp`, `READ_ME_watermark.md` and the VP9/alpha cut at
+`watermark/assets/channel-mark.webm` that the composition actually imports are
+tracked. `awm4/` (286 RGBA stills) is gitignored.
 
 **`AlcarazMadeBy.tsx` is no longer on the delivery path.** Root still renders it
 as standalone black/green/alpha files for hand-editing, and that is all. Do not
@@ -1337,57 +1337,7 @@ alone. A project-wide 403 now raises and alerts.
 
 ---
 
-## Channel performance
-
-Measured 2026-09-05 across the 14 published Shorts with mature 72-hour windows
-(91,372 views). Supersedes the 2026-08-17 reading of 8 videos / 27,571 views.
-
-### Subscriber conversion is the constraint, not views
-
-29 subs from 91,372 views = **0.032 %**, against 0.5–1.0 % for a healthy Shorts
-channel. Subs gate *both* monetization tiers (500 for fan funding, 1,000 for ads).
-At 0.032 % that is ~3.1 M views; at 0.5 % it is 200 k — roughly three years versus
-two months at current output. **Nothing else available is worth 17×.**
-
-A subscribe cue landed 2026-08-17 (`watermark/src/subscribeCue.ts`, on the
-delivery path). The five videos since run 0.0348 % against 0.0282 % before — a
-23 % lift on n=5, which is not yet evidence. Re-measure at n≥10.
-
-### Source account is worth ~5×
-
-| Account | Videos | Mean views | Best |
-|---|---|---|---|
-| `example_creator_b_0` | 4 | 15,716 | 23,306 |
-| `example_creator_d` | 9 | 3,148 | 9,528 |
-| `example_creator_c` | 1 | 173 | 173 |
-
-Nearly controlled for channel growth: 12 Aug `example_creator_b_0` 7,522 vs 13 Aug
-`example_creator_d` 2,267.
-
-`example_creator_d` is also the worst source in the pool on quality and the only one
-that needed the 12-minute upscale rescue, so `SOURCE_MAX_UPSCALE_FACTOR=1.0` would
-drop the weakest performer and the rescue cost together — weigh that against thin
-supply and the name match.
-
-### Two-player hooks are worth ~4×
-
-Two named players: 23,306 / 19,845 / 12,190 / 9,528 / 7,522 / 2,267 / 2,117.
-One named player: 3,930 / 3,302 / 3,000 / 1,932 / 1,263 / 997.
-
-A rivalry framing with an action verb beats "<player> rally" every time in this
-sample. The top four all name two.
-
-### Retention rose sharply in late August
-
-64.6 % mean average-view-percentage before 2026-08-19 (n=9) against 83.9 % after
-(n=5). Too small to attribute; recorded so the next reading has a baseline.
-
-### How to apply
-
-Treat subscriber conversion as the monetization metric, not views. Recompute from
-`youtube_performance_snapshots` before acting — the channel changed character
-between 12 and 17 August (best video 1,933 → 11,300, retention 45–66 % → 74–82 %),
-so any figure older than that is stale.
+## Titles, timing and the digest
 
 ### The YouTube title rule is measured, not chosen
 

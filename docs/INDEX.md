@@ -24,7 +24,6 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `private-backups.md` | Encrypted private-state backups: key handling, create, verify, drill | Taking, checking or restoring a backup | roy-elia |
 | `warm-recovery.md` | Off-machine recovery kit and quarterly test | Planning disaster recovery | roy-elia |
 | `vm-service-user-plan.md` | Plan (not implemented) to run the VM service as a no-login user | Hardening the Oracle VM | roy-elia |
-| `archive/2026-08-24-session-handoff.md` | Dated handoff from a remote session; historical record (superseded by `state/alcaraz-attack-pipeline/HANDOFF.md`) | Tracing what was true on 2026-08-24 | roy-elia |
 
 ## Sources, rights and content formats
 
@@ -73,7 +72,7 @@ are from the repository root.
 
 | Need | File | Read when |
 |---|---|---|
-| Current state and next actions | `state/alcaraz-attack-pipeline/HANDOFF.md` | Start of every session |
+| Current state and next actions | `state/alcaraz-attack-pipeline/HANDOFF.md` (local, untracked) | Start of every session |
 | Every docs file, placement table, sources of truth | `docs/INDEX.md` | Placing or finding any file |
 | What the system is and how it works | `docs/pipeline-reference.md` | New to the project, or changing architecture |
 | Measured findings and eliminated hypotheses | `docs/field-notes.md` | Before any investigation or measurement |
@@ -96,7 +95,7 @@ are from the repository root.
 | Discovery, sources, rights | `docs/source-scout.md`, `docs/source-onboarding-bundle.md` | `docs/rights-outreach.md`, `docs/source-permission-request.md` |
 | Publishing, OAuth, platform audits | `docs/field-notes.md` (Publishing, External blockers) | `docs/google-oauth-verification.md`, `docs/youtube-compliance-audit.md`, `docs/tiktok-audit/app-review-payload.md` |
 | Telegram review and feedback | `docs/field-notes.md` (Review, feedback and Telegram) | `docs/specs/2026-08-13-reject-reason-revision-loop-design.md` |
-| Hosting, VM, deploy | `deploy/oracle-free/README.md` | `state/alcaraz-attack-pipeline/ORACLE_MIGRATION_NOTES.md`, `docs/vm-service-user-plan.md` |
+| Hosting, VM, deploy | `deploy/oracle-free/README.md` | `docs/vm-service-user-plan.md` |
 | Backups and recovery | `docs/private-backups.md` | `docs/warm-recovery.md` |
 | Original content and growth | `docs/growth-optimization-plan.md` | `docs/creator-original-pilot.md`, `docs/original-analysis-format.md`, `docs/next-level-controls.md` |
 | Weekly metadata engine | `deploy/metadata-engine/README.md` | `metadata_engine/` |
@@ -115,8 +114,8 @@ are from the repository root.
 | A measured finding or eliminated hypothesis | `docs/field-notes.md`, in the section that owns the topic | manual | Yes |
 | Design spec or implementation plan | `docs/specs/` or `docs/plans/`, `YYYY-MM-DD-<topic>.md` | manual | Yes |
 | A decision and its reasoning | `docs/decisions/YYYY-MM-DD-<topic>.md` | manual | Yes |
-| Session handoff | `state/alcaraz-attack-pipeline/HANDOFF.md` | handoff | Yes |
-| Migration or coordinator log for a host move | `state/alcaraz-attack-pipeline/` | manual | Yes |
+| Session handoff | `state/alcaraz-attack-pipeline/HANDOFF.md` | handoff | No (local only) |
+| Migration or coordinator log for a host move | `state/alcaraz-attack-pipeline/` | manual | No (local only) |
 | Runtime state, ledgers, audit data, watermark templates | `runs/` (ignored; production copy is the main checkout's) | pipeline | No |
 | Credentials and keys | `.env` and the Keychain (never tracked) | manual | No |
 | Exploratory draft | `output/` (created on first use) | any | No |
@@ -129,7 +128,7 @@ are from the repository root.
 - One-off tools: `tools/`. Deployment targets: `deploy/`. Tracked configuration: `config/`.
 - Measured findings: `docs/field-notes.md`. Design specs and plans: `docs/specs/` and `docs/plans/`, date-prefixed.
 - Decisions: `docs/decisions/YYYY-MM-DD-<topic>.md`.
-- Session handoff: `state/alcaraz-attack-pipeline/HANDOFF.md`.
+- Session handoff: `state/alcaraz-attack-pipeline/HANDOFF.md` (local, untracked).
 - Runtime state, ledgers, templates and audit data stay in `runs` (ignored). Drafts go in `output/`, scratch in `temp/` (both ignored, created on first use).
 - Full lookup table and sources of truth: `docs/INDEX.md` ("Where does X go").
 

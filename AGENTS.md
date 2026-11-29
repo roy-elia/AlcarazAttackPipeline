@@ -84,7 +84,7 @@ a human approves.
   is an open owner question ([`docs/owner-questions.md`](docs/owner-questions.md)).
 
 ## Resolve context before acting
-1. Read `state/alcaraz-attack-pipeline/HANDOFF.md` first.
+1. Read the local, untracked `state/alcaraz-attack-pipeline/HANDOFF.md` first when it exists.
 2. Find the request type in the routing table in `docs/INDEX.md` and load its "read first" file.
 3. Check `docs/field-notes.md` before measuring or diagnosing anything.
 4. Read summaries and references before raw logs. Production data is in the main
@@ -135,7 +135,7 @@ report-only watermark-cleanup qualification, run from a worktree.
   and folders are lowercase-hyphen (`INDEX.md` excepted); the upper-case names were renamed on 2026-11-24.
 - Every Markdown file under `docs/` starts with front matter (`owner`, `status`,
   `last_updated`, `source_of_truth`).
-- Dated records (`docs/archive/2026-08-24-session-handoff.md`, the plans in `docs/plans/`) are
+- Dated records (the plans in `docs/plans/`) are
   left as written; read claude/review-fixes in them as `main` (§2).
 - Update files in place. Do not delete a file others route to: mark it
   `status: superseded` and point to the replacement.
