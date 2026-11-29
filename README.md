@@ -3,6 +3,11 @@
 An approval-gated LangGraph pipeline for repurposing **authorized** short-form
 tennis footage between YouTube Shorts and TikTok.
 
+> **Footage and rights:** this repository contains code only. It stores no match
+> footage: downloaded sources and renders live in the gitignored `runs/`
+> directory on the operator's machine. The pipeline only publishes clips it is
+> authorized to use, and every upload waits for human approval.
+
 ## What it does
 
 1. Discovers recent YouTube Shorts from named profiles with cache-first local
@@ -790,7 +795,7 @@ still waits for this window. Telegram approval remains mandatory:
 
 ```dotenv
 SCHEDULER_POSTING_WINDOW_ENABLED=true
-SCHEDULER_TIMEZONE=Asia/Nicosia
+SCHEDULER_TIMEZONE=America/Toronto
 SCHEDULER_POSTING_WINDOW_START=17:00
 SCHEDULER_POSTING_WINDOW_END=20:00
 ```

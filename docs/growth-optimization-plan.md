@@ -98,7 +98,7 @@ thresholds before performing A/B preference attribution.
 The production environment is configured to use:
 
 ```dotenv
-SCHEDULER_TIMEZONE=Asia/Nicosia
+SCHEDULER_TIMEZONE=America/Toronto
 SCHEDULER_TIMEZONE_AFTER_TRANSITION=America/Toronto
 SCHEDULER_TIMEZONE_TRANSITION_AT=2026-08-25T04:00:00Z
 SCHEDULER_POSTING_WINDOW_START=17:00

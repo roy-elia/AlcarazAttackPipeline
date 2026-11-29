@@ -2,7 +2,7 @@
 # PreToolUse hook: keep sessions out of the main checkout, and keep Claude Code
 # from reading the pipeline's Anthropic key out of the Keychain.
 #
-# launchd runs both pipeline supervisors from ~/AlcarazAttackPipeline,
+# launchd runs both pipeline supervisors from the main checkout,
 # so an edit there changes code that is executing. On 2026-08-17 two sessions
 # sharing it produced, within an hour: a duplicated commit doing the same work
 # twice, one session committing another session's half-finished files, and a
@@ -14,7 +14,7 @@
 
 set -uo pipefail
 
-MAIN="~/AlcarazAttackPipeline"
+MAIN="${ALCARAZ_MAIN_CHECKOUT:-$(git -C "$(dirname "$0")" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2; exit}')}"
 WORKTREES="$MAIN/.claude/worktrees/"
 
 payload="$(cat)"

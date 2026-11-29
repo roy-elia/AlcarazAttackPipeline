@@ -55,7 +55,7 @@ rendered file to a human on Telegram, and publishes only after that human taps
 Approve.
 
 The destinations are one YouTube channel (`YOUTUBE_EXPECTED_CHANNEL_ID`
-`<channel-id>`, revalidated immediately before every upload) and the
+`<channel ID>`, revalidated immediately before every upload) and the
 TikTok account `alcarazattack`.
 
 Three things define the design more than any feature:
@@ -1404,7 +1404,7 @@ Each of these has produced at least one wrong conclusion.
   `run_pipeline.py` exists for exactly this.
 - **Two supervisors fight over port 8787.** The secondary must run
   `--no-sidecars`, or the loser respawns a dying dashboard every cycle.
-- **`SCHEDULER_TIMEZONE` in `.env` still reads `Asia/Nicosia` with a transition
+- **`SCHEDULER_TIMEZONE` in `.env` still reads the old UTC+2 zone with a transition
   pair.** It is functionally permanent-Toronto and resolves correctly; folding it
   means setting `SCHEDULER_TIMEZONE=America/Toronto` and deleting **both**
   transition lines, since the validator rejects `after == base`.

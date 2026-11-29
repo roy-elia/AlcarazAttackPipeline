@@ -42,7 +42,7 @@ schema.
 | Was | Now | Note |
 |---|---|---|
 | `CLAUDE.md` | `AGENTS.md` | Codex reads `AGENTS.md` automatically. `CLAUDE.md` now points at it so the two cannot drift. |
-| Assistant memory store, 30 files, 1,770 lines | `docs/field-notes.md` | **This is the big one.** It lived at `~/.claude/projects/-Users-royelia-AlcarazAttackPipeline/memory/`, entirely outside the repo. Codex would never have seen it. It is in Git now. |
+| Assistant memory store, 30 files, 1,770 lines | `docs/field-notes.md` | **This is the big one.** It lived at `~/.claude/projects/<project>/memory/`, entirely outside the repo. Codex would never have seen it. It is in Git now. |
 | Scattered orientation across five docs | `docs/pipeline-reference.md` | Single entry point. |
 
 The memory store is still on disk at the old path. Nothing reads it any more, but

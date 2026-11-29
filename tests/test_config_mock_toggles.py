@@ -68,7 +68,7 @@ def test_runtime_requirements_carry_no_test_only_pins() -> None:
 def test_scheduler_audience_window_parses_local_time_and_timezone() -> None:
     settings = Settings(
         scheduler_posting_window_enabled=True,
-        scheduler_timezone="Asia/Nicosia",
+        scheduler_timezone="Europe/Athens",
         scheduler_posting_window_start="17:00",
         scheduler_posting_window_end="20:00",
         _env_file=None,
@@ -115,7 +115,7 @@ def test_scheduler_rejects_invalid_weekday_audience_windows() -> None:
 
 def test_scheduler_timezone_switches_at_configured_instant() -> None:
     settings = Settings(
-        scheduler_timezone="Asia/Nicosia",
+        scheduler_timezone="Europe/Athens",
         scheduler_timezone_after_transition="America/Toronto",
         scheduler_timezone_transition_at="2026-08-25T04:00:00Z",
         _env_file=None,
@@ -123,7 +123,7 @@ def test_scheduler_timezone_switches_at_configured_instant() -> None:
 
     assert settings.scheduler_timezone_at(
         datetime(2026, 8, 25, 3, 59, tzinfo=timezone.utc)
-    ) == "Asia/Nicosia"
+    ) == "Europe/Athens"
     assert settings.scheduler_timezone_at(
         datetime(2026, 8, 25, 4, 0, tzinfo=timezone.utc)
     ) == "America/Toronto"

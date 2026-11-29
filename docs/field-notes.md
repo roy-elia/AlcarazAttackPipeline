@@ -1800,7 +1800,7 @@ ineligibility.
 ### Relocation — resolved
 
 Roy moved and lives on Montreal time as of 2026-08-26. The `.env` transition
-(`Asia/Nicosia` → `America/Toronto` at 2026-08-25T04:00:00Z) was real and fired
+(the previous UTC+2 zone → `America/Toronto` at 2026-08-25T04:00:00Z) was real and fired
 cleanly: live settings resolve `scheduler_timezone_at(now) = America/Toronto`, the
 Mac is on America/Toronto, and both supervisors started with the transition lines
 already in `.env`, so no restart was needed. Posting window is 17:00–20:00 Eastern
@@ -1808,7 +1808,7 @@ already in `.env`, so no restart was needed. Posting window is 17:00–20:00 Eas
 
 Two footnotes:
 
-1. `.env` still reads base = Nicosia plus the transition pair — functionally
+1. `.env` still reads the old base zone plus the transition pair — functionally
    permanent-Toronto, cosmetic only. Folding it means setting
    `SCHEDULER_TIMEZONE=America/Toronto` and deleting **both** transition lines; the
    validator rejects `after == base`.

@@ -1027,7 +1027,7 @@ class YouTubePerformanceService:
 
         The unevenness is bounded in practice because the scheduler posts inside
         a fixed three-hour window that sits well clear of a date boundary in the
-        channel's Pacific reporting timezone - 07:00-10:00 PT from Nicosia, and
+        channel's Pacific reporting timezone - 07:00-10:00 PT from the previous UTC+2 zone, and
         14:00-17:00 PT from Toronto after the 25 August transition, so that move
         does not disturb it. What would: a posting window late enough to straddle
         PT midnight, which would split one video's launch across two report days.

@@ -311,7 +311,7 @@ def test_evaluate_cycle_runs_inside_local_audience_window(tmp_path) -> None:
     config = _config(
         tmp_path,
         posting_window_enabled=True,
-        posting_timezone="Asia/Nicosia",
+        posting_timezone="Europe/Athens",
         posting_window_start=time(17, 0),
         posting_window_end=time(20, 0),
     )
@@ -369,7 +369,7 @@ def test_evaluate_cycle_uses_montreal_after_timezone_transition(tmp_path) -> Non
     config = _config(
         tmp_path,
         posting_window_enabled=True,
-        posting_timezone="Asia/Nicosia",
+        posting_timezone="Europe/Athens",
         posting_timezone_after_transition="America/Toronto",
         posting_timezone_transition_at=datetime(
             2026,
@@ -427,7 +427,7 @@ def test_candidate_queue_prepares_before_publication_window(tmp_path) -> None:
     config = _config(
         tmp_path,
         posting_window_enabled=True,
-        posting_timezone="Asia/Nicosia",
+        posting_timezone="Europe/Athens",
         posting_window_start=time(17, 0),
         posting_window_end=time(20, 0),
         candidate_queue_enabled=True,
@@ -498,7 +498,7 @@ def test_evaluate_cycle_skips_before_local_audience_window_without_cost(
     config = _config(
         tmp_path,
         posting_window_enabled=True,
-        posting_timezone="Asia/Nicosia",
+        posting_timezone="Europe/Athens",
         posting_window_start=time(17, 0),
         posting_window_end=time(20, 0),
     )
@@ -677,7 +677,7 @@ def test_audience_window_uses_timezone_dst_rules(tmp_path) -> None:
     config = _config(
         tmp_path,
         posting_window_enabled=True,
-        posting_timezone="Asia/Nicosia",
+        posting_timezone="Europe/Athens",
         posting_window_start=time(17, 0),
         posting_window_end=time(20, 0),
     )

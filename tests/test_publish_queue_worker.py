@@ -19,7 +19,7 @@ def _settings(tmp_path: Path) -> Settings:
         candidate_queue_enabled=True,
         candidate_queue_path=tmp_path / "candidate_queue.sqlite",
         scheduler_posting_window_enabled=True,
-        scheduler_timezone="Asia/Nicosia",
+        scheduler_timezone="Europe/Athens",
         scheduler_posting_window_start="17:00",
         scheduler_posting_window_end="20:00",
         _env_file=None,
