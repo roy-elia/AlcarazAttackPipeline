@@ -11,37 +11,34 @@ Status: plan only, not implemented (2026-10-16).
 
 ## Why
 
-`alcaraz-attack-pipeline.service` runs as `ubuntu`, the account the operator
+`alcaraz-attack-pipeline.service` runs as the login user, the account the operator
 and AI sessions SSH in as. systemd makes a unit's decrypted credentials readable
 by the unit's user through an ACL on a tmpfs in the host mount namespace, so
-any `ubuntu` process can read the Anthropic key from
+any login-user process can read the Anthropic key from
 `/run/credentials/alcaraz-attack-pipeline.service/` while the service runs
 (measured with a dummy credential on 2026-10-16, docs/field-notes.md). The same account also owns `.env`, OAuth tokens and the publisher
 record.
 
 A dedicated system user `alcaraz` with no login shell would own the state and
-run the unit, so an `ubuntu` session could not read the credential, `.env` or
+run the unit, so a login-user session could not read the credential, `.env` or
 `runs/` without root.
 
 ## The precondition that decides whether this is worth doing
 
-`ubuntu` has passwordless sudo on this VM: `sudo -l` lists `(ALL) NOPASSWD:
-ALL` (checked 2026-10-16), and the 2026-10-14 journal shows non-interactive SSH
-sessions running `sudo` without a TTY. While
-that holds, any `ubuntu` session (human, script or AI) can `sudo -u alcaraz` or
-`sudo cat` past the separation. So step 0 is to require a password for sudo
-(remove `ubuntu`'s `NOPASSWD` entry, which cloud-init normally writes to
-`/etc/sudoers.d/90-cloud-init-users`; the directory is root-only, so confirm
-the file name as root),
-keeping a console path to recovery in the Oracle web console first. Without
-step 0, the separation only stops non-sudo mistakes.
+The login user must not have unrestricted passwordless sudo. While it does,
+any login session (human, script or AI) can `sudo -u alcaraz` or `sudo cat`
+past the separation. So step 0 is to restrict sudo for the login user (require
+a password, or scope the rules to what is needed; check `/etc/sudoers.d/` as
+root, since cloud images often ship a broad default rule), keeping a console
+path to recovery in the cloud provider's web console first. Without step 0, the
+separation only stops non-sudo mistakes.
 
 ## Layout after migration
 
 | Path | Owner | Mode | Notes |
 | --- | --- | --- | --- |
-| `/srv/alcaraz-attack-pipeline` (code checkout) | `ubuntu` | 0755 | `git pull` stays an `ubuntu` action; the service only reads code |
-| `.venv/`, `watermark/node_modules` | `ubuntu` | 0755 | rebuilt by bootstrap as `ubuntu` |
+| `/srv/alcaraz-attack-pipeline` (code checkout) | login user | 0755 | `git pull` stays an login-user action; the service only reads code |
+| `.venv/`, `watermark/node_modules` | login user | 0755 | rebuilt by bootstrap as the login user |
 | `/var/lib/alcaraz-attack-pipeline/runs` (`runs/` symlink target) | `alcaraz` | 0700 | ledgers, audit, OAuth tokens, publisher record |
 | `/var/lib/alcaraz-attack-pipeline/.env` | `alcaraz` | 0600 | read via `EnvironmentFile=`-free path: `config.py` reads `.env` from the working directory |
 | `/var/lib/alcaraz-attack-pipeline/home` | `alcaraz` | 0700 | `HOME`: yt-dlp, Remotion and node caches, backup key under `.config` |
@@ -58,7 +55,7 @@ setting first.
 
 ## Migration steps
 
-1. Step 0 above, then confirm `sudo -n true` fails for `ubuntu`.
+1. Step 0 above, then confirm `sudo -n true` fails for the login user.
 2. Stop the service: `sudo systemctl stop alcaraz-attack-pipeline.service`.
 3. Take and verify an encrypted backup (`backup_private_state.py create`, then
    `verify`) and pull it to the laptop.
@@ -67,8 +64,7 @@ setting first.
 5. Move `.env`, `runs/` and the backup key into `/var/lib/alcaraz-attack-pipeline`
    with `install -o alcaraz -m 0600` / `chown -R alcaraz:alcaraz`, keeping modes.
 6. Move the checkout to `/srv/alcaraz-attack-pipeline`. Leaving it in
-   `/home/ubuntu` would need `o+x` on `/home/ubuntu`, which is 0700 on this VM
-   (checked 2026-10-16), and that would expose the rest of the home directory's
+   `<login-home>` would need `o+x` on `<login-home>`, which is 0700 by default, and that would expose the rest of the home directory's
    names.
 7. Teach `install-service.sh` a `--service-user alcaraz` option instead of
    `$SUDO_USER`, render `User=alcaraz`, `WorkingDirectory=` and `HOME` as above,
@@ -82,11 +78,10 @@ setting first.
 ## Rollback
 
 Stop the service, move `.env`, `runs/` and the backup key back to
-`/home/ubuntu/AlcarazAttackPipeline` with `ubuntu` ownership, reinstall the unit
+`<login-home>/AlcarazAttackPipeline` with login-user ownership, reinstall the unit
 with the current installer (which renders `User=$SUDO_USER`), start, and
 `verify.sh`. The publisher record and machine id do not change, so no handoff is
-needed. Restore the `NOPASSWD` sudo entry only if step 0 itself caused a
-problem.
+needed. Restore the previous sudo rule only if step 0 itself caused a problem.
 
 ## What it does not fix
 
