@@ -221,16 +221,17 @@ binding. Consequences:
   shows group-read from the ACL mask. The backend accepts that shape only when
   the ACL names this user alone. A check that insisted on "owned by me, no
   group bits" would refuse every real credential.
-- The service runs as `ubuntu`, the SSH login user, which also has
-  `NOPASSWD: ALL` sudo. Any `ubuntu` session, human or AI, can therefore get
-  the key through sudo regardless of where systemd puts the plaintext.
-- A plain `ubuntu` process can also open the running credential, without sudo.
+- The service runs as the SSH login user. If that user has unrestricted
+  sudo, any login session, human or AI, can get the key through sudo
+  regardless of where systemd puts the plaintext. Restrict sudo for the
+  service user.
+- A plain process of the unit's user can also open the running credential, without sudo.
   Measured on the VM on 2026-10-16 with a dummy credential in a transient unit
-  running as `ubuntu`: `/run/credentials/<unit>/` is a per-unit tmpfs
+  running as the unit's user: `/run/credentials/<unit>/` is a per-unit tmpfs
   (`ro,nosuid,nodev,noexec`) in the host mount namespace, the directory is
   `root:root 0550` with an ACL, the file `root:root 0440` with ACL
-  `user:1001:r--`, mask `r--`, other `---`. A separate SSH shell as `ubuntu`
-  opened it. So the plaintext is readable by every `ubuntu` session while the
+  `user:<uid>:r--`, mask `r--`, other `---`. A separate login shell as that user
+  opened it. So the plaintext is readable by every session of that user while the
   service runs; it is protected from other users and from backups, not from
   the login user.
 - The same test confirmed the rest of the path: `systemd-creds encrypt
@@ -242,7 +243,7 @@ binding. Consequences:
   refused outside one. All test state, including the host key it created, was
   removed afterwards.
 - `docs/vm-service-user-plan.md` is the fix: a dedicated no-login service user,
-  which only helps once `ubuntu`'s sudo needs a password.
+  which only helps once the login user's sudo is restricted.
 
 The backstops are unchanged: a key used only by this pipeline, a Console spend
 limit at or below $100, and rotation.
