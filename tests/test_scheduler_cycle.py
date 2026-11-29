@@ -1025,7 +1025,7 @@ def test_pipeline_invocation_normalizes_targets_destination_and_runs_dir(
     invocation = scheduler.resolve_pipeline_invocation(
         [
             "--accounts",
-            "@example_creator_e,example_creator_a",
+            "@Example_Creator_E,example_creator_a",
             "@example_creator_f",
             "--runs-dir",
             str(tmp_path / "child-runs"),
@@ -1340,7 +1340,7 @@ def test_registry_rewrite_keeps_the_configured_source_tiers(tmp_path) -> None:
 
     resolved = scheduler.resolve_registry_invocation(invocation, settings)
 
-    assert resolved.discovery_targets == ("example_creator_d", "example_creator_b_0")
+    assert resolved.discovery_targets == ("example_creator_b_0", "example_creator_d")
     # Newly registered accounts join the backup tier rather than displacing the
     # operator's chosen primaries.
     assert set(resolved.backup_targets) == {"example_creator_c", "example_creator_h", "example_creator_i"}

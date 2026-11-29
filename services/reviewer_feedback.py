@@ -355,7 +355,7 @@ _CATEGORY_PATTERNS: tuple[tuple[FeedbackCategory, tuple[str, ...]], ...] = (
     (
         FeedbackCategory.AEP_STYLE_MISMATCH,
         (
-            r"\b(?:sinner|alcaraz)[ ._-]?aep\b",
+            r"\bexample[ ._-]creator[ ._-]?[ab]\b",
             r"\baep[- ](?:style|inspired)\b",
             r"\bedit(?:s|ing)? (?:must|should|needs? to) (?:be |look )?(?:the )?same as\b",
             r"\bnot (?:the )?(?:kind|type|style) of edit\b",

@@ -4420,7 +4420,7 @@ async def test_optimizer_adds_no_attribution_without_the_grant_condition(
 def test_youtube_source_credit_is_derived_from_the_selected_source(tmp_path) -> None:
     source = SourceVideoAsset(
         platform=Platform.TIKTOK,
-        origin_account="@example_creator_b_0",
+        origin_account="@Example_Creator_B_0",
         video_url="https://www.tiktok.com/@example_creator_b_0/video/123456",
         source_id="123456",
         view_count=100_000,

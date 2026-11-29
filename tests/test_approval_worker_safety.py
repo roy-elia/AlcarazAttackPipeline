@@ -180,7 +180,7 @@ def test_approval_with_watermark_feedback_stays_approved() -> None:
     review = TelegramReviewOutcome(
         approved=True,
         feedback_text=(
-            "Perfect concept, but there is a watermakr by Sinner AEP that needs "
+            "Perfect concept, but there is a watermakr by Example Creator B that needs "
             "a clean replacement."
         ),
         categories=[FeedbackCategory.AEP_STYLE_MISMATCH],

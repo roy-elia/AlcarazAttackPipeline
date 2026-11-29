@@ -139,7 +139,7 @@ def test_raw_clip_needing_edits_maps_to_meaningful_edit() -> None:
 
 def test_reference_channel_feedback_maps_to_aep_style_mismatch() -> None:
     categories = classify_feedback(
-        "The edit should be like those of Sinner AEP or Alcaraz AEP on YouTube"
+        "The edit should be like those of Example Creator B or Example Creator A on YouTube"
     )
 
     assert categories == [FeedbackCategory.AEP_STYLE_MISMATCH]
@@ -175,7 +175,7 @@ def test_watermark_intervals_are_extracted_and_bounded() -> None:
 
 def test_watermark_typo_still_maps_to_source_watermark() -> None:
     categories = classify_feedback(
-        "There is a watermakr by Sinner AEP and it needs a clean replacement."
+        "There is a watermakr by Example Creator B and it needs a clean replacement."
     )
 
     assert FeedbackCategory.SOURCE_WATERMARK in categories
@@ -546,7 +546,7 @@ def test_approved_reviews_create_a_capped_positive_account_signal(tmp_path) -> N
                 approved=True,
                 feedback_text=None,
                 categories=[],
-                origin_account="@example_creator_a",
+                origin_account="@Example_Creator_A",
             )
         )
 
@@ -752,7 +752,7 @@ def test_aep_feedback_activates_original_story_grammar(tmp_path) -> None:
     )
     FeedbackStore.from_settings(settings).record(
         _review(
-            feedback_text="The edits should look like Alcaraz AEP",
+            feedback_text="The edits should look like Example Creator A",
             categories=[FeedbackCategory.AEP_STYLE_MISMATCH],
             reason=FeedbackCategory.AEP_STYLE_MISMATCH,
         )

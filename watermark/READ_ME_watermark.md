@@ -85,7 +85,7 @@ Measured against the reference recording, normalised to wordmark cap height:
 Three differences remain, all of them known:
 
 1. Colour. Orange instead of magenta - that was the brief.
-2. Character count. ALCARAZATTACK is 13 characters, example_creator_b is 6. At the
+2. Character count. ALCARAZATTACK is 13 characters, EXAMPLE_CREATOR_B is 6. At the
    same lockup width our letters are half as wide, so proportions tuned
    to the letters and proportions tuned to the whole lockup cannot both
    match. Bar and MADE BY are tuned to the letters.

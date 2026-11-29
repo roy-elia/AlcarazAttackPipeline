@@ -345,7 +345,7 @@ def test_clean_replacement_accounts_are_normalized_from_csv() -> None:
 
 def test_source_watermark_cleanup_accounts_are_explicit_and_normalized() -> None:
     settings = Settings(
-        source_watermark_cleanup_accounts="@example_creator_b, example_creator_e",
+        source_watermark_cleanup_accounts="@Example_Creator_B, Example_Creator_E",
         _env_file=None,
     )
 

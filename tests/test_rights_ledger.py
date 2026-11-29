@@ -37,7 +37,7 @@ def test_active_grant_is_normalized_and_found(tmp_path) -> None:
     grant = ledger.add(_grant())
 
     found = ledger.require_active_grant(
-        source_account="example_creator_a",
+        source_account="EXAMPLE_CREATOR_A",
         source_platform=Platform.YOUTUBE_SHORTS,
         destination_platform=Platform.TIKTOK,
         destination_territory="Cyprus",

@@ -172,7 +172,7 @@ def test_backup_accounts_default_to_an_empty_second_tier() -> None:
     assert state.backup_accounts == []
 
 
-@pytest.mark.parametrize("backup", ["example_creator_a", "example_creator_a"])
+@pytest.mark.parametrize("backup", ["example_creator_a", "EXAMPLE_CREATOR_A"])
 def test_backup_account_cannot_duplicate_a_primary_account(backup: str) -> None:
     """An account is primary or backup, never both."""
 
@@ -195,7 +195,7 @@ def test_backup_accounts_must_be_unique_like_target_accounts() -> None:
             source_platform=Platform.YOUTUBE_SHORTS,
             destination_platform=Platform.TIKTOK,
             target_accounts=["example_creator_a"],
-            backup_accounts=["example_creator_h", "example_creator_h"],
+            backup_accounts=["example_creator_h", "EXAMPLE_CREATOR_H"],
         )
 
     assert "backup_accounts must be unique" in str(excinfo.value)

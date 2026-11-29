@@ -45,7 +45,7 @@ a cached `@example_creator_b` clip, cross-checked against the removal footprint 
 
 Two figures are deliberately not matched.
 
-**Width.** `example_creator_b` is six characters and `@ALCARAZATTACK` is fourteen;
+**Width.** `EXAMPLE_CREATOR_B` is six characters and `@ALCARAZATTACK` is fourteen;
 matching 186px would drive the cap height to about 10px. Cap height is the
 property that carries "same size" to a viewer, so cap height is what gets
 matched and the width follows from the handle.
@@ -53,7 +53,7 @@ matched and the width follows from the handle.
 **The overline.** The reference stacks `MADE BY` above its handle. This build
 drops it and shows the handle alone. With a fourteen-character handle the
 second line would sit as a small caption over a much wider block rather than
-the balanced two-line lockup it forms over `example_creator_b`, and the handle is the only
+the balanced two-line lockup it forms over `EXAMPLE_CREATOR_B`, and the handle is the only
 thing that has to land.
 
 ## Timeline

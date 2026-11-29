@@ -477,11 +477,11 @@ synthetic injected marks:
 
 | Account | Mark | Note |
 |---|---|---|
-| `@example_creator_b` | MADE BY example_creator_b | ~3 s at t≈19–21 s, 2 of 4 clips |
-| `@example_creator_n` | TENNISPULSE | 4 of 4 |
+| `@example_creator_b` | MADE BY EXAMPLE_CREATOR_B | ~3 s at t≈19–21 s, 2 of 4 clips |
+| `@Example_Creator_N` | EXAMPLE_CREATOR_N | 4 of 4 |
 | `@example_creator_k` | example_creator_k | 4 of 4 |
-| `@example_creator_l` | ACETENNIS | 4 of 4 |
-| `@example_creator_p` | Tennis$G | persistent — the only always-on mark found |
+| `@example_creator_l` | EXAMPLE_CREATOR_L | 4 of 4 |
+| `@example_creator_p` | EXAMPLE_CREATOR_P | persistent — the only always-on mark found |
 | `@example_creator_d` | none | broadcast furniture only |
 | `@example_creator_a` | none | narrative captions, not a mark |
 | `@example_creator_q` | none | centred caption text |

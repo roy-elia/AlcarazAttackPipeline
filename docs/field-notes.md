@@ -812,11 +812,11 @@ synthetic injected marks.
 
 | Account | What is on screen | Verdict |
 |---|---|---|
-| `@example_creator_b` | MADE BY example_creator_b | mark, ~3 s at t≈19–21 s, 2 of 4 clips |
-| `@example_creator_n` | TENNISPULSE | mark, 4 of 4 |
+| `@example_creator_b` | MADE BY EXAMPLE_CREATOR_B | mark, ~3 s at t≈19–21 s, 2 of 4 clips |
+| `@Example_Creator_N` | EXAMPLE_CREATOR_N | mark, 4 of 4 |
 | `@example_creator_k` | example_creator_k | mark, 4 of 4 |
-| `@example_creator_l` | ACETENNIS | mark, 4 of 4 |
-| `@example_creator_p` | Tennis$G | mark, persistent — the only always-on one found |
+| `@example_creator_l` | EXAMPLE_CREATOR_L | mark, 4 of 4 |
+| `@example_creator_p` | EXAMPLE_CREATOR_P | mark, persistent — the only always-on one found |
 | `@example_creator_d` | NATIONAL BANK, ATP TOUR, tournament scorebug | broadcast only, nothing to remove |
 | `@example_creator_a` | narrative captions + BNP Paribas + emoji stickers | nothing to remove |
 | `@example_creator_q` | centred caption text | nothing to remove |
@@ -865,7 +865,7 @@ Audited 2026-10-24, five clips per account (the newest five of eight for
 | `example_creator_r_` | centred burned-in captions | captioned edit, no template |
 | `example_creator_m` | lyric-style text over cuts from many sources | captioned edit, no template |
 | `tgt.editzz` | landscape compilations, subtitles, an ATP Tour broadcast bug | captioned edit, no template |
-| `example_creator_b_` | heavy subtitles; its own "MADE BY example_creator_b" tag for about 1 s, moving between clips | captioned edit, no stable mark |
+| `example_creator_b_` | heavy subtitles; its own "MADE BY EXAMPLE_CREATOR_B" tag for about 1 s, moving between clips | captioned edit, no stable mark |
 | `example_creator_j` | dim grey italic wordmark near bottom-centre on nearly every shot, plus an end card | own mark, not removable by template |
 
 `example_creator_j` draws the wordmark at 0.12-0.15 of frame width and 0.85-0.91 down,

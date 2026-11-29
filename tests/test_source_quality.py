@@ -225,7 +225,7 @@ def test_filter_source_quality_rejects_generic_edit_without_tennis_action() -> N
         views=800_000,
         likes=20_000,
         duration=36,
-        transcript="Alcaraz AEP velocity edit.",
+        transcript="Example Creator A velocity edit.",
     )
     rally = _source(
         url_id="rally",
@@ -250,7 +250,7 @@ def test_source_content_score_rewards_actual_point_language() -> None:
     plain_edit = _source(
         url_id="plain-edit",
         views=900_000,
-        transcript="Alcaraz AEP edit.",
+        transcript="Example Creator A edit.",
     )
 
     assert source_content_score(rally) >= 3
@@ -419,7 +419,7 @@ def test_primary_exemption_matches_handles_case_insensitively_and_ignores_at() -
     settings = _settings().model_copy(
         update={"max_source_age_days": 90, "primary_source_ignores_max_age": True}
     )
-    old_primary = _aged_source(url_id="old-primary", account="@example_creator_a", age_days=200)
+    old_primary = _aged_source(url_id="old-primary", account="@Example_Creator_A", age_days=200)
 
     filtered, _logs = filter_source_quality(
         [old_primary],
@@ -524,9 +524,9 @@ def test_undated_source_is_still_accepted_without_a_floor() -> None:
 def test_account_normalisation_survives_leading_whitespace_and_at_sign() -> None:
     """The strip must precede the '@' removal or the prefix is never dropped."""
 
-    assert normalize_account_name(" @example_creator_a") == "example_creator_a"
+    assert normalize_account_name(" @Example_Creator_A") == "example_creator_a"
     assert normalize_account_name("@example_creator_d") == "example_creator_d"
-    assert normalize_account_name("  example_creator_b_0  ") == "example_creator_b_0"
+    assert normalize_account_name("  EXAMPLE_CREATOR_B_0  ") == "example_creator_b_0"
 
 
 def test_preferred_account_breaks_a_tie_between_equal_candidates() -> None:
@@ -587,7 +587,7 @@ def test_preferred_account_never_promotes_a_worse_clip() -> None:
 def test_preferred_account_matching_ignores_case_and_at_sign() -> None:
     """Same normalisation every other account comparison in the codebase uses."""
 
-    settings = _settings(preferred_source_accounts=frozenset({"@example_creator_b_0"}))
+    settings = _settings(preferred_source_accounts=frozenset({"@EXAMPLE_CREATOR_B_0"}))
 
     assert is_preferred_source_account(
         _source(url_id="a", views=100, account="example_creator_b_0"),
