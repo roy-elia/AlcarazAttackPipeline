@@ -83,7 +83,6 @@ are from the repository root.
 | Mock-to-live canary ladder | `docs/go-live.md` | Before any live canary |
 | Host paths, Python versions, Codex move | `docs/codex-migration.md` | New machine or new agent tool |
 | Oracle VM deployment and rollback | `deploy/oracle-free/README.md` | Touching the VM or the publisher-host guard |
-| Clean-plate watermark repair tool | `tools/README-clean-plate.md` | Running or tuning `tools/clean_plate.py` |
 | Remotion project and sign-off asset | `watermark/README.md`, `watermark/READ_ME_watermark.md` | Editing compositions or the channel mark |
 | Agent helper scripts | `bin/README.md` | Using `bin/q`, `bin/claude-fast`, `bin/claude-job` |
 
@@ -92,7 +91,7 @@ are from the repository root.
 | Request type | Read first | Load if needed |
 |---|---|---|
 | Low output, failed cycles, exit 21 | `docs/field-notes.md` (Reading the instruments, Renders) | `docs/pipeline-reference.md` (§17 "Fast orientation") |
-| Watermark detection or removal | `docs/field-notes.md` (Watermarks) | `tools/README-clean-plate.md`, `.claude/agents/watermark-qualifier.md` |
+| Watermark detection and avoidance | `docs/field-notes.md` (Watermarks) | `manage_watermark_templates.py` |
 | Remotion render or composition | `watermark/README.md` | `remotion-best-practices` skill, `docs/field-notes.md` (Renders, sign-off asset) |
 | Discovery, sources, rights | `docs/source-scout.md`, `docs/source-onboarding-bundle.md` | `docs/rights-outreach.md`, `docs/source-permission-request.md` |
 | Publishing, OAuth, platform audits | `docs/field-notes.md` (Publishing, External blockers) | `docs/google-oauth-verification.md`, `docs/youtube-compliance-audit.md`, `docs/tiktok-audit/app-review-payload.md` |

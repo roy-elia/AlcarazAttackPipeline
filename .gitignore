@@ -25,8 +25,6 @@ watermark-templates/
 *.wmpersist.pgm
 *.wmpersist.preview.png
 # Private marked-source deployment fixtures when configured outside runs/.
-watermark-canary/
-third_party/VideoSubtitleRemover/
 # Real-ESRGAN rescue weights, fetched by the operator rather than vendored.
 models/*.pth
 .langgraph_checkpoints.sqlite*

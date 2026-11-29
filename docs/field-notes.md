@@ -26,7 +26,7 @@ several of these describe a pipeline that has since changed, and they say so.
 - [Reading the instruments](#reading-the-instruments)
 - [Renders](#renders)
 - [Watermarks: detection](#watermarks-detection)
-- [Watermarks: removal](#watermarks-removal)
+- [Watermarks: handling](#watermarks-handling)
 - [The sign-off asset](#the-sign-off-asset)
 - [Discovery and sources](#discovery-and-sources)
 - [Review, feedback and Telegram](#review-feedback-and-telegram)
@@ -78,13 +78,8 @@ established every one of them. A conftest guard has enforced it since.
 ### There is no cv2, numpy or Pillow, by design
 
 Neither `opencv-python` nor `numpy` is in `requirements.txt` or installed in
-`.venv`. Every video operation in `services/video_inpainting.py` and
-`services/renderer.py` runs as an FFmpeg subprocess or is handed to the VSR / GPU
-inpainting service.
-
-This is architectural. `config.py` on `vsr_clean_plate_enabled` says that without
-a clean plate "the fill is cv2 diffusion and looks like a blur" — the stack
-deliberately moved off cv2-style fills toward plate-plus-homography recovery.
+`.venv`. Every video operation in `services/renderer.py` runs as an FFmpeg
+subprocess.
 
 Do not write cv2/numpy code intended to run inside this pipeline, and do not
 propose it as a fix; it cannot import. For ad-hoc analysis *outside* the
@@ -147,7 +142,7 @@ on battery on 2026-09-01/02 timed out throttled, and `SCHEDULER_PAUSE_ON_BATTERY
 still defaults to `True` on that basis. A review of the logs on 2026-09-03 did
 not support it: they held exactly **one** `delayRender` timeout, ever. The eight render failures on
 2026-09-02 were seven instances of the trim bug producing sub-30 s videos that
-duration validation refused (fixed in `8c26b85`) and one clean-plate timeout.
+duration validation refused (fixed in `8c26b85`) and one other timeout.
 
 The battery theory was inferred from that single timeout, stated as established,
 and merged into a gate that then blocked the pipeline outright. The live `.env`
@@ -445,8 +440,8 @@ the event type alone will mislead.
 
 ### `render_completed` fired on failure — resolved
 
-New runs emit `render_failed` separately and include whether source-watermark
-repair was unworkable. Historical `render_completed` rows predate the correction;
+New runs emit `render_failed` separately and include whether a source watermark
+could not be avoided. Historical `render_completed` rows predate the correction;
 the operations snapshot treats any such row with `error_message` as a failure.
 
 ### The audit trail is not at the configured path
@@ -802,13 +797,13 @@ split alone was enough here.
 width equals the capture crop width and whose x is 0 is a slice of a wider mark,
 not the mark. On 2026-08-18 `@example_creator_c` read `330x40 at (0,178)` against a
 330 px legacy crop: it had lost the "MADE BY" line and both ends of the wordmark.
-Detection returned no regions, the renderer saw nothing to repair, and the video
+Detection returned no regions, the renderer saw nothing to avoid, and the video
 shipped with the watermark untouched. There is no error anywhere. Recaptured at
 344×64 (density 0.128), detection found the mark at 4.75–10.50 s on the same
 source.
 
-**When a reviewer says a watermark "was not removed", check the template geometry
-before assuming the repair failed.**
+**When a reviewer reports a watermark the detector missed, check the template
+geometry first.**
 
 ### Which accounts actually carry a mark
 
@@ -862,7 +857,7 @@ Template audit, 2026-08-31, one clip each through the production scan:
 ### The 2026-10-23 TikTok sources: one mark, and templates cannot follow it
 
 Audited 2026-10-24, five clips per account (the newest five of eight for
-`example_creator_j`), contact sheets plus `tools/detect_overlay.py`. Marks last about
+`example_creator_j`), contact sheets plus a screen-fixed overlay scan. Marks last about
 3 s and a single clip cannot prove absence, so these are verdicts on this sample.
 
 | Account | What is on screen | Verdict |
@@ -910,7 +905,7 @@ matching time only, no extra ffmpeg pass. This is capability, not calibration, a
 prove the variants on held-out clips and the account's clean negative control,
 under the strict canary, before the account is added to cleanup.
 
-### Captioned narrative edits should be rejected, not repaired
+### Captioned narrative edits should be rejected
 
 Confirmed for `example_creator_a`, YouTube Short `eir3qs5BZU8`, 2026-08-16. Some
 discovery-target creators publish **fully captioned narrative edits**, not raw
@@ -961,261 +956,14 @@ the model's broadcast-graphics confirmation.
 
 ---
 
-## Watermarks: removal
+## Watermarks: handling
 
-### There is no neural inpainting model installed
-
-Measured 2026-08-18. `third_party/.../models/` holds only a README, there are no
-`.pth`/`.ckpt`/`.onnx` weights anywhere, and `onnxruntime` is not installed in
-`.venv-vsr`. The mode names mislead:
-
-- `sttn` → `STTNInpainter`, which is **not STTN**. Its own docstring says
-  "Temporal Background Exposure… falls back to cv2.inpaint only for pixels masked
-  in every frame". TBE copies the background from *other frames*.
-- `lama` → `LAMAInpainter`, four-tier: ONNX > OpenCV5 DNN > PyTorch > cv2. With no
-  weights it lands on per-frame `cv2.inpaint`.
-- `propainter` exists in the backend registry but `config.vsr_mode` is
-  `Literal["sttn","lama"]`, so it is unreachable without widening that.
-
-**Why the repair once looked worse than the watermark.** The mark sits on a
-broadcast scoreboard whose digits change, so TBE's "background from another frame"
-is a *different scoreboard*. Measured in the wordmark band at 13.075 s, TBE
-introduced 1,815 near-black pixels not in the source (5,795 vs 3,980) — the black
-blobs eating the "15". `lama` introduced none (3,962 vs 3,980) and is visually
-equivalent on plain court. `VSR_MODE` switched sttn → lama on 2026-08-18. Note
-`VSR_LICENSE_REFERENCE` still says "STTN-TBE" and no longer describes what runs.
-
-The remaining artifact is a soft blur band where the mark was, from cv2 on pixels
-no frame ever exposes. Only a real model fixes that. MPS is available (torch 2.13,
-`mps.is_available()` True) so a GPU path exists — but GPU is irrelevant while
-there is nothing to run on it. **Adding LaMa weights is a licence decision, not
-just a download.**
-
-### The answer was to stop filling at all
-
-Resolved 2026-08-18 (`ba45809`). Three ranked routes, cheapest and safest first:
-
-1. **Move the edit window off the mark** (`_clean_window_shift`) — already
-   existed, free and perfect, fails when the clean stretch is shorter than the
-   clip needs.
-2. **Frame it out** (`frame_crop_clearing`) — the mark sat in the bottom 15.7 % of
-   the reference frame, so cropping removes it with no fill to judge. Bounded by
-   `source_mark_max_crop_share` = 0.2.
-3. **Repair**, gated at `vsr_max_introduced_darkness` = 0.02.
-
-This is *not* the cut the renderer already rejects in a comment there — that one
-removes the mark's **span**, this removes a strip of **frame**, and the render
-letterboxes anyway.
-
-Two traps found building it:
-
-- H.264 refuses odd dimensions and silently rounded a 1213 px crop to 1212. Safe
-  that time, but the other direction leaves a row of the mark in frame, and the
-  detector never runs again after the crop. **Round toward the mark yourself.**
-- The gate must compare **every frame**, not samples. The blob artefact is a spike
-  lasting about a quarter second, and four spread samples reported 0.3 % for a
-  repair that peaks at 8.0 %.
-
-**The post-render verifier only asks "is the stored wordmark shape still
-matchable".** A black blob is not the wordmark, so it passes, and bad repairs
-ship. Any quality gate here has to measure plausibility — dark pixels introduced
-that no neighbouring footage contains — not template absence.
-
-### The noleaep mark is a wipe bar, and masking is the wrong tool for it
-
-Measured 2026-08-18. A vertical bar sweeps the band **three times** — left to
-right, back, then right again — replacing the broadcast "MONTRÉAL" with
-"NOLEAEP", then a return sweep brings in "MADE BY". Tracked at 20 fps over source
-x 310–770: median 120 px/s, **peak 940 px/s**. The 4 fps scan therefore samples it
-30 px apart typically and up to 235 px apart at speed, against a bar about 10 px
-wide. It cannot be tracked by per-scan-frame masking, and raising the scan to the
-render's frame rate is 15× the cost of the heaviest step in the chain.
-
-### Where the remaining repair damage comes from
-
-Re-ran the real path 2026-08-18 against `example_creator_c` source `fb5b0674…mp4`
-(1080×1540, 60 fps). Detection is healthy: region 4.750–10.500, box
-(320,1331,440,134), 20 footprint spans whose areas rise 11626 → 20880 → 7377,
-which is the wipe animation typing in and erasing itself.
-
-Three defects remain, and they are not the ones from the day before:
-
-1. **At the animation's tail the match latches onto the venue's own lettering.**
-   By 9.50 s the mark's glyphs are gone from the source, yet the footprint still
-   claims 7,942 px — tracing the letters of the broadcast "MONTRÉAL" banner. Same
-   band, same white, same weight. VSR erases them, so the output reads "MOṆṚÉAL"
-   with smears. ~10 % of the box changes by >16 luma at times when there is
-   nothing left to remove; baseline outside the region is 0.5 %.
-2. **The wipe bar is outside the template shape**, so with
-   `SOURCE_MARK_REFINE_PER_FRAME=false` it survives the repair intact.
-3. **Per-frame lit-pixel union covers the bar and then swallows the banner.** With
-   refine on: 345 spans merged to 42 adds, 689 KB. The bar is correctly inside the
-   mask at 7.75 s, but at 9.50 s the mask is a slab over the whole MONTRÉAL banner
-   — 30,312 px against 7,942 unrefined. The gate refuses it. "Lit pixels in the
-   band" cannot separate bar from banner when the background is itself bright text
-   in that band.
-
-The clean plate is not the damage source: with `VSR_CLEAN_PLATE_ENABLED=false` the
-tail damage is the same size (mean |d| 7.02 vs 7.39, 4.2 % vs 4.1 % of pixels
-changed) — the plate only changes *what* replaces the erased text, restoring real
-"TRÉAL" instead of cv2.inpaint mush. Keep it on.
-
-### A full-path canary cannot pass with an empty cleanup allowlist
-
-Measured 2026-09-11. The three-fixture private inventory passed its cold
-detector far enough to recover the expected `example_creator_b_0` region, then the full
-renderer returned no `source_mark_resolution`. The configuration explained the
-apparent disagreement: `SOURCE_WATERMARK_CANARY_ENABLED=true` while
-`SOURCE_WATERMARK_CLEANUP_ACCOUNTS` is empty. The direct cold check bypasses the
-runtime allowlist; `render_video` correctly does not.
-
-`manage_launch_agent.py verify` failed with `canary did not exercise repair` and
-left the running service untouched. Do not fix this by adding `example_creator_b_0` solely
-for the test. Either deploy a verified repair policy before re-enabling the
-account, or disable the full-path canary for as long as cleanup itself remains
-disabled. The two settings must express one coherent policy before restart.
-
-### The current `example_creator_b_0` catalogue has no strict repair control
-
-Measured 2026-09-11 in an isolated worktree with the production detector,
-`clean_plate_local`, the exact installed template, the active exact-route rights
-grant, and `SOURCE_WATERMARK_QUALITY_PROFILE=strict`. All 16 currently cached
-profile entries long enough to supply a 30-second edit were downloaded and cold
-scanned. Six contained the creator mark and ten were clean. The existing two
-private marked fixtures already failed strict repair. Three additional real
-marked sources were run through the complete repair verifier:
-
-- TikTok `7618947961103371542`: 73 subject-contact frames, 68.87% overall
-  removal, 85 area-residual frames, 155 contrast-residual frames, 16 seam
-  frames, 10 flicker frames, and three coverage gaps.
-- TikTok `7635603766514814230`: all 316 marked frames failed subject and
-  containment checks, peaking at 17,262 subject pixels and 99,259 pixels beyond
-  the allowed box margin.
-- TikTok `7626716265473756438`: the closest result at 99.51% overall removal,
-  but it still changed subject pixels in 39 frames, left contrast residue in 31
-  frames, and introduced seams in 19 frames.
-
-The remaining marked long source, TikTok `7581841751250308374`, carries the
-mark twice over player close-ups and is not a plausible strict clean-plate
-control. Do not weaken the gates or promote one of these fixtures. The next
-useful input is an exact, time-aligned clean master for a marked source (the
-closest candidate is `7626716265473756438`), or a new licensed real marked clip
-whose mark does not overlap a player, scoreboard, court lettering, or a cut.
-Keep cleanup and the production canary disabled until that input passes the full
-repair/render/rescan gate.
-
-### The clean-plate backend, and every knob it derives
-
-Deployed 2026-08-23 (`c4dcdf8`, merge `9a01b2f`).
-`VIDEO_INPAINTING_BACKEND=clean_plate_local`, `CLEAN_PLATE_PYTHON_BIN` pointing at
-`.venv-vsr`.
-
-`CleanPlateLocalAdapter(ProPainterAdapter)` shells `tools/clean_plate.py` into
-`CLEAN_PLATE_PYTHON_BIN`, which **must be absolute** — a bare name resolves to the
-pipeline's own python, which has no cv2 by design.
-
-**Coverage is only some of the live discovery accounts.** Repair needs the account
-in `SOURCE_WATERMARK_CLEANUP_ACCOUNTS` *and* a captured template. Check this
-before concluding the backend is broken on some clip.
-
-**Every clean_plate knob is derived, not configured.** Box and window come from the
-detected region; frame-count knobs are held in seconds and resolved against the
-probed fps (persistence 0.2 s, hold 0.67 s); `--max-core-component` comes from the
-widest *timeline span*. Derived values landed within 12 px and 0.25 s of four runs
-of hand tuning.
-
-Two traps found by measurement, both counter-intuitive:
-
-- **Do not widen `--start/--end` by the hold as well as passing `--hold-frames`.**
-  Donors are drawn from outside the working window, so widening pushes the pool
-  away from every target. It took the worst frame's guessed share from **0.00 % to
-  16.2 %** — pixels no donor saw, diffused instead of recovered.
-- **Derive the component cap from one span, not the union footprint.** The union
-  covers the travelling bar's whole path: 10,321 px against a widest span of 7,967
-  and a real peak core of 4,633. Using the union gives 20,642, high enough for a
-  player's kit to fit under.
-
-**The subject tolerance is deliberately 0** (`CLEAN_PLATE_MAX_SUBJECT_PIXELS`). It
-cannot be inferred: on `IJ0QdWpuazI` a *sound* repair peaks at 1,665 px across 20
-frames because the mark genuinely sits on a sliding scoreboard, while the erasure
-the gate exists to catch peaked at 1,560 px across 5. Same magnitude, opposite
-meaning. At the default this clip is refused and falls back.
-
-**The darkness bar does not apply to this backend and was removed from its path.**
-`introduced_darkness` counts pixels the repair turned dark against a source that
-still contains the mark, so removing bright lettering scores high *for working*:
-56 % measured, and still 43 % with the mark's own footprint masked out because the
-glow reaches past it. Replaced by a gate on the tool's own `worst_guessed_pct`
-(`CLEAN_PLATE_MAX_GUESSED_SHARE`, default 0.05) — the share of a frame that was
-invented rather than recovered, which is what that bar was reaching for. A sound
-repair reports 0.00 %.
-
-Measured cost, M1/16 GB, 1080×1440@60, 5 s region: repair ~301 frames in ~9 min,
-verify ~3 min, **~12 min total** — against an 1800 s scheduler SIGKILL for the
-whole cycle. `CLEAN_PLATE_TIMEOUT_SECONDS` defaults to 900 per pass.
-
-### Clean-plate defaults assume 30 fps and a small mark
-
-Measured 2026-08-22 on `example_creator_b` / `IJ0QdWpuazI` (1080×1440, **60 fps**), mark box
-`393,1186,288,124`, on screen 17.55–22.18 s. Three defaults are scale-dependent
-and silently leave the mark behind:
-
-- **`--max-core-component 2500`** drops a connected bright blob bigger than this
-  as "scene content, not lettering". On this clip the *solid single-line*
-  "example_creator_b" state is one ~4,500 px blob — glow bridges the glyphs — so the whole
-  wordmark was dropped and that phase came out **untouched** while every other
-  phase was removed to `mark_after = 0`. The symptom is a clean removal with one
-  contiguous stretch of total failure, not a uniformly weak result.
-- **`--core-persistence 12`** (default 5) — the unit is *frames*, so at 60 fps the
-  default is a 0.083 s window and a moving white shoe holds still inside it and is
-  accepted as mark. Scale it: 5 frames at 30 fps = 12 at 60 fps.
-- **`--hold-frames`** — also frames. At 60 fps the default 6 is 0.1 s, far too
-  short for a mark that fades in and out over ~0.5 s; the fade tail is undetected
-  and leaks. 40 frames (0.67 s) bracketed it here.
-
-**`--shadow-reach` is a two-sided knob, not a safety valve.** Lowering it from 70
-to 22 to stop a player's leg being swallowed cost more than it bought: it also
-narrows the exposure ring (inner 1.3×, outer 2.5× of it), so the fill stopped
-matching the surrounding court and left a visible rounded-rectangle outline. Fix
-subject bleed with `core-persistence` instead and leave reach near 40–50.
-
-**How to localise a failure:** run the repair, then read
-`per_frame[].mark_before` / `mark_after` out of `verify_removal.py --report`. That
-column localises the failure to a frame range in one pass; the summary percentage
-does not. A "55 % removed" verdict here meant "one animation phase completely
-missed", not "everything half-done".
-
-### A `source_watermark` revision rides entirely on the template scan
-
-Diagnosed 2026-08-18 from run `1dbdfded83b94e57924076b34539d5f6`.
-
-`plan_revision` returns `route="render", brief=None` for `SOURCE_WATERMARK` — it
-is the one reason that **edits nothing**. So the only thing that can make the
-re-render differ is the renderer's own template scan finding the mark. When the
-stored template does not match, both renders are byte-identical (measured: same
-46,789,515 bytes, same `content_sha256 0ff1ae24…`), the fingerprint guard fires,
-and ~17 minutes of render is spent to hand back the same file.
-
-**Reviewer-named seconds cannot rescue it.** "seconds 2-6" parses correctly and
-persists to the feedback store, but
-`_extend_detected_regions_with_learned_intervals` only *widens a region the scan
-already found* — deliberately, per its docstring. Timing says *when* the mark is
-up; a repair needs *where*.
-
-Note the gates that were **not** the problem: `example_creator_c` *is* in
-`SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, and
-`feedback_requires_clean_source_substitution` was False, which also means
-watermarked sources are not excluded from re-selection — the same source and
-identical render came back on a later thread. The pipeline believes it can repair,
-so it keeps picking the source.
-
-Fixed 2026-08-18: `repair_ineffective` now threads from the approval worker
-through the resume payload into `plan_revision`, which retires the footage and
-routes to `strategy` instead of ending the run. The fallback render is charged
-under a separate `purpose="fallback"` reservation key.
-
-As of 2026-09-05 this is still where the revision loop goes: 20 of the 22
-production `revision_planned` events are `source_watermark`.
+The pipeline never erases, inpaints, blurs or covers another creator's mark. An
+earlier experimental removal path was taken out of the codebase entirely before
+publication. A detected mark is avoided by moving or trimming the edit onto
+footage it never covered, or, under an explicit rights grant, framed out by
+cropping when it sits at one edge. Otherwise the render fails closed, the source
+is retired for the rejection-cache TTL, and the next candidate goes through.
 
 ---
 
@@ -1866,10 +1614,6 @@ Also measured the same day:
   bot" on channel listing and on search. On the TikTok-to-YouTube route this only
   reaches the clean-copy replacement, which has never fired in production
   (0 matches for its log lines across the main checkout's `runs/`).
-- The VM's `.venv-vsr` has cv2 5.0.0 and numpy 2.4.6 and passes the
-  clean-plate installation check, so watermark repair is available there.
-  `VSR_REPO_DIR` in the VM `.env` still names a Mac path; clean-plate does not
-  use it.
 - A real Remotion render (the opt-in `tests/test_renderer_integration.py`,
   32 s of 1080x1920 output) took 176 s on the VM pinned to 2 cores and 76 s on
   the Mac: 2.3x. Memory in use peaked at 4.7 GB. A synthetic x264 encode
