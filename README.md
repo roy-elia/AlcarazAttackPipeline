@@ -329,7 +329,7 @@ checks the mobile app. They never publish a post themselves.
 
 After a valid render and before metadata generation, the pipeline runs a bounded
 Trend Intelligence agent. It ranks public metadata already present in the
-discovery pool and gives Agent 4 sanitized examples of title openings, caption
+discovery pool and gives the metadata optimizer sanitized examples of title openings, caption
 patterns, recurring hashtags, and short tennis phrases. The profile is advisory:
 source facts and rights controls still determine the final metadata, and trend
 text is treated as untrusted input.

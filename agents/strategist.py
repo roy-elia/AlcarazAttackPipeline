@@ -1,4 +1,4 @@
-"""Agent 2: Creative strategist."""
+"""Creative strategist used by the graph's strategy node."""
 
 from __future__ import annotations
 

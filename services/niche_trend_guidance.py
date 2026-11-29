@@ -3,7 +3,7 @@
 The digest already measures which niche patterns are gaining and losing ground,
 using the competitor ledger the pipeline keeps anyway. Until now that reading
 reached a human once a week and nothing else. This module hands the same reading
-to Agent 4 at the moment it writes metadata.
+to the metadata optimizer at the moment it writes metadata.
 
 Advisory by construction. The block this builds is appended to the optimizer
 prompt *after* the platform rules and the naming limits, and says so in its own

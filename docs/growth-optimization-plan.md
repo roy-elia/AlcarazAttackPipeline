@@ -132,7 +132,7 @@ source.
 **Trend findings are context, not configuration.** The rising/fading section
 compares competitor cohorts against each other, and the digest deliberately does
 not promote it into "Do this week". `NICHE_TREND_GUIDANCE_ENABLED` passes that
-same reading to Agent 4 with its evidence attached, positioned after the naming
+same reading to the metadata optimizer with its evidence attached, positioned after the naming
 limits and before the platform rules so both still bind it. The model may use a
 rising pattern to choose between phrasings the source already supports; it may
 not use one to widen what it is allowed to name.

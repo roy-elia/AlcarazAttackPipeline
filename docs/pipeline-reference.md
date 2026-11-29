@@ -180,7 +180,7 @@ before it renders a post TikTok will refuse). An unusable **primary** account
 fails the run; an unusable **backup** is dropped from the tier with a `WARNING:`
 line, because a backup is optional by construction.
 
-### scout — `scout_node` (Agent 1)
+### scout — `scout_node`
 Fetches candidates, then applies gates in a fixed order
 (`_qualify_scout_candidates`):
 
@@ -210,7 +210,7 @@ schedule, the run stops instead of escalating. Both guards were rewritten on
 2026-08-11 because they were computed from the survivors rather than from what
 did the rejecting, and consequently fired on almost every cycle.
 
-### strategy — `strategy_node` (Agent 2, `agents/strategist.py`)
+### strategy — `strategy_node` (`agents/strategist.py`)
 Produces a `CreativeBrief`: which source, which clips with source-relative
 timestamps and roles (`primary` / `replay`), a grounded 3–7 word hook, and fact
 checks. The LLM chooses only the hook text — clip timing is deterministic, which
@@ -220,7 +220,7 @@ receives a stable control/treatment assignment. Treatment adds one grounded
 3–12 word visible-action observation; unsupported names, scores, outcomes,
 contacts, and hype fall back to deterministic copy.
 
-### render — `render_node` (Agent 3, `services/renderer.py`)
+### render — `render_node` (`services/renderer.py`)
 The largest and most failure-prone stage. 4,107 lines. It transcodes the source
 if needed, runs the watermark detection and removal ladder (§6), then invokes
 Remotion through `watermark/scripts/renderEdit.mjs` to produce a 1080×1920 H.264
@@ -235,12 +235,12 @@ score shown to the reviewer. Terminal production attempts record elapsed time,
 retry count, outcome, and the score in a private 30-day ledger.
 
 ### trend_intelligence — `agents/trend_intelligence.py`
-Ranks public metadata already in the discovery pool and hands Agent 4 sanitized
+Ranks public metadata already in the discovery pool and hands the optimizer sanitized
 title openings, caption patterns, hashtags and phrases. Advisory only; trend text
 is treated as untrusted input and cannot widen what the optimizer is allowed to
 name.
 
-### optimize — `optimize_node` (Agent 4)
+### optimize — `optimize_node`
 Generates platform metadata: title, caption, tags, hashtags, attribution,
 playlist. Output is checked for **grounding** — every named player, event and
 outcome must be supported by the source facts. Ungrounded output is repaired or
@@ -281,7 +281,7 @@ charged against `RUN_BUDGET_MAX_DAILY_RENDERS` before it starts. A revision that
 comes back byte-identical is detected by fingerprint and ends the run saying the
 note could not be applied.
 
-### publish — `publish_node` (Agent 5, `services/publisher.py`)
+### publish — `publish_node` (`services/publisher.py`)
 Resumable chunked upload to YouTube (with opt-in playlist filing and processing polling)
 or TikTok Direct Post / Inbox draft. Every attempt is written to a transactional
 `publish_attempts` ledger with `UNIQUE (source_platform, source_key,
@@ -542,7 +542,7 @@ Apify (optional, budget-disabled) · tesseract (OCR, via Homebrew).
 ### Root entry points
 | File | Lines | Purpose |
 |---|---|---|
-| `graph.py` | 3,468 | LangGraph definition, all five agent nodes, routing |
+| `graph.py` | 3,468 | LangGraph definition: all ten nodes, conditional routing, the approval interrupt |
 | `config.py` | 3,504 | `Settings` — 376 fields, validators, fail-closed rules |
 | `models.py` | 1,548 | Pydantic state, briefs, assets, results, enums |
 | `scheduler.py` | 1,571 | budget/window/cadence gate, subprocess lifecycle |

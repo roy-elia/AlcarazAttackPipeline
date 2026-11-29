@@ -303,7 +303,7 @@ async def preflight_node(state: PipelineState) -> dict:
 
 
 async def scout_node(state: PipelineState) -> dict:
-    """Agent 1: fetch recent videos for every configured target account."""
+    """Scout node: fetch recent videos for every configured target account."""
 
     state = PipelineState.model_validate(state)
     settings = get_settings()
@@ -1183,7 +1183,7 @@ async def _filter_downloadable_videos(
 
 
 async def strategy_node(state: PipelineState) -> dict:
-    """Agent 2: generate the CreativeBrief."""
+    """Strategy node: generate the CreativeBrief."""
 
     state = PipelineState.model_validate(state)
     try:
@@ -1231,7 +1231,7 @@ async def strategy_node(state: PipelineState) -> dict:
 
 
 async def render_node(state: PipelineState) -> dict:
-    """Agent 3: render the active CreativeBrief through the render service."""
+    """Render node: render the active CreativeBrief through the render service."""
 
     state = PipelineState.model_validate(state)
     if state.active_brief is None:
@@ -1739,7 +1739,7 @@ async def revision_node(state: PipelineState) -> dict:
 
 
 async def optimize_node(state: PipelineState) -> dict:
-    """Agent 4: generate metadata that the reviewer will approve with the video."""
+    """Optimize node: generate metadata that the reviewer will approve with the video."""
 
     state = PipelineState.model_validate(state)
     if state.active_brief is None:
@@ -3455,7 +3455,7 @@ async def publication_options_node(state: PipelineState) -> dict:
 
 
 async def publish_node(state: PipelineState) -> dict:
-    """Agent 5: publish approved, optimized output to target platforms."""
+    """Publish node: publish approved, optimized output to target platforms."""
 
     return await _publish_node(state, allow_reconciliation_retry=False)
 
