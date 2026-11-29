@@ -14,6 +14,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 
 | File | Summary (one line) | Read when | Owner |
 |---|---|---|---|
+| `operations.md` | Full operator guide: every feature, setting and command (moved from the README on 2026-11-29) | Changing a feature or a setting | roy-elia |
 | `pipeline-reference.md` | What the system is, how it works, what runs where, what is broken, what is next | New to the project, or changing architecture | roy-elia |
 | `field-notes.md` | Measured findings, eliminated hypotheses and gotchas, dated | Before any investigation or measurement | roy-elia |
 | `next-steps.md` | Short operational queue (current as of 2026-09-11; parts stale) | Picking the next task | roy-elia |
@@ -78,7 +79,7 @@ are from the repository root.
 | Measured findings and eliminated hypotheses | `docs/field-notes.md` | Before any investigation or measurement |
 | Open work | `docs/next-steps.md` | Picking the next task (parts are stale) |
 | Owner decisions and why | `docs/decisions/` | Before reopening a settled choice |
-| Feature-level docs and settings | `README.md` | Changing a feature or a setting |
+| Feature-level docs and settings | `docs/operations.md` | Changing a feature or a setting |
 | Mock-to-live canary ladder | `docs/go-live.md` | Before any live canary |
 | Host paths, Python versions, Codex move | `docs/codex-migration.md` | New machine or new agent tool |
 | Oracle VM deployment and rollback | `deploy/oracle-free/README.md` | Touching the VM or the publisher-host guard |

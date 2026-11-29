@@ -1272,7 +1272,7 @@ Each of these has produced at least one wrong conclusion.
   to re-derive; check before investigating anything
 - [`docs/codex-migration.md`](codex-migration.md) — what the assistant harness
   provided and what replaces it
-- [`README.md`](../README.md) — feature-level user documentation
+- [`README.md`](../README.md) — project overview; [`docs/operations.md`](operations.md) — feature-level operator guide
 - [`docs/go-live.md`](go-live.md) — the staged mock-to-live canary ladder
 - [`docs/next-steps.md`](next-steps.md) — open work with full measurement notes
 - [`docs/growth-optimization-plan.md`](growth-optimization-plan.md) — supply
