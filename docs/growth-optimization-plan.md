@@ -7,26 +7,6 @@ tags: []
 ---
 # Growth Optimization Plan
 
-## Scope and success criteria
-
-The pipeline can improve supply, retention, continuity, and metadata quality, but
-it cannot guarantee platform eligibility or reach. YouTube currently requires
-1,000 subscribers and 10 million valid public Shorts views in 90 days for the
-Shorts route into YPP. YouTube also reviews the channel for reused and
-non-original content; a rights grant alone does not make a minimally changed
-repost monetizable.
-
-TikTok Creator Rewards is a different content product from the current 20-45
-second repurposing route. Qualifying reward videos must be original,
-high-quality, and at least one minute long. Build a separate 60-90 second,
-creator-led analysis format before treating Creator Rewards as a revenue target.
-
-Official references:
-
-- https://support.google.com/youtube/answer/72851
-- https://support.google.com/youtube/answer/12504220
-- https://support.tiktok.com/en/business-and-creator/creator-rewards-program/creator-rewards-program
-
 ## Phase 1: rights-safe supply expansion
 
 The configured YouTube search set now covers:
@@ -64,7 +44,7 @@ vision on a cropped preview, preserve source geometry with contain/letterbox
 framing, and show the exact result in Telegram. Bind the crop plan to the
 approval digest. If the recheck fails, substitute a clean rights-cleared source
 or reject it. A creator watermark is not a salvageable text overlay and must
-follow the existing rights-gated cleanup or clean-source path.
+follow the existing avoidance or clean-source path.
 
 ## Phase 2: retention and feedback
 
@@ -152,7 +132,7 @@ source.
 **Trend findings are context, not configuration.** The rising/fading section
 compares competitor cohorts against each other, and the digest deliberately does
 not promote it into "Do this week". `NICHE_TREND_GUIDANCE_ENABLED` passes that
-same reading to Agent 4 with its evidence attached, positioned after the naming
+same reading to the metadata optimizer with its evidence attached, positioned after the naming
 limits and before the platform rules so both still bind it. The model may use a
 rising pattern to choose between phrasings the source already supports; it may
 not use one to widen what it is allowed to name.

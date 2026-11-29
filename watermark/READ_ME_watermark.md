@@ -3,6 +3,7 @@
 ## Files
 
     AlcarazAttack_watermark_ALPHA.mov      ProRes 4444 + alpha, 1215x2160, 60fps, 286 frames (4.77s)
+                                           (47 MB master, kept outside the repository)
     AlcarazAttack_watermark_preview.mp4    920x280 preview of the band, CRF 14
     AlcarazAttack_watermark.comp           the Fusion composition, portable copy
     awm4/                                  the 286 source PNGs (RGBA) — keep as master
@@ -84,7 +85,7 @@ Measured against the reference recording, normalised to wordmark cap height:
 Three differences remain, all of them known:
 
 1. Colour. Orange instead of magenta - that was the brief.
-2. Character count. ALCARAZATTACK is 13 characters, example_creator_b is 6. At the
+2. Character count. ALCARAZATTACK is 13 characters, EXAMPLE_CREATOR_B is 6. At the
    same lockup width our letters are half as wide, so proportions tuned
    to the letters and proportions tuned to the whole lockup cannot both
    match. Bar and MADE BY are tuned to the letters.

@@ -70,10 +70,10 @@ DEFAULT_TIKTOK_SEARCH_QUERIES = [
 # on YouTube. Handle drift is per platform - example_creator_a is dead on TikTok and is
 # the live YouTube channel - so the mapping only applies to YouTube discovery.
 YOUTUBE_PROFILE_ALIASES = {
-    "alcaraz aep": "example_creator_a",
+    "example creator a": "example_creator_a",
     "example_creator_d": "example_creator_a",
     "example_creator_e": "example_creator_a",
-    "sinner aep": "example_creator_b",
+    "example creator b": "example_creator_b",
     "example_creator_f": "example_creator_b",
 }
 

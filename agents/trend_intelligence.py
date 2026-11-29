@@ -1,4 +1,4 @@
-"""Agent that gathers bounded niche metadata signals for Agent 4."""
+"""Graph node that gathers bounded niche metadata signals for the optimizer."""
 
 from __future__ import annotations
 

@@ -1458,7 +1458,7 @@ hollow letterforms and the parked bar should read as the same design language.
 
 Two differences are intended and must **not** be "fixed": the reference carries
 a `MADE BY` overline and this build does not, and the reference is 186px wide
-against this build's ~335px because `example_creator_b` is six characters and
+against this build's ~335px because `EXAMPLE_CREATOR_B` is six characters and
 `@ALCARAZATTACK` is fourteen. Both are recorded in the design doc.
 
 - [ ] **Step 4: Clean up and commit**

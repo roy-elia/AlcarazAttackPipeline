@@ -55,7 +55,7 @@ def _asset(account: str, source_id: str) -> SourceVideoAsset:
 def test_tiktok_ytdlp_command_is_profile_only_and_bounded(tmp_path) -> None:
     service = ScraperService(settings=_settings(tmp_path))
 
-    command = service._ytdlp_tiktok_discovery_command("@example_creator_c")
+    command = service._ytdlp_tiktok_discovery_command("@Example_Creator_C")
 
     assert command[1:3] == ["-m", "yt_dlp"]
     assert "--ignore-config" in command
@@ -260,7 +260,7 @@ async def test_local_tiktok_discovery_reuses_private_ttl_cache(
     monkeypatch.setattr(service, "_request_ytdlp_tiktok_videos", request)
 
     first = await service.fetch_recent_videos(
-        "@example_creator_c",
+        "@Example_Creator_C",
         Platform.TIKTOK,
     )
     second = await service.fetch_recent_videos(
@@ -579,7 +579,7 @@ ALCARAZ_SEC_UID = (
 def test_sec_uid_setting_parses_handle_pairs(tmp_path) -> None:
     settings = _settings(
         tmp_path,
-        tiktok_account_sec_uids=f" @example_creator_d={ALCARAZ_SEC_UID} ,",
+        tiktok_account_sec_uids=f" @Example_Creator_D={ALCARAZ_SEC_UID} ,",
     )
 
     assert settings.tiktok_account_sec_uids == {"example_creator_d": ALCARAZ_SEC_UID}
@@ -618,7 +618,7 @@ def test_mapped_account_is_listed_by_sec_uid_with_impersonation(
         )
     )
 
-    mapped = service._ytdlp_tiktok_discovery_command("@example_creator_d")
+    mapped = service._ytdlp_tiktok_discovery_command("@Example_Creator_D")
     unmapped = service._ytdlp_tiktok_discovery_command("example_creator_c")
 
     assert mapped[-2:] == ["--", f"tiktokuser:{ALCARAZ_SEC_UID}"]

@@ -178,7 +178,7 @@ def test_tiktok_discovery_command_impersonates_when_enabled(monkeypatch, tmp_pat
         )
     )
 
-    command = service._ytdlp_tiktok_discovery_command("@example_creator_c")
+    command = service._ytdlp_tiktok_discovery_command("@Example_Creator_C")
 
     assert command[command.index("--impersonate") + 1] == "chrome"
     assert command[-2:] == ["--", "https://www.tiktok.com/@example_creator_c"]
@@ -199,7 +199,7 @@ def test_tiktok_discovery_command_fails_closed_without_curl_cffi(
     )
 
     with pytest.raises(YtDlpImpersonationUnavailableError):
-        service._ytdlp_tiktok_discovery_command("@example_creator_c")
+        service._ytdlp_tiktok_discovery_command("@Example_Creator_C")
 
 
 def _tiktok_state() -> PipelineState:

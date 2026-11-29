@@ -1025,7 +1025,7 @@ def test_pipeline_invocation_normalizes_targets_destination_and_runs_dir(
     invocation = scheduler.resolve_pipeline_invocation(
         [
             "--accounts",
-            "@example_creator_e,example_creator_a",
+            "@Example_Creator_E,example_creator_a",
             "@example_creator_f",
             "--runs-dir",
             str(tmp_path / "child-runs"),
@@ -1340,7 +1340,7 @@ def test_registry_rewrite_keeps_the_configured_source_tiers(tmp_path) -> None:
 
     resolved = scheduler.resolve_registry_invocation(invocation, settings)
 
-    assert resolved.discovery_targets == ("example_creator_d", "example_creator_b_0")
+    assert resolved.discovery_targets == ("example_creator_b_0", "example_creator_d")
     # Newly registered accounts join the backup tier rather than displacing the
     # operator's chosen primaries.
     assert set(resolved.backup_targets) == {"example_creator_c", "example_creator_h", "example_creator_i"}
@@ -1455,7 +1455,7 @@ def test_failure_detail_is_never_borrowed_from_another_supervisor(tmp_path) -> N
     ("category", "expected_kind", "expected_text"),
     [
         ("render", "render_failed", "Remotion render timed out"),
-        ("watermark_removal", "watermark_failed", "could not repair"),
+        ("watermark_removal", "watermark_failed", "could not be avoided"),
         ("preflight", "preflight_failed", "Ollama model is not installed"),
     ],
 )
@@ -1467,7 +1467,7 @@ def test_failed_child_alert_names_its_stage(
 ) -> None:
     summary = {
         "render": "Remotion render timed out",
-        "watermark_removal": "clean-plate could not repair the watermark",
+        "watermark_removal": "the watermark could not be avoided",
         "preflight": "required Ollama model is not installed",
     }[category]
     (tmp_path / scheduler.DISCOVERY_REASONS_FILENAME).write_text(
