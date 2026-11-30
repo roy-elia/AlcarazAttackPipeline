@@ -875,8 +875,7 @@ to retain if the product genuinely expands.
 listed it. It has since been removed from both `APPROVED_SOURCE_ACCOUNTS`
 and `SOURCE_WATERMARK_CLEANUP_ACCOUNTS`, and the registry has it disabled
 (`profile_restricted`, 81 consecutive failures, zero candidates ever). Its rights
-grant is still in the ledger but nothing can reach it. Nothing to do; the
-That queue entry was stale and has been removed.
+grant is still in the ledger but nothing can reach it. Nothing to do; that queue entry was stale and has been removed.
 
 ### Broken at the production snapshot
 
