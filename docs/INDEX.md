@@ -17,10 +17,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `operations.md` | Full operator guide: every feature, setting and command (moved from the README on 2026-11-29) | Changing a feature or a setting | roy-elia |
 | `pipeline-reference.md` | What the system is, how it works, what runs where, what is broken, what is next | New to the project, or changing architecture | roy-elia |
 | `field-notes.md` | Measured findings, eliminated hypotheses and gotchas, dated | Before any investigation or measurement | roy-elia |
-| `next-steps.md` | Short operational queue (current as of 2026-09-11; parts stale) | Picking the next task | roy-elia |
 | `working-rules-reference.md` | Background, traps and command table behind the `AGENTS.md` rules (moved from it) | A rule in `AGENTS.md` points there, or you need a command | roy-elia |
-| `owner-questions.md` | Open questions only the owner can settle (moved from `AGENTS.md`) | A fact in the router conflicts with another file | roy-elia |
-| `codex-migration.md` | What was tied to Claude Code, what carries over, what protection is lost | New machine or new agent tool | roy-elia |
 | `go-live.md` | Staged mock-to-live canary ladder (moved from the repository root on 2026-11-24) | Before any live canary | roy-elia |
 | `private-backups.md` | Encrypted private-state backups: key handling, create, verify, drill | Taking, checking or restoring a backup | roy-elia |
 | `warm-recovery.md` | Off-machine recovery kit and quarterly test | Planning disaster recovery | roy-elia |
@@ -56,16 +53,6 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `decisions/2026-08-16-keep-letterbox-bars.md` | Keep black letterbox bars; blurred, branded and crop-to-fill were declined | Before proposing a framing change | roy-elia |
 | `decisions/2026-10-10-oracle-always-free-host.md` | Run on an Oracle Always Free VM; reverses the 2026-08-16 assessment | Touching hosting or the VM | roy-elia |
 
-## Design specs and implementation plans (`specs/`, `plans/`)
-
-| File | Summary (one line) | Read when | Owner |
-|---|---|---|---|
-| `specs/INDEX.md` | Index of the dated design specs (Telegram, revision loop, uptime ping, sign-off sweep, scan cache, weekly digest) | Changing a feature that has a spec, or writing a new spec | roy-elia |
-| `plans/INDEX.md` | Index of the dated implementation plans that follow those specs | Tracing how a feature was built | roy-elia |
-
-Plans and specs are dated records. Several still name claude/review-fixes; read it
-as `main` (`working-rules-reference.md` §2).
-
 ## Whole-repository document index
 
 Moved verbatim from `AGENTS.md` on 2026-11-24. Paths in this table and the next
@@ -77,11 +64,9 @@ are from the repository root.
 | Every docs file, placement table, sources of truth | `docs/INDEX.md` | Placing or finding any file |
 | What the system is and how it works | `docs/pipeline-reference.md` | New to the project, or changing architecture |
 | Measured findings and eliminated hypotheses | `docs/field-notes.md` | Before any investigation or measurement |
-| Open work | `docs/next-steps.md` | Picking the next task (parts are stale) |
 | Owner decisions and why | `docs/decisions/` | Before reopening a settled choice |
 | Feature-level docs and settings | `docs/operations.md` | Changing a feature or a setting |
 | Mock-to-live canary ladder | `docs/go-live.md` | Before any live canary |
-| Host paths, Python versions, Codex move | `docs/codex-migration.md` | New machine or new agent tool |
 | Oracle VM deployment and rollback | `deploy/oracle-free/README.md` | Touching the VM or the publisher-host guard |
 | Remotion project and sign-off asset | `watermark/README.md`, `watermark/READ_ME_watermark.md` | Editing compositions or the channel mark |
 | Agent helper scripts | `bin/README.md` | Using `bin/q`, `bin/claude-fast`, `bin/claude-job` |
@@ -95,7 +80,7 @@ are from the repository root.
 | Remotion render or composition | `watermark/README.md` | `remotion-best-practices` skill, `docs/field-notes.md` (Renders, sign-off asset) |
 | Discovery, sources, rights | `docs/source-scout.md`, `docs/source-onboarding-bundle.md` | `docs/rights-outreach.md`, `docs/source-permission-request.md` |
 | Publishing, OAuth, platform audits | `docs/field-notes.md` (Publishing, External blockers) | `docs/google-oauth-verification.md`, `docs/youtube-compliance-audit.md`, `docs/tiktok-audit/app-review-payload.md` |
-| Telegram review and feedback | `docs/field-notes.md` (Review, feedback and Telegram) | `docs/specs/2026-08-13-reject-reason-revision-loop-design.md` |
+| Telegram review and feedback | `docs/field-notes.md` (Review, feedback and Telegram) | `services/` and `graph.py` (revision loop) |
 | Hosting, VM, deploy | `deploy/oracle-free/README.md` | `docs/vm-service-user-plan.md` |
 | Backups and recovery | `docs/private-backups.md` | `docs/warm-recovery.md` |
 | Original content and growth | `docs/growth-optimization-plan.md` | `docs/creator-original-pilot.md`, `docs/original-analysis-format.md`, `docs/next-level-controls.md` |
@@ -113,7 +98,6 @@ are from the repository root.
 | Deployment files for a host | `deploy/<target>/` | manual | Yes |
 | Tracked configuration | `config/` | manual | Yes |
 | A measured finding or eliminated hypothesis | `docs/field-notes.md`, in the section that owns the topic | manual | Yes |
-| Design spec or implementation plan | `docs/specs/` or `docs/plans/`, `YYYY-MM-DD-<topic>.md` | manual | Yes |
 | A decision and its reasoning | `docs/decisions/YYYY-MM-DD-<topic>.md` | manual | Yes |
 | Session handoff | `state/alcaraz-attack-pipeline/HANDOFF.md` | handoff | No (local only) |
 | Migration or coordinator log for a host move | `state/alcaraz-attack-pipeline/` | manual | No (local only) |
@@ -127,7 +111,7 @@ are from the repository root.
 - Pipeline code: top-level entry points, `services/`, `agents/`, `metadata_engine/`. Tests: `tests/`.
 - Render project: `watermark/` (launchd renders from it; see `docs/field-notes.md` before deleting anything there).
 - One-off tools: `tools/`. Deployment targets: `deploy/`. Tracked configuration: `config/`.
-- Measured findings: `docs/field-notes.md`. Design specs and plans: `docs/specs/` and `docs/plans/`, date-prefixed.
+- Measured findings: `docs/field-notes.md`.
 - Decisions: `docs/decisions/YYYY-MM-DD-<topic>.md`.
 - Session handoff: `state/alcaraz-attack-pipeline/HANDOFF.md` (local, untracked).
 - Runtime state, ledgers, templates and audit data stay in `runs` (ignored). Drafts go in `output/`, scratch in `temp/` (both ignored, created on first use).
@@ -143,7 +127,7 @@ are from the repository root.
 | Review decisions and reviewer feedback | Telegram review flow, persisted to the host's feedback store | Not stored | `docs/field-notes.md` |
 | Public privacy policy and terms | Owner question: this repo's `docs/` or the public alcaraz-attack-policies site | Text copy | `docs/google-oauth-verification.md` |
 | Platform audit and verification status | Google Cloud console, TikTok developer portal | Drafts and status notes | `docs/google-oauth-verification.md`, `docs/tiktok-audit/app-review-payload.md` |
-| Tickets and bugs | Owner question (GitHub Issues not evidenced) | `docs/next-steps.md` holds the operational queue | none |
+| Tickets and bugs | Owner question (GitHub Issues not evidenced) | none | none |
 
 ## Rules for this folder
 
