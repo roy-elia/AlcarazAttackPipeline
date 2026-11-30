@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/roy-elia/AlcarazAttackPipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/roy-elia/AlcarazAttackPipeline/actions/workflows/ci.yml)
 
+**[Try the demo](https://roy-elia.github.io/?demo=pipeline)** · Simulated walkthrough; nothing is published. More projects: [roy-elia.github.io](https://roy-elia.github.io)
+
 A human-in-the-loop content pipeline that turns **licensed** short-form tennis
 footage into vertical edits and publishes them to YouTube Shorts or TikTok, but
 only after a person approves the exact video and metadata in Telegram.
