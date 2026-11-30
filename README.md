@@ -68,7 +68,9 @@ flowchart TD
 - **Rights ledger.** `services/rights_ledger.py` stores licence grants in SQLite,
   scoped by source account, source platform, destination platform, territory and
   validity window. Live publishing is refused unless an active, complete grant
-  covers the exact route; placeholder evidence fails closed.
+  covers the exact route. A grant whose licensor or evidence reference is still the
+  legacy "fill in" sentinel counts as having no real rights evidence and is
+  rejected.
 - **Digest-bound approvals.** The approval interrupt carries a SHA-256 of the
   rendered file and a second SHA-256 over everything that will be posted
   (`_approval_payload_sha256` in `graph.py`): destination, metadata and post

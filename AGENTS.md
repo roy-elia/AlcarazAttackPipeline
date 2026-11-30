@@ -81,7 +81,7 @@ a human approves.
 - Integration branch: `main` (§2). Work in a worktree (§1) and merge back through a pull request.
 - Hosts: launchd LaunchAgents on the Mac main checkout (§1), and an Oracle
   Always Free VM deployment in `deploy/oracle-free/`. Which one publishes today
-  is an open owner question ([`docs/owner-questions.md`](docs/owner-questions.md)).
+  is an open owner question: confirm it with the owner before acting.
 
 ## Resolve context before acting
 1. Read the local, untracked `state/alcaraz-attack-pipeline/HANDOFF.md` first when it exists.
@@ -134,15 +134,11 @@ exploration.
   and folders are lowercase-hyphen (`INDEX.md` excepted); the upper-case names were renamed on 2026-11-24.
 - Every Markdown file under `docs/` starts with front matter (`owner`, `status`,
   `last_updated`, `source_of_truth`).
-- Dated records (the plans in `docs/plans/`) are
-  left as written; read claude/review-fixes in them as `main` (§2).
 - Update files in place. Do not delete a file others route to: mark it
   `status: superseded` and point to the replacement.
 
 ## More detail
 - `docs/INDEX.md`: every docs file with a "read when" note (read when placing or finding a file).
-- `docs/specs/INDEX.md`, `docs/plans/INDEX.md`: dated design specs and implementation plans (read when changing a feature that has one).
-- `docs/owner-questions.md`: open questions only the owner can settle (read when a fact here conflicts with another file).
 - `.claude/settings.json`: hooks and permission denies (read before changing guardrails).
 - `skills-lock.json`: pinned source of vendored skills (read before updating one).
 - Standard this repo follows: roy-elia/ai-standards `standard.md` (read when changing structure).
