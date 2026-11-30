@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-11-24
+last_updated: 2026-11-30
 source_of_truth: local
 tags: [index]
 ---
@@ -22,6 +22,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `private-backups.md` | Encrypted private-state backups: key handling, create, verify, drill | Taking, checking or restoring a backup | roy-elia |
 | `warm-recovery.md` | Off-machine recovery kit and quarterly test | Planning disaster recovery | roy-elia |
 | `vm-service-user-plan.md` | Plan (not implemented) to run the VM service as a no-login user | Hardening the Oracle VM | roy-elia |
+| `architecture.md` | Components, data flow, state and invariants | Changing structure or tracing how parts connect | roy-elia |
 
 ## Sources, rights and content formats
 
