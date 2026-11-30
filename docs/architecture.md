@@ -30,7 +30,7 @@ preflight -> scout -> strategy -> render -> trend_intelligence -> optimize
                                     approval -> revision -> optimize | render | strategy
 ```
 
-- `preflight`, `scout`, `strategy` and `publication_options` can end the run early.
+- `preflight`, `scout`, `strategy`, `render`, `publication_options`, `approval` and `revision` can each end the run.
 - `strategy` can go straight to `optimize`, and a failed render can return to `strategy`.
 - Revision rounds are capped.
 - `retry_publish.py` runs a one-node publish graph. `simulate_pipeline.py` runs the pipeline with isolated, mocked services.
@@ -50,7 +50,7 @@ preflight -> scout -> strategy -> render -> trend_intelligence -> optimize
 - `runs/` and `.env` resolve against the current directory (see `AGENTS.md`).
 
 ## External services
-Telegram, YouTube upload and Analytics, TikTok, Ollama, OpenAI-compatible and Anthropic language models, Apify, SociaVault and healthchecks.io. Which are active depends on `.env`; the code default for the language model provider differs from the value in `.env.example`.
+Telegram, YouTube upload and Analytics, the YouTube Data API (metadata engine), yt-dlp source discovery and downloads (`services/downloader.py`), Google Fonts at render time (`watermark/`), TikTok, Ollama, OpenAI-compatible and Anthropic language models, Apify, SociaVault and healthchecks.io. Which are active depends on `.env`; the code default for the language model provider differs from the value in `.env.example`.
 
 ## Invariants
 - An approval is bound to digests of the video and the post details, and both are re-hashed before sending and publishing.
@@ -62,6 +62,6 @@ Telegram, YouTube upload and Analytics, TikTok, Ollama, OpenAI-compatible and An
 
 ## Build, test and deploy
 - Python 3.11: compile check, Ruff and pytest with `MOCK_MODE=true`. Node 22 in `watermark/`: `npm ci`, lint, test. See `.github/workflows/ci.yml`; commands and local traps are in `AGENTS.md`.
-- Server: an Oracle Ubuntu ARM VM, set up by the scripts in `deploy/oracle-free/`; systemd runs the supervisor and timers run backup, performance review and digest. See `docs/decisions/2026-10-10-oracle-always-free-host.md`.
+- Server: an Oracle Ubuntu ARM VM, set up by the scripts in `deploy/oracle-free/`; systemd runs the supervisor and timers run backup, performance review and digest. A separate weekly timer (`deploy/metadata-engine/`, Sundays 22:00 Toronto) runs the metadata engine's collect and analyze. See `docs/decisions/2026-10-10-oracle-always-free-host.md`.
 - Local macOS: `manage_launch_agent.py` installs a LaunchAgent.
 - Which host publishes today is an open owner question.
