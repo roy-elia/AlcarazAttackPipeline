@@ -23,6 +23,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 | `warm-recovery.md` | Off-machine recovery kit and quarterly test | Planning disaster recovery | roy-elia |
 | `vm-service-user-plan.md` | Plan (not implemented) to run the VM service as a no-login user | Hardening the Oracle VM | roy-elia |
 | `architecture.md` | Components, data flow, state and invariants | Changing structure or tracing how parts connect | roy-elia |
+| `screenshots/` | Text-only Telegram screenshots from the portfolio demo, for the README (no match footage) | Updating the README | roy-elia |
 
 ## Sources, rights and content formats
 
