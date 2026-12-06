@@ -173,19 +173,42 @@ def script_words(script: str) -> list[str]:
     return [w[:MAX_CAPTION_WORD_LENGTH] for w in clean.split() if normalize_word(w)]
 
 
-def script_match(spoken: Sequence[str], script: Sequence[str]) -> float:
-    """Alignment score in [0, 1]: twice the longest common word subsequence over both lengths."""
+def _common_words(spoken: Sequence[str], script: Sequence[str]) -> tuple[int, int, int]:
+    """(longest common word subsequence, spoken words, script words), normalised."""
     a = [w for w in (normalize_word(x) for x in spoken) if w]
     b = [w for w in (normalize_word(x) for x in script) if w]
     if not a or not b:
-        return 0.0
+        return 0, len(a), len(b)
     previous = [0] * (len(b) + 1)
     for x in a:
         current = [0] * (len(b) + 1)
         for j, y in enumerate(b, start=1):
             current[j] = previous[j - 1] + 1 if x == y else max(previous[j], current[j - 1])
         previous = current
-    return 2 * previous[-1] / (len(a) + len(b))
+    return previous[-1], len(a), len(b)
+
+
+def script_match(spoken: Sequence[str], script: Sequence[str]) -> float:
+    """Alignment score in [0, 1]: twice the longest common word subsequence over both lengths."""
+    common, n_spoken, n_script = _common_words(spoken, script)
+    if not n_spoken or not n_script:
+        return 0.0
+    return 2 * common / (n_spoken + n_script)
+
+
+def script_coverage(spoken: Sequence[str], script: Sequence[str]) -> float:
+    """Share of the script's words the recording was heard saying, in order."""
+    common, _n_spoken, n_script = _common_words(spoken, script)
+    return common / n_script if n_script else 0.0
+
+
+#: A take must be heard saying at least this share of the script, and last at
+#: least this share of the script's estimated reading time. The match score
+#: alone is symmetric, so a two-second fragment of a long script scored 0.37
+#: and was accepted, with the whole script's captions squeezed into it.
+MIN_SCRIPT_COVERAGE = 0.5
+MIN_TAKE_DURATION_RATIO = 0.6
+READING_WORDS_PER_SECOND = 2.5
 
 
 def _sanitize_word(word: str) -> str:
@@ -215,7 +238,25 @@ def caption_words(
 ) -> tuple[list[VoiceWord], float, Literal["transcript", "script"]]:
     """Caption words, the script match score, and which source the captions came from."""
     script = script_words(approved_script)
-    match = script_match([w.word for w in spoken], script)
+    heard = [w.word for w in spoken]
+    match = script_match(heard, script)
+    if match < SCRIPT_MATCH_FLOOR:
+        raise VoiceoverError(
+            f"recording does not read the approved script (match {match:.2f} < {SCRIPT_MATCH_FLOOR})"
+        )
+    coverage = script_coverage(heard, script)
+    if coverage < MIN_SCRIPT_COVERAGE:
+        raise VoiceoverError(
+            f"the recording reads only part of the script ({coverage:.0%} of its words)"
+        )
+    if spoken and script:
+        span = spoken[-1].end_sec - spoken[0].start_sec
+        expected = len(script) / READING_WORDS_PER_SECOND
+        if span < MIN_TAKE_DURATION_RATIO * expected:
+            raise VoiceoverError(
+                f"the recording is too short for the script ({span:.1f}s, about "
+                f"{expected:.0f}s expected)"
+            )
     if match >= threshold:
         captions = []
         for w in spoken:

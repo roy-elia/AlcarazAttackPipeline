@@ -35,7 +35,13 @@ from models import (
 )
 from services import voice_notes
 from services.brief_revision import plan_revision
-from services.renderer import VideoRenderService, VoicedRenderRequest, verify_voice_present
+from services.renderer import (
+    VideoRenderService,
+    VoicedRenderRequest,
+    _unvoiced_span,
+    verify_voice_over_music,
+    verify_voice_present,
+)
 from services.reviewer_feedback import FeedbackCategory, TelegramReviewOutcome
 from services.telegram import (
     TELEGRAM_FILE_DOWNLOAD_LIMIT,
@@ -99,6 +105,7 @@ def _flags(enabled: bool, tmp_path: Path | None = None) -> SimpleNamespace:
         voiceover_enabled=enabled,
         voiceover_storage_root=tmp_path or Path("/nonexistent"),
         voiceover_retention_days=30,
+        revision_max_rounds=2,
     )
 
 
@@ -185,7 +192,8 @@ def test_on_review_offers_script_only_until_a_take_exists(voice_on: SimpleNamesp
     offered = pipeline_graph._voiceover_interrupt_fields(_state(voiceover_script=SCRIPT))
     assert offered["voiceover_script"]["sha256"] == SCRIPT.sha256
     with_take = _state(voiceover_script=SCRIPT, voice_take=_take())
-    assert pipeline_graph._voiceover_interrupt_fields(with_take) == {}
+    # A voiced review offers the change buttons instead of the script.
+    assert "voiceover_script" not in pipeline_graph._voiceover_interrupt_fields(with_take)
 
 
 def test_on_valid_take_is_accepted_as_voiceover_request(voice_on: SimpleNamespace) -> None:
@@ -579,6 +587,8 @@ async def test_voiced_props_letterbox_unless_grant_allows_reframing(
     import services.follow_crop as follow_crop
 
     class Track:
+        motion_peak = None
+
         def to_remotion(self) -> dict:
             return {"zoom": 1.15, "keyframes": [], "players": []}
 
@@ -589,7 +599,7 @@ async def test_voiced_props_letterbox_unless_grant_allows_reframing(
     work = tmp_path / "work"
     work.mkdir()
     brief = _state().active_brief
-    props = await service._voiced_props(
+    props, music_sha, notes = await service._voiced_props(
         brief,
         VoicedRenderRequest(script=SCRIPT, take=_take(), voice_mix_path=mix),
         tmp_path / "source.mp4",
@@ -599,10 +609,159 @@ async def test_voiced_props_letterbox_unless_grant_allows_reframing(
         clips=tuple(brief.clips),
         destination_platform=Platform.YOUTUBE_SHORTS,
     )
+    assert music_sha is None and notes == []
     assert (props["cropTrack"] is None) is (grant is None)
     assert props["voiceSrc"] == "voice.wav" and (work / "voice.wav").read_bytes() == b"RIFF"
     assert props["captionWords"][0] == {"word": "Djokovic", "startSec": 0.2, "endSec": 0.7}
     assert props["nameTags"] == [] and props["replay"] is None and props["musicSrc"] is None
+
+
+def _music_service(tmp_path: Path, **overrides: Any) -> tuple[VideoRenderService, str]:
+    import hashlib
+    import json
+
+    library = tmp_path / "music"
+    library.mkdir()
+    (library / "drop-one.wav").write_bytes(b"track-bytes")
+    sha = hashlib.sha256(b"track-bytes").hexdigest()
+    track = {
+        "track_id": "drop-one",
+        "file": "drop-one.wav",
+        "sha256": sha,
+        "licence_source": "Operator-supplied test track",
+        "attribution_required": False,
+        "bpm": 120,
+        "duration_sec": 60,
+        "beat_times_sec": [i * 0.5 for i in range(120)],
+        "drop_times_sec": [20.0],
+        "title": "Drop One",
+        "artist": "Test Artist",
+    }
+    manifest = library / "manifest.json"
+    manifest.write_text(json.dumps({"version": 1, "tracks": [track]}))
+    settings = Settings(
+        mock_mode=True,
+        render_output_dir=tmp_path,
+        source_rights_confirmed=True,
+        approved_source_accounts=["example_creator_b_0"],
+        music_library_enabled=True,
+        music_library_manifest_path=manifest,
+        music_usage_path=tmp_path / "usage" / "music_usage.json",
+        **overrides,
+        _env_file=None,
+    )
+    service = VideoRenderService(settings=settings)
+    service.rights_ledger = _Ledger(None)  # type: ignore[attr-defined]
+    return service, sha
+
+
+async def _music_props(tmp_path: Path, service: VideoRenderService, monkeypatch: pytest.MonkeyPatch):
+    import services.follow_crop as follow_crop
+    from services.follow_crop import TimeWindow
+
+    class Track:
+        motion_peak = TimeWindow(start_sec=12.0, end_sec=13.0)
+
+        def to_remotion(self) -> dict:
+            raise AssertionError("no grant: the crop must not be used")
+
+    monkeypatch.setattr(follow_crop, "track_file", lambda *_a, **_k: Track())
+    mix = tmp_path / "voice-mix.wav"
+    mix.write_bytes(b"RIFF")
+    work = tmp_path / "work"
+    work.mkdir()
+    brief = _state().active_brief
+    return work, await service._voiced_props(
+        brief,
+        VoicedRenderRequest(script=SCRIPT, take=_take(), voice_mix_path=mix),
+        tmp_path / "source.mp4",
+        work,
+        source_width=1080,
+        source_height=1440,
+        clips=tuple(brief.clips),
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+
+
+@pytest.mark.asyncio
+async def test_voiced_props_place_the_track_drop_on_the_motion_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, sha = _music_service(tmp_path)
+    work, (props, music_sha, notes) = await _music_props(tmp_path, service, monkeypatch)
+    assert music_sha == sha
+    assert props["cropTrack"] is None
+    assert props["musicSrc"] == "music.wav" and (work / "music.wav").read_bytes() == b"track-bytes"
+    # Drop at 20 s in the track lands on the 12 s motion peak: start 8 s in.
+    assert props["musicStartSec"] == 8.0 and props["bpm"] == 120
+    drop_beat = next(b for b in props["beats"] if b["timeSec"] == 12.0)
+    assert drop_beat["strength"] == 1.0
+    assert notes == ["Music: Drop One - Test Artist (120 BPM), drop placed at 12.0s."]
+    # Choosing is not using: rotation only counts a render that passed its checks.
+    from services.music_library import load_usage
+
+    assert load_usage(service.settings.music_usage_path) == {}
+
+
+@pytest.mark.asyncio
+async def test_blocklisted_or_recent_track_leaves_the_edit_without_music(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _sha = _music_service(tmp_path, music_blocklist=["drop one"])
+    _work, (props, music_sha, notes) = await _music_props(tmp_path, service, monkeypatch)
+    assert props["musicSrc"] is None and music_sha is None and notes == []
+    assert props["bpm"] == 120 and props["beats"]  # placeholder grid
+
+
+@pytest.mark.asyncio
+async def test_music_off_skips_the_tracker_without_a_reframing_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import services.follow_crop as follow_crop
+
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("tracker should not run")
+
+    monkeypatch.setattr(follow_crop, "track_file", boom)
+    service = _render_service(tmp_path, None)
+    mix = tmp_path / "voice-mix.wav"
+    mix.write_bytes(b"RIFF")
+    work = tmp_path / "work"
+    work.mkdir()
+    brief = _state().active_brief
+    props, music_sha, _notes = await service._voiced_props(
+        brief,
+        VoicedRenderRequest(script=SCRIPT, take=_take(), voice_mix_path=mix),
+        tmp_path / "source.mp4",
+        work,
+        source_width=1080,
+        source_height=1440,
+        clips=tuple(brief.clips),
+        destination_platform=Platform.YOUTUBE_SHORTS,
+    )
+    assert props["cropTrack"] is None and music_sha is None
+
+
+def test_unvoiced_span_is_the_longer_quiet_end() -> None:
+    words = [VoiceWord(word="a", start_sec=1.0, end_sec=1.5), VoiceWord(word="b", start_sec=2.0, end_sec=20.0)]
+    assert _unvoiced_span(words, 30.0) == (20.0, 30.0)
+    assert _unvoiced_span(words, 20.0) == (0.0, 1.0)
+    assert _unvoiced_span([], 30.0) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
+async def test_voice_over_music_check_fails_when_the_music_buries_the_voice(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None)
+    ducked, buried = tmp_path / "ducked.wav", tmp_path / "buried.wav"
+    # First 2 s stand for the voiced span, the last second for music alone.
+    _tone(ducked, "if(lt(t\\,2)\\,0.4\\,0.1)*sin(2*PI*220*t)")
+    _tone(buried, "if(lt(t\\,2)\\,0.05\\,0.5)*sin(2*PI*220*t)")
+    margin = await verify_voice_over_music(ducked, (0.0, 2.0), (2.0, 3.0), settings)
+    assert margin is not None and margin > 6
+    with pytest.raises(ValueError, match="buries"):
+        await verify_voice_over_music(buried, (0.0, 2.0), (2.0, 3.0), settings)
+    assert await verify_voice_over_music(buried, (0.0, 2.0), (2.8, 3.0), settings) is None
 
 
 def _tone(path: Path, expr: str) -> None:

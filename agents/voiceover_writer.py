@@ -27,6 +27,7 @@ from models import (
     MAX_VOICEOVER_SCRIPT_CHARS,
     MAX_VOICEOVER_SECONDS,
     MIN_VOICEOVER_SECONDS,
+    ScriptTone,
     PROMOTIONAL_CONTACT_PATTERN,
     VOICEOVER_FACT_REF_PATTERN,
     FactVerificationStatus,
@@ -151,7 +152,12 @@ def has_why_sentence(text: str) -> bool:
     return False
 
 
-def script_failures(draft: VoiceoverDraft, facts: Sequence[VoiceoverFact]) -> tuple[str, ...]:
+def script_failures(
+    draft: VoiceoverDraft,
+    facts: Sequence[VoiceoverFact],
+    *,
+    max_seconds: float = MAX_VOICEOVER_SECONDS,
+) -> tuple[str, ...]:
     """Bounded failure codes; empty means the draft may be recorded."""
     # Imported here: graph imports the agents, and these are the title
     # optimizer's own grounding rules, reused rather than restated.
@@ -164,7 +170,7 @@ def script_failures(draft: VoiceoverDraft, facts: Sequence[VoiceoverFact]) -> tu
     seconds = estimated_seconds(draft.text)
     if seconds < MIN_VOICEOVER_SECONDS:
         failures.append("too_short")
-    if seconds > MAX_VOICEOVER_SECONDS:
+    if seconds > max_seconds:
         failures.append("too_long")
     if PROMOTIONAL_CONTACT_PATTERN.search(draft.text):
         failures.append("contact_or_link")
@@ -196,16 +202,38 @@ SYSTEM_RULES = (
 )
 
 
+#: Fixed rewrite directions, one per reviewer button. Only these strings, never
+#: the reviewer's own words, are added to the prompt.
+TONE_INSTRUCTIONS = {
+    ScriptTone.HYPE: (
+        " Make it more energetic: short punchy sentences, present tense, the stakes up front."
+    ),
+    ScriptTone.CONTEXT: (
+        " Give more context: open with what was at stake in the match, using only the facts."
+    ),
+    ScriptTone.SHORTER: " Keep it short: close to the minimum length, one idea only.",
+}
+#: A "shorter" rewrite must land under this many seconds.
+SHORTER_MAX_SECONDS = 28.0
+
+
+def _max_seconds(tone: ScriptTone | None) -> float:
+    return min(MAX_VOICEOVER_SECONDS, SHORTER_MAX_SECONDS) if tone is ScriptTone.SHORTER else MAX_VOICEOVER_SECONDS
+
+
 def _messages(
     facts: Sequence[VoiceoverFact],
     provider: str,
     previous: VoiceoverDraft | None = None,
     failures: Sequence[str] = (),
+    tone: ScriptTone | None = None,
 ) -> list[tuple[str, str]]:
     system = SYSTEM_RULES.format(
         min_words=int(MIN_VOICEOVER_SECONDS * WORDS_PER_SECOND),
-        max_words=int(MAX_VOICEOVER_SECONDS * WORDS_PER_SECOND),
+        max_words=int(_max_seconds(tone) * WORDS_PER_SECOND),
     )
+    if tone is not None:
+        system += TONE_INSTRUCTIONS[ScriptTone(tone)]
     if previous is not None:
         system += (
             " Your previous script failed these checks: "
@@ -234,6 +262,7 @@ async def write_voiceover_script(
     *,
     settings: Any = None,
     llm_factory: Callable[..., Any] = create_structured_llm,
+    tone: ScriptTone | None = None,
 ) -> VoiceoverScript | None:
     """A grounded script, or None so the run falls back to the plain edit."""
     if settings is None:
@@ -246,15 +275,21 @@ async def write_voiceover_script(
     if not any(f.ref.startswith(("player:", "event:")) for f in facts):
         return None  # nothing concrete to say: do not let the model fill the gap
     provider = getattr(settings, "llm_provider", "")
-    draft = await _draft(llm_factory(VoiceoverDraft, settings=settings), _messages(facts, provider))
-    failures = script_failures(draft, facts) if draft is not None else ("no_draft",)
+    tone = ScriptTone(tone) if tone is not None else None
+    max_seconds = _max_seconds(tone)
+    draft = await _draft(
+        llm_factory(VoiceoverDraft, settings=settings), _messages(facts, provider, tone=tone)
+    )
+    failures = (
+        script_failures(draft, facts, max_seconds=max_seconds) if draft is not None else ("no_draft",)
+    )
     if failures:
         # One repair, told exactly which checks failed; a second failure ends it.
         draft = await _draft(
             llm_factory(VoiceoverDraft, settings=settings, repair=True),
-            _messages(facts, provider, previous=draft, failures=failures),
+            _messages(facts, provider, previous=draft, failures=failures, tone=tone),
         )
-        if draft is None or script_failures(draft, facts):
+        if draft is None or script_failures(draft, facts, max_seconds=max_seconds):
             return None
     return VoiceoverScript.build(
         draft.text,

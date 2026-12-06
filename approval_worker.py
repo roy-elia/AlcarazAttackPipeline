@@ -26,6 +26,7 @@ from config import get_settings
 from models import Platform, VoiceoverScript, VoiceTake, revision_fingerprint
 from models import MAX_FEEDBACK_CATEGORIES
 from services.reviewer_feedback import (
+    VOICED_REVIEW_REASONS,
     FeedbackCategory,
     FeedbackStore,
     ReviewerFeedback,
@@ -1162,6 +1163,7 @@ def _will_render(reason: FeedbackCategory | None) -> bool:
         FeedbackCategory.TOO_LONG,
         FeedbackCategory.SOURCE_WATERMARK,
         FeedbackCategory.VOICEOVER,
+        *VOICED_REVIEW_REASONS,
     }
 
 
@@ -1178,6 +1180,13 @@ def _voiceover_review_options(
 
     if not getattr(settings, "voiceover_enabled", False):
         return {}
+    offered = interrupt_payload.get("voiced_reasons")
+    if isinstance(offered, list):
+        # A voiced review: the fixed change buttons, each checked against the
+        # known set so a tampered payload cannot add one.
+        allowed = {reason.value: reason for reason in VOICED_REVIEW_REASONS}
+        reasons = tuple(allowed[value] for value in offered if isinstance(value, str) and value in allowed)
+        return {"voiced_reasons": reasons} if reasons else {}
     raw = interrupt_payload.get("voiceover_script")
     if not isinstance(raw, dict):
         return {}

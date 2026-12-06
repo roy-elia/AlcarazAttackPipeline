@@ -906,6 +906,11 @@ class RenderedAsset(StrictSchema):
             "or deterministic fallback selection."
         ),
     )
+    music_track_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Digest of the music file mixed into this render, if any.",
+    )
     phase_timings: dict[str, float] = Field(
         default_factory=dict,
         max_length=12,
@@ -1366,6 +1371,34 @@ class VoiceTake(StrictSchema):
     caption_source: Literal["transcript", "script"]
 
 
+class ScriptTone(str, Enum):
+    """Fixed rewrite directions a reviewer can pick for the voice-over script."""
+
+    HYPE = "hype"
+    CONTEXT = "context"
+    SHORTER = "shorter"
+
+
+class VoicedAdjustments(StrictSchema):
+    """Reviewer layout and music choices for the next voiced render.
+
+    Every field is a bounded step or a digest, set only by a fixed Telegram
+    button; no reviewer prose reaches the renderer through it.
+    """
+
+    label_offset_steps: int = Field(default=0, ge=-3, le=3)
+    caption_scale_steps: int = Field(default=0, ge=-2, le=2)
+    excluded_music_sha256: list[str] = Field(default_factory=list, max_length=10)
+    script_tone: ScriptTone | None = None
+
+    @field_validator("excluded_music_sha256")
+    @classmethod
+    def _digests(cls, value: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[0-9a-f]{64}", item) for item in value):
+            raise ValueError("excluded music must be SHA-256 digests")
+        return list(dict.fromkeys(value))
+
+
 class PipelineState(StrictSchema):
     """Central LangGraph state container for the full execution flow."""
 
@@ -1554,6 +1587,10 @@ class PipelineState(StrictSchema):
         default=None,
         pattern=r"^[0-9a-f]{64}$",
         description="Digest of the licensed music file mixed into the voiced edit, if any.",
+    )
+    voiced_adjustments: VoicedAdjustments | None = Field(
+        default=None,
+        description="Reviewer button choices applied to the next voiced render.",
     )
     logs: list[str] = Field(
         default_factory=list,

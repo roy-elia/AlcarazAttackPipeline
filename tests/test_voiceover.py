@@ -81,10 +81,10 @@ def test_mismatched_recording_falls_back_to_script_words() -> None:
 
 def test_caption_words_are_sanitized_and_bounded() -> None:
     words = [
-        vo.VoiceWord(word="Bearer", start_sec=0, end_sec=0.2),
-        vo.VoiceWord(word="abc\x07def", start_sec=0.2, end_sec=0.4),
+        vo.VoiceWord(word="Bearer", start_sec=0, end_sec=0.3),
+        vo.VoiceWord(word="abc\x07def", start_sec=0.3, end_sec=0.7),
     ]
-    captions, _, origin = vo.caption_words(words, "Bearer abc def", threshold=0.0)
+    captions, _, origin = vo.caption_words(words, "Bearer abcdef", threshold=0.0)
     assert origin == "transcript"
     assert all(len(c.word) <= vo.MAX_CAPTION_WORD_LENGTH for c in captions)
     assert all("\x07" not in c.word for c in captions)
@@ -205,3 +205,34 @@ def test_recording_of_a_different_script_is_refused() -> None:
     ]
     with pytest.raises(vo.VoiceoverError, match="does not read the approved script"):
         vo.caption_words(other, SCRIPT, threshold=0.6)
+
+
+def test_a_fragment_of_the_script_is_refused() -> None:
+    script = (
+        "And so my fellow Americans, ask not what your country can do for you, "
+        "ask what you can do for your country."
+    )
+    fragment = [
+        vo.VoiceWord(word=w, start_sec=i * 0.4, end_sec=i * 0.4 + 0.35)
+        for i, w in enumerate("And so my fellow Americans".split())
+    ]
+    # The symmetric match score alone would have let this through.
+    assert vo.script_match([w.word for w in fragment], vo.script_words(script)) > vo.SCRIPT_MATCH_FLOOR
+    with pytest.raises(vo.VoiceoverError, match="only part of the script"):
+        vo.caption_words(fragment, script, threshold=0.6)
+
+
+def test_a_rushed_take_that_is_far_too_short_is_refused() -> None:
+    script = "one two three four five six seven eight nine ten"
+    rushed = [
+        vo.VoiceWord(word=w, start_sec=i * 0.1, end_sec=i * 0.1 + 0.08)
+        for i, w in enumerate(script.split())
+    ]
+    with pytest.raises(vo.VoiceoverError, match="too short"):
+        vo.caption_words(rushed, script, threshold=0.6)
+    paced = [
+        vo.VoiceWord(word=w, start_sec=i * 0.4, end_sec=i * 0.4 + 0.3)
+        for i, w in enumerate(script.split())
+    ]
+    _captions, _match, origin = vo.caption_words(paced, script, threshold=0.6)
+    assert origin == "transcript"

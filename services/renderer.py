@@ -19,6 +19,7 @@ import time
 from contextlib import asynccontextmanager
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable
@@ -1596,6 +1597,8 @@ class VoicedRenderRequest:
     script: Any
     take: Any
     voice_mix_path: Path
+    #: Reviewer button choices (models.VoicedAdjustments) or None for defaults.
+    adjustments: Any = None
 
 
 def voiced_beat_grid(duration_seconds: float, bpm: float = VOICED_PLACEHOLDER_BPM) -> list[dict[str, float]]:
@@ -1652,6 +1655,81 @@ async def verify_voice_present(
             f"voiced render is too quiet where the voice should be ({mean:.1f} dB)"
         )
     return mean
+
+
+async def _mean_volume_db(path: Path, start: float, end: float, settings: Any) -> float:
+    command = [
+        settings.ffmpeg_bin, "-nostdin", "-hide_banner",
+        "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(path),
+        "-vn", "-af", "volumedetect", "-f", "null", "-",
+    ]
+    process = await spawn_process(command)
+    _stdout, stderr = await communicate_with_cleanup(
+        process, timeout_seconds=120, timeout_message="music level check timed out"
+    )
+    match = re.search(rb"mean_volume:\s*(-?[0-9.]+|-inf) dB", stderr)
+    if match is None:
+        raise ValueError("voiced render has no measurable audio")
+    raw = match.group(1).decode()
+    return float("-inf") if raw == "-inf" else float(raw)
+
+
+#: Where the voice speaks, the mix must not be quieter than music-only stretches
+#: by more than this: ducking has to leave the voice on top.
+VOICE_OVER_MUSIC_MIN_MARGIN_DB = -1.0
+
+
+async def verify_voice_over_music(
+    path: Path,
+    voiced: tuple[float, float],
+    unvoiced: tuple[float, float] | None,
+    settings: Any,
+) -> float | None:
+    """Voiced-span loudness minus a music-only span's; raises when the music buries the voice."""
+
+    if unvoiced is None or unvoiced[1] - unvoiced[0] < 0.5:
+        return None
+    voiced_db = await _mean_volume_db(path, voiced[0], voiced[1], settings)
+    music_db = await _mean_volume_db(path, unvoiced[0], unvoiced[1], settings)
+    margin = voiced_db - music_db
+    if margin < VOICE_OVER_MUSIC_MIN_MARGIN_DB:
+        raise ValueError(
+            f"music buries the voice-over ({margin:.1f} dB versus the music-only stretch)"
+        )
+    return margin
+
+
+VOICED_LABEL_SECONDS = 1.8
+
+
+def _voiced_labels(clips: Sequence[VideoEditClip]) -> list[dict[str, Any]]:
+    """Each clip's overlay text as a label at that clip's start in output time."""
+
+    labels: list[dict[str, Any]] = []
+    elapsed = 0.0
+    for clip in clips:
+        if clip.overlay_text:
+            labels.append(
+                {
+                    "text": clip.overlay_text,
+                    "highlightWord": None,
+                    "startSec": round(elapsed + 0.3, 3),
+                    "durationSec": VOICED_LABEL_SECONDS,
+                }
+            )
+        elapsed += (clip.end_time - clip.start_time) / max(clip.playback_rate, 0.5)
+    return labels
+
+
+def _unvoiced_span(words: Sequence[Any], duration: float) -> tuple[float, float] | None:
+    """The longest stretch with no voice: before the first word or after the last."""
+
+    if not words:
+        return None
+    head = (0.0, float(words[0].start_sec))
+    tail = (float(words[-1].end_sec), duration)
+    best = max(head, tail, key=lambda span: span[1] - span[0])
+    return best if best[1] - best[0] > 0 else None
 
 
 class VideoRenderService:
@@ -1967,6 +2045,7 @@ class VideoRenderService:
             # which is the hook — the one moment nothing should sit on top of.
             # The edge it sits on is measured too, because a fixed corner lands
             # on burned-in captions on some sources and clean footage on others.
+            voiced_music_sha: str | None = None
             if voiced is None:
                 mark_start, mark_anchor = await self._choose_mark_placement(
                     render_source_path,
@@ -1986,7 +2065,7 @@ class VideoRenderService:
                 )
             else:
                 composition_id = VOICED_COMPOSITION_ID
-                input_props = await self._voiced_props(
+                input_props, voiced_music_sha, voiced_notes = await self._voiced_props(
                     brief,
                     voiced,
                     render_source_path,
@@ -1996,6 +2075,7 @@ class VideoRenderService:
                     clips=render_clips,
                     destination_platform=destination_platform,
                 )
+                processing_notes.extend(voiced_notes)
                 processing_notes.append(
                     "Voiced edit: "
                     + (
@@ -2108,6 +2188,25 @@ class VideoRenderService:
                     self.settings,
                 )
                 processing_notes.append(f"Voice present in the mix ({voice_db:.1f} dB mean).")
+                if voiced_music_sha is not None:
+                    margin = await verify_voice_over_music(
+                        output_path,
+                        (voiced.take.words[0].start_sec, voiced.take.words[-1].end_sec),
+                        _unvoiced_span(voiced.take.words, media_info.duration_seconds),
+                        self.settings,
+                    )
+                    if margin is not None:
+                        processing_notes.append(
+                            f"Voice sits {margin:.1f} dB above the music-only stretch."
+                        )
+                    from services.music_library import record_usage
+
+                    # Only a render that passed its checks counts toward rotation.
+                    record_usage(
+                        self.settings.music_usage_path,
+                        voiced_music_sha,
+                        datetime.now(timezone.utc),
+                    )
             # This scan must see the exact video bytes handed to Telegram. The
             # delivery-size pass above can re-encode every frame; verifying its
             # input and hashing its output would leave the approval artifact
@@ -2166,6 +2265,7 @@ class VideoRenderService:
             height=media_info.height,
             processing_notes=processing_notes,
             phase_timings=phase_timer.snapshot(),
+            music_track_sha256=voiced_music_sha,
         )
 
     async def _verify_source_watermark_removed(
@@ -3976,24 +4076,77 @@ class VideoRenderService:
         source_height: int | None,
         clips: tuple[VideoEditClip, ...],
         destination_platform: Platform | None,
-    ) -> dict[str, Any]:
-        """VoicedEdit input props: the cut, the take's captions, and crop only if allowed."""
+    ) -> tuple[dict[str, Any], str | None, list[str]]:
+        """VoicedEdit props, the chosen music digest (or None), and review notes.
+
+        The follow-cam crop is used only when the grant allows reframing. The
+        tracker also runs when music is on, because its motion peak is where
+        the track's drop lands; with neither, it is skipped.
+        """
 
         mix = Path(voiced.voice_mix_path)
         if mix.is_symlink() or not mix.is_file():
             raise ValueError("voiced render needs the prepared voice track")
         shutil.copyfile(mix, work_dir / VOICED_VOICE_FILE)
-        crop_track = None
-        if self._source_reframing_allowed(brief, destination_platform=destination_platform):
-            from services.follow_crop import track_file
-
-            track = await asyncio.to_thread(
-                track_file, render_source_path, zoom=self.settings.voiceover_follow_zoom
-            )
-            crop_track = track.to_remotion()
         total = sum(
             (clip.end_time - clip.start_time) / max(clip.playback_rate, 0.5) for clip in clips
         )
+        from services.follow_crop import track_file
+
+        crop_track = None
+        key_moment = total / 2
+        reframe = self._source_reframing_allowed(brief, destination_platform=destination_platform)
+        music_on = (
+            self.settings.music_library_enabled
+            and self.settings.music_library_manifest_path is not None
+        )
+        track = None
+        if reframe or music_on:
+            try:
+                track = await asyncio.to_thread(
+                    track_file, render_source_path, zoom=self.settings.voiceover_follow_zoom
+                )
+            except Exception:  # noqa: BLE001 - no track: letterbox, drop at mid-edit
+                if reframe:
+                    raise
+        if track is not None:
+            first = clips[0] if clips else None
+            peak = track.motion_peak
+            if first is not None and peak is not None and first.start_time <= peak.start_sec < first.end_time:
+                key_moment = (peak.start_sec - first.start_time) / max(first.playback_rate, 0.5)
+            if reframe:
+                crop_track = track.to_remotion()
+        notes: list[str] = []
+        adjustments = voiced.adjustments
+        music = self._choose_voiced_music(
+            total,
+            key_moment,
+            excluded=tuple(adjustments.excluded_music_sha256) if adjustments else (),
+        )
+        music_props: dict[str, Any] = {
+            "musicSrc": None,
+            "musicStartSec": 0,
+            "beats": voiced_beat_grid(total + 1.0),
+            "bpm": VOICED_PLACEHOLDER_BPM,
+        }
+        music_sha: str | None = None
+        if music is not None:
+            choice, music_path = music
+            target = work_dir / f"music{music_path.suffix.lower()}"
+            shutil.copyfile(music_path, target)
+            from services.music_library import output_beats
+
+            music_props = {
+                "musicSrc": target.name,
+                "musicStartSec": choice.start_offset_sec,
+                "beats": output_beats(choice, total),
+                "bpm": choice.track.bpm,
+            }
+            music_sha = choice.track.sha256
+            notes.append(
+                f"Music: {choice.track.label()} ({choice.track.bpm:g} BPM), "
+                f"drop placed at {key_moment:.1f}s."
+            )
         return {
             "sourceSrc": render_source_path.name,
             "sourceWidth": source_width,
@@ -4007,24 +4160,57 @@ class VideoRenderService:
                 for clip in clips
             ],
             "cropTrack": crop_track,
-            # Labels and name tags need grounded facts and player positions the
-            # pipeline does not hand the renderer yet; none is better than a guess.
-            "labels": [],
+            # Labels are the brief's own fact-checked overlay text, the same text
+            # the plain edit burns in. Name tags need player positions matched to
+            # grounded names, which the pipeline does not have yet: none beats a guess.
+            "labels": _voiced_labels(clips),
+            "labelOffsetSteps": adjustments.label_offset_steps if adjustments else 0,
+            "captionScaleSteps": adjustments.caption_scale_steps if adjustments else 0,
             "captionWords": [
                 {"word": w.word, "startSec": w.start_sec, "endSec": w.end_sec}
                 for w in voiced.take.words
             ],
             "voiceSrc": VOICED_VOICE_FILE,
-            "musicSrc": None,
             "musicVolume": 0.35,
+            "musicVolumeUnderVoice": 0.35,
             "sourceVolumeUnderVoice": 0.3,
-            "bpm": VOICED_PLACEHOLDER_BPM,
-            "beats": voiced_beat_grid(total + 1.0),
+            **music_props,
             "slowMo": [],
             "sourceCutsSec": [],
             "nameTags": [],
             "replay": None,
-        }
+        }, music_sha, notes
+
+    def _choose_voiced_music(
+        self, edit_duration: float, key_moment: float, *, excluded: Sequence[str] = ()
+    ) -> Any:
+        """(choice, verified file) from the music library, or None for no music."""
+
+        manifest_path = self.settings.music_library_manifest_path
+        if not self.settings.music_library_enabled or manifest_path is None:
+            return None
+        from services.music_library import (
+            choose_track,
+            load_manifest,
+            load_usage,
+            verified_track_path,
+        )
+
+        manifest = load_manifest(manifest_path.expanduser())
+        choice = choose_track(
+            manifest.tracks,
+            edit_duration_sec=edit_duration,
+            key_moment_sec=key_moment,
+            cut_interval_sec=None,
+            now=datetime.now(timezone.utc),
+            last_used=load_usage(self.settings.music_usage_path),
+            rotation_days=self.settings.music_rotation_days,
+            # A track the reviewer asked to change is blocked by digest for this run.
+            blocklist=[*self.settings.music_blocklist, *excluded],
+        )
+        if choice is None:
+            return None
+        return choice, verified_track_path(choice.track, manifest_path.expanduser())
 
     def _map_brief_to_props(
         self,

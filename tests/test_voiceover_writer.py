@@ -230,3 +230,33 @@ def test_state_with_voice_fields_round_trips() -> None:
     )
     state = _state().model_copy(update={"voiceover_script": script, "voice_take": take})
     assert PipelineState.model_validate(_dump(state)) == state
+
+
+@pytest.mark.asyncio
+async def test_tone_adds_only_its_fixed_instruction() -> None:
+    from models import ScriptTone
+
+    llm = FakeLLM(draft(GOOD))
+    script = await vw.write_voiceover_script(
+        _state(), settings=SETTINGS, llm_factory=llm, tone=ScriptTone.HYPE
+    )
+    assert script is not None
+    system = llm.calls[0]["messages"][0][1]
+    assert vw.TONE_INSTRUCTIONS[ScriptTone.HYPE] in system
+    prompt = json.dumps(llm.calls[0]["messages"])
+    assert "Federer" not in prompt and "instead" not in prompt  # reviewer prose never enters
+
+
+@pytest.mark.asyncio
+async def test_shorter_tone_refuses_a_long_script() -> None:
+    from models import ScriptTone
+
+    longer = GOOD + " Djokovic and Alcaraz keep trading deep balls from the baseline here."
+    assert vw.estimated_seconds(longer) > vw.SHORTER_MAX_SECONDS
+    llm = FakeLLM(draft(longer), draft(longer))
+    script = await vw.write_voiceover_script(
+        _state(), settings=SETTINGS, llm_factory=llm, tone=ScriptTone.SHORTER
+    )
+    assert script is None and len(llm.calls) == 2
+    # The same draft passes without the shorter tone.
+    assert "too_long" not in vw.script_failures(draft(longer), vw.grounded_facts(_state()))

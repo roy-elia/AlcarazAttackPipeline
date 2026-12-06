@@ -37,6 +37,8 @@ import {
   LABEL_LETTER_SPACING_EM,
   LABEL_MAX_WIDTH,
   labelFontSize,
+  labelCentreY,
+  captionFontSize,
   labelLines,
   labelOpacity,
   placeInBand,
@@ -99,6 +101,10 @@ export type VoicedEditProps = {
   voiceSrc: string | null;
   musicSrc: string | null;
   musicVolume: number;
+  /** Where in the track the edit starts (seconds), so its drop lands on the key moment. */
+  musicStartSec: number;
+  /** Music gain multiplier while the voice speaks (0..1). */
+  musicVolumeUnderVoice: number;
   /** Source audio gain while the voice speaks (0..1). */
   sourceVolumeUnderVoice: number;
   /** Music tempo; beats come from the music manifest, or a placeholder grid. */
@@ -112,6 +118,10 @@ export type VoicedEditProps = {
   nameTags: NameTag[];
   /** One slowed replay of the key shot before the closing shot, or null for none. */
   replay: Replay | null;
+  /** Reviewer "labels higher/lower" presses; positive moves labels up. */
+  labelOffsetSteps: number;
+  /** Reviewer "captions bigger/smaller" presses. */
+  captionScaleSteps: number;
 };
 
 export const DEFAULT_VOICED_EDIT_PROPS: VoicedEditProps = {
@@ -128,6 +138,8 @@ export const DEFAULT_VOICED_EDIT_PROPS: VoicedEditProps = {
   voiceSrc: null,
   musicSrc: null,
   musicVolume: 0.35,
+  musicStartSec: 0,
+  musicVolumeUnderVoice: 0.35,
   sourceVolumeUnderVoice: 0.3,
   bpm: 120,
   beats: beatGrid(120, 45),
@@ -135,6 +147,8 @@ export const DEFAULT_VOICED_EDIT_PROPS: VoicedEditProps = {
   sourceCutsSec: [],
   nameTags: [],
   replay: null,
+  labelOffsetSteps: 0,
+  captionScaleSteps: 0,
 };
 
 /** The edit's clips; throws (fails the render) when the plan breaks a duration rule. */
@@ -270,7 +284,11 @@ const FollowVideo: React.FC<{
 };
 
 /* ----------------------------------------------------------------- labels */
-const Label: React.FC<{ label: VoicedLabel; t: number }> = ({ label, t }) => {
+const Label: React.FC<{ label: VoicedLabel; t: number; offsetSteps: number }> = ({
+  label,
+  t,
+  offsetSteps,
+}) => {
   const opacity = labelOpacity(label, t);
   if (opacity <= 0) return null;
   const lines = labelLines(label.text, label.highlightWord);
@@ -286,7 +304,7 @@ const Label: React.FC<{ label: VoicedLabel; t: number }> = ({ label, t }) => {
         position: "absolute",
         left: (VOICED_WIDTH - LABEL_MAX_WIDTH) / 2,
         right: (VOICED_WIDTH - LABEL_MAX_WIDTH) / 2,
-        top: LABEL_CENTRE_Y,
+        top: labelCentreY(LABEL_CENTRE_Y, offsetSteps),
         transform: `translateY(-50%) scale(${pop})`,
         opacity,
         textAlign: "center",
@@ -318,7 +336,11 @@ const Label: React.FC<{ label: VoicedLabel; t: number }> = ({ label, t }) => {
 };
 
 /* --------------------------------------------------------------- captions */
-const Captions: React.FC<{ words: CaptionWord[]; t: number }> = ({ words, t }) => {
+const Captions: React.FC<{ words: CaptionWord[]; t: number; scaleSteps: number }> = ({
+  words,
+  t,
+  scaleSteps,
+}) => {
   const pages = useMemo(() => captionPages(words), [words]);
   const current = captionAt(pages, t);
   if (!current) return null;
@@ -333,7 +355,7 @@ const Captions: React.FC<{ words: CaptionWord[]; t: number }> = ({ words, t }) =
         textAlign: "center",
         fontFamily: FONT,
         fontWeight: 900,
-        fontSize: 66,
+        fontSize: captionFontSize(scaleSteps),
         lineHeight: 1.1,
         textTransform: "uppercase",
       }}
@@ -366,9 +388,9 @@ const Overlays: React.FC<{ props: VoicedEditProps }> = ({ props }) => {
   return (
     <AbsoluteFill>
       {props.labels.map((label, i) => (
-        <Label key={i} label={label} t={t} />
+        <Label key={i} label={label} t={t} offsetSteps={props.labelOffsetSteps} />
       ))}
-      <Captions words={props.captionWords} t={t} />
+      <Captions words={props.captionWords} t={t} scaleSteps={props.captionScaleSteps} />
     </AbsoluteFill>
   );
 };
@@ -412,7 +434,19 @@ export const VoicedEdit: React.FC<VoicedEditProps> = (props) => {
       <Overlays props={props} />
       {props.voiceSrc ? <Audio src={staticFile(props.voiceSrc)} /> : null}
       {props.musicSrc ? (
-        <Audio src={staticFile(props.musicSrc)} volume={() => props.musicVolume} loop />
+        <Audio
+          src={staticFile(props.musicSrc)}
+          trimBefore={Math.max(0, Math.round(props.musicStartSec * fps))}
+          volume={(f) =>
+            props.musicVolume *
+            sourceGainAt(
+              f / fps,
+              props.captionWords,
+              props.voiceSrc !== null,
+              props.musicVolumeUnderVoice,
+            )
+          }
+        />
       ) : null}
     </AbsoluteFill>
   );

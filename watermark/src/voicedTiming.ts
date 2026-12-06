@@ -712,3 +712,25 @@ export const planEdit = (
   if (sumSec(planned, fps) > OUTPUT_MAX_SEC + 1e-9) return check(base, false);
   return check(planned, true);
 };
+
+/* ------------------------------------------------------- reviewer layout */
+/** One "labels higher/lower" press moves labels this far (output pixels). */
+export const LABEL_STEP_PX = 110;
+/** Labels stay this far inside the video band, whatever the steps say. */
+export const LABEL_BAND_MARGIN_PX = 150;
+export const CAPTION_BASE_FONT = 66;
+/** One "captions bigger/smaller" press scales captions by this fraction. */
+export const CAPTION_STEP = 0.15;
+
+const clampSteps = (steps: number, limit: number) =>
+  Math.max(-limit, Math.min(limit, Math.round(Number.isFinite(steps) ? steps : 0)));
+
+/** Label centre after the reviewer's higher/lower presses (positive = higher). */
+export const labelCentreY = (baseY: number, offsetSteps: number): number => {
+  const y = baseY - clampSteps(offsetSteps, 3) * LABEL_STEP_PX;
+  return Math.max(BAND.top + LABEL_BAND_MARGIN_PX, Math.min(BAND.top + BAND.height - LABEL_BAND_MARGIN_PX, y));
+};
+
+/** Caption size after the reviewer's bigger/smaller presses. */
+export const captionFontSize = (scaleSteps: number): number =>
+  Math.round(CAPTION_BASE_FONT * (1 + clampSteps(scaleSteps, 2) * CAPTION_STEP));

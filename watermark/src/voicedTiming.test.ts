@@ -21,6 +21,10 @@ import {
   sourceTimeAt,
   type CaptionWord,
   type CropTrack,
+  CAPTION_BASE_FONT,
+  LABEL_STEP_PX,
+  captionFontSize,
+  labelCentreY,
 } from "./voicedTiming.ts";
 
 const near = (a: number, b: number, eps = 1e-6) =>
@@ -179,4 +183,20 @@ test("multi-line label is sized by its widest line", () => {
 test("label font never drops below the minimum", () => {
   const huge = labelLines("SUPERCALIFRAGILISTICEXPIALIDOCIOUS WINNER DOWN THE LINE", null);
   assert.equal(labelFontSize(huge), LABEL_MIN_FONT);
+});
+
+test("reviewer layout presses move labels and resize captions within bounds", () => {
+  const base = BAND.top + BAND.height * 0.44;
+  assert.equal(labelCentreY(base, 0), base);
+  assert.equal(labelCentreY(base, 1), base - LABEL_STEP_PX);
+  assert.equal(labelCentreY(base, -1), base + LABEL_STEP_PX);
+  // Steps beyond three are clamped, and labels never leave the video band.
+  assert.equal(labelCentreY(base, 9), labelCentreY(base, 3));
+  assert.ok(labelCentreY(base, 3) >= BAND.top + 150);
+  assert.ok(labelCentreY(BAND.top + BAND.height - 10, -3) <= BAND.top + BAND.height - 150);
+  assert.equal(labelCentreY(base, Number.NaN), base);
+  assert.equal(captionFontSize(0), CAPTION_BASE_FONT);
+  assert.equal(captionFontSize(1), Math.round(CAPTION_BASE_FONT * 1.15));
+  assert.equal(captionFontSize(-2), Math.round(CAPTION_BASE_FONT * 0.7));
+  assert.equal(captionFontSize(5), captionFontSize(2));
 });

@@ -400,6 +400,20 @@ class Settings(BaseSettings):
         default=None,
         description="JSON manifest of licensed, attribution-free music tracks with beat times.",
     )
+    music_rotation_days: int = Field(
+        default=7,
+        ge=0,
+        le=365,
+        description="A track is not chosen again within this many days of its last render.",
+    )
+    music_blocklist: list[str] = Field(
+        default_factory=list,
+        description="Track digests, ids or titles never to choose (e.g. ones that got a Short muted).",
+    )
+    music_usage_path: Path = Field(
+        default=Path("runs/music_usage.json"),
+        description="Private record of when each track was last rendered, for rotation.",
+    )
     candidate_queue_retention_days: int = Field(
         default=7,
         ge=1,

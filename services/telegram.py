@@ -37,6 +37,7 @@ from services.player_roster import (
 from services.publisher import validate_local_video_source
 from services.reviewer_feedback import (
     MAX_FEEDBACK_TEXT_LENGTH,
+    VOICED_REVIEW_REASONS,
     FeedbackCategory,
     TelegramReviewOutcome,
     classify_feedback,
@@ -99,6 +100,34 @@ REJECT_REASONS: tuple[tuple[FeedbackCategory, str], ...] = (
     (FeedbackCategory.WEAK_MOMENT, "Wrong moment"),
     (FeedbackCategory.BORING_SOURCE, "Wrong clip"),
     (FeedbackCategory.OTHER, "Other"),
+)
+
+
+#: Voiced-edit change buttons, one row per subject, shown after Reject on a
+#: voiced review. Each is a fixed change; none asks for typed text.
+VOICED_REASON_ROWS: tuple[tuple[tuple[FeedbackCategory, str], ...], ...] = (
+    (
+        (FeedbackCategory.VO_SCRIPT_HYPE, "Script: more hype"),
+        (FeedbackCategory.VO_SCRIPT_CONTEXT, "More context"),
+        (FeedbackCategory.VO_SCRIPT_SHORTER, "Shorter"),
+    ),
+    (
+        (FeedbackCategory.VO_LABELS_HIGHER, "Labels higher"),
+        (FeedbackCategory.VO_LABELS_LOWER, "Labels lower"),
+    ),
+    (
+        (FeedbackCategory.VO_CAPTIONS_BIGGER, "Captions bigger"),
+        (FeedbackCategory.VO_CAPTIONS_SMALLER, "Captions smaller"),
+    ),
+    (
+        (FeedbackCategory.VO_START_EARLIER, "Start earlier"),
+        (FeedbackCategory.VO_START_LATER, "Start later"),
+    ),
+    (
+        (FeedbackCategory.VO_LONGER_SLOWMO, "Longer slow-mo"),
+        (FeedbackCategory.VO_NO_REPLAY, "No replay"),
+        (FeedbackCategory.VO_MUSIC_CHANGE, "Different song"),
+    ),
 )
 
 
@@ -260,6 +289,7 @@ class HumanApprovalService:
         advisory_note: str | None = None,
         voiceover_script: str | None = None,
         voice_handler: VoiceNoteHandler | None = None,
+        voiced_reasons: Sequence[FeedbackCategory] = (),
     ) -> TelegramReviewSession:
         """Send a creator-facing review and return its opaque message handle.
 
@@ -350,6 +380,8 @@ class HumanApprovalService:
                         if voice_prompt_id is not None
                         else {}
                     ),
+                    # Likewise only on a voiced review.
+                    **({"voiced_reasons": tuple(voiced_reasons)} if voiced_reasons else {}),
                     review_markup=self._reply_markup(
                         approval_id,
                         publish_target,
@@ -568,6 +600,7 @@ class HumanApprovalService:
     def _reason_markup(
         approval_id: str,
         rounds_remaining: int = 1,
+        voiced_reasons: Sequence[FeedbackCategory] = (),
     ) -> dict[str, Any] | None:
         """Reason keyboard shown after Reject, keyed by the same approval id.
 
@@ -578,15 +611,27 @@ class HumanApprovalService:
 
         if rounds_remaining <= 0:
             return None
+        offered = set(voiced_reasons)
+        voiced_rows = [
+            [
+                {"text": label, "callback_data": f"reason:{category.value}:{approval_id}"}
+                for category, label in row
+                if category in offered
+            ]
+            for row in VOICED_REASON_ROWS
+        ]
         return {
             "inline_keyboard": [
-                [
-                    {
-                        "text": label,
-                        "callback_data": f"reason:{category.value}:{approval_id}",
-                    }
-                ]
-                for category, label in REJECT_REASONS
+                *[row for row in voiced_rows if row],
+                *[
+                    [
+                        {
+                            "text": label,
+                            "callback_data": f"reason:{category.value}:{approval_id}",
+                        }
+                    ]
+                    for category, label in REJECT_REASONS
+                ],
             ]
         }
 
@@ -600,6 +645,7 @@ class HumanApprovalService:
         review_markup: dict[str, Any] | None = None,
         voice_prompt_id: int | None = None,
         voice_handler: VoiceNoteHandler | None = None,
+        voiced_reasons: Sequence[FeedbackCategory] = (),
     ) -> TelegramReviewOutcome:
         """Wait for scoped text feedback and a matching terminal button press.
 
@@ -706,6 +752,8 @@ class HumanApprovalService:
                         f"reason:{category.value}:{approval_id}"
                         for category, _label in REJECT_REASONS
                     ),
+                    # Voiced-edit buttons only when this review offered them.
+                    *(f"reason:{category.value}:{approval_id}" for category in voiced_reasons),
                     # Same rule for players: only roster keys are heard.
                     *picker_actions,
                 }
@@ -816,7 +864,9 @@ class HumanApprovalService:
 
                 if data.startswith("reject:"):
                     reason_markup = self._reason_markup(
-                        approval_id, rounds_remaining=rounds_remaining
+                        approval_id,
+                        rounds_remaining=rounds_remaining,
+                        voiced_reasons=voiced_reasons,
                     )
                     if reason_markup is None:
                         # Nothing left to spend on a repair, so Reject stays the
@@ -850,6 +900,15 @@ class HumanApprovalService:
                 if data.startswith("reason:"):
                     _prefix, raw_reason, _identifier = data.split(":", 2)
                     reason = FeedbackCategory(raw_reason)
+                    if reason in VOICED_REVIEW_REASONS and reason not in voiced_reasons:
+                        # Only buttons this review offered can act; anything
+                        # else is a stale or forged press and changes nothing.
+                        if callback_query_id:
+                            await self._answer_callback_query(
+                                callback_query_id=str(callback_query_id),
+                                text="Not available on this review",
+                            )
+                        continue
                     if callback_query_id:
                         await self._answer_callback_query(
                             callback_query_id=str(callback_query_id),

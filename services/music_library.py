@@ -16,7 +16,9 @@ import math
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pydantic import Field, field_validator, model_validator
@@ -50,6 +52,13 @@ class MusicTrack(StrictSchema):
     bpm: float = Field(ge=40, le=240)
     duration_sec: float = Field(gt=0)
     beat_times_sec: list[float]
+    drop_times_sec: list[float] = Field(
+        default_factory=list,
+        max_length=32,
+        description="Where the energy jumps after a build-up, strongest first.",
+    )
+    title: str | None = Field(default=None, max_length=120)
+    artist: str | None = Field(default=None, max_length=120)
 
     @field_validator("track_id")
     @classmethod
@@ -87,7 +96,15 @@ class MusicTrack(StrictSchema):
             raise ValueError("beat times must fall inside the track")
         if any(b2 <= b1 for b1, b2 in zip(beats, beats[1:])):
             raise ValueError("beat times must be strictly increasing")
+        if any(d < 0 or d > self.duration_sec for d in self.drop_times_sec):
+            raise ValueError("drop times must fall inside the track")
         return self
+
+    def label(self) -> str:
+        """How the track is named to the reviewer."""
+        if self.title and self.artist:
+            return f"{self.title} - {self.artist}"
+        return self.title or self.track_id
 
 
 class MusicManifest(StrictSchema):
@@ -232,9 +249,213 @@ def beat_times(onset: Sequence[float], bpm: float, rate: int = ENVELOPE_RATE) ->
     return beats
 
 
+DROP_SMOOTH_SECONDS = 0.25
+DROP_BEFORE_SECONDS = 2.0
+DROP_AFTER_SECONDS = 1.0
+DROP_MIN_RISE = 1.8  # loudness after must be this multiple of the build-up before
+DROP_MIN_GAP_SECONDS = 4.0
+MAX_DROPS = 8
+
+
+def detect_drops(envelope: Sequence[float], rate: int = ENVELOPE_RATE) -> list[float]:
+    """Times where energy jumps after a quieter build-up, strongest first.
+
+    Compares the mean energy of the second after each point with the two
+    seconds before it; a drop is a local peak of that ratio above
+    DROP_MIN_RISE. Peaks closer than DROP_MIN_GAP_SECONDS keep the stronger.
+    """
+    n = len(envelope)
+    smooth = max(1, int(DROP_SMOOTH_SECONDS * rate))
+    before = int(DROP_BEFORE_SECONDS * rate)
+    after = int(DROP_AFTER_SECONDS * rate)
+    if n < before + after + 1:
+        return []
+    prefix = [0.0]
+    for value in envelope:
+        prefix.append(prefix[-1] + value)
+
+    def mean(lo: int, hi: int) -> float:
+        return (prefix[hi] - prefix[lo]) / max(1, hi - lo)
+
+    floor = max(1e-6, mean(0, n) * 0.05)
+    ratios = [0.0] * n
+    for i in range(before, n - after):
+        ratios[i] = mean(i, i + after) / max(floor, mean(i - before, i))
+    candidates: list[tuple[float, int]] = []
+    for i in range(before, n - after):
+        window = ratios[max(0, i - smooth) : i + smooth + 1]
+        if ratios[i] >= DROP_MIN_RISE and ratios[i] == max(window):
+            candidates.append((ratios[i], i))
+    candidates.sort(reverse=True)
+    chosen: list[int] = []
+    gap = DROP_MIN_GAP_SECONDS * rate
+    for _ratio, i in candidates:
+        if all(abs(i - j) >= gap for j in chosen):
+            chosen.append(i)
+        if len(chosen) >= MAX_DROPS:
+            break
+    return [round(i / rate, 3) for i in chosen]
+
+
+# ------------------------------------------------------------------ selection
+#: Beats per cut considered when matching a track's tempo to the edit's rhythm.
+_BEATS_PER_CUT = (1, 2, 4, 8)
+DEFAULT_TARGET_BPM = 120.0
+
+
+@dataclass(frozen=True)
+class MusicChoice:
+    track: MusicTrack
+    #: Where in the track the edit starts, so the chosen drop lands on the key moment.
+    start_offset_sec: float
+    drop_sec: float
+    tempo_error: float
+
+
+def tempo_error(bpm: float, cut_interval_sec: float | None) -> float:
+    """Relative distance from the track's tempo to the nearest beats-per-cut fit."""
+    if not cut_interval_sec or cut_interval_sec <= 0:
+        targets = [DEFAULT_TARGET_BPM]
+    else:
+        targets = [60.0 * k / cut_interval_sec for k in _BEATS_PER_CUT]
+    return min(abs(bpm - t) / t for t in targets)
+
+
+def is_blocked(track: MusicTrack, blocklist: Sequence[str]) -> bool:
+    keys = {entry.strip().casefold() for entry in blocklist if entry.strip()}
+    names = {track.sha256, track.track_id.casefold()}
+    if track.title:
+        names.add(track.title.casefold())
+    return bool(keys & names)
+
+
+def recently_used(
+    track: MusicTrack,
+    last_used: Mapping[str, datetime],
+    now: datetime,
+    rotation_days: int,
+) -> bool:
+    used = last_used.get(track.sha256)
+    return used is not None and now - used < timedelta(days=rotation_days)
+
+
+def drop_offset(
+    track: MusicTrack,
+    key_moment_sec: float,
+    edit_duration_sec: float,
+) -> tuple[float, float] | None:
+    """(start offset, drop) placing the strongest usable drop on the key moment."""
+    for drop in track.drop_times_sec:
+        offset = drop - key_moment_sec
+        if offset >= 0 and offset + edit_duration_sec <= track.duration_sec:
+            return round(offset, 3), drop
+    return None
+
+
+def choose_track(
+    tracks: Sequence[MusicTrack],
+    *,
+    edit_duration_sec: float,
+    key_moment_sec: float,
+    cut_interval_sec: float | None,
+    now: datetime,
+    last_used: Mapping[str, datetime],
+    rotation_days: int,
+    blocklist: Sequence[str],
+) -> MusicChoice | None:
+    """The best-fitting eligible track, or None (the edit then runs without music).
+
+    Eligible means: not blocklisted, not used within ``rotation_days``, long
+    enough for the edit, and with a drop that can land on the key moment.
+    Among those, the closest tempo fit to the edit's cut rhythm wins.
+    """
+    best: MusicChoice | None = None
+    for track in tracks:
+        if is_blocked(track, blocklist) or recently_used(track, last_used, now, rotation_days):
+            continue
+        placed = drop_offset(track, key_moment_sec, edit_duration_sec)
+        if placed is None:
+            continue
+        error = tempo_error(track.bpm, cut_interval_sec)
+        choice = MusicChoice(track=track, start_offset_sec=placed[0], drop_sec=placed[1], tempo_error=error)
+        if best is None or (error, track.track_id) < (best.tempo_error, best.track.track_id):
+            best = choice
+    return best
+
+
+def output_beats(choice: MusicChoice, edit_duration_sec: float) -> list[dict[str, float]]:
+    """The track's beats on the edit's timeline, the drop marked strongest."""
+    beats = []
+    for t in choice.track.beat_times_sec:
+        out = t - choice.start_offset_sec
+        if 0 <= out <= edit_duration_sec:
+            strong = abs(t - choice.drop_sec) < 0.05
+            beats.append({"timeSec": round(out, 3), "strength": 1.0 if strong else 0.5})
+    # Every fourth beat from the drop is strong too, so punch-ins follow the bar.
+    drop_out = choice.drop_sec - choice.start_offset_sec
+    period = 60.0 / choice.track.bpm
+    for beat in beats:
+        bars = (beat["timeSec"] - drop_out) / (4 * period)
+        if abs(bars - round(bars)) < 0.05:
+            beat["strength"] = 1.0
+    return beats
+
+
 def analyse_track(path: Path, ffmpeg_bin: str = "ffmpeg") -> tuple[float, list[float], float]:
     """(bpm, beat times in seconds, duration in seconds) for a music file."""
     envelope = decode_envelope(path, ffmpeg_bin)
     onset = onset_strength(envelope)
     bpm = estimate_tempo(onset)
     return round(bpm, 2), beat_times(onset, bpm), len(envelope) / ENVELOPE_RATE
+
+
+def analyse_drops(path: Path, ffmpeg_bin: str = "ffmpeg") -> list[float]:
+    """Drop times for a music file, strongest first."""
+    return detect_drops(decode_envelope(path, ffmpeg_bin))
+
+
+# --------------------------------------------------------------- usage ledger
+def _usage_file(path: Path) -> Path:
+    from services.checkpoint_security import dedicated_storage_path, ensure_dedicated_storage_directory
+
+    ensure_dedicated_storage_directory(path.expanduser().parent, "music")
+    return dedicated_storage_path(path.expanduser(), "music")
+
+
+def load_usage(path: Path) -> dict[str, datetime]:
+    """Last render time per track digest; an unreadable ledger counts as empty."""
+    import json
+
+    try:
+        raw = json.loads(_usage_file(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, datetime] = {}
+    if isinstance(raw, dict):
+        for sha, stamp in raw.items():
+            try:
+                if isinstance(sha, str) and _SHA256.match(sha) and isinstance(stamp, str):
+                    out[sha] = datetime.fromisoformat(stamp)
+            except ValueError:
+                continue
+    return out
+
+
+def record_usage(path: Path, sha256: str, when: datetime) -> None:
+    """Remember that a track was rendered, privately (0600), for rotation."""
+    import json
+    import os
+
+    from services.checkpoint_security import open_private_file
+
+    if not _SHA256.match(sha256):
+        raise MusicLibraryError("usage needs a track digest")
+    usage = load_usage(path)
+    usage[sha256] = when
+    target = _usage_file(path)
+    payload = json.dumps({k: v.isoformat() for k, v in usage.items()}, sort_keys=True).encode()
+    fd = open_private_file(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, category="music")
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
