@@ -380,7 +380,7 @@ across reasons (36/36/36/34/34/34) — that even spread is the giveaway that it 
 parametrised test data rather than a human rejecting videos. Production had zero.
 
 As of 2026-09-05 the same trap is still live at scale: 403 of 425
-`revision_planned` rows are test data. `docs/next-steps.md` and the 2026-08-24
+`revision_planned` rows are test data. The former operational queue (since removed) and the 2026-08-24
 handoff both describe a "revision treadmill" derived from unfiltered counts. It
 does not exist.
 
@@ -1334,7 +1334,7 @@ On 2026-08-24 a missing TikTok post was reported. Nothing had failed — ledger 
 `v_inbox_file~v2.7674675737374509078`) recorded a clean `drafted` and the audit
 `publish_completed` confirmed it. The pipeline's own wording sent them to the
 wrong screen: the approval prompt, the review card, the digest nudge, the
-docstrings and `docs/next-steps.md` all said "drafts". Fixed in `a159d94`.
+docstrings and the former operational queue all said "drafts". Fixed in `a159d94`.
 
 **Never call this route's destination "drafts" in anything a human reads** — say
 Inbox, and say it will not appear under Drafts. The internal state name

@@ -19,13 +19,8 @@ Deeper material, in the order you are likely to need it:
   how it works, what is broken, what is next. Start here if you are new.
 - [`docs/field-notes.md`](field-notes.md) — 30 measured findings that are
   expensive to re-derive. Check it before investigating anything.
-- [`docs/next-steps.md`](next-steps.md) — open work. Parts are stale; the
-  reference names which.
 - [`README.md`](../README.md) — project overview; [`docs/operations.md`](operations.md) — feature-level documentation.
 - [`docs/go-live.md`](go-live.md) — the staged mock-to-live canary ladder.
-- [`docs/codex-migration.md`](codex-migration.md) — host paths, which Python
-  is which, and what the previous assistant harness provided that no longer
-  exists. Read it once on a new machine or a new tool.
 
 ## 1. Never edit the main checkout: why, and what used to enforce it
 
@@ -36,9 +31,8 @@ lost, but only because someone was watching.
 
 **This used to be enforced mechanically and no longer is.** A Claude Code
 `PreToolUse` hook denied writes into the main checkout. Codex has no equivalent
-in the same shape, so the rule is now yours to keep. See
-[`docs/codex-migration.md`](codex-migration.md) §3 for what to put in its
-place. The hook script is still at `.claude/hooks/block-main-checkout-edits.sh`
+in the same shape, so the rule is now yours to keep. Wire up an
+equivalent yourself if you need one. The hook script is still at `.claude/hooks/block-main-checkout-edits.sh`
 if you want to wire it into something.
 
 ## 2. `main` is the trunk: branch history
@@ -51,10 +45,7 @@ worktrees were sitting in exactly that state. On 2026-09-05 `main` was
 fast-forwarded to that branch, the workflow moved onto it, and
 `claude/review-fixes` was retired.
 
-`docs/next-steps.md` and the plans under
-`docs/plans/` still name `claude/review-fixes`. They are dated records of
-what was true when they were written and were deliberately left alone; read
-`claude/review-fixes` as `main` in them.
+Older documents (and some commit messages) still name `claude/review-fixes`; read it as `main`.
 
 ## 3. `runs/` and `.env` resolve against the current directory
 

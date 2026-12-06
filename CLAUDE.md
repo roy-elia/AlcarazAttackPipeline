@@ -13,8 +13,6 @@ Orientation, in the order you are likely to need it:
   how it works, what is broken, what is next.
 - [`docs/field-notes.md`](docs/field-notes.md) — measured findings that are
   expensive to re-derive. Check before investigating anything.
-- [`docs/codex-migration.md`](docs/codex-migration.md) — what the assistant
-  harness provided, and what replaces it.
 
 ## Token and context efficiency
 

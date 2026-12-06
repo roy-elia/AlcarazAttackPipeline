@@ -2,6 +2,20 @@
 
 [![CI](https://github.com/roy-elia/AlcarazAttackPipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/roy-elia/AlcarazAttackPipeline/actions/workflows/ci.yml)
 
+**[▶ Try the live demo](https://roy-elia.github.io/?demo=pipeline)** (about a minute, runs in the browser, nothing is published) · [Demo walkthrough](#live-demo) · More projects: [roy-elia.github.io](https://roy-elia.github.io)
+
+## At a glance
+
+| | |
+|---|---|
+| **What it is** | An AI pipeline that edits licensed tennis clips into YouTube Shorts and TikToks, and publishes nothing until a person approves it in Telegram |
+| **Why it is interesting** | The AI does the work, but safety checks decide what can go live: licence checks, approval bound to the exact video, no double posts, hard spending caps |
+| **Built with** | Python, LangGraph, SQLite, FFmpeg, Ollama, Remotion (TypeScript), Telegram Bot API, YouTube Data API |
+| **Quality** | 2,200+ automated tests, run in CI on every push |
+| **See it** | [Live demo](https://roy-elia.github.io/?demo=pipeline) · [Screenshots](#live-demo) · [Run it locally with everything mocked](#quickstart) |
+
+## Overview
+
 A human-in-the-loop content pipeline that turns **licensed** short-form tennis
 footage into vertical edits and publishes them to YouTube Shorts or TikTok, but
 only after a person approves the exact video and metadata in Telegram.
@@ -16,6 +30,27 @@ approvals, exactly-once publishing, hard spend caps and hardened local storage.
 
 > This repository holds code only. It stores no match footage: downloads and
 > renders live in the gitignored `runs/` directory on the operator's machine.
+
+## Live demo
+
+**[Open the demo](https://roy-elia.github.io/?demo=pipeline)**. It runs in the browser and publishes nothing. A laptop shows the YouTube channel and a phone shows the Telegram chat with the pipeline's review bot. The bot's messages are copied from this repository (`services/telegram.py`, `approval_worker.py`, `graph.py`).
+
+1. **Read the approval request** on the phone. The bot says what is ready and where it will go. The reply below it lists the exact title, caption, hashtags and privacy setting that will be posted.
+2. **Tap "Approve & Publish to YouTube".** The phone shows the checks that run before anything uploads, in order: the approval is recorded, the post is reserved once in the publish ledger, and the file's SHA-256 is checked against the approved render. Then the Short appears on the laptop's channel page.
+3. **Tap "Replay the review", then "Reject".** Choose a reason, such as a weak hook or a bad title, and the bot shows which step of the pipeline will redo the work. "Other" saves the feedback and publishes nothing.
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/screenshots/telegram-approval.png" alt="Telegram approval request from the pipeline bot: Ready to publish for YouTube Shorts, the Approve, Reject, Revise metadata, Add feedback and Name players buttons, and a reply with the exact post details: privacy public, title, caption and hashtags" width="300"></td>
+    <td align="center" width="50%"><img src="docs/screenshots/telegram-published.png" alt="After approval: status Approved (Publishing Live), a Run complete update saying Published successfully, and the demo's list of checks: approval recorded, publish claimed, SHA-256 verified, uploading to YouTube, published" width="300"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>1. The review request.</b> Nothing posts until a person approves it.</td>
+    <td align="center"><b>2. After Approve.</b> Each check must pass before the upload.</td>
+  </tr>
+</table>
+
+The screenshots come from the demo and leave out the video preview, so the repository holds no match footage. The "Behind the scenes" list in the second image is an explanation added by the demo; the real bot sends the two status messages above it.
 
 ## How a run flows
 
@@ -68,7 +103,9 @@ flowchart TD
 - **Rights ledger.** `services/rights_ledger.py` stores licence grants in SQLite,
   scoped by source account, source platform, destination platform, territory and
   validity window. Live publishing is refused unless an active, complete grant
-  covers the exact route; placeholder evidence fails closed.
+  covers the exact route. A grant whose licensor or evidence reference is still the
+  legacy "fill in" sentinel counts as having no real rights evidence and is
+  rejected.
 - **Digest-bound approvals.** The approval interrupt carries a SHA-256 of the
   rendered file and a second SHA-256 over everything that will be posted
   (`_approval_payload_sha256` in `graph.py`): destination, metadata and post
