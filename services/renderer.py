@@ -3761,7 +3761,9 @@ class VideoRenderService:
             "yuv420p",
             # Keep the timeline identical: the clip plan was built against the
             # source's own timestamps, so re-timing here would move every cut.
-            "-vsync",
+            # -fps_mode, not -vsync: ffmpeg 8 removed -vsync, and on this host
+            # (ffmpeg 9.1) it made every HEVC/AV1 source fail before rendering.
+            "-fps_mode",
             "cfr",
             "-c:a",
             "aac",

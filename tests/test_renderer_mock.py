@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
+
+import shutil
+
 import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1321,9 +1325,23 @@ async def test_a_non_h264_source_is_re_encoded_before_rendering(tmp_path) -> Non
     assert "libx264" in command
     # The clip plan was built against the source's own timestamps, so the
     # transcode must not re-time the video or every cut moves.
-    assert "cfr" in command
+    assert command[command.index("cfr") - 1] == "-fps_mode"
+    # ffmpeg 8 removed -vsync; passing it failed every HEVC source on ffmpeg 9.
+    assert "-vsync" not in command
     assert str(destination) == command[-1]
     assert destination.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_installed_ffmpeg_accepts_the_transcode_timing_option(tmp_path) -> None:
+    out = tmp_path / "probe.mp4"
+    result = subprocess.run(  # noqa: S603
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "testsrc=size=64x64:rate=30:duration=0.2", "-c:v", "libx264",
+         "-fps_mode", "cfr", str(out)],
+        capture_output=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr.decode()[:200]
 
 
 def test_only_h264_is_treated_as_directly_renderable() -> None:

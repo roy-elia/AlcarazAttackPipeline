@@ -510,6 +510,17 @@ rises across 2026-09-02 without anything getting healthier.
 
 ## Renders
 
+### ffmpeg 9 rejects `-vsync`, so every HEVC source failed before rendering (2026-12-06)
+
+This Mac runs ffmpeg 9.1. ffmpeg 8 removed `-vsync`, and the renderer's HEVC/AV1
+to H.264 source re-encode still passed it. The re-encode exited with
+"Unrecognized option 'vsync'", and the render failed as
+`source_processing_failed: could not re-encode the hevc source`. A mocked
+end-to-end on the Olympics fixture (HEVC) found it; the mocked unit test could
+not, because it never runs ffmpeg. The fix is `-fps_mode cfr`. A test now runs
+the installed ffmpeg with that option, so a future upgrade that drops it fails
+in tests rather than in production.
+
 ### Render loss is the largest measured leak, and it is invisible to the funnel
 
 As of 2026-09-05: **66 of 131 render attempts carried an error.** Each one
