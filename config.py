@@ -1342,6 +1342,15 @@ class Settings(BaseSettings):
             "longer source video."
         ),
     )
+    source_rally_selection_enabled: bool = Field(
+        default=False,
+        description=(
+            "Offer the rally picker's anchor rally (serve through reaction, from the "
+            "reference-channel selection rules) as the first mined window of a long "
+            "source. Re-checks the source's rights grant for the route itself and "
+            "does nothing for a source without one. Requires segment mining."
+        ),
+    )
     source_segment_max_duration_seconds: float = Field(
         default=720.0,
         gt=0,
@@ -3531,6 +3540,11 @@ class Settings(BaseSettings):
                 f"{minimum_segment_target} and {MAX_TARGET_RENDER_SECONDS} "
                 "when SOURCE_SEGMENT_MINING_ENABLED=true, because the highlight "
                 "miner rejects anything outside that range on every candidate"
+            )
+        if self.source_rally_selection_enabled and not self.source_segment_mining_enabled:
+            raise ValueError(
+                "SOURCE_RALLY_SELECTION_ENABLED=true needs SOURCE_SEGMENT_MINING_ENABLED=true: "
+                "the rally picker only adds a window to long-source mining"
             )
         if self.source_segment_mining_enabled and not self.source_analysis_enabled:
             raise ValueError(

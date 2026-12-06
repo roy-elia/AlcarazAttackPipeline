@@ -28,6 +28,7 @@ from models import (
     SOURCE_END_TOLERANCE_SECONDS,
     VERTICAL_HEIGHT,
     VERTICAL_WIDTH,
+    Platform,
     SourceMediaAnalysis,
     SourceVideoAsset,
     SourceVisualAssessment,
@@ -396,6 +397,14 @@ class SourceMediaAnalysisService:
         self._vision_reserved_for_candidate = False
         self._rejection_cache = SourceRejectionCache(self.settings)
         self._analysis_failure_backoff = SourceAnalysisFailureBackoff(self.settings)
+        # (rights ledger, destination) once the graph turns the rally picker on.
+        self._rally_route: tuple[Any, Platform] | None = None
+
+    def configure_rally_selection(self, rights_ledger: Any, destination_platform: Platform) -> None:
+        """Let long-source mining offer the rally picker's anchor for this route."""
+
+        if self.settings.source_rally_selection_enabled:
+            self._rally_route = (rights_ledger, destination_platform)
 
     async def __aenter__(self) -> "SourceMediaAnalysisService":
         return self
@@ -1007,6 +1016,24 @@ class SourceMediaAnalysisService:
                 audio_samples=audio_samples,
                 scene_change_times=scene_change_times,
             )
+            rally = self._rally_anchor_window(
+                source,
+                duration=duration,
+                motion_samples=motion_samples,
+                audio_samples=audio_samples,
+                scene_change_times=scene_change_times,
+                ranked=candidate_windows,
+            )
+            if rally is not None:
+                candidate_windows = [
+                    rally,
+                    *(
+                        window
+                        for window in candidate_windows
+                        if window.end_time <= rally.start_time
+                        or window.start_time >= rally.end_time
+                    ),
+                ]
         else:
             candidate_windows = [
                 self._rebuild_exact_window(
@@ -3559,6 +3586,73 @@ class SourceMediaAnalysisService:
         if not windows:
             raise ValueError("highlight miner found no scorable source window")
         return windows
+
+    def _rally_anchor_window(
+        self,
+        source: SourceVideoAsset,
+        *,
+        duration: float,
+        motion_samples: Sequence[TimedSample],
+        audio_samples: Sequence[TimedSample],
+        scene_change_times: Sequence[float],
+        ranked: Sequence[HighlightWindow],
+    ) -> HighlightWindow | None:
+        """The rally picker's anchor rally as a window, or None.
+
+        None unless the picker is on, the source is long enough to have been
+        mined, and the source holds an active grant for this exact route; the
+        picker checks that grant itself rather than trusting the caller. Only
+        the anchor (serve through reaction) is offered: it is one continuous
+        span, which is what a mined window is. Every downstream gate still runs.
+        """
+
+        # getattr: some callers build the service without __init__.
+        route = getattr(self, "_rally_route", None)
+        if route is None or not (
+            self.settings.source_segment_mining_enabled
+            and duration >= self.settings.source_segment_target_duration_seconds
+        ):
+            return None
+        from services.rally_selector import (
+            FootageTimeline,
+            RallySelectorError,
+            plan_from_timeline,
+            require_rights,
+        )
+
+        ledger, destination = route
+        try:
+            require_rights(
+                source,
+                settings=self.settings,
+                rights_ledger=ledger,
+                destination_platform=destination,
+            )
+            plan = plan_from_timeline(
+                source.source_id or str(source.video_url),
+                FootageTimeline(
+                    duration_sec=duration,
+                    cuts_sec=tuple(t for t in scene_change_times if math.isfinite(t)),
+                ),
+            )
+        except RallySelectorError:  # also RightsRefused
+            return None
+        anchor = plan.clips[plan.anchor_index]
+        start, end = anchor.start_time, anchor.end_time
+        if not MIN_TARGET_RENDER_SECONDS <= end - start <= MAX_TARGET_RENDER_SECONDS:
+            return None
+        motion = self._motion_values_for_window(motion_samples, start_time=start, end_time=end)
+        audio = self._motion_values_for_window(audio_samples, start_time=start, end_time=end)
+        return HighlightWindow(
+            start_time=start,
+            end_time=end,
+            score=max((window.score for window in ranked), default=0.0) + 1.0,
+            mean_motion=statistics.fmean(motion) if motion else 0.0,
+            peak_motion=max(motion) if motion else 0.0,
+            mean_audio_db=statistics.fmean(audio) if audio else None,
+            peak_audio_db=max(audio) if audio else None,
+            scene_change_count=sum(start < t < end for t in scene_change_times if math.isfinite(t)),
+        )
 
     @staticmethod
     def _recommended_window(

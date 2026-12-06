@@ -1150,6 +1150,34 @@ whose marks it genuinely does not carry. What was overstated is the claim that
 0.346 held "against any installed template" across eight clean negatives. **It
 rests on seven.**
 
+### How a reference channel picks its clips (2026-12-06)
+
+Eight Shorts from the reference tennis-edit channels were frame-matched against
+the official highlight videos they were cut from. The highlights were fetched at
+360p for matching only and then deleted. Method: 4 fps grey fingerprints, 4:5
+crop windows at three zoom levels, and a Viterbi path through source time that
+can play, hold, skip, jump or mark "not in this source". Ten frame pairs were
+checked by eye and all matched. All eight sources were found. Four Shorts are
+100% one highlight video, three are 59–82%, and one, which mixes two events, is 33%.
+
+- The core is one complete rally of 24–30 s at real speed. It starts 0.0–0.5 s
+  after the cut to the wide shot (the serve) and runs 1.5–4 s past the point into
+  the reaction, keeping the broadcast's own replay or close-up when it follows
+  straight away.
+- Of 23 matched blocks, 13 sit in the second half of the source and 6 in the last
+  12%. Four of eight Shorts end on the celebration or trophy from 88–97%.
+- Each Short uses 1–3 source moments. Six of eight keep source order. The two
+  reorders are cold opens of 6 s or less.
+- Slow motion never appears inside the anchor rally, only on the closing
+  reaction (0.5–0.7×, 2.5 s or less). Outside footage, all close-ups of the same
+  match, makes up 14–18% at most.
+- Recent-match Shorts went up one day after the official highlight. In this
+  sample the 40–89M-view Shorts were classics; the recent recaps drew 120k–410k.
+
+These rules are encoded in `services/rally_selector.py`. Eight videos are a
+starting point, not a settled pattern. The point's own start and end were
+inferred from camera cuts, not detected.
+
 ---
 
 ## Review, feedback and Telegram

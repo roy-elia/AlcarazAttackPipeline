@@ -335,6 +335,10 @@ async def scout_node(state: PipelineState) -> dict:
             analyzer = await stack.enter_async_context(
                 SourceMediaAnalysisService(settings=settings)
             )
+            if settings.source_rally_selection_enabled:
+                analyzer.configure_rally_selection(
+                    RightsLedger(settings.rights_ledger_path), state.destination_platform
+                )
         try:
             if state.discovery_mode == DiscoveryMode.SEARCH:
                 discovered_videos = await scraper.search_recent_videos(
