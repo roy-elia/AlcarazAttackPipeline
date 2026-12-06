@@ -92,6 +92,14 @@ def plan_revision(
             brief=None,
             summary="re-rendering with the creator's mark removed",
         )
+    if reason is FeedbackCategory.VOICEOVER:
+        # The cut was fine; the reviewer recorded the voice-over for it. The
+        # same brief re-renders as the voiced edit with that take.
+        return RevisionPlan(
+            route="render",
+            brief=None,
+            summary="re-rendering with your recorded voice-over",
+        )
     if reason is FeedbackCategory.TOO_LONG:
         return _plan_trim(brief)
     if reason in _STRATEGIST_REASONS:

@@ -1274,6 +1274,98 @@ class PublicationResult(StrictSchema):
         return self
 
 
+MAX_VOICEOVER_SCRIPT_CHARS = 600
+MIN_VOICEOVER_SECONDS = 20.0
+MAX_VOICEOVER_SECONDS = 40.0
+MAX_VOICE_WORD_CHARS = 24
+VOICEOVER_FACT_REF_PATTERN = r"^[a-z]+:[a-z0-9_.-]{1,40}$"
+
+
+class VoiceoverScript(StrictSchema):
+    """An approved-to-record voice-over script for the voiced edit format.
+
+    Written by the voiceover writer from grounded facts only; ``sha256`` binds
+    the exact text, so a recording is always checked against the words that
+    were approved.
+    """
+
+    text: str = Field(..., min_length=1, max_length=MAX_VOICEOVER_SCRIPT_CHARS)
+    angle: Literal["stakes", "named_shot"] = Field(
+        ...,
+        description="Why the clip matters: the stakes of the point, or why a named shot worked.",
+    )
+    fact_refs: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=12,
+        description="Identifiers of the grounded facts the script relies on.",
+    )
+    target_seconds: float = Field(..., ge=MIN_VOICEOVER_SECONDS, le=MAX_VOICEOVER_SECONDS)
+    sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("fact_refs")
+    @classmethod
+    def _fact_refs_are_identifiers(cls, value: list[str]) -> list[str]:
+        for ref in value:
+            if not re.fullmatch(VOICEOVER_FACT_REF_PATTERN, ref):
+                raise ValueError(f"invalid fact reference: {ref!r}")
+        if len(set(value)) != len(value):
+            raise ValueError("fact references must be unique")
+        return value
+
+    @model_validator(mode="after")
+    def _digest_binds_text(self) -> "VoiceoverScript":
+        if hashlib.sha256(self.text.encode("utf-8")).hexdigest() != self.sha256:
+            raise ValueError("sha256 does not match the script text")
+        return self
+
+    @classmethod
+    def build(
+        cls,
+        text: str,
+        angle: Literal["stakes", "named_shot"],
+        fact_refs: list[str],
+        target_seconds: float,
+    ) -> "VoiceoverScript":
+        clean = text.strip()
+        return cls(
+            text=clean,
+            angle=angle,
+            fact_refs=fact_refs,
+            target_seconds=target_seconds,
+            sha256=hashlib.sha256(clean.encode("utf-8")).hexdigest(),
+        )
+
+
+class VoiceWord(StrictSchema):
+    """One spoken or captioned word with its timing on the voice track."""
+
+    word: str = Field(..., min_length=1, max_length=MAX_VOICE_WORD_CHARS)
+    start_sec: float = Field(..., ge=0)
+    end_sec: float = Field(..., ge=0)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "VoiceWord":
+        if self.end_sec <= self.start_sec:
+            raise ValueError("word must end after it starts")
+        return self
+
+
+class VoiceTake(StrictSchema):
+    """The operator's recorded take, bound by digest, with its caption timing."""
+
+    voice_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    script_sha256: str = Field(
+        ...,
+        pattern=r"^[0-9a-f]{64}$",
+        description="The VoiceoverScript this take reads; a take for another script is refused.",
+    )
+    duration_sec: float = Field(..., gt=0, le=60)
+    words: list[VoiceWord] = Field(default_factory=list, max_length=400)
+    match_score: float = Field(..., ge=0, le=1)
+    caption_source: Literal["transcript", "script"]
+
+
 class PipelineState(StrictSchema):
     """Central LangGraph state container for the full execution flow."""
 
@@ -1449,6 +1541,19 @@ class PipelineState(StrictSchema):
             "Per-run YouTube altered/synthetic-media decision shown at approval "
             "and bound to the upload payload."
         ),
+    )
+    voiceover_script: VoiceoverScript | None = Field(
+        default=None,
+        description="Grounded voice-over script for the voiced format; None for a plain edit.",
+    )
+    voice_take: VoiceTake | None = Field(
+        default=None,
+        description="The operator's recorded take for voiceover_script, bound by digest.",
+    )
+    music_track_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Digest of the licensed music file mixed into the voiced edit, if any.",
     )
     logs: list[str] = Field(
         default_factory=list,

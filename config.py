@@ -358,6 +358,48 @@ class Settings(BaseSettings):
         le=100,
         description="Human-approved private canaries required before wider rollout review.",
     )
+    voiceover_enabled: bool = Field(
+        default=False,
+        description="Accept an operator-recorded voice-over for the voiced edit format. Never synthesized.",
+    )
+    whisper_cli_bin: str = Field(
+        default="whisper-cli",
+        description="whisper.cpp command-line executable used to time voice-over words.",
+    )
+    whisper_model_path: Path | None = Field(
+        default=None,
+        description="Local whisper.cpp ggml model file; voice-over timing is unavailable when unset.",
+    )
+    voiceover_script_match_threshold: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="Below this transcript-to-script match, captions use the approved script words.",
+    )
+    voiceover_storage_root: Path = Field(
+        default=Path("runs"),
+        description="Base folder for the private voice-note store (raw notes and prepared audio).",
+    )
+    voiceover_retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        description="Raw voice notes and prepared voice audio older than this are deleted.",
+    )
+    voiceover_follow_zoom: float = Field(
+        default=1.15,
+        ge=1.0,
+        le=1.5,
+        description="Follow-cam punch-in for voiced edits; used only where the grant allows reframing.",
+    )
+    music_library_enabled: bool = Field(
+        default=False,
+        description="Use tracks from the local licensed music library manifest.",
+    )
+    music_library_manifest_path: Path | None = Field(
+        default=None,
+        description="JSON manifest of licensed, attribution-free music tracks with beat times.",
+    )
     candidate_queue_retention_days: int = Field(
         default=7,
         ge=1,

@@ -24,6 +24,7 @@ from models import (
     Platform,
     SourceVideoAsset,
     StrictSchema,
+    VoiceTake,
 )
 from services.player_roster import MAX_REVIEWER_NAMED_PLAYERS, RosterPlayer
 from services.checkpoint_security import (
@@ -78,6 +79,10 @@ class FeedbackCategory(str, Enum):
     TOO_SHORT = "too_short"
     NEEDS_MEANINGFUL_EDIT = "needs_meaningful_edit"
     AEP_STYLE_MISMATCH = "aep_style_mismatch"
+    #: Not a complaint: the reviewer replied with a recorded voice-over, so the
+    #: same cut is re-rendered as the voiced edit. Never offered as a button and
+    #: never inferred from text; only a validated voice take sets it.
+    VOICEOVER = "voiceover"
     OTHER = "other"
 
 
@@ -115,6 +120,25 @@ class TelegramReviewOutcome(StrictSchema):
             "roster keys can get here, so no reviewer prose rides along."
         ),
     )
+
+    voice_take: VoiceTake | None = Field(
+        default=None,
+        description=(
+            "A recorded voice-over the reviewer replied with, already timed and "
+            "checked against the approved script. It asks for the voiced "
+            "re-render; it is never an approval."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def voice_take_is_a_voiceover_request(self) -> "TelegramReviewOutcome":
+        if self.voice_take is not None and (
+            self.approved or self.reason is not FeedbackCategory.VOICEOVER
+        ):
+            raise ValueError("a voice take can only accompany a voiceover revision request")
+        if self.reason is FeedbackCategory.VOICEOVER and self.voice_take is None:
+            raise ValueError("a voiceover revision request needs a voice take")
+        return self
 
     @field_validator("named_players")
     @classmethod

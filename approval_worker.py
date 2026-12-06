@@ -23,7 +23,7 @@ from langgraph.types import Command
 
 from graph import _describe_publish_failure, build_graph
 from config import get_settings
-from models import Platform, revision_fingerprint
+from models import Platform, VoiceoverScript, VoiceTake, revision_fingerprint
 from models import MAX_FEEDBACK_CATEGORIES
 from services.reviewer_feedback import (
     FeedbackCategory,
@@ -33,7 +33,7 @@ from services.reviewer_feedback import (
     classify_feedback,
     sanitize_feedback_text,
 )
-from services.telegram import HumanApprovalService
+from services.telegram import HumanApprovalService, VoiceNoteHandler
 from services.telegram_format import (
     NotificationEvent,
     Severity,
@@ -204,6 +204,7 @@ async def _run_review_round(
                 advisory_note=(
                     second_opinion.as_note() if second_opinion is not None else None
                 ),
+                **_voiceover_review_options(settings, interrupt_payload),
             )
     except TimeoutError:
         audit.record_event(
@@ -229,11 +230,17 @@ async def _run_review_round(
     review = _reconcile_feedback_categories(review)
     approved = review.approved
     watermark_warning = _watermark_warning(review)
-    feedback_record_id = _record_review_feedback(
-        settings=settings,
-        thread_id=args.thread_id,
-        interrupt_payload=interrupt_payload,
-        review=review,
+    # A voice note is a request for the voiced cut, not a verdict on this one,
+    # so it is kept out of the quality-feedback record that learning reads.
+    feedback_record_id = (
+        None
+        if review.voice_take is not None
+        else _record_review_feedback(
+            settings=settings,
+            thread_id=args.thread_id,
+            interrupt_payload=interrupt_payload,
+            review=review,
+        )
     )
     if isinstance(review_message_id, int):
         TelegramReviewRegistry.from_settings(settings).register(
@@ -433,6 +440,7 @@ async def _run_review_round(
                     "named_players": [
                         player.value for player in review.named_players
                     ],
+                    **_voice_take_resume_value(review, effective_reason),
                 }
             ),
             config=config,
@@ -1150,7 +1158,60 @@ def _will_render(reason: FeedbackCategory | None) -> bool:
     never touches the GPU. Charging it a render would misreport the day.
     """
 
-    return reason in {FeedbackCategory.TOO_LONG, FeedbackCategory.SOURCE_WATERMARK}
+    return reason in {
+        FeedbackCategory.TOO_LONG,
+        FeedbackCategory.SOURCE_WATERMARK,
+        FeedbackCategory.VOICEOVER,
+    }
+
+
+def _voiceover_review_options(
+    settings: Any,
+    interrupt_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """The script and voice-note handler for a review, or nothing at all.
+
+    Nothing is offered unless voice-over is switched on and the paused run
+    carries a script that still matches its own digest. With the feature off
+    the review call is exactly what it was.
+    """
+
+    if not getattr(settings, "voiceover_enabled", False):
+        return {}
+    raw = interrupt_payload.get("voiceover_script")
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        script = VoiceoverScript.model_validate(raw)
+    except ValueError:
+        return {}
+    return {"voiceover_script": script.text, "voice_handler": _voice_note_handler(settings, script)}
+
+
+def _voice_note_handler(settings: Any, script: VoiceoverScript) -> VoiceNoteHandler:
+    """Store a downloaded note privately, then time it against this exact script."""
+
+    from services.voice_notes import process_voice_note, store_voice_note
+
+    async def handle(data: bytes, suffix: str) -> VoiceTake:
+        def work() -> VoiceTake:
+            path, sha = store_voice_note(data, suffix, settings)
+            return process_voice_note(path, sha, script, settings)
+
+        return await asyncio.to_thread(work)
+
+    return handle
+
+
+def _voice_take_resume_value(
+    review: TelegramReviewOutcome,
+    effective_reason: FeedbackCategory | None,
+) -> dict[str, Any]:
+    """Carry the take only when its re-render is actually going ahead."""
+
+    if review.voice_take is None or effective_reason is not FeedbackCategory.VOICEOVER:
+        return {}
+    return {"voice_take": review.voice_take.model_dump(mode="json")}
 
 
 def _reserve_revision_render(*, thread_id: str, round_index: int) -> bool:

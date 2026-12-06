@@ -1581,6 +1581,79 @@ def quietest_window_start(
     return best_start
 
 
+VOICED_COMPOSITION_ID = "VoicedEdit"
+VOICED_VOICE_FILE = "voice.wav"
+#: Placeholder tempo until the licensed music library supplies beats.
+VOICED_PLACEHOLDER_BPM = 120.0
+#: The voiced span of a finished render must be at least this loud (mean dBFS).
+VOICE_PRESENT_MIN_MEAN_DB = -45.0
+
+
+@dataclass(frozen=True)
+class VoicedRenderRequest:
+    """Render the voiced edit with one validated take of one approved script."""
+
+    script: Any
+    take: Any
+    voice_mix_path: Path
+
+
+def voiced_beat_grid(duration_seconds: float, bpm: float = VOICED_PLACEHOLDER_BPM) -> list[dict[str, float]]:
+    """A placeholder beat grid: strong on every fourth beat."""
+
+    step = 60.0 / bpm
+    count = int(duration_seconds / step) + 1
+    return [
+        {"timeSec": round(i * step, 3), "strength": 1.0 if i % 4 == 0 else 0.5}
+        for i in range(count)
+    ]
+
+
+async def verify_voice_present(
+    path: Path,
+    start_seconds: float,
+    end_seconds: float,
+    settings: Any,
+) -> float:
+    """Mean loudness of the voiced span; raises when the voice is missing from the mix."""
+
+    if end_seconds <= start_seconds:
+        raise ValueError("voiced render has no voiced span to check")
+    command = [
+        settings.ffmpeg_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-ss",
+        f"{start_seconds:.3f}",
+        "-t",
+        f"{end_seconds - start_seconds:.3f}",
+        "-i",
+        str(path),
+        "-vn",
+        "-af",
+        "volumedetect",
+        "-f",
+        "null",
+        "-",
+    ]
+    process = await spawn_process(command)
+    _stdout, stderr = await communicate_with_cleanup(
+        process,
+        timeout_seconds=120,
+        timeout_message="voice level check timed out",
+    )
+    match = re.search(rb"mean_volume:\s*(-?[0-9.]+|-inf) dB", stderr)
+    if match is None:
+        raise ValueError("voiced render has no measurable audio")
+    raw = match.group(1).decode()
+    mean = float("-inf") if raw == "-inf" else float(raw)
+    if mean < VOICE_PRESENT_MIN_MEAN_DB:
+        raise ValueError(
+            f"voiced render is too quiet where the voice should be ({mean:.1f} dB)"
+        )
+    return mean
+
+
 class VideoRenderService:
     """Render CreativeBrief supercuts into local MP4s via self-hosted Remotion."""
 
@@ -1618,6 +1691,7 @@ class VideoRenderService:
         run_dir: Path | str | None = None,
         destination_platform: Platform | None = None,
         reviewer_watermark_intervals: Sequence[tuple[float, float]] = (),
+        voiced: VoicedRenderRequest | None = None,
     ) -> RenderedAsset:
         """Validate a CreativeBrief and render it into a local MP4.
 
@@ -1893,16 +1967,14 @@ class VideoRenderService:
             # which is the hook — the one moment nothing should sit on top of.
             # The edge it sits on is measured too, because a fixed corner lands
             # on burned-in captions on some sources and clean footage on others.
-            mark_start, mark_anchor = await self._choose_mark_placement(
-                render_source_path,
-                draft_props["clips"],
-                source_height=source_media.height,
-            )
-            job = {
-                "compositionId": self.settings.remotion_composition_id,
-                "outputPath": str(output_path),
-                "publicDir": str(work_dir),
-                "inputProps": self._map_brief_to_props(
+            if voiced is None:
+                mark_start, mark_anchor = await self._choose_mark_placement(
+                    render_source_path,
+                    draft_props["clips"],
+                    source_height=source_media.height,
+                )
+                composition_id = self.settings.remotion_composition_id
+                input_props = self._map_brief_to_props(
                     brief,
                     render_source_path.name,
                     source_width=source_media.width,
@@ -1911,7 +1983,32 @@ class VideoRenderService:
                     mark_start_in_frames=mark_start,
                     mark_anchor=mark_anchor,
                     show_channel_branding=destination_platform != Platform.TIKTOK,
-                ),
+                )
+            else:
+                composition_id = VOICED_COMPOSITION_ID
+                input_props = await self._voiced_props(
+                    brief,
+                    voiced,
+                    render_source_path,
+                    work_dir,
+                    source_width=source_media.width,
+                    source_height=source_media.height,
+                    clips=render_clips,
+                    destination_platform=destination_platform,
+                )
+                processing_notes.append(
+                    "Voiced edit: "
+                    + (
+                        "follow-cam reframing (grant allows it)."
+                        if input_props["cropTrack"] is not None
+                        else "letterboxed; the grant does not allow reframing."
+                    )
+                )
+            job = {
+                "compositionId": composition_id,
+                "outputPath": str(output_path),
+                "publicDir": str(work_dir),
+                "inputProps": input_props,
                 "timeoutMs": int(self.settings.remotion_render_timeout_seconds * 1000),
             }
             # Size the first and normally only delivery encode for Telegram.
@@ -2003,6 +2100,14 @@ class VideoRenderService:
                 duration_seconds=render_duration_seconds,
             )
             media_info = await validate_rendered_media(output_path, self.settings)
+            if voiced is not None and voiced.take.words:
+                voice_db = await verify_voice_present(
+                    output_path,
+                    voiced.take.words[0].start_sec,
+                    voiced.take.words[-1].end_sec,
+                    self.settings,
+                )
+                processing_notes.append(f"Voice present in the mix ({voice_db:.1f} dB mean).")
             # This scan must see the exact video bytes handed to Telegram. The
             # delivery-size pass above can re-encode every frame; verifying its
             # input and hashing its output would leave the approval artifact
@@ -3827,6 +3932,97 @@ class VideoRenderService:
                 > analysis.recommended_end_time + SOURCE_END_TOLERANCE_SECONDS
             ):
                 raise ValueError("render clip exceeds the approved media-analysis window")
+
+    def _source_reframing_allowed(
+        self,
+        brief: CreativeBrief,
+        *,
+        destination_platform: Platform | None,
+    ) -> bool:
+        """Zoom and follow-cam reframing crop away part of the source's frame.
+
+        That can take the creator's mark with it, so it needs the same explicit
+        watermark-removal authority as cleanup does. Without it the voiced edit
+        letterboxes the whole frame.
+        """
+
+        if destination_platform is None or not self.settings.source_rights_confirmed:
+            return False
+        source_account = brief.source.origin_account.casefold().lstrip("@")
+        if source_account not in self.settings.approved_source_accounts:
+            return False
+        ledger = getattr(self, "rights_ledger", None) or RightsLedger(
+            self.settings.rights_ledger_path
+        )
+        grant = ledger.active_grant_for(
+            source_account=source_account,
+            source_platform=brief.source.platform,
+            destination_platform=destination_platform,
+            destination_territory=self.settings.destination_territory,
+            watermark_removal_required=True,
+        )
+        return grant is not None
+
+    async def _voiced_props(
+        self,
+        brief: CreativeBrief,
+        voiced: VoicedRenderRequest,
+        render_source_path: Path,
+        work_dir: Path,
+        *,
+        source_width: int | None,
+        source_height: int | None,
+        clips: tuple[VideoEditClip, ...],
+        destination_platform: Platform | None,
+    ) -> dict[str, Any]:
+        """VoicedEdit input props: the cut, the take's captions, and crop only if allowed."""
+
+        mix = Path(voiced.voice_mix_path)
+        if mix.is_symlink() or not mix.is_file():
+            raise ValueError("voiced render needs the prepared voice track")
+        shutil.copyfile(mix, work_dir / VOICED_VOICE_FILE)
+        crop_track = None
+        if self._source_reframing_allowed(brief, destination_platform=destination_platform):
+            from services.follow_crop import track_file
+
+            track = await asyncio.to_thread(
+                track_file, render_source_path, zoom=self.settings.voiceover_follow_zoom
+            )
+            crop_track = track.to_remotion()
+        total = sum(
+            (clip.end_time - clip.start_time) / max(clip.playback_rate, 0.5) for clip in clips
+        )
+        return {
+            "sourceSrc": render_source_path.name,
+            "sourceWidth": source_width,
+            "sourceHeight": source_height,
+            "clips": [
+                {
+                    "startInSeconds": clip.start_time,
+                    "endInSeconds": clip.end_time,
+                    "playbackRate": clip.playback_rate,
+                }
+                for clip in clips
+            ],
+            "cropTrack": crop_track,
+            # Labels and name tags need grounded facts and player positions the
+            # pipeline does not hand the renderer yet; none is better than a guess.
+            "labels": [],
+            "captionWords": [
+                {"word": w.word, "startSec": w.start_sec, "endSec": w.end_sec}
+                for w in voiced.take.words
+            ],
+            "voiceSrc": VOICED_VOICE_FILE,
+            "musicSrc": None,
+            "musicVolume": 0.35,
+            "sourceVolumeUnderVoice": 0.3,
+            "bpm": VOICED_PLACEHOLDER_BPM,
+            "beats": voiced_beat_grid(total + 1.0),
+            "slowMo": [],
+            "sourceCutsSec": [],
+            "nameTags": [],
+            "replay": None,
+        }
 
     def _map_brief_to_props(
         self,

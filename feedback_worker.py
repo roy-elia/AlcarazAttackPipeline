@@ -24,6 +24,7 @@ from services.telegram import (
     HumanApprovalService,
     RetryableTelegramError,
     TelegramAuthError,
+    voice_attachment,
     send_operational_alert,
 )
 from services.telegram_command_runner import respond_to_command
@@ -193,6 +194,16 @@ async def poll_once(
                         flush=True,
                     )
                 break
+            message = update.get("message")
+            if isinstance(message, dict) and voice_attachment(message) is not None:
+                # Voice notes are heard only by a live review that offered a
+                # voice prompt (approval_worker holds this poller then). Here
+                # they are never a command and never text feedback: skip them.
+                update_id = update.get("update_id")
+                if isinstance(update_id, int):
+                    registry.advance_cursor(update_id + 1)
+                    _deferred_callback_update_id = None
+                continue
             # Commands are checked first so "/retry a1b2c3" is not filed as a
             # note about the video's content.
             reply = command_reply_for_update(
