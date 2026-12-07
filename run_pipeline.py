@@ -37,6 +37,7 @@ from services.cache_maintenance import (
     CacheMaintenanceService,
     render_scratch_roots,
 )
+from services.voice_notes import voice_note_maintenance
 from services.discovery_diagnostics import (
     classify_discovery_failure_logs,
     count_discovery_failure_reasons,
@@ -393,6 +394,7 @@ def _startup_maintenance(
         "rotated_worker_logs": audit.rotate_worker_logs(),
         **cache.prune_expired(),
         **cache.prune_expired_media(runs_dir=runs_dir, temp_dirs=temp_dirs),
+        **voice_note_maintenance(settings),
     }
 
 

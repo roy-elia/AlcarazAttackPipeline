@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
+
+import shutil
+
 import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1321,9 +1325,36 @@ async def test_a_non_h264_source_is_re_encoded_before_rendering(tmp_path) -> Non
     assert "libx264" in command
     # The clip plan was built against the source's own timestamps, so the
     # transcode must not re-time the video or every cut moves.
-    assert "cfr" in command
+    # The flag the installed ffmpeg accepts: -fps_mode on 5.1+, -vsync before.
+    assert command[command.index("cfr") - 1] == renderer_module.ffmpeg_cfr_flag(
+        renderer.settings.ffmpeg_bin
+    )
     assert str(destination) == command[-1]
     assert destination.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_cfr_flag_follows_what_the_ffmpeg_binary_accepts(tmp_path) -> None:
+    renderer_module.ffmpeg_cfr_flag.cache_clear()
+    old = tmp_path / "ffmpeg-old"
+    # Stands in for ffmpeg 4.x, which has no -fps_mode.
+    old.write_text('#!/bin/sh\nfor a in "$@"; do [ "$a" = "-fps_mode" ] && exit 1; done\nexit 0\n')
+    old.chmod(0o755)
+    assert renderer_module.ffmpeg_cfr_flag(str(old)) == "-vsync"
+    assert renderer_module.ffmpeg_cfr_flag(shutil.which("ffmpeg")) in {"-fps_mode", "-vsync"}
+    renderer_module.ffmpeg_cfr_flag.cache_clear()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_installed_ffmpeg_accepts_the_transcode_timing_option(tmp_path) -> None:
+    out = tmp_path / "probe.mp4"
+    result = subprocess.run(  # noqa: S603
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "testsrc=size=64x64:rate=30:duration=0.2", "-c:v", "libx264",
+         renderer_module.ffmpeg_cfr_flag("ffmpeg"), "cfr", str(out)],
+        capture_output=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr.decode()[:200]
 
 
 def test_only_h264_is_treated_as_directly_renderable() -> None:

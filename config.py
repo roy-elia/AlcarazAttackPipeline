@@ -358,6 +358,62 @@ class Settings(BaseSettings):
         le=100,
         description="Human-approved private canaries required before wider rollout review.",
     )
+    voiceover_enabled: bool = Field(
+        default=False,
+        description="Accept an operator-recorded voice-over for the voiced edit format. Never synthesized.",
+    )
+    whisper_cli_bin: str = Field(
+        default="whisper-cli",
+        description="whisper.cpp command-line executable used to time voice-over words.",
+    )
+    whisper_model_path: Path | None = Field(
+        default=None,
+        description="Local whisper.cpp ggml model file; voice-over timing is unavailable when unset.",
+    )
+    voiceover_script_match_threshold: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="Below this transcript-to-script match, captions use the approved script words.",
+    )
+    voiceover_storage_root: Path = Field(
+        default=Path("runs"),
+        description="Base folder for the private voice-note store (raw notes and prepared audio).",
+    )
+    voiceover_retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        description="Raw voice notes and prepared voice audio older than this are deleted.",
+    )
+    voiceover_follow_zoom: float = Field(
+        default=1.15,
+        ge=1.0,
+        le=1.5,
+        description="Follow-cam punch-in for voiced edits; used only where the grant allows reframing.",
+    )
+    music_library_enabled: bool = Field(
+        default=False,
+        description="Use tracks from the local licensed music library manifest.",
+    )
+    music_library_manifest_path: Path | None = Field(
+        default=None,
+        description="JSON manifest of licensed, attribution-free music tracks with beat times.",
+    )
+    music_rotation_days: int = Field(
+        default=7,
+        ge=0,
+        le=365,
+        description="A track is not chosen again within this many days of its last render.",
+    )
+    music_blocklist: list[str] = Field(
+        default_factory=list,
+        description="Track digests, ids or titles never to choose (e.g. ones that got a Short muted).",
+    )
+    music_usage_path: Path = Field(
+        default=Path("runs/music_usage.json"),
+        description="Private record of when each track was last rendered, for rotation.",
+    )
     candidate_queue_retention_days: int = Field(
         default=7,
         ge=1,
@@ -1298,6 +1354,15 @@ class Settings(BaseSettings):
         description=(
             "Allow local analysis to mine one continuous short-form window from a "
             "longer source video."
+        ),
+    )
+    source_rally_selection_enabled: bool = Field(
+        default=False,
+        description=(
+            "Offer the rally picker's anchor rally (serve through reaction, from the "
+            "reference-channel selection rules) as the first mined window of a long "
+            "source. Re-checks the source's rights grant for the route itself and "
+            "does nothing for a source without one. Requires segment mining."
         ),
     )
     source_segment_max_duration_seconds: float = Field(
@@ -3489,6 +3554,11 @@ class Settings(BaseSettings):
                 f"{minimum_segment_target} and {MAX_TARGET_RENDER_SECONDS} "
                 "when SOURCE_SEGMENT_MINING_ENABLED=true, because the highlight "
                 "miner rejects anything outside that range on every candidate"
+            )
+        if self.source_rally_selection_enabled and not self.source_segment_mining_enabled:
+            raise ValueError(
+                "SOURCE_RALLY_SELECTION_ENABLED=true needs SOURCE_SEGMENT_MINING_ENABLED=true: "
+                "the rally picker only adds a window to long-source mining"
             )
         if self.source_segment_mining_enabled and not self.source_analysis_enabled:
             raise ValueError(

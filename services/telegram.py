@@ -8,20 +8,21 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Protocol, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Protocol, Sequence
 from uuid import uuid4
 
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import Settings, get_settings, secret_value
-from models import MAX_FEEDBACK_CATEGORIES, Platform
+from models import MAX_FEEDBACK_CATEGORIES, Platform, VoiceTake
 from services.checkpoint_security import (
     dedicated_storage_path,
     ensure_dedicated_storage_directory,
@@ -36,6 +37,7 @@ from services.player_roster import (
 from services.publisher import validate_local_video_source
 from services.reviewer_feedback import (
     MAX_FEEDBACK_TEXT_LENGTH,
+    VOICED_REVIEW_REASONS,
     FeedbackCategory,
     TelegramReviewOutcome,
     classify_feedback,
@@ -59,6 +61,18 @@ RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 TELEGRAM_AUTH_STATUS_CODES = {401, 403}
 TELEGRAM_CAPTION_LIMIT = 1024
 TELEGRAM_MESSAGE_LIMIT = 4096
+#: Telegram's Bot API serves files up to 20 MB through getFile.
+TELEGRAM_FILE_DOWNLOAD_LIMIT = 20 * 1024 * 1024
+_TELEGRAM_FILE_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}$")
+VOICE_PROMPT_TEXT = (
+    "Voice-over (optional). Reply to this message with a voice note reading the "
+    "script below and I will re-render this cut as the voiced edit for a new review. "
+    "Approving now publishes the plain edit.\n\n"
+)
+
+#: Called with a downloaded voice note (bytes, file suffix); returns the timed take
+#: or raises with a short reason the reviewer can act on.
+VoiceNoteHandler = Callable[[bytes, str], Awaitable[VoiceTake]]
 #: Reject is one press only when nothing can be repaired. While rounds remain
 #: it asks which part is wrong, and that answer is what the rebuild works from,
 #: so the review is not settled until a reason is tapped. The copy has to say
@@ -86,6 +100,34 @@ REJECT_REASONS: tuple[tuple[FeedbackCategory, str], ...] = (
     (FeedbackCategory.WEAK_MOMENT, "Wrong moment"),
     (FeedbackCategory.BORING_SOURCE, "Wrong clip"),
     (FeedbackCategory.OTHER, "Other"),
+)
+
+
+#: Voiced-edit change buttons, one row per subject, shown after Reject on a
+#: voiced review. Each is a fixed change; none asks for typed text.
+VOICED_REASON_ROWS: tuple[tuple[tuple[FeedbackCategory, str], ...], ...] = (
+    (
+        (FeedbackCategory.VO_SCRIPT_HYPE, "Script: more hype"),
+        (FeedbackCategory.VO_SCRIPT_CONTEXT, "More context"),
+        (FeedbackCategory.VO_SCRIPT_SHORTER, "Shorter"),
+    ),
+    (
+        (FeedbackCategory.VO_LABELS_HIGHER, "Labels higher"),
+        (FeedbackCategory.VO_LABELS_LOWER, "Labels lower"),
+    ),
+    (
+        (FeedbackCategory.VO_CAPTIONS_BIGGER, "Captions bigger"),
+        (FeedbackCategory.VO_CAPTIONS_SMALLER, "Captions smaller"),
+    ),
+    (
+        (FeedbackCategory.VO_START_EARLIER, "Start earlier"),
+        (FeedbackCategory.VO_START_LATER, "Start later"),
+    ),
+    (
+        (FeedbackCategory.VO_LONGER_SLOWMO, "Longer slow-mo"),
+        (FeedbackCategory.VO_NO_REPLAY, "No replay"),
+        (FeedbackCategory.VO_MUSIC_CHANGE, "Different song"),
+    ),
 )
 
 
@@ -245,6 +287,9 @@ class HumanApprovalService:
         rounds_remaining: int = 1,
         alternate_source_count: int = 0,
         advisory_note: str | None = None,
+        voiceover_script: str | None = None,
+        voice_handler: VoiceNoteHandler | None = None,
+        voiced_reasons: Sequence[FeedbackCategory] = (),
     ) -> TelegramReviewSession:
         """Send a creator-facing review and return its opaque message handle.
 
@@ -311,6 +356,11 @@ class HumanApprovalService:
                         )
                     except Exception:  # noqa: BLE001 - advisory; the review stands
                         pass
+                voice_prompt_id = await self._send_voice_prompt(
+                    voiceover_script,
+                    details_message_id=details_message_id,
+                    enabled=voice_handler is not None and rounds_remaining > 0,
+                )
             except BaseException:
                 # The video is already in the chat with a live keyboard. Nothing
                 # will poll for its callbacks once this review aborts, so the
@@ -323,6 +373,15 @@ class HumanApprovalService:
                     details_message_id=details_message_id,
                     summary_message_id=summary_message_id,
                     rounds_remaining=rounds_remaining,
+                    # Only passed when a voice prompt actually went out, so a
+                    # review without voice-over calls the wait exactly as before.
+                    **(
+                        {"voice_prompt_id": voice_prompt_id, "voice_handler": voice_handler}
+                        if voice_prompt_id is not None
+                        else {}
+                    ),
+                    # Likewise only on a voiced review.
+                    **({"voiced_reasons": tuple(voiced_reasons)} if voiced_reasons else {}),
                     review_markup=self._reply_markup(
                         approval_id,
                         publish_target,
@@ -541,6 +600,7 @@ class HumanApprovalService:
     def _reason_markup(
         approval_id: str,
         rounds_remaining: int = 1,
+        voiced_reasons: Sequence[FeedbackCategory] = (),
     ) -> dict[str, Any] | None:
         """Reason keyboard shown after Reject, keyed by the same approval id.
 
@@ -551,15 +611,27 @@ class HumanApprovalService:
 
         if rounds_remaining <= 0:
             return None
+        offered = set(voiced_reasons)
+        voiced_rows = [
+            [
+                {"text": label, "callback_data": f"reason:{category.value}:{approval_id}"}
+                for category, label in row
+                if category in offered
+            ]
+            for row in VOICED_REASON_ROWS
+        ]
         return {
             "inline_keyboard": [
-                [
-                    {
-                        "text": label,
-                        "callback_data": f"reason:{category.value}:{approval_id}",
-                    }
-                ]
-                for category, label in REJECT_REASONS
+                *[row for row in voiced_rows if row],
+                *[
+                    [
+                        {
+                            "text": label,
+                            "callback_data": f"reason:{category.value}:{approval_id}",
+                        }
+                    ]
+                    for category, label in REJECT_REASONS
+                ],
             ]
         }
 
@@ -571,6 +643,9 @@ class HumanApprovalService:
         summary_message_id: int | None = None,
         rounds_remaining: int = 1,
         review_markup: dict[str, Any] | None = None,
+        voice_prompt_id: int | None = None,
+        voice_handler: VoiceNoteHandler | None = None,
+        voiced_reasons: Sequence[FeedbackCategory] = (),
     ) -> TelegramReviewOutcome:
         """Wait for scoped text feedback and a matching terminal button press.
 
@@ -620,6 +695,27 @@ class HumanApprovalService:
                         cursor.advance_cursor(offset)
 
                 message = update.get("message")
+                if isinstance(message, dict) and voice_attachment(message) is not None:
+                    # Voice and audio never enter the text-feedback path. They
+                    # are heard only as an authorized reply to this review's
+                    # voice prompt, and only while a revision round is left.
+                    if (
+                        voice_prompt_id is not None
+                        and voice_handler is not None
+                        and self._message_is_authorized(message)
+                        and self._message_replies_to(message, {voice_prompt_id})
+                    ):
+                        take = await self._accept_voice_note(
+                            message, voice_handler, voice_prompt_id=voice_prompt_id
+                        )
+                        if take is not None:
+                            await self._discard_review_keyboard(details_message_id)
+                            return TelegramReviewOutcome(
+                                approved=False,
+                                reason=FeedbackCategory.VOICEOVER,
+                                voice_take=take,
+                            )
+                    continue
                 if isinstance(message, dict):
                     allowed_reply_ids = set(feedback_prompt_ids)
                     if details_message_id is not None:
@@ -656,6 +752,8 @@ class HumanApprovalService:
                         f"reason:{category.value}:{approval_id}"
                         for category, _label in REJECT_REASONS
                     ),
+                    # Voiced-edit buttons only when this review offered them.
+                    *(f"reason:{category.value}:{approval_id}" for category in voiced_reasons),
                     # Same rule for players: only roster keys are heard.
                     *picker_actions,
                 }
@@ -766,7 +864,9 @@ class HumanApprovalService:
 
                 if data.startswith("reject:"):
                     reason_markup = self._reason_markup(
-                        approval_id, rounds_remaining=rounds_remaining
+                        approval_id,
+                        rounds_remaining=rounds_remaining,
+                        voiced_reasons=voiced_reasons,
                     )
                     if reason_markup is None:
                         # Nothing left to spend on a repair, so Reject stays the
@@ -800,6 +900,15 @@ class HumanApprovalService:
                 if data.startswith("reason:"):
                     _prefix, raw_reason, _identifier = data.split(":", 2)
                     reason = FeedbackCategory(raw_reason)
+                    if reason in VOICED_REVIEW_REASONS and reason not in voiced_reasons:
+                        # Only buttons this review offered can act; anything
+                        # else is a stale or forged press and changes nothing.
+                        if callback_query_id:
+                            await self._answer_callback_query(
+                                callback_query_id=str(callback_query_id),
+                                text="Not available on this review",
+                            )
+                        continue
                     if callback_query_id:
                         await self._answer_callback_query(
                             callback_query_id=str(callback_query_id),
@@ -1055,6 +1164,109 @@ class HumanApprovalService:
         if not isinstance(result, dict):
             raise ValueError("Telegram sendMessage result must be an object")
         return result
+
+    async def _send_voice_prompt(
+        self,
+        script: str | None,
+        *,
+        details_message_id: int,
+        enabled: bool,
+    ) -> int | None:
+        """Offer the voice-over: the script, with a reply prompt bound to this review."""
+
+        if not enabled or not script or not script.strip():
+            return None
+        try:
+            prompt = await self._send_text(
+                VOICE_PROMPT_TEXT + script.strip(),
+                reply_to_message_id=details_message_id,
+                reply_markup={
+                    "force_reply": True,
+                    "input_field_placeholder": "Reply with a voice note",
+                },
+            )
+        except Exception:  # noqa: BLE001 - optional; the plain review stands
+            return None
+        prompt_id = prompt.get("message_id")
+        return prompt_id if isinstance(prompt_id, int) else None
+
+    async def _accept_voice_note(
+        self,
+        message: dict[str, Any],
+        handler: VoiceNoteHandler,
+        *,
+        voice_prompt_id: int,
+    ) -> VoiceTake | None:
+        """Download, store and time one voice note; tell the reviewer if it cannot be used."""
+
+        problem: str
+        try:
+            data, suffix = await self._download_voice_note(message)
+            return await handler(data, suffix)
+        except TelegramFileTooLarge:
+            problem = "it is larger than Telegram's 20 MB bot download limit"
+        except VoiceNoteRefused as exc:
+            problem = str(exc)[:200]
+        except Exception as exc:  # noqa: BLE001 - reported as a short, token-free reason
+            problem = _voice_failure_text(exc)
+        try:
+            await self._send_text(
+                f"I couldn't use that voice note: {problem}. Reply again with "
+                "another take, or decide with the buttons.",
+                reply_to_message_id=voice_prompt_id,
+            )
+        except Exception:  # noqa: BLE001 - the review keeps waiting regardless
+            pass
+        return None
+
+    async def _download_voice_note(self, message: dict[str, Any]) -> tuple[bytes, str]:
+        """Fetch a voice/audio attachment through getFile, size-checked before and during."""
+
+        attachment = voice_attachment(message)
+        if attachment is None:
+            raise VoiceNoteRefused("the message has no voice note")
+        declared = attachment.get("file_size")
+        if isinstance(declared, int) and declared > TELEGRAM_FILE_DOWNLOAD_LIMIT:
+            raise TelegramFileTooLarge()
+        file_id = attachment.get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            raise VoiceNoteRefused("the voice note has no file id")
+        response = await self._post_telegram(
+            self._telegram_method_url("getFile"),
+            json={"file_id": file_id},
+        )
+        _raise_for_retryable_status(response)
+        _raise_for_telegram_status(response)
+        result = self._telegram_result(response.json())
+        if not isinstance(result, dict):
+            raise VoiceNoteRefused("Telegram returned no file details")
+        size = result.get("file_size")
+        if isinstance(size, int) and size > TELEGRAM_FILE_DOWNLOAD_LIMIT:
+            raise TelegramFileTooLarge()
+        file_path = result.get("file_path")
+        if (
+            not isinstance(file_path, str)
+            or not _TELEGRAM_FILE_PATH.match(file_path)
+            or ".." in file_path
+        ):
+            raise VoiceNoteRefused("Telegram returned an unusable file path")
+        base_url = str(self.settings.telegram_api_base_url).rstrip("/")
+        url = f"{base_url}/file/bot{self._require_bot_token()}/{file_path}"
+        chunks: list[bytes] = []
+        received = 0
+        try:
+            async with self._client.stream("GET", url) as download:
+                if download.status_code != 200:
+                    raise VoiceNoteRefused("Telegram would not serve the file")
+                async for chunk in download.aiter_bytes():
+                    received += len(chunk)
+                    if received > TELEGRAM_FILE_DOWNLOAD_LIMIT:
+                        raise TelegramFileTooLarge()
+                    chunks.append(chunk)
+        except (httpx.TimeoutException, httpx.TransportError):
+            raise VoiceNoteRefused("the download failed; try again") from None
+        mime = attachment.get("mime_type")
+        return b"".join(chunks), _voice_suffix(mime if isinstance(mime, str) else None)
 
     async def _send_feedback_prompt(self, details_message_id: int | None) -> int:
         """Request a reply that Telegram ties to this exact review conversation."""
@@ -1747,3 +1959,47 @@ def _run_to_completion(make_coroutine: Callable[[], Any]) -> None:
     worker.join()
     if failures:
         raise failures[0]
+
+
+class TelegramFileTooLarge(Exception):
+    """The attachment exceeds the Bot API's download limit."""
+
+
+class VoiceNoteRefused(Exception):
+    """A voice note cannot be used; the message is safe to show the reviewer."""
+
+
+def voice_attachment(message: dict[str, Any]) -> dict[str, Any] | None:
+    """The voice note or audio file on a message, if any."""
+
+    for key in ("voice", "audio"):
+        value = message.get(key)
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+_VOICE_SUFFIXES = {
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+}
+
+
+def _voice_suffix(mime_type: str | None) -> str:
+    return _VOICE_SUFFIXES.get((mime_type or "").lower(), ".ogg")
+
+
+def _voice_failure_text(exc: BaseException) -> str:
+    """A reviewer-facing reason that can never carry a URL or token."""
+
+    name = type(exc).__name__
+    if name in {"VoiceoverError", "VoiceoverUnavailable", "ValidationError"}:
+        text = str(exc).split("\n", 1)[0]
+        if "http" not in text and "bot" not in text.lower():
+            return text[:200]
+    return "it could not be processed"

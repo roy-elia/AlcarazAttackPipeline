@@ -32,6 +32,14 @@ import {
   ORIGINAL_ANALYSIS_HEIGHT,
   ORIGINAL_ANALYSIS_WIDTH,
 } from "./OriginalAnalysis";
+import {
+  calculateVoicedEditMetadata,
+  DEFAULT_VOICED_EDIT_PROPS,
+  VoicedEdit,
+  VOICED_FPS,
+  VOICED_HEIGHT,
+  VOICED_WIDTH,
+} from "./VoicedEdit";
 
 /** Still PNGs export with a transparent PNG image format. */
 const stillTransparentMetadata: CalculateMetadataFunction<
@@ -141,6 +149,17 @@ export const RemotionRoot: React.FC = () => {
         height={ORIGINAL_ANALYSIS_HEIGHT}
         defaultProps={DEFAULT_ORIGINAL_ANALYSIS_PROPS}
         calculateMetadata={calculateOriginalAnalysisMetadata}
+      />
+      {/* Look prototype for the voiced format: follow-cam 4:5 band, labels, word captions */}
+      <Composition
+        id="VoicedEdit"
+        component={VoicedEdit}
+        durationInFrames={1}
+        fps={VOICED_FPS}
+        width={VOICED_WIDTH}
+        height={VOICED_HEIGHT}
+        defaultProps={DEFAULT_VOICED_EDIT_PROPS}
+        calculateMetadata={calculateVoicedEditMetadata}
       />
 
       {/* Transparent master (ProRes 4444 / WebM alpha) */}

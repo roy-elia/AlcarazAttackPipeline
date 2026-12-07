@@ -13,7 +13,7 @@ import time
 import unicodedata
 from collections import deque
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -37,6 +37,7 @@ from agents.trend_intelligence import run_trend_intelligence
 from models import (
     PROMOTIONAL_CONTACT_PATTERN,
     ApprovalDecision,
+    CreativeBrief,
     DiscoveryMode,
     OptimizedMetadata,
     PipelineRoute,
@@ -49,13 +50,19 @@ from models import (
     SourceVideoAsset,
     TikTokPostConsent,
     TikTokPrivacyLevel,
+    VideoEditRole,
+    VoicedAdjustments,
+    VoiceoverScript,
+    VoiceTake,
     YouTubePostDisclosure,
     YouTubePlaylist,
 )
 from services.renderer import VideoRenderService
-from services.brief_revision import plan_revision
+from services.brief_revision import VoicedContext, plan_revision
 from services.discovery_diagnostics import count_discovery_failure_reasons
 from services.reviewer_feedback import (
+    VOICED_REVIEW_REASONS,
+    VOICED_SCRIPT_REASONS,
     FeedbackCategory,
     learned_preference_instructions,
     sanitize_feedback_text,
@@ -333,6 +340,10 @@ async def scout_node(state: PipelineState) -> dict:
             analyzer = await stack.enter_async_context(
                 SourceMediaAnalysisService(settings=settings)
             )
+            if settings.source_rally_selection_enabled:
+                analyzer.configure_rally_selection(
+                    RightsLedger(settings.rights_ledger_path), state.destination_platform
+                )
         try:
             if state.discovery_mode == DiscoveryMode.SEARCH:
                 discovered_videos = await scraper.search_recent_videos(
@@ -1216,6 +1227,7 @@ async def strategy_node(state: PipelineState) -> dict:
             {"reason": f"claude_{exc.reason}", "refusal_category": exc.category},
         )
         return update
+    update.update(await _voiceover_script_update(state, update))
     active_brief = update.get("active_brief") or {}
     _audit_transition(
         "strategy_completed",
@@ -1228,6 +1240,70 @@ async def strategy_node(state: PipelineState) -> dict:
         },
     )
     return update
+
+
+async def _voiceover_script_update(state: PipelineState, update: dict) -> dict:
+    """Write a grounded voice-over script for a new brief, only with voice-over on.
+
+    Off, this returns nothing and the strategy update is exactly what it was. On,
+    a new brief always gets a new script (or None) and drops any earlier take,
+    because a take reads one specific script.
+    """
+
+    settings = get_settings()
+    if not settings.voiceover_enabled or not update.get("active_brief"):
+        return {}
+    from agents.voiceover_writer import write_voiceover_script
+
+    try:
+        brief = CreativeBrief.model_validate(update["active_brief"])
+        script = await write_voiceover_script(
+            state.model_copy(update={"active_brief": brief}),
+            settings=settings,
+        )
+    except Exception as exc:  # noqa: BLE001 - the plain edit is the fallback
+        _log.warning("voice-over script skipped: %s", type(exc).__name__)
+        script = None
+    return {
+        "voiceover_script": script.model_dump(mode="json") if script is not None else None,
+        "voice_take": None,
+    }
+
+
+async def _voiceover_rewrite(state: PipelineState, tone: Any) -> VoiceoverScript | None:
+    """A new grounded script in a fixed tone; None when none passes the checks."""
+
+    settings = get_settings()
+    from agents.voiceover_writer import write_voiceover_script
+
+    try:
+        return await write_voiceover_script(state, settings=settings, tone=tone)
+    except Exception as exc:  # noqa: BLE001 - the caller ends the round instead
+        _log.warning("voice-over rewrite skipped: %s", type(exc).__name__)
+        return None
+
+
+def _voiced_render_kwargs(state: PipelineState, settings: Any) -> dict[str, Any]:
+    """Ask for the voiced edit only when a validated take for the current script exists."""
+
+    if (
+        not settings.voiceover_enabled
+        or state.voiceover_script is None
+        or state.voice_take is None
+        or state.voice_take.script_sha256 != state.voiceover_script.sha256
+    ):
+        return {}
+    from services.renderer import VoicedRenderRequest
+    from services.voice_notes import mix_path
+
+    return {
+        "voiced": VoicedRenderRequest(
+            script=state.voiceover_script,
+            take=state.voice_take,
+            voice_mix_path=mix_path(state.voice_take.voice_sha256, settings),
+            adjustments=state.voiced_adjustments,
+        )
+    }
 
 
 async def render_node(state: PipelineState) -> dict:
@@ -1282,6 +1358,7 @@ async def render_node(state: PipelineState) -> dict:
                 state.active_brief,
                 run_dir=render_parent,
                 destination_platform=state.destination_platform,
+                **_voiced_render_kwargs(state, settings),
             )
             for phase, seconds in rendered_asset.phase_timings.items():
                 aggregate_phase_timings[phase] = (
@@ -1418,6 +1495,14 @@ async def render_node(state: PipelineState) -> dict:
         "render_output": render_output,
         "current_stage": current_stage.value,
         "excluded_source_keys": excluded_source_keys,
+        # Only touched once music has been involved, so a plain run's state is
+        # exactly what it was; a later plain render clears a stale digest.
+        **(
+            {"music_track_sha256": rendered_asset.music_track_sha256}
+            if rendered_asset.music_track_sha256 is not None
+            or state.music_track_sha256 is not None
+            else {}
+        ),
         "render_source_failovers": (
             state.render_source_failovers + 1
             if source_failover
@@ -1624,6 +1709,7 @@ def human_approval_node(state: PipelineState) -> dict:
             ),
             "revision_round": state.revision_round,
             "revision_summary": state.revision_summary,
+            **_voiceover_interrupt_fields(state),
         }
     )
     approved = _approval_response_to_bool(
@@ -1632,6 +1718,9 @@ def human_approval_node(state: PipelineState) -> dict:
         expected_approval_sha256=approval_sha256,
     )
     reason = _approval_response_reason(approval_response)
+    voice_take = _approval_response_voice_take(
+        approval_response, state, approved=approved, reason=reason
+    )
     named_players = _approval_response_named_players(approval_response)
     approval_status = (
         ApprovalDecision.APPROVED if approved else ApprovalDecision.REJECTED
@@ -1652,6 +1741,8 @@ def human_approval_node(state: PipelineState) -> dict:
             f"Human approval returned {approval_status.value}.",
         ],
     }
+    if voice_take is not None:
+        update["voice_take"] = voice_take.model_dump(mode="json")
     if named_players and not approved:
         # Kept for the rest of the run: who is in the clip does not change
         # between rounds unless the source does, and revision_node clears it
@@ -1689,11 +1780,34 @@ async def revision_node(state: PipelineState) -> dict:
     # guessing a repair from it would spend a render on a fiction.
     reason = FeedbackCategory(state.revision_reason)
 
+    voiced_context = None
+    if (
+        get_settings().voiceover_enabled
+        and state.voiceover_script is not None
+        and state.voice_take is not None
+    ):
+        voiced_context = VoicedContext(
+            adjustments=state.voiced_adjustments or VoicedAdjustments(),
+            music_sha256=state.music_track_sha256,
+        )
     plan = plan_revision(
         state.active_brief,
         reason,
         feedback=state.revision_feedback,
+        voiced=voiced_context,
     )
+    rewritten: VoiceoverScript | None = None
+    if plan.clears_voice_take:
+        tone = plan.voiced_adjustments.script_tone if plan.voiced_adjustments else None
+        rewritten = await _voiceover_rewrite(state, tone)
+        if rewritten is None:
+            plan = replace(
+                plan,
+                route="end",
+                summary="no new script passed the grounding checks",
+                voiced_adjustments=None,
+                clears_voice_take=False,
+            )
     round_number = state.revision_round + 1
     update: dict[str, Any] = {
         "current_stage": PipelineStage.REVISING.value,
@@ -1710,6 +1824,12 @@ async def revision_node(state: PipelineState) -> dict:
             mode="json",
             exclude_computed_fields=True,
         )
+    if plan.voiced_adjustments is not None:
+        update["voiced_adjustments"] = plan.voiced_adjustments.model_dump(mode="json")
+    if plan.clears_voice_take and rewritten is not None:
+        # The take read the old script; the new one goes out to be recorded.
+        update["voiceover_script"] = rewritten.model_dump(mode="json")
+        update["voice_take"] = None
     if plan.discards_source:
         # The complaint was about the footage, so the clip is retired for the
         # rest of the run. Without this the strategist would rank its way
@@ -4037,6 +4157,72 @@ def _approval_response_reason(response: Any) -> str | None:
         ) from exc
 
 
+def _voiceover_interrupt_fields(state: PipelineState) -> dict[str, Any]:
+    """Offer the script while a voiced cut is still possible, or, on a voiced
+    review, the fixed buttons that can change it."""
+
+    settings = get_settings()
+    if not settings.voiceover_enabled or state.voiceover_script is None:
+        return {}
+    if state.voice_take is None:
+        return {"voiceover_script": state.voiceover_script.model_dump(mode="json")}
+    reasons = _voiced_review_reasons(state, settings)
+    return {"voiced_reasons": [reason.value for reason in reasons]} if reasons else {}
+
+
+def _voiced_review_reasons(state: PipelineState, settings: Any) -> list[FeedbackCategory]:
+    """The voiced-edit buttons that can act on this render, in keyboard order.
+
+    A script rewrite needs two rounds (the rewrite, then the new recording), so
+    it is offered only while both remain. Buttons whose subject is absent (no
+    labels, no replay, no song) are left out rather than offered and refused.
+    """
+
+    remaining = settings.revision_max_rounds - state.revision_round
+    if remaining <= 0 or state.active_brief is None:
+        return []
+    clips = state.active_brief.clips
+    absent: set[FeedbackCategory] = set()
+    if remaining < 2:
+        absent |= VOICED_SCRIPT_REASONS
+    if not any(clip.overlay_text for clip in clips):
+        absent |= {FeedbackCategory.VO_LABELS_HIGHER, FeedbackCategory.VO_LABELS_LOWER}
+    if not any(clip.role is VideoEditRole.REPLAY for clip in clips):
+        absent.add(FeedbackCategory.VO_NO_REPLAY)
+    if state.music_track_sha256 is None:
+        absent.add(FeedbackCategory.VO_MUSIC_CHANGE)
+    return [reason for reason in VOICED_REVIEW_REASONS if reason not in absent]
+
+
+def _approval_response_voice_take(
+    response: Any,
+    state: PipelineState,
+    *,
+    approved: bool,
+    reason: str | None,
+) -> VoiceTake | None:
+    """Accept a take only as a voiceover request for this run's exact script.
+
+    It crossed a process boundary, so it is validated rather than trusted: a
+    take with the feature off, without a script, for another script, or riding
+    on an approval is refused outright instead of being rendered.
+    """
+
+    raw = response.get("voice_take") if isinstance(response, dict) else None
+    if raw is None:
+        if reason == FeedbackCategory.VOICEOVER.value:
+            raise ValueError("a voiceover request must carry its voice take")
+        return None
+    if approved or reason != FeedbackCategory.VOICEOVER.value:
+        raise ValueError("a voice take can only accompany a voiceover request")
+    if not get_settings().voiceover_enabled or state.voiceover_script is None:
+        raise ValueError("a voice take arrived for a run with no voice-over script")
+    take = VoiceTake.model_validate(raw)
+    if take.script_sha256 != state.voiceover_script.sha256:
+        raise ValueError("the voice take reads a different script")
+    return take
+
+
 def _approval_response_named_players(response: Any) -> list[str]:
     """Extract the roster players the reviewer picked, refusing anything else.
 
@@ -4101,6 +4287,14 @@ def _approval_payload_sha256(state: PipelineState) -> str:
             else None
         ),
     }
+    # Voiced edits bind the exact take and track too, so approving one take can
+    # never approve another. Added only when present: every plain edit keeps the
+    # digest it had before the voiced format existed, so pending approvals and
+    # publish retries stay valid.
+    if state.voice_take is not None:
+        payload["voice_take_sha256"] = state.voice_take.voice_sha256
+    if state.music_track_sha256 is not None:
+        payload["music_track_sha256"] = state.music_track_sha256
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
