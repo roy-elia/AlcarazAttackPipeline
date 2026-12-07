@@ -15,12 +15,13 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import time
 from contextlib import asynccontextmanager
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable
 from uuid import uuid4
@@ -57,7 +58,12 @@ from services.reviewer_feedback import (
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.source_upscaler import SourceUpscaleService
 from services.watermark_avoidance import clean_window_offset, clean_window_trim
-from services.subprocess_security import communicate_with_cleanup, spawn_process
+from services.subprocess_security import (
+    communicate_with_cleanup,
+    minimal_subprocess_environment,
+    resolve_executable,
+    spawn_process,
+)
 from services.watermark_scan_cache import WatermarkScanCache, WatermarkScanCacheKey
 from services.watermark_policy import watermark_scan_policy_fingerprint
 from services.watermark_quality import effective_source_mark_crop_share
@@ -1697,6 +1703,31 @@ async def verify_voice_over_music(
             f"music buries the voice-over ({margin:.1f} dB versus the music-only stretch)"
         )
     return margin
+
+
+@lru_cache(maxsize=4)
+def ffmpeg_cfr_flag(ffmpeg_bin: str) -> str:
+    """The constant-frame-rate flag this ffmpeg accepts: -fps_mode, else -vsync.
+
+    ffmpeg 8 removed -vsync (every HEVC/AV1 re-encode failed on the Mac's
+    ffmpeg 9.1), and ffmpeg before 5.1 has no -fps_mode (Ubuntu 22.04 ships
+    4.4). Asking the binary once is cheaper than guessing from a version string.
+    """
+
+    try:
+        result = subprocess.run(  # noqa: S603 - argument list, no shell
+            [
+                resolve_executable(ffmpeg_bin), "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04", "-fps_mode", "cfr", "-f", "null", "-",
+            ],
+            capture_output=True,
+            env=minimal_subprocess_environment("media"),
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "-fps_mode"
+    return "-fps_mode" if result.returncode == 0 else "-vsync"
 
 
 VOICED_LABEL_SECONDS = 1.8
@@ -3861,9 +3892,7 @@ class VideoRenderService:
             "yuv420p",
             # Keep the timeline identical: the clip plan was built against the
             # source's own timestamps, so re-timing here would move every cut.
-            # -fps_mode, not -vsync: ffmpeg 8 removed -vsync, and on this host
-            # (ffmpeg 9.1) it made every HEVC/AV1 source fail before rendering.
-            "-fps_mode",
+            ffmpeg_cfr_flag(self.settings.ffmpeg_bin),
             "cfr",
             "-c:a",
             "aac",

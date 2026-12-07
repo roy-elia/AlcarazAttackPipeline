@@ -517,9 +517,10 @@ to H.264 source re-encode still passed it. The re-encode exited with
 "Unrecognized option 'vsync'", and the render failed as
 `source_processing_failed: could not re-encode the hevc source`. A mocked
 end-to-end on the Olympics fixture (HEVC) found it; the mocked unit test could
-not, because it never runs ffmpeg. The fix is `-fps_mode cfr`. A test now runs
-the installed ffmpeg with that option, so a future upgrade that drops it fails
-in tests rather than in production.
+not, because it never runs ffmpeg. `-fps_mode` does not exist before ffmpeg 5.1
+(Ubuntu 22.04 ships 4.4), so the renderer asks the binary once which flag it
+accepts and uses `-fps_mode cfr` or `-vsync cfr` accordingly. Tests cover a fake
+old binary and the installed one.
 
 ### Render loss is the largest measured leak, and it is invisible to the funnel
 
