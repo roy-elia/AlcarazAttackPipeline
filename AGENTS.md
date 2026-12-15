@@ -79,9 +79,11 @@ a human approves.
   Module map: `docs/pipeline-reference.md` §8 "Codebase map" (read before looking for a module).
 - Owner: roy-elia, solo (`.github/CODEOWNERS`). People and owners: roy-elia (@roy-elia) owns everything.
 - Integration branch: `main` (§2). Work in a worktree (§1) and merge back through a pull request.
-- Hosts: launchd LaunchAgents on the Mac main checkout (§1), and an Oracle
-  Always Free VM deployment in `deploy/oracle-free/`. Which one publishes today
-  is an open owner question: confirm it with the owner before acting.
+- Hosts: the Oracle Always Free VM (`deploy/oracle-free/`) has been the sole
+  publisher since 2026-10-14. The Mac's LaunchAgents were not loaded when
+  checked on 2026-12-15, but §1 still applies: never run the Mac and VM
+  pipelines at the same time, and confirm with the owner before starting
+  anything on the Mac.
 
 ## Resolve context before acting
 1. Read the local, untracked `state/alcaraz-attack-pipeline/HANDOFF.md` first when it exists.
