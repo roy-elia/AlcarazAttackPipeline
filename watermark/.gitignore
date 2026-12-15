@@ -13,3 +13,7 @@ public/sample.mp4
 # Frames re-extracted from the ProRes master when Fusion needs them back.
 # The master itself is tracked; 286 RGBA stills of it do not need to be.
 awm4
+
+# Local-only source for VoicedEdit look prototypes. Never commit footage.
+public/voiced-sample.mp4
+public/voiced-*.json

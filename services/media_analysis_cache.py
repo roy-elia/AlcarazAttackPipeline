@@ -135,6 +135,7 @@ def _analysis_settings_fingerprint(settings: Settings) -> str:
         "motion_sample_fps": settings.source_motion_sample_fps,
         "max_scene_changes": settings.source_max_scene_change_count,
         "segment_mining_enabled": settings.source_segment_mining_enabled,
+        "rally_selection_enabled": settings.source_rally_selection_enabled,
         "segment_max_duration": settings.source_segment_max_duration_seconds,
         "segment_target_duration": settings.source_segment_target_duration_seconds,
         "segment_scan_stride": settings.source_segment_scan_stride_seconds,

@@ -105,6 +105,9 @@ def load_key(path: Path) -> bytes:
     return key
 
 
+_VOICE_STORE_NAME = ".alcaraz-attack-pipeline-voice"
+
+
 def discover_state_files(project_root: Path) -> list[Path]:
     """Find bounded state files without following links or collecting media."""
 
@@ -116,6 +119,10 @@ def discover_state_files(project_root: Path) -> list[Path]:
     runs_dir = root / "runs"
     if runs_dir.exists():
         for path in runs_dir.rglob("*"):
+            if _VOICE_STORE_NAME in path.parts:
+                # Reviewer voice recordings are media with a 30-day retention,
+                # not pipeline state; they never travel in a backup.
+                continue
             if (
                 path.name in _PRIVATE_JSON_STATE_NAMES
                 or path.suffix.lower() in _SQLITE_SUFFIXES
@@ -217,6 +224,7 @@ def create_backup(
             "excluded_by_design": [
                 "backup encryption key",
                 "rendered and downloaded media",
+                "reviewer voice recordings",
                 "application logs without durable state",
                 "model weights and caches",
             ],

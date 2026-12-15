@@ -24,6 +24,7 @@ from models import (
     Platform,
     SourceVideoAsset,
     StrictSchema,
+    VoiceTake,
 )
 from services.player_roster import MAX_REVIEWER_NAMED_PLAYERS, RosterPlayer
 from services.checkpoint_security import (
@@ -78,7 +79,50 @@ class FeedbackCategory(str, Enum):
     TOO_SHORT = "too_short"
     NEEDS_MEANINGFUL_EDIT = "needs_meaningful_edit"
     AEP_STYLE_MISMATCH = "aep_style_mismatch"
+    #: Not a complaint: the reviewer replied with a recorded voice-over, so the
+    #: same cut is re-rendered as the voiced edit. Never offered as a button and
+    #: never inferred from text; only a validated voice take sets it.
+    VOICEOVER = "voiceover"
+    # Voiced-edit buttons. Each names one fixed change to the next render and is
+    # only offered on a review of a voiced edit; never inferred from text.
+    VO_SCRIPT_HYPE = "vo_script_hype"
+    VO_SCRIPT_CONTEXT = "vo_script_context"
+    VO_SCRIPT_SHORTER = "vo_script_shorter"
+    VO_LABELS_HIGHER = "vo_labels_higher"
+    VO_LABELS_LOWER = "vo_labels_lower"
+    VO_CAPTIONS_BIGGER = "vo_captions_bigger"
+    VO_CAPTIONS_SMALLER = "vo_captions_smaller"
+    VO_START_EARLIER = "vo_start_earlier"
+    VO_START_LATER = "vo_start_later"
+    VO_LONGER_SLOWMO = "vo_longer_slowmo"
+    VO_NO_REPLAY = "vo_no_replay"
+    VO_MUSIC_CHANGE = "vo_music_change"
     OTHER = "other"
+
+
+#: Script rewrites: a new script, then a new recording.
+VOICED_SCRIPT_REASONS = frozenset(
+    {
+        FeedbackCategory.VO_SCRIPT_HYPE,
+        FeedbackCategory.VO_SCRIPT_CONTEXT,
+        FeedbackCategory.VO_SCRIPT_SHORTER,
+    }
+)
+#: Every voiced-edit button, in the order the reason keyboard shows them.
+VOICED_REVIEW_REASONS: tuple[FeedbackCategory, ...] = (
+    FeedbackCategory.VO_SCRIPT_HYPE,
+    FeedbackCategory.VO_SCRIPT_CONTEXT,
+    FeedbackCategory.VO_SCRIPT_SHORTER,
+    FeedbackCategory.VO_LABELS_HIGHER,
+    FeedbackCategory.VO_LABELS_LOWER,
+    FeedbackCategory.VO_CAPTIONS_BIGGER,
+    FeedbackCategory.VO_CAPTIONS_SMALLER,
+    FeedbackCategory.VO_START_EARLIER,
+    FeedbackCategory.VO_START_LATER,
+    FeedbackCategory.VO_LONGER_SLOWMO,
+    FeedbackCategory.VO_NO_REPLAY,
+    FeedbackCategory.VO_MUSIC_CHANGE,
+)
 
 
 class TelegramReviewOutcome(StrictSchema):
@@ -115,6 +159,25 @@ class TelegramReviewOutcome(StrictSchema):
             "roster keys can get here, so no reviewer prose rides along."
         ),
     )
+
+    voice_take: VoiceTake | None = Field(
+        default=None,
+        description=(
+            "A recorded voice-over the reviewer replied with, already timed and "
+            "checked against the approved script. It asks for the voiced "
+            "re-render; it is never an approval."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def voice_take_is_a_voiceover_request(self) -> "TelegramReviewOutcome":
+        if self.voice_take is not None and (
+            self.approved or self.reason is not FeedbackCategory.VOICEOVER
+        ):
+            raise ValueError("a voice take can only accompany a voiceover revision request")
+        if self.reason is FeedbackCategory.VOICEOVER and self.voice_take is None:
+            raise ValueError("a voiceover revision request needs a voice take")
+        return self
 
     @field_validator("named_players")
     @classmethod
