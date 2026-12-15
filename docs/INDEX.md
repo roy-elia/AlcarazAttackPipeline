@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-11-30
+last_updated: 2026-12-15
 source_of_truth: local
 tags: [index]
 ---
@@ -54,6 +54,7 @@ placing or finding a file. The root router is `AGENTS.md`.
 |---|---|---|---|
 | `decisions/2026-08-16-keep-letterbox-bars.md` | Keep black letterbox bars; blurred, branded and crop-to-fill were declined | Before proposing a framing change | roy-elia |
 | `decisions/2026-10-10-oracle-always-free-host.md` | Run on an Oracle Always Free VM; reverses the 2026-08-16 assessment | Touching hosting or the VM | roy-elia |
+| `decisions/2026-12-15-claude-code-on-the-mac.md` | Retire the claude.ai project; work in plain Claude Code with private facts in `CLAUDE.local.md` | Looking for project memory, open threads or shared files | roy-elia |
 
 ## Whole-repository document index
 
@@ -102,6 +103,7 @@ are from the repository root.
 | A measured finding or eliminated hypothesis | `docs/field-notes.md`, in the section that owns the topic | manual | Yes |
 | A decision and its reasoning | `docs/decisions/YYYY-MM-DD-<topic>.md` | manual | Yes |
 | Session handoff | `state/alcaraz-attack-pipeline/HANDOFF.md` | handoff | No (local only) |
+| Operator-private facts (host address, approved-source notes, credit rules) | `CLAUDE.local.md` in the main checkout | manual | No (gitignored) |
 | Migration or coordinator log for a host move | `state/alcaraz-attack-pipeline/` | manual | No (local only) |
 | Runtime state, ledgers, audit data, watermark templates | `runs/` (ignored; production copy is the main checkout's) | pipeline | No |
 | Credentials and keys | `.env` and the Keychain (never tracked) | manual | No |
