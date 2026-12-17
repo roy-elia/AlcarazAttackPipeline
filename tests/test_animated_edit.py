@@ -21,12 +21,14 @@ from services.renderer import VideoRenderService, VoicedRenderRequest
 from tests.test_voiceover_integration import SCRIPT, _state, _take
 
 
-def _flags(*, animated: bool, voice: bool = True) -> SimpleNamespace:
+def _flags(
+    *, animated: bool, voice: bool = True, storage_root: Path | None = None
+) -> SimpleNamespace:
     return SimpleNamespace(
         voiceover_enabled=voice,
         animated_edit_alternate_days=animated,
         scheduler_timezone_at=lambda _instant: "America/Toronto",
-        voiceover_storage_root=Path("/nonexistent"),
+        voiceover_storage_root=storage_root or Path("/nonexistent"),
     )
 
 
@@ -66,10 +68,10 @@ def test_plain_run_is_unchanged() -> None:
         assert pipeline_graph._voiced_render_kwargs(state, _flags(animated=True)) == {}
 
 
-def test_a_voice_take_still_wins_on_an_animated_run() -> None:
+def test_a_voice_take_still_wins_on_an_animated_run(tmp_path: Path) -> None:
     kwargs = pipeline_graph._voiced_render_kwargs(
         _state(animated_edit=True, voiceover_script=SCRIPT, voice_take=_take()),
-        _flags(animated=True),
+        _flags(animated=True, storage_root=tmp_path),
     )
     assert kwargs["voiced"].take is not None
 
