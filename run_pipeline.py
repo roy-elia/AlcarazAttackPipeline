@@ -8,6 +8,7 @@ import json
 import os
 import signal
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
@@ -52,6 +53,7 @@ from services.run_budget import (
 )
 from services.telegram_review_registry import TelegramReviewRegistry
 from services.preflight import PreflightService
+from services.story_slot import StorySlot, story_slot
 from services.reviewer_feedback import sanitize_feedback_text
 
 
@@ -396,6 +398,26 @@ def _startup_maintenance(
     }
 
 
+
+STORY_SLOT_LOG = (
+    "Weekly story slot: this run also accepts a permitted source's own story, "
+    "interview or compilation edit."
+)
+
+
+def _open_story_slot(now: datetime) -> StorySlot:
+    """Apply the weekly story slot's overrides to this process, when it is open.
+
+    The overrides are this run's environment only: the scheduler, the review
+    workers and every other run keep the operator's settings.
+    """
+
+    slot = story_slot(get_settings(), now)
+    if slot.open:
+        os.environ.update(slot.environment)
+        get_settings.cache_clear()
+    return slot
+
 async def main(argv: Sequence[str] | None = None) -> int:
     """Start the graph and stop cleanly when it reaches the approval interrupt."""
 
@@ -416,6 +438,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     )
     os.environ["RUN_BUDGET_PATH"] = str(runs_dir / "run_budget.sqlite")
     get_settings.cache_clear()
+    slot = _open_story_slot(datetime.now(timezone.utc))
     source_platform, destination_platform = _resolve_platforms(args)
     discovery_mode, discovery_targets = _resolve_discovery_targets(
         args,
@@ -433,6 +456,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
         destination_platform=destination_platform,
         target_accounts=discovery_targets,
         backup_accounts=backup_targets,
+        logs=[STORY_SLOT_LOG] if slot.open else [],
     )
     config = _thread_config(thread_id)
     settings = get_settings()
@@ -460,6 +484,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             "backup_discovery_targets": backup_targets,
             "checkpoint_db": str(checkpoint_db),
             "maintenance": maintenance,
+            "story_slot": {"open": slot.open, "reason": slot.reason},
         },
         state=initial_state,
     )

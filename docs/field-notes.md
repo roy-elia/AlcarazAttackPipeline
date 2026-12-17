@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-11-24
+last_updated: 2026-12-17
 source_of_truth: local
 tags: []
 ---
@@ -1368,6 +1368,18 @@ affect long-term performance. Use these windows to improve the chance of an
 active initial audience, not as a causal engagement claim. The scheduler now
 supports these as weekday overrides in `America/Toronto`; the single global
 window remains only as a fallback for an omitted day.
+
+### Edit-format switches are not in the analysis cache fingerprints — found 2026-12-17
+
+`SOURCE_VISION_ADMIT_EDIT_FORMATS` changes the vision prompt and the gate, and
+`REJECT_PREEDITED_SOURCE_FORMATS` changes the ranking-format verdict, but
+neither is in `_analysis_settings_fingerprint` or the rejection cache
+fingerprint (`services/media_analysis_cache.py`). Flipping either in `.env`
+leaves cached analyses and rejections from the old setting in force until their
+TTL. The weekly story slot (`STORY_SLOT_WEEKDAYS`, `services/story_slot.py`)
+avoids this by giving its runs their own cache directory. Adding the switches
+to the fingerprints would re-analyse every cached source once, so it was left
+for a deliberate change.
 
 ### The digest proposes, it never applies
 
