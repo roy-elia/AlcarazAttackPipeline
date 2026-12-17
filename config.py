@@ -573,6 +573,15 @@ class Settings(BaseSettings):
         default=True,
         description="Rebuild YouTube hashtags and tags around grounded names for reach.",
     )
+    youtube_rule_story_titles: bool = Field(
+        default=True,
+        description=(
+            "Give each YouTube title a story, rivalry, stakes or named-shot angle "
+            "from grounded facts, allow 4-8 words and one emoji from a fixed set, "
+            "and rewrite titles that are only a name plus generic words. Needs "
+            "youtube_rule_title_pattern on. False restores the 4-5 word fire-emoji titles."
+        ),
+    )
     metadata_engine_config_path: Path = Field(
         default=Path("config/sources.yaml"),
         description="Metadata engine YAML config (seed channels, models, quota).",

@@ -45,6 +45,7 @@ FLAGS = (
     "youtube_rule_two_line_description",
     "youtube_rule_no_questions",
     "youtube_rule_reach_expansion",
+    "youtube_rule_story_titles",
 )
 
 
@@ -129,9 +130,14 @@ def test_flag_defaults_equal_current_behaviour(tmp_path: Path) -> None:
 
 
 def test_rule_text_follows_each_flag(tmp_path: Path) -> None:
-    on = youtube_rules(_settings(tmp_path)).writer_text()
+    on = youtube_rules(_settings(tmp_path, youtube_rule_story_titles=False)).writer_text()
     off = youtube_rules(_settings(tmp_path, youtube_rule_title_pattern=False)).writer_text()
+    story = youtube_rules(_settings(tmp_path)).writer_text()
     assert "4 or 5 words" in on and "4 or 5 words" not in off
+    assert "4 to 8 words" in story and "4 or 5 words" not in story
+    assert "story_titles=on" in story and "story_titles=off" in on
+    # Story titles reshape the title, so they are off whenever the pattern is.
+    assert "story_titles=off" in off
     assert "any length up to 100 characters" in off
     assert "title_pattern=off" in off and "title_pattern=on" in on
     # Only the switched rule's line changes.
@@ -156,6 +162,7 @@ def test_writer_and_analyst_prompts_read_the_same_rule_data(tmp_path: Path) -> N
         "two_line_description": True,
         "no_questions": False,
         "reach_expansion": True,
+        "story_titles": True,
     }
     assert analyst.APPLIES_HEADING in analyst.SYSTEM_PROMPT
     assert analyst.RULE_CHANGE_HEADING in analyst.SYSTEM_PROMPT
@@ -254,7 +261,9 @@ def _optimize(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **flags: bool) ->
 @pytest.mark.parametrize(
     ("flag", "changed"),
     [
-        ("youtube_rule_title_pattern", {"title"}),
+        # The title pattern carries story titles, whose edit search tags go too.
+        ("youtube_rule_title_pattern", {"title", "tags"}),
+        ("youtube_rule_story_titles", {"title", "tags"}),
         ("youtube_rule_two_line_description", {"caption"}),
         ("youtube_rule_no_questions", {"title", "caption"}),
         ("youtube_rule_reach_expansion", {"tags", "hashtags"}),

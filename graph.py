@@ -93,6 +93,16 @@ from services.player_roster import (
     player_display_name,
 )
 from services.preflight import PreflightService
+from services.title_angles import (
+    ALLOWED_TITLE_EMOJI,
+    ANGLE_EMOJI,
+    ANGLE_GUIDANCE,
+    TitleAngle,
+    choose_angle,
+    is_generic_title,
+    template_title,
+    trailing_emoji,
+)
 from services.rights_ledger import RightsGrant, RightsLedger
 from services.publish_ledger import PublishLedger
 from services.publisher_host import PublisherHostError, verify_publisher_host
@@ -1896,6 +1906,8 @@ async def optimize_node(state: PipelineState) -> dict:
     # and it is empty whenever the ledger has nothing measured to say.
     niche_movement = build_niche_trend_guidance(settings)
     movement_block = f"\n\n{niche_movement}" if niche_movement else ""
+    title_rules = youtube_rules(settings)
+    youtube_title_rule_text = _optimizer_title_rule_text(state, title_rules)
     prompt = [
         (
             "system",
@@ -1931,12 +1943,8 @@ async def optimize_node(state: PipelineState) -> dict:
             f"{_reviewer_player_line(state)}"
             f"{grounding_block}\n\n"
             f"Niche trend profile:\n{trend_context}{movement_block}\n\n"
-            "YouTube Shorts rules: the title is 4-5 words and about 30 "
-            "characters, names a player, and ends with exactly one reaction "
-            "emoji. Measured across 40 videos from the two reference accounts: "
-            "median 4-5 words, 18 of 20 name a player, and 40 of 40 end in a "
-            "single trailing emoji. Never ask a question - none of the 40 does. "
-            "Lead with the player or the exact action. The caption is "
+            f"{youtube_title_rule_text}"
+            "The caption is "
             "exactly two lines separated by a newline: line one states what "
             "happens in one sentence, line two adds the source-grounded stake or "
             "context that makes it worth watching. Write no hashtags into the "
@@ -1998,12 +2006,28 @@ async def optimize_node(state: PipelineState) -> dict:
     if first_attempt_failure is not None:
         grounding_failures = (first_attempt_failure,)
     metadata_grounded = not grounding_failures
-    if not metadata_grounded and not fallback_used:
+    # A grounded title that is only a name plus "rally" or "point" earns the
+    # same single retry. If the retry cannot be used, the grounded draft stays
+    # and title shaping swaps in the angle template.
+    title_generic = (
+        metadata_grounded
+        and not fallback_used
+        and state.destination_platform == Platform.YOUTUBE_SHORTS
+        and title_rules.story_titles()
+        and _title_is_generic(metadata.title, state)
+    )
+    if (not metadata_grounded or title_generic) and not fallback_used:
         generation_attempts = 2
-        correction_prompt = [
-            *prompt,
-            (
-                "human",
+        if title_generic:
+            correction = (
+                "Your previous title only named the player with generic words "
+                "such as rally, point or shot. Try once more and say what "
+                "happens and why it is worth watching. "
+                + _title_angle_line(state, title_rules)
+                + " Correct every failed check listed here: generic_title"
+            )
+        else:
+            correction = (
                 (
                     "Your previous response could not be used. Try once more. "
                     if first_attempt_failure is not None
@@ -2014,14 +2038,15 @@ async def optimize_node(state: PipelineState) -> dict:
                 + "Use only the names listed in HARD NAMING LIMITS, generic tennis "
                 "terms, and actions stated in the hook or source description. "
                 "Correct every failed check listed here: "
-                + ", ".join(grounding_failures),
-            ),
-        ]
+                + ", ".join(grounding_failures)
+            )
+        correction_prompt = [*prompt, ("human", correction)]
         repair_llm = (
             create_structured_llm(OptimizedMetadata, settings=settings, repair=True)
             if anthropic_path
             else structured_llm
         )
+        regenerated: Any = None
         try:
             regenerated = await repair_llm.ainvoke(correction_prompt)
             if not isinstance(regenerated, OptimizedMetadata):
@@ -2047,6 +2072,11 @@ async def optimize_node(state: PipelineState) -> dict:
             else:
                 grounding_failures = regenerated_failures
                 fallback_reason = "regeneration_ungrounded"
+        if title_generic and (regenerated is None or metadata is not regenerated):
+            # The first draft was grounded; it ships and only its title is
+            # replaced during shaping. Nothing fell back.
+            grounding_failures = ()
+            fallback_reason = None
     if not metadata_grounded:
         metadata = _fallback_optimized_metadata(state)
         metadata_repaired = True
@@ -2326,10 +2356,28 @@ def _expand_metadata_for_reach(
     # backwards, since a misspelling only helps for a player the clip shows.
     tags.extend(players)
     variants = [list(PLAYER_NAME_VARIANTS.get(player, ())) for player in players]
+    # The channel's top YouTube search terms, 2026-09-18 to 2026-12-16, were
+    # "tennis edit", "tennis edits", "federer edit" and "roger federer edit".
+    # They go after each player's first two spellings, so the full name and the
+    # most common misspelling keep their slots; with two players only the first
+    # two edit terms fit the ten-tag budget, so the broadest goes first. Behind the story-titles switch
+    # so turning it off restores every earlier output exactly.
+    edit_tags = (
+        [
+            "tennis edit",
+            *(f"{player_display_name(player).casefold()} edit" for player in players[:2]),
+        ]
+        if youtube and rules.story_titles()
+        else []
+    )
     for index in range(max((len(v) for v in variants), default=0)):
+        if index == 2:
+            tags.extend(edit_tags)
+            edit_tags = []
         for player_variants in variants:
             if index < len(player_variants):
                 tags.append(player_variants[index])
+    tags.extend(edit_tags)
     for event in events:
         tags.extend(EVENT_SEARCH_NAMES.get(event, (event,))[:1])
 
@@ -2462,7 +2510,10 @@ def _shape_caption_for_platform(
         caption = "\n".join(lines[:YOUTUBE_CAPTION_MAX_LINES] if two_lines else lines)
         if rules.enabled(youtube_rules_module.TITLE_PATTERN):
             title = _shape_youtube_title(
-                metadata.title, state=state, keep_questions=not no_questions
+                metadata.title,
+                state=state,
+                keep_questions=not no_questions,
+                rules=rules,
             )
         elif no_questions:
             title = " ".join(metadata.title.replace("?", " ").split()) or (
@@ -2510,10 +2561,22 @@ def _shape_youtube_title(
     *,
     state: PipelineState | None,
     keep_questions: bool = False,
+    rules: YouTubeRuleSet = DEFAULT_YOUTUBE_RULES,
 ) -> str:
-    """Enforce the measured 4-5 word, one-emoji YouTube title pattern."""
+    """Enforce the one-emoji YouTube title pattern.
 
+    With story titles off: 4-5 words padded with filler, ending in fire. With
+    them on: 4-8 words ending in one emoji from a fixed set, and a title that is
+    only names plus generic words is replaced by a grounded angle template.
+    """
+
+    story = rules.story_titles()
+    writer_emoji = trailing_emoji(value) if story else None
     dropped = {"\ufe0f", "\u200d"} if keep_questions else {"\ufe0f", "\u200d", "?"}
+    if story:
+        # A quotation is a factual claim about what someone said; the source
+        # caption that would supply it is untrusted, so titles carry none.
+        dropped |= set(_TITLE_QUOTE_MARKS)
     clean = "".join(
         character
         for character in value
@@ -2536,12 +2599,28 @@ def _shape_youtube_title(
                 f"{player_display_name(second.value)}"
             )
         words = [*lead.split(), *words]
-    words = words[: youtube_rules_module.TITLE_MAX_WORDS]
-    for filler in ("tennis", "point", "moment", "replay"):
-        if len(words) >= youtube_rules_module.TITLE_MIN_WORDS:
-            break
-        if filler.casefold() not in {word.casefold() for word in words}:
-            words.append(filler)
+    max_words = rules.title_max_words()
+    words = words[:max_words]
+    if story:
+        angle = _title_angle(state)
+        players, event = _title_display_names(state)
+        names = [*players, *([event] if event else [])]
+        if len(words) < youtube_rules_module.TITLE_MIN_WORDS or is_generic_title(
+            " ".join(words), names=names
+        ):
+            words = template_title(
+                angle, players=players, event=event, max_words=max_words
+            ).split()[:max_words]
+            # The writer's emoji went with its own title, not the template.
+            writer_emoji = None
+        suffix = f" {writer_emoji or ANGLE_EMOJI[angle]}"
+    else:
+        for filler in ("tennis", "point", "moment", "replay"):
+            if len(words) >= youtube_rules_module.TITLE_MIN_WORDS:
+                break
+            if filler.casefold() not in {word.casefold() for word in words}:
+                words.append(filler)
+        suffix = youtube_rules_module.TITLE_SUFFIX
     if not words:
         words = ["Tennis", "point", "worth", "watching"]
     title = " ".join(words)
@@ -2552,7 +2631,112 @@ def _shape_youtube_title(
         )
         words = [word[:per_word_limit] for word in words]
         title = " ".join(words)
-    return f"{title}{youtube_rules_module.TITLE_SUFFIX}"
+    return f"{title}{suffix}"
+
+
+#: Quotation marks stripped from story titles. Apostrophes stay: "Nadal's".
+_TITLE_QUOTE_MARKS = ('"', "\u201c", "\u201d", "\u00ab", "\u00bb")
+#: Stake phrases that make a single-player clip a stakes angle.
+_STAKES_PATTERN = re.compile(
+    r"\b(?:match point|championship point|break point|set point|tie-?break|"
+    r"tie break|finals?|semi-?finals?|quarter-?finals?)\b"
+)
+
+
+def _title_angle(state: PipelineState | None) -> TitleAngle:
+    """The title angle the grounded facts support. See services/title_angles.py."""
+
+    if state is None or state.active_brief is None:
+        return TitleAngle.PLAIN
+    brief = state.active_brief
+    analysis = brief.source.media_analysis
+    source_text = " ".join(
+        (
+            brief.hook_text or "",
+            brief.source.raw_transcript or "",
+            (analysis.visible_event_text or "") if analysis is not None else "",
+        )
+    )
+    assessment = analysis.visual_assessment if analysis is not None else None
+    return choose_angle(
+        players=_grounded_player_names(state),
+        has_event=bool(_grounded_names_in(source_text, GROUNDED_EVENT_NAMES)),
+        has_stakes_term=bool(_STAKES_PATTERN.search(source_text.casefold())),
+        content_type=assessment.content_type if assessment is not None else None,
+        source_text=source_text,
+    )
+
+
+def _title_display_names(state: PipelineState | None) -> tuple[list[str], str | None]:
+    """Grounded player display names, and the most specific grounded event."""
+
+    if state is None or state.active_brief is None:
+        return [], None
+    players = [player_display_name(name) for name in _grounded_player_names(state)]
+    brief = state.active_brief
+    analysis = brief.source.media_analysis
+    searchable = " ".join(
+        (
+            brief.hook_text or "",
+            brief.source.raw_transcript or "",
+            (analysis.visible_event_text or "") if analysis is not None else "",
+        )
+    )
+    events = sorted(
+        _grounded_names_in(searchable, GROUNDED_EVENT_NAMES),
+        key=lambda name: (-len(name), name),
+    )
+    if not events:
+        return players, None
+    return players, _event_display_name(events[0])
+
+
+def _event_display_name(event: str) -> str:
+    spelled = EVENT_SEARCH_NAMES.get(event, (event,))[0]
+    upper = {"us": "US", "atp": "ATP", "wta": "WTA"}
+    return " ".join(upper.get(word, word.capitalize()) for word in spelled.split())
+
+
+def _title_angle_line(state: PipelineState, rules: YouTubeRuleSet) -> str:
+    """The per-video angle instruction, or nothing with story titles off."""
+
+    if not rules.story_titles():
+        return ""
+    return ANGLE_GUIDANCE[_title_angle(state)]
+
+
+#: The title instruction the optimizer used before story titles existed.
+_LEGACY_TITLE_RULE_TEXT = (
+    "YouTube Shorts rules: the title is 4-5 words and about 30 "
+    "characters, names a player, and ends with exactly one reaction "
+    "emoji. Measured across 40 videos from the two reference accounts: "
+    "median 4-5 words, 18 of 20 name a player, and 40 of 40 end in a "
+    "single trailing emoji. Never ask a question - none of the 40 does. "
+    "Lead with the player or the exact action. "
+)
+
+
+def _optimizer_title_rule_text(state: PipelineState, rules: YouTubeRuleSet) -> str:
+    """The optimizer's title instruction, with the per-video angle when on."""
+
+    if not rules.story_titles():
+        return _LEGACY_TITLE_RULE_TEXT
+    emoji = " ".join(ALLOWED_TITLE_EMOJI)
+    return (
+        f"YouTube Shorts rules: the title is {youtube_rules_module.TITLE_MIN_WORDS} "
+        f"to {youtube_rules_module.STORY_TITLE_MAX_WORDS} words, names a player, "
+        f"and ends with exactly one emoji from {emoji} "
+        f"({youtube_rules_module.TITLE_SUFFIX.strip()} when unsure). Never ask a "
+        "question and use no quotation marks. On this channel, titles that tell "
+        "a story or set up a rivalry held viewers best, and a player name plus "
+        "'rally', 'point' or 'shot' held them worst, so say what happens and why "
+        f"it is worth watching. {_title_angle_line(state, rules)} "
+    )
+
+
+def _title_is_generic(title: str, state: PipelineState) -> bool:
+    players, event = _title_display_names(state)
+    return is_generic_title(title, names=[*players, *([event] if event else [])])
 
 
 def _metadata_platform_rule_failures(
@@ -2567,17 +2751,32 @@ def _metadata_platform_rule_failures(
     if metadata.platform != state.destination_platform:
         failures.append("platform_mismatch")
     if state.destination_platform == Platform.YOUTUBE_SHORTS:
-        suffix = youtube_rules_module.TITLE_SUFFIX
+        if rules.story_titles():
+            suffixes = tuple(f" {emoji}" for emoji in ALLOWED_TITLE_EMOJI)
+        else:
+            suffixes = (youtube_rules_module.TITLE_SUFFIX,)
         if rules.enabled(youtube_rules_module.TITLE_PATTERN):
-            title_words = metadata.title.removesuffix(suffix).split()
+            suffix = next(
+                (item for item in suffixes if metadata.title.endswith(item)), ""
+            )
+            title_words = metadata.title.removesuffix(suffix).split() if suffix else (
+                metadata.title.split()
+            )
             if not (
                 youtube_rules_module.TITLE_MIN_WORDS
                 <= len(title_words)
-                <= youtube_rules_module.TITLE_MAX_WORDS
+                <= rules.title_max_words()
             ):
                 failures.append("youtube_title_word_count")
-            if not metadata.title.endswith(suffix):
+            if not suffix or any(
+                character in ALLOWED_TITLE_EMOJI
+                for character in metadata.title.removesuffix(suffix)
+            ):
                 failures.append("youtube_title_emoji")
+            if rules.story_titles() and any(
+                mark in metadata.title for mark in _TITLE_QUOTE_MARKS
+            ):
+                failures.append("youtube_title_quote")
         caption_lines = [
             line for line in metadata.caption.splitlines() if line.strip()
         ]
@@ -2765,6 +2964,9 @@ async def _claude_writer_metadata(
     notes = [f"Source description: {brief.source.raw_transcript[:1000]}"]
     if analysis is not None and analysis.visible_event_text:
         notes.append(f"Visible on-screen text: {analysis.visible_event_text[:120]}")
+    angle_line = _title_angle_line(state, youtube_rules(settings))
+    if angle_line:
+        notes.append(angle_line)
     segment = select_segment(allowed_players, brief.hook_text)
     segment_details: dict[str, str | None] = {"audience_segment": segment.value}
     context = VideoContext(
@@ -2796,6 +2998,11 @@ async def _claude_writer_metadata(
         grounding = _optimizer_metadata_grounding_failures(draft, state)
         if grounding:
             return [f"grounding check failed: {code}" for code in grounding]
+        if rules.story_titles() and _title_is_generic(draft.title, state):
+            return [
+                "pipeline rule failed: generic_title (the title is only a name "
+                "plus words like rally, point or shot; say what happens)"
+            ]
         shaped = _with_required_attribution(
             _shape_caption_for_platform(
                 _expand_metadata_for_reach(draft, state, rules=rules),

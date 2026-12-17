@@ -1,8 +1,11 @@
-"""With every YouTube rule flag at its default, optimizer output is unchanged.
+"""With story titles off and every other YouTube rule flag at its default,
+optimizer output is unchanged.
 
 ``optimizer_golden.json`` was captured from ``graph.optimize_node`` before the
-rules were moved behind flags. Regenerate it only for a deliberate behaviour
-change:
+rules were moved behind flags. Story titles (``youtube_rule_story_titles``,
+on by default) are pinned off here so the switch is proven to restore the
+earlier output exactly; ``tests/test_story_titles.py`` covers it on.
+Regenerate the file only for a deliberate behaviour change:
 
     .venv/bin/python -m tests.test_youtube_rules_golden
 """
@@ -211,6 +214,7 @@ def run_cases(monkeypatch: Any, tmp_path: Path) -> dict[str, Any]:
                 llm_provider="ollama",
                 audit_enabled=False,
                 audit_runs_dir=tmp_path,
+                youtube_rule_story_titles=False,
                 _env_file=None,
             ),
         )
@@ -222,7 +226,7 @@ def run_cases(monkeypatch: Any, tmp_path: Path) -> dict[str, Any]:
     return results
 
 
-def test_default_rule_flags_reproduce_pre_change_output(
+def test_story_titles_off_reproduces_pre_change_output(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     expected = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))

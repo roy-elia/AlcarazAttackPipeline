@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-11-24
+last_updated: 2026-12-17
 source_of_truth: local
 tags: []
 ---
@@ -246,7 +246,9 @@ playlist. Output is checked for **grounding** — every named player, event and
 outcome must be supported by the source facts. Ungrounded output is repaired or
 replaced by a deterministic fallback. The YouTube title rule ("4–5 words, name a
 player, one trailing emoji, never ask a question") is measured off 40 videos from
-the two reference accounts, not chosen.
+the two reference accounts, not chosen. Since 2026-12-17 `youtube_rule_story_titles`
+widens it to 4–8 words with a story, rivalry, stakes or named-shot angle, from the
+channel's own Studio data; see `docs/field-notes.md`.
 
 ### publication_options
 Queries live destination permissions — TikTok `creator_info`, YouTube channel

@@ -156,9 +156,9 @@ change, the expected effect, how it will be measured, and the number of posts
 needed before the result means anything. History facts (history.*) count past
 proposals by kind and outcome: prefer kinds that helped, and do not repeat a
 kind that was rejected or had no effect unless the new evidence is different.
-The channel's title rule (4-5 words, names a player, one trailing emoji, no
-question) is measured; you may not propose overriding it without evidence from
-this input.
+The channel's title rule (4-8 words with a story, rivalry, stakes or named-shot
+angle, names a player, one trailing emoji, no question) is measured; you may not
+propose overriding it without evidence from this input.
 
 Fixed pipeline rules. Never propose changing them; a proposal that depends on
 breaking one is discarded:
