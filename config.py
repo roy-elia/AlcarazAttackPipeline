@@ -1747,6 +1747,18 @@ class Settings(BaseSettings):
             "safe framing, and must pass every watermark and creator-text gate."
         ),
     )
+    story_slot_weekdays: Annotated[frozenset[str], NoDecode] = Field(
+        default_factory=frozenset,
+        description=(
+            "Comma-separated local weekdays (mon..sun, in the scheduler timezone) "
+            "when a pipeline run also admits a permitted source's own story, "
+            "interview, tribute or compilation edit, as if "
+            "SOURCE_VISION_ADMIT_EDIT_FORMATS=true and "
+            "REJECT_PREEDITED_SOURCE_FORMATS=false for that run only, with its "
+            "own analysis cache. Rights, watermark, text and review gates are "
+            "unchanged. Needs SOURCE_VISION_ENABLED. Empty turns the slot off."
+        ),
+    )
     ytdlp_format: str = Field(
         default=(
             "bv*[vcodec^=avc1][ext=mp4][height<=1920]+ba[ext=m4a]/"
@@ -2886,6 +2898,28 @@ class Settings(BaseSettings):
         value: frozenset[str],
     ) -> frozenset[str]:
         return frozenset(account.casefold().lstrip("@") for account in value)
+
+    @field_validator("story_slot_weekdays", mode="before")
+    @classmethod
+    def parse_story_slot_weekdays(cls, value: object) -> object:
+        """Accept a comma-separated weekday list from the environment."""
+
+        if isinstance(value, str):
+            return frozenset(
+                part.strip().casefold()[:3] for part in value.split(",") if part.strip()
+            )
+        return value
+
+    @field_validator("story_slot_weekdays")
+    @classmethod
+    def require_known_story_slot_weekdays(cls, value: frozenset[str]) -> frozenset[str]:
+        unknown = set(value) - set(SCHEDULER_WEEKDAYS)
+        if unknown:
+            raise ValueError(
+                "STORY_SLOT_WEEKDAYS accepts mon..sun only; unknown: "
+                + ", ".join(sorted(unknown))
+            )
+        return value
 
     @field_validator("metadata_writer_claude_routes", mode="before")
     @classmethod
