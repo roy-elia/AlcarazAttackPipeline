@@ -15,7 +15,7 @@ aiosqlite==0.22.1
 anyio==4.14.1
 tenacity==9.2.1
 python-dotenv==1.2.2
-cryptography==50.0.2
+cryptography==51.0.1
 ffmpeg-python==0.2.0
 future==1.0.0
 yt-dlp==2026.8.19
