@@ -9,6 +9,7 @@ source states without letting any typed text near the metadata.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -16,6 +17,7 @@ import pytest
 from pydantic import ValidationError
 
 import graph as pipeline_graph
+from services.youtube_metadata_rules import youtube_rules
 from config import Settings
 from graph import (
     _approval_response_named_players,
@@ -110,6 +112,9 @@ def test_display_names_use_the_curated_spelling() -> None:
 # --- the reviewer's picks ----------------------------------------------------
 
 
+_LEGACY_RULES = youtube_rules(SimpleNamespace(youtube_rule_story_titles=False))
+
+
 def _state(
     *,
     transcript: str = "What a rally #tennis #fyp",
@@ -165,20 +170,31 @@ def test_reviewer_picks_lead_the_title_in_the_order_picked() -> None:
 
     assert _grounded_player_names(state)[:2] == ["sinner", "alcaraz"]
     title = _shape_youtube_title("Tennis rally shot replay", state=state)
-    assert title.startswith("Sinner vs Alcaraz ")
+    # The written title is only names plus generic words, so the rivalry
+    # template replaces it, still led by both picks in order.
+    assert title == "Sinner vs Alcaraz: Watch the Finish \U0001f525"
     words = title.split()
-    # Four to five words, then exactly one trailing emoji.
-    assert 4 <= len(words[:-1]) <= 5
+    assert 4 <= len(words[:-1]) <= 8
     assert not _grounded_player_names_in(words[-1])
     assert "?" not in title
+
+    legacy = _shape_youtube_title(
+        "Tennis rally shot replay", state=state, rules=_LEGACY_RULES
+    )
+    assert legacy.startswith("Sinner vs Alcaraz ")
+    assert 4 <= len(legacy.split()[:-1]) <= 5
 
 
 def test_one_reviewer_pick_leads_alone() -> None:
     state = _state(named=["alcaraz"])
 
     title = _shape_youtube_title("Tennis rally shot replay", state=state)
+    legacy = _shape_youtube_title(
+        "Tennis rally shot replay", state=state, rules=_LEGACY_RULES
+    )
 
-    assert title.startswith("Alcaraz Tennis rally")
+    assert title == "Alcaraz: Watch the Finish \U0001f525"
+    assert legacy.startswith("Alcaraz Tennis rally")
 
 
 def test_reviewer_picks_pass_the_grounding_check() -> None:

@@ -10,7 +10,7 @@ OPTIMIZER_POLICY_SCHEMA_VERSION = 1
 # Bump only when metadata generation, grounding, repair, or platform shaping
 # changes. Hashing all of graph.py would rotate the epoch for unrelated render
 # and publishing edits and hide useful current-policy evidence.
-OPTIMIZER_POLICY_RELEASE = "2026-09-23.1"
+OPTIMIZER_POLICY_RELEASE = "2026-12-17.1"
 
 
 def optimizer_metadata_policy_fingerprint() -> str:

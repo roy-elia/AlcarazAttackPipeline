@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-11-24
+last_updated: 2026-12-17
 source_of_truth: local
 tags: []
 ---
@@ -1353,6 +1353,34 @@ The trend sample was 21 recent uploads for the length claim and 4 for the questi
 drawn from other channels; the prompt rule was measured on the accounts being
 modelled. Cross-channel movement is a reason to offer the model a choice, not a
 reason to overwrite a first-party measurement.
+
+### Generic rally titles hold viewers worst on this channel — measured 2026-12-17
+
+YouTube Studio, 2026-09-18 to 2026-12-16, Shorts with at least 500 views
+(owner's export, first-party). Lowest stayed-to-watch: "Djokovic slices past
+Sinner 🔥" 36.7% and "Nadal's Epic Rally tennis 🔥" 36.8%. Every Short above
+90% carried a story hook: "Roger Federer Finally Reveals The Reason He
+Retired…" 95.0%, "Tomic called Federer 'old and slow'" 91.9%, "Tsitsipas'
+Backhand So Bad It Deserves an Apology 💀" 91.5%. Best subscribers per 1,000
+views: the same retirement title 2.01, the Tomic title 1.81, then a named-shot
+title 1.61. Those story titles are 6 to 8 words and two use an emoji other than
+fire. The channel's two biggest Shorts are a 4-word named-shot title (18,383
+views) and a compilation (14,094), so short named-shot titles still work.
+Top search terms were "tennis edit" (1,757 views), "tennis edits", "federer
+edit" and "roger federer edit".
+
+What changed: `youtube_rule_story_titles` (on by default) lets titles run 4-8
+words with one trailing emoji from a fixed set, gives the optimizer a story,
+rivalry, stakes or named-shot angle chosen in code (`services/title_angles.py`),
+retries once on a title that is only a name plus generic words, then falls back
+to a grounded template, and adds "tennis edit" and "<player> edit" tags. Off
+restores the 4-5 word fire-emoji rule above exactly (pinned by
+`tests/test_youtube_rules_golden.py`).
+
+Limits: each group is two to five Shorts, and the story Shorts also had story
+footage (an interview, a trash-talk clip), so the title cannot be separated from
+the clip. Check stayed-to-watch on the first two weeks of story titles before
+treating this as settled.
 
 ### Viewer availability is morning-heavy and varies by weekday
 

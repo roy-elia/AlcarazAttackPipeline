@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.exceptions import OutputParserException
@@ -14,6 +15,7 @@ from pydantic import HttpUrl
 import graph as pipeline_graph
 from agents import trend_intelligence
 from config import Settings
+from services.youtube_metadata_rules import youtube_rules
 from models import (
     ApprovalDecision,
     CreativeBrief,
@@ -2890,10 +2892,19 @@ def test_youtube_title_keeps_four_words_at_the_character_limit() -> None:
         caption="A complete tennis point.",
     )
 
+    legacy = pipeline_graph._shape_caption_for_platform(
+        metadata,
+        youtube=True,
+        rules=youtube_rules(SimpleNamespace(youtube_rule_story_titles=False)),
+    )
     shaped = pipeline_graph._shape_caption_for_platform(metadata, youtube=True)
 
+    assert len(legacy.title) <= 100
+    assert len(legacy.title.removesuffix(" 🔥").split()) == 4
+    # Story titles replace a one-word title with the plain template instead of
+    # padding it with filler.
     assert len(shaped.title) <= 100
-    assert len(shaped.title.removesuffix(" 🔥").split()) == 4
+    assert shaped.title == "Watch How This Point Ends 🔥"
 
 
 def test_tiktok_caption_without_a_sentence_break_is_clipped_on_a_word() -> None:
