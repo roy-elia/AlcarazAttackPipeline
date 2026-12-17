@@ -392,6 +392,16 @@ class Settings(BaseSettings):
         le=1.5,
         description="Follow-cam punch-in for voiced edits; used only where the grant allows reframing.",
     )
+    animated_edit_alternate_days: bool = Field(
+        default=False,
+        description=(
+            "On alternate days, render the voiced edit's animated look (beat "
+            "punch-ins, flashes, labels) without waiting for a voice-over, so it "
+            "can be compared with the plain edit. Odd-numbered days in the "
+            "scheduler timezone get the animated edit; a voice note on the "
+            "review still re-renders it voiced."
+        ),
+    )
     music_library_enabled: bool = Field(
         default=False,
         description="Use tracks from the local licensed music library manifest.",
@@ -1342,6 +1352,27 @@ class Settings(BaseSettings):
         description=(
             "Shortest complete source accepted by the opt-in short-edit rescue. "
             "This cannot undercut the renderer's 20-second safety floor."
+        ),
+    )
+    edit_trim_min_seconds: float = Field(
+        default=PREFERRED_TARGET_RENDER_SECONDS,
+        ge=MIN_TARGET_RENDER_SECONDS,
+        le=MAX_TARGET_RENDER_SECONDS,
+        description=(
+            "Shortest length a clip may be trimmed to when review feedback asks "
+            "for shorter edits and the approved window is longer. It shortens "
+            "the cut only: a source that cannot supply the normal floor is still "
+            "refused, and footage is never padded or replayed."
+        ),
+    )
+    edit_trim_spread_seconds: float = Field(
+        default=4.0,
+        ge=0.0,
+        le=10.0,
+        description=(
+            "How far each trimmed edit may move from its target length, picked "
+            "per source so uploads do not all share one length. Trimming short "
+            "spans EDIT_TRIM_MIN_SECONDS to that plus twice this value."
         ),
     )
     max_source_duration_seconds: float = Field(

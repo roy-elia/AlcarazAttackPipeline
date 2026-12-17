@@ -581,30 +581,26 @@ def _source_context_hook(source: SourceVideoAsset) -> str:
     return f"Tennis {action}"
 
 
-#: How far a feedback-trimmed edit may move from its target length. Every
-#: trimmed edit used to land on the target exactly, so once "too long" led the
-#: review history every upload came out at 0:31 (30 s plus container padding).
-#: A channel of identical lengths reads as mass-produced.
-_TARGET_LENGTH_SPREAD_SECONDS = 4.0
-
-
 def _varied_target_seconds(
     selected_video: SourceVideoAsset,
     target: float,
     *,
     floor: float,
+    spread: float,
 ) -> float:
     """Return a per-source length near ``target`` instead of the target itself.
 
-    The offset comes from a hash of the source URL, so the same source always
-    gets the same length (a re-render or revision does not drift) while
-    different sources spread across the band. The band is ``target`` plus or
-    minus the spread, clamped to ``floor`` and the render ceiling; when the
-    floor cuts the lower half off, the band shifts up so it keeps its width.
+    Every trimmed edit used to land on its target exactly, so once "too long"
+    led the review history every upload came out at 0:31 (30 s plus container
+    padding). The offset comes from a hash of the source URL, so the same
+    source always gets the same length (a re-render or revision does not
+    drift) while different sources spread across the band. The band is
+    ``target`` plus or minus ``spread``, clamped to ``floor`` and the render
+    ceiling; when a bound cuts it, the band shifts so it keeps its width.
     """
 
-    width = 2 * _TARGET_LENGTH_SPREAD_SECONDS
-    low = max(floor, target - _TARGET_LENGTH_SPREAD_SECONDS)
+    width = 2 * spread
+    low = max(floor, target - spread)
     high = min(MAX_TARGET_RENDER_SECONDS, low + width)
     low = max(floor, min(low, high - width))
     digest = hashlib.sha256(str(selected_video.video_url).encode("utf-8")).digest()
@@ -673,21 +669,27 @@ def _planned_clips(
         and preference_profile.target_duration_seconds != 36.0
         else None
     )
+    # Trimming shortens an approved window that is already long enough; it
+    # can go below the 30 s source floor only when the operator lowers
+    # EDIT_TRIM_MIN_SECONDS, and never below the renderer's 20 s floor.
+    trim_floor = min(minimum_render_seconds, settings.edit_trim_min_seconds)
+    spread = settings.edit_trim_spread_seconds
     if approved_duration >= minimum_render_seconds and too_short_count != too_long_count:
         base_target = (
             min(MAX_TARGET_RENDER_SECONDS, profile_target or MAX_TARGET_RENDER_SECONDS)
             if too_short_count > too_long_count
-            else max(minimum_render_seconds, profile_target or minimum_render_seconds)
+            else trim_floor + spread
         )
         desired_duration = min(
             approved_duration,
             _varied_target_seconds(
                 selected_video,
                 base_target,
-                floor=minimum_render_seconds,
+                floor=trim_floor,
+                spread=spread,
             ),
         )
-        if desired_duration >= minimum_render_seconds:
+        if desired_duration >= trim_floor:
             midpoint = (start_time + end_time) / 2
             start_time = max(
                 approved_start_time,

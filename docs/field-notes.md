@@ -1,7 +1,7 @@
 ---
 owner: roy-elia
 status: active
-last_updated: 2026-12-06
+last_updated: 2026-12-17
 source_of_truth: local
 tags: []
 ---
@@ -1378,6 +1378,17 @@ alone. A project-wide 403 now raises and alerts.
 ---
 
 ## Titles, timing and the digest
+
+### Every trimmed Short was 0:31 — found 2026-12-17
+
+From 2026-11-20 every upload was exactly 0:31. Once more rejections were
+tagged "too long" than "too short", `_planned_clips` trimmed every approved
+window to the 30-second floor, and the render adds about a second. The trim
+now picks a per-source length in a band (`EDIT_TRIM_MIN_SECONDS`,
+`EDIT_TRIM_SPREAD_SECONDS`); the VM runs 22-34 s from 2026-12-17. Studio data
+for Sep 18-Dec 16 showed the steepest retention drop at 6-16 s on 30-31 s
+Shorts, and the two best Shorts were 21 s (18.4K and 14.1K views), which is
+two videos, not a measurement.
 
 ### The YouTube title rule is measured, not chosen
 
