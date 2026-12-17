@@ -581,6 +581,33 @@ def _source_context_hook(source: SourceVideoAsset) -> str:
     return f"Tennis {action}"
 
 
+def _varied_target_seconds(
+    selected_video: SourceVideoAsset,
+    target: float,
+    *,
+    floor: float,
+    spread: float,
+) -> float:
+    """Return a per-source length near ``target`` instead of the target itself.
+
+    Every trimmed edit used to land on its target exactly, so once "too long"
+    led the review history every upload came out at 0:31 (30 s plus container
+    padding). The offset comes from a hash of the source URL, so the same
+    source always gets the same length (a re-render or revision does not
+    drift) while different sources spread across the band. The band is
+    ``target`` plus or minus ``spread``, clamped to ``floor`` and the render
+    ceiling; when a bound cuts it, the band shifts so it keeps its width.
+    """
+
+    width = 2 * spread
+    low = max(floor, target - spread)
+    high = min(MAX_TARGET_RENDER_SECONDS, low + width)
+    low = max(floor, min(low, high - width))
+    digest = hashlib.sha256(str(selected_video.video_url).encode("utf-8")).digest()
+    fraction = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
+    return round(low + fraction * (high - low), 1)
+
+
 def _planned_clips(
     selected_video: SourceVideoAsset,
     *,
@@ -642,23 +669,27 @@ def _planned_clips(
         and preference_profile.target_duration_seconds != 36.0
         else None
     )
+    # Trimming shortens an approved window that is already long enough; it
+    # can go below the 30 s source floor only when the operator lowers
+    # EDIT_TRIM_MIN_SECONDS, and never below the renderer's 20 s floor.
+    trim_floor = min(minimum_render_seconds, settings.edit_trim_min_seconds)
+    spread = settings.edit_trim_spread_seconds
     if approved_duration >= minimum_render_seconds and too_short_count != too_long_count:
-        desired_duration = (
-            min(
-                MAX_TARGET_RENDER_SECONDS,
-                approved_duration,
-                profile_target or MAX_TARGET_RENDER_SECONDS,
-            )
+        base_target = (
+            min(MAX_TARGET_RENDER_SECONDS, profile_target or MAX_TARGET_RENDER_SECONDS)
             if too_short_count > too_long_count
-            else min(
-                approved_duration,
-                max(
-                    minimum_render_seconds,
-                    profile_target or minimum_render_seconds,
-                ),
-            )
+            else trim_floor + spread
         )
-        if desired_duration >= minimum_render_seconds:
+        desired_duration = min(
+            approved_duration,
+            _varied_target_seconds(
+                selected_video,
+                base_target,
+                floor=trim_floor,
+                spread=spread,
+            ),
+        )
+        if desired_duration >= trim_floor:
             midpoint = (start_time + end_time) / 2
             start_time = max(
                 approved_start_time,

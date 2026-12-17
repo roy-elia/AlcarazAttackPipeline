@@ -1592,6 +1592,14 @@ class PipelineState(StrictSchema):
         default=None,
         description="Reviewer button choices applied to the next voiced render.",
     )
+    animated_edit: bool | None = Field(
+        default=None,
+        description=(
+            "Whether this run renders the animated edit without a voice-over. "
+            "Decided at the first render and kept, so a revision that crosses "
+            "midnight does not switch formats."
+        ),
+    )
     logs: list[str] = Field(
         default_factory=list,
         max_length=500,

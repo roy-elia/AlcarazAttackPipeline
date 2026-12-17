@@ -696,3 +696,118 @@ def test_editorial_feedback_no_longer_appends_a_replay(feedback_counts) -> None:
 
     assert [clip.role for clip in clips] == [VideoEditRole.PRIMARY]
     assert all(clip.playback_rate == 1.0 for clip in clips)
+
+
+def _long_window_source(url: str) -> SourceVideoAsset:
+    return SourceVideoAsset(
+        platform=Platform.YOUTUBE_SHORTS,
+        origin_account="example_creator_a",
+        video_url=url,
+        duration_seconds=60,
+        view_count=500_000,
+        comment_count=100,
+        save_count=20,
+        audio_id=url,
+        raw_transcript="Alcaraz and Sinner exchange shots in a live rally",
+        media_analysis=SourceMediaAnalysis(
+            duration_seconds=60,
+            width=1920,
+            height=1080,
+            fps=30,
+            has_audio=True,
+            mean_motion_score=12,
+            peak_motion_score=30,
+            recommended_start_time=5,
+            recommended_end_time=50,
+            technical_quality_score=90,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("feedback_counts", "low", "high"),
+    [
+        ({FeedbackCategory.TOO_LONG: 3}, 30.0, 38.0),
+        ({FeedbackCategory.TOO_SHORT: 3}, 37.0, 45.0),
+    ],
+)
+def test_trimmed_edits_do_not_all_come_out_the_same_length(
+    feedback_counts, low, high
+) -> None:
+    """Every upload was 0:31 once "too long" led the review history.
+
+    The trim now picks a length per source inside a band, so a run of uploads
+    spreads out instead of landing on the floor each time.
+    """
+
+    lengths = {
+        sum(
+            clip.duration_seconds
+            for clip in strategist._planned_clips(
+                _long_window_source(f"https://www.youtube.com/shorts/vary{index}"),
+                feedback_counts=feedback_counts,
+            )
+        )
+        for index in range(20)
+    }
+
+    assert all(low <= length <= high for length in lengths), lengths
+    assert len(lengths) >= 10, lengths
+
+
+def test_trimmed_length_is_stable_for_the_same_source() -> None:
+    """A re-render or revision of one source must not change its length."""
+
+    source = _long_window_source("https://www.youtube.com/shorts/stable")
+    first = strategist._planned_clips(
+        source, feedback_counts={FeedbackCategory.TOO_LONG: 2}
+    )
+    second = strategist._planned_clips(
+        source, feedback_counts={FeedbackCategory.TOO_LONG: 2}
+    )
+
+    assert first == second
+    assert first[0].start_time >= 5 and first[0].end_time <= 50
+
+
+def test_lowered_trim_floor_mixes_lengths_under_and_over_thirty() -> None:
+    """EDIT_TRIM_MIN_SECONDS=22 with a 6 s spread gives 22-34 s trims."""
+
+    settings = Settings(
+        mock_mode=True,
+        edit_trim_min_seconds=22,
+        edit_trim_spread_seconds=6,
+        _env_file=None,
+    )
+    lengths = [
+        sum(
+            clip.duration_seconds
+            for clip in strategist._planned_clips(
+                _long_window_source(f"https://www.youtube.com/shorts/mix{index}"),
+                feedback_counts={FeedbackCategory.TOO_LONG: 3},
+                settings=settings,
+            )
+        )
+        for index in range(30)
+    ]
+
+    assert all(22.0 <= length <= 34.0 for length in lengths), lengths
+    assert any(length < 30 for length in lengths)
+    assert any(length > 30 for length in lengths)
+
+
+def test_lowered_trim_floor_still_refuses_a_source_too_short_for_thirty() -> None:
+    """Lowering the trim floor shortens cuts; it does not admit short sources."""
+
+    settings = Settings(
+        mock_mode=True,
+        edit_trim_min_seconds=22,
+        _env_file=None,
+    )
+    source = _short_window_source(
+        source_duration=25.0, approved_start=0.0, approved_end=25.0
+    )
+
+    assert strategist._planned_clips(
+        source, feedback_counts={FeedbackCategory.TOO_LONG: 3}, settings=settings
+    ) == []
