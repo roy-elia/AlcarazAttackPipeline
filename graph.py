@@ -1283,8 +1283,21 @@ async def _voiceover_rewrite(state: PipelineState, tone: Any) -> VoiceoverScript
         return None
 
 
+def _is_animated_edit_day(settings: Any, now: datetime | None = None) -> bool:
+    """Odd-numbered local days get the animated edit when the test is on."""
+
+    if not settings.animated_edit_alternate_days:
+        return False
+    instant = now or datetime.now(timezone.utc)
+    local = instant.astimezone(ZoneInfo(settings.scheduler_timezone_at(instant)))
+    return local.date().toordinal() % 2 == 1
+
+
 def _voiced_render_kwargs(state: PipelineState, settings: Any) -> dict[str, Any]:
-    """Ask for the voiced edit only when a validated take for the current script exists."""
+    """Ask for the voiced edit when a validated take for the current script
+    exists, or for its unvoiced animated look on an animated-edit run."""
+
+    from services.renderer import VoicedRenderRequest
 
     if (
         not settings.voiceover_enabled
@@ -1292,8 +1305,16 @@ def _voiced_render_kwargs(state: PipelineState, settings: Any) -> dict[str, Any]
         or state.voice_take is None
         or state.voice_take.script_sha256 != state.voiceover_script.sha256
     ):
+        if state.animated_edit:
+            return {
+                "voiced": VoicedRenderRequest(
+                    script=None,
+                    take=None,
+                    voice_mix_path=None,
+                    adjustments=state.voiced_adjustments,
+                )
+            }
         return {}
-    from services.renderer import VoicedRenderRequest
     from services.voice_notes import mix_path
 
     return {
@@ -1330,6 +1351,10 @@ async def render_node(state: PipelineState) -> dict:
     # the process environment, while Settings loads it from .env. Keep those
     # two views aligned at the orchestration boundary.
     os.environ["MOCK_MODE"] = str(settings.mock_mode).lower()
+    if state.animated_edit is None:
+        state = state.model_copy(
+            update={"animated_edit": _is_animated_edit_day(settings)}
+        )
     render_parent = settings.render_output_dir / _safe_thread_component(
         _audit_thread_id()
     )
@@ -1495,6 +1520,7 @@ async def render_node(state: PipelineState) -> dict:
         "render_output": render_output,
         "current_stage": current_stage.value,
         "excluded_source_keys": excluded_source_keys,
+        "animated_edit": state.animated_edit,
         # Only touched once music has been involved, so a plain run's state is
         # exactly what it was; a later plain render clears a stale digest.
         **(

@@ -1598,11 +1598,16 @@ VOICE_PRESENT_MIN_MEAN_DB = -45.0
 
 @dataclass(frozen=True)
 class VoicedRenderRequest:
-    """Render the voiced edit with one validated take of one approved script."""
+    """Render the voiced edit with one validated take of one approved script.
+
+    With no take (``take`` and ``voice_mix_path`` both None) it renders the
+    animated look alone: the same beat punch-ins, flashes and labels, the
+    source audio at full level, and no captions.
+    """
 
     script: Any
     take: Any
-    voice_mix_path: Path
+    voice_mix_path: Path | None
     #: Reviewer button choices (models.VoicedAdjustments) or None for defaults.
     adjustments: Any = None
 
@@ -2108,7 +2113,12 @@ class VideoRenderService:
                 )
                 processing_notes.extend(voiced_notes)
                 processing_notes.append(
-                    "Voiced edit: "
+                    (
+                        "Voiced edit: "
+                        if voiced.take is not None
+                        else "Animated edit (alternate-day test, no voice-over; "
+                        "reply with a voice note to voice it): "
+                    )
                     + (
                         "follow-cam reframing (grant allows it)."
                         if input_props["cropTrack"] is not None
@@ -2211,7 +2221,7 @@ class VideoRenderService:
                 duration_seconds=render_duration_seconds,
             )
             media_info = await validate_rendered_media(output_path, self.settings)
-            if voiced is not None and voiced.take.words:
+            if voiced is not None and voiced.take is not None and voiced.take.words:
                 voice_db = await verify_voice_present(
                     output_path,
                     voiced.take.words[0].start_sec,
@@ -2238,6 +2248,15 @@ class VideoRenderService:
                         voiced_music_sha,
                         datetime.now(timezone.utc),
                     )
+            elif voiced is not None and voiced_music_sha is not None:
+                from services.music_library import record_usage
+
+                # An unvoiced animated edit has no voice to check against the music.
+                record_usage(
+                    self.settings.music_usage_path,
+                    voiced_music_sha,
+                    datetime.now(timezone.utc),
+                )
             # This scan must see the exact video bytes handed to Telegram. The
             # delivery-size pass above can re-encode every frame; verifying its
             # input and hashing its output would leave the approval artifact
@@ -4113,10 +4132,13 @@ class VideoRenderService:
         the track's drop lands; with neither, it is skipped.
         """
 
-        mix = Path(voiced.voice_mix_path)
-        if mix.is_symlink() or not mix.is_file():
-            raise ValueError("voiced render needs the prepared voice track")
-        shutil.copyfile(mix, work_dir / VOICED_VOICE_FILE)
+        if (voiced.take is None) != (voiced.voice_mix_path is None):
+            raise ValueError("a voiced render needs both the take and its voice track")
+        if voiced.voice_mix_path is not None:
+            mix = Path(voiced.voice_mix_path)
+            if mix.is_symlink() or not mix.is_file():
+                raise ValueError("voiced render needs the prepared voice track")
+            shutil.copyfile(mix, work_dir / VOICED_VOICE_FILE)
         total = sum(
             (clip.end_time - clip.start_time) / max(clip.playback_rate, 0.5) for clip in clips
         )
@@ -4197,9 +4219,9 @@ class VideoRenderService:
             "captionScaleSteps": adjustments.caption_scale_steps if adjustments else 0,
             "captionWords": [
                 {"word": w.word, "startSec": w.start_sec, "endSec": w.end_sec}
-                for w in voiced.take.words
+                for w in (voiced.take.words if voiced.take is not None else ())
             ],
-            "voiceSrc": VOICED_VOICE_FILE,
+            "voiceSrc": VOICED_VOICE_FILE if voiced.take is not None else None,
             "musicVolume": 0.35,
             "musicVolumeUnderVoice": 0.35,
             "sourceVolumeUnderVoice": 0.3,
